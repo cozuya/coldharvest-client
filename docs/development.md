@@ -381,7 +381,7 @@ home run index is its own too (`~/.coldharvest-release-<host>-<digest>`, beside 
 unchanged.
 
 **Release package (not published).** `pnpm pack:release [https-origin]` packs the release build as the public
-`coldharvest` npm package, version 0.1.2, into `release-pack/`: the same runtime files as the development package
+`coldharvest` npm package, version 0.1.3, into `release-pack/`: the same runtime files as the development package
 except the legacy loopback login `dist/development/`, which no installed command loads, with only the staged copy of `dist/profile.js` bound to the origin (the checkout's `dist/` stays the development
 build), a manifest without `private`, development dependencies or scripts (only the best-effort `ch` shortcut
 postinstall), [npm/README.md](../npm/README.md) as its README and the owner's chosen license, Apache-2.0, with the
