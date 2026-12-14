@@ -48,5 +48,5 @@ run Linux native-computation or util-linux PTY cases. Ordinary CI does not repla
 [qualification gate](test-performance.md), which needs the private companion server and runs outside it. Tests use deterministic provider fixtures;
 live provider inference is a separate operator action.
 
-The standalone archives (`.github/workflows/standalone.yml`) also build on GitHub-hosted runners, for a `v*` tag or
-a manual dispatch; see [release](release.md).
+The standalone archives (`.github/workflows/standalone.yml`) also build on GitHub-hosted runners, inside the release
+pipeline (`.github/workflows/release.yml`, started by a `v*` tag) or a manual dispatch; see [release](release.md).

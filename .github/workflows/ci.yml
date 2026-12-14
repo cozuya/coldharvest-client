@@ -32,7 +32,7 @@ jobs:
     # Two lanes of about ten minutes each on a fast host; a hosted runner has fewer cores. The limit stops a hung job.
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Create private run directory
@@ -59,11 +59,11 @@ jobs:
               break
             fi
           done < <(type -ap git)
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         id: node_minimum
         with:
           node-version: '24.12.0'
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         id: pnpm_minimum
         env:
           PNPM_CONFIG_STORE_DIR: ${{ env.CH_CI_ROOT }}/setup-minimum/store
@@ -85,13 +85,13 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/ci-lanes.mts run minimum "$(command -v pnpm)"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         id: node_current
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         with:
           node-version: '24'
           check-latest: true
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         id: pnpm_current
         if: ${{ !cancelled() && steps.node_current.outcome == 'success' }}
         env:
@@ -125,7 +125,7 @@ jobs:
       - name: Retain lane receipts and complete command logs
         id: artifacts
         if: ${{ always() && steps.prepare.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: client-checks-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.CH_CI_ROOT }}/results

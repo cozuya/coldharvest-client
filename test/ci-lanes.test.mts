@@ -176,9 +176,13 @@ test('the public workflow runs only on GitHub-hosted runners, for pushes and pul
     workflow,
     /\n        exclude:\n          - os: \$\{\{ github\.event_name == 'pull_request' && 'macos-15' \|\| 'none' \}\}\n/
   );
-  // The release archives build only for a tag or a manual run, never for a pull request or a branch push.
+  // The release archives build only inside the release pipeline or a manual run: a tag starts one pipeline.
   const standalone = fs.readFileSync(path.join(workflows, 'standalone.yml'), 'utf8');
-  assert.match(standalone, /\non:\n  push:\n    tags: \['v\*'\]\n  workflow_dispatch:\n\n/);
+  assert.match(
+    standalone,
+    /\non:\n  workflow_call:\n(?:    .*\n)+  workflow_dispatch:\n\npermissions:\n  contents: read\n/
+  );
+  assert.doesNotMatch(standalone, /\n  push:|contents: write|id-token/);
   assert.doesNotMatch(workflow, /\$\{\{ secrets\.|continue-on-error:|needs:/);
   assert.match(workflow, /name: client-checks-\$\{\{ matrix\.os \}\}/);
   assert.match(workflow, /permissions:\n  contents: read/);
@@ -429,5 +433,68 @@ test('Git hook selection, signing and template settings cannot redirect fixture 
     for (const [key, value] of Object.entries(previous))
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
+  }
+});
+
+test('the release pipeline publishes by trusted publishing after the owner approves, with nothing broader', () => {
+  const workflows = path.join(project, '.github/workflows');
+  const release = fs.readFileSync(path.join(workflows, 'release.yml'), 'utf8');
+  // A pushed tag starts exactly one pipeline: no other workflow listens for tags.
+  assert.match(release, /\non:\n  push:\n    tags: \['v\*'\]\n  workflow_dispatch:\n/);
+  for (const name of fs.readdirSync(workflows).filter((file) => file !== 'release.yml'))
+    assert.doesNotMatch(fs.readFileSync(path.join(workflows, name), 'utf8'), /\btags:/, name);
+  // No token or secret: OIDC only. No inputs or event text is expanded inside a script.
+  assert.doesNotMatch(release, /secrets\.|NPM_TOKEN|_authToken|pull_request_target|cancel-in-progress: true/);
+  for (const block of release.split(/\n\s+run: \|\n/).slice(1)) {
+    const body = block.split(/\n\s{0,6}(?:- |\w+:)/)[0]!;
+    assert.doesNotMatch(body, /\$\{\{/, 'a run script expands an expression');
+  }
+  assert.match(release, /\npermissions: \{\}\n/);
+  assert.match(
+    release,
+    /\nconcurrency:\n  group: release-\$\{\{ github\.event_name \}\}\n  cancel-in-progress: false\n/
+  );
+  assert.match(release, /\n  pack:\n    name: pack\n    if: github\.repository == 'cozuya\/coldharvest-client'\n/);
+  // Only the approved publish job may request an OIDC token, and only the release job may write contents.
+  const jobs = release.split(/\n  (?=\w+:\n)/).slice(1);
+  const job = (id: string) => jobs.find((text) => text.startsWith(id + ':\n'))!;
+  assert.equal((release.match(/id-token: write/g) ?? []).length, 1);
+  // A tagged release waits for approval in `npm`, the trusted publisher's environment; a dry run only in `npm-dry-run`.
+  assert.match(
+    job('publish'),
+    /\n    environment: \$\{\{ needs\.pack\.outputs\.dry_run == 'true' && 'npm-dry-run' \|\| 'npm' \}\}\n    permissions:\n      id-token: write\n    steps:/
+  );
+  // npm receives the audited local file, and only while the tag still names the packed commit.
+  assert.match(job('publish'), /tgz="\$PWD\/out\/coldharvest-\$VERSION\.tgz"/);
+  assert.match(
+    job('publish'),
+    /git ls-remote "https:\/\/github\.com\/\$GITHUB_REPOSITORY\.git" "refs\/tags\/\$TAG" "refs\/tags\/\$TAG\^\{\}"/
+  );
+  assert.match(job('publish'), /if \[ "\$object" != "\$TAG_OBJECT" \] \|\| \[ "\$tagged" != "\$COMMIT" \]; then/);
+  assert.match(job('publish'), /--tag "\$DIST_TAG" --provenance\n/);
+  assert.match(release, /if \[ "\$EVENT" = push \] && \[ "\$commit" != "\$GITHUB_SHA" \]; then/);
+  assert.equal((release.match(/contents: write/g) ?? []).length, 1);
+  assert.match(job('release'), /\n    permissions:\n      contents: write\n/);
+  assert.match(job('release'), /needs: \[pack, archives, publish\]/);
+  assert.match(job('publish'), /needs: \[pack, archives\]/);
+  // A manual run is a dry run: it never publishes and never touches a release.
+  assert.match(release, /if \[ "\$INPUT_DRY_RUN" != true \]; then/);
+  assert.match(job('publish'), /--dry-run/);
+  assert.match(job('release'), /if: needs\.pack\.outputs\.dry_run != 'true'/);
+  // The tag is annotated, on main, names the packed version and carries the expected package checksum.
+  assert.match(release, /git cat-file -t "refs\/tags\/\$TAG"/);
+  assert.match(release, /git merge-base --is-ancestor "\$commit" refs\/remotes\/origin\/main/);
+  assert.match(release, /sha256: \\\(\[0-9a-f\]\\\{64\\\}\\\)/);
+  assert.match(release, /if \[ "\$sha256" != "\$EXPECTED" \]; then/);
+});
+
+test('every action a workflow uses is pinned to a commit', () => {
+  const workflows = path.join(project, '.github/workflows');
+  for (const name of fs.readdirSync(workflows)) {
+    const text = fs.readFileSync(path.join(workflows, name), 'utf8');
+    for (const m of text.matchAll(/\buses: (\S+)/g)) {
+      if (m[1]!.startsWith('./.github/workflows/')) continue;
+      assert.match(m[1]!, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${name}: ${m[1]}`);
+    }
   }
 });

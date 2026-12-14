@@ -1,4 +1,95 @@
-# Releasing coldharvest 0.1.0
+# Releasing coldharvest
+
+A release is one pipeline, **Release** (`.github/workflows/release.yml`). The owner's whole part is to approve it.
+The manual path below remains the fallback.
+
+## The release pipeline
+
+1. **The bump commit** on `main` sets `RELEASE_VERSION` in `scripts/pack-release.mts` and the archive names in
+   `README.md`, `npm/README.md`, this repository's `docs/development.md` and `test/pack-release.test.mts`. It adds
+   `release-notes/X.Y.Z.md`: what changed, then the README's "What you need" list with Node.js said to be for the npm
+   install only (`test/release-notes.test.mts` checks the list). The pipeline adds the install line and the package's
+   SHA-256 above it.
+   Before tagging, the release gates of step 0 below hold for that commit: the service is up, the release canaries
+   have passed, and the full validation and exact-revision qualification have passed. The pipeline does not run
+   them (it makes no provider calls).
+2. **Pack it yourself** from a fresh clone of that commit, under `umask 022` as CI packs
+   (`umask 022; pnpm install --frozen-lockfile; pnpm pack:release`), and note the printed SHA-256. The pack is
+   deterministic: CI packs the same bytes. File modes are part of those bytes, hence the umask.
+3. **Push an annotated tag** on that commit whose message carries the checksum:
+   ```sh
+   git tag -a vX.Y.Z <bump commit> -m "coldharvest X.Y.Z" -m "sha256: <64 hex from step 2>"
+   git push origin vX.Y.Z
+   ```
+   Tags are `vMAJOR.MINOR.PATCH`, or a numbered `-alpha.N`, `-beta.N` or `-rc.N` prerelease.
+4. **The pipeline checks and builds**, before anything is published:
+   - the tag is annotated, on `main`, and names the version that commit packs;
+   - `pnpm pack:release` packs and audits the npm package, and its SHA-256 must equal the tag's `sha256:` line;
+   - the commit has `release-notes/X.Y.Z.md`;
+   - the three standalone archives build and are checked on their own runners (`standalone.yml`).
+5. **The owner approves** the `npm` deployment in the run (Review deployments → Approve). Nothing is published
+   before this, and everything published afterwards was built above.
+6. **The pipeline publishes the tarball to npm** by trusted publishing (OIDC). No token or secret exists, and npm adds
+   provenance. A plain version goes to the `latest` tag; a prerelease goes to `next`, with a GitHub prerelease whose
+   install lines name the version. `next` now points to the offline inspector alpha (step 0): the first prerelease
+   moves it, so decide about the inspector first.
+   If that version is already on npm with exactly these bytes (the fallback below), it is not published again; with
+   other bytes, the run stops.
+7. **It waits until the registry serves exactly those bytes** (sha1 and sha256), then publishes the GitHub release:
+   the archives, `SHA256SUMS`, the npm tarball, and the notes. A published release for the tag is never changed; a
+   draft left by an interrupted run is completed.
+
+Before publishing to npm, the pipeline checks again that the tag names the commit it packed: a tag moved or deleted
+while the run waited publishes nothing. If a run fails after its approval, fix the cause and choose **Re-run failed
+jobs**: the npm step publishes nothing again when the registry already has exactly these bytes.
+
+One release runs at a time, and a running release is never cancelled; dry runs queue separately. GitHub keeps only
+one waiting run per queue, so push one release tag at a time: a third tag pushed while one release runs and another
+waits replaces the waiting one (choose **Re-run all jobs** on it afterwards). The workflow runs only in
+`cozuya/coldharvest-client`, on GitHub-hosted runners, with every action pinned to a commit. Only the approved publish
+job can request an OIDC token, and only the release job can write to the repository.
+
+### Dry run
+
+A manual run of **Release** is always a dry run of an existing tag. It does everything above, including waiting for
+an approval, but runs `npm publish --dry-run`, creates or changes no release, and keeps the package, notes and
+archives as run artifacts. It is dispatched from `main`, which the `npm` environment does not admit, so it waits
+for approval in the `npm-dry-run` environment instead. The trusted publisher names only `npm`, so nothing a dry run
+holds can publish. For a tag whose message has no `sha256:` line (any before 0.1.4), give the expected
+checksum:
+
+```sh
+gh workflow run release.yml --repo cozuya/coldharvest-client --ref main \
+  -f tag=v0.1.3 -f dry_run=true -f sha256=9152caa789bc4575bd9795068089b58e09fd9269e9859820e1c6b55fd866f132
+```
+
+### One-time setup (owner)
+
+- **npm:** npmjs.com → Packages → `coldharvest` → Settings → Trusted publishing (the "Trusted Publisher" section).
+  Under "Select your publisher", choose GitHub Actions and enter:
+  - Organization or user: `cozuya`
+  - Repository: `coldharvest-client`
+  - Workflow filename: `release.yml` (the file name only)
+  - Environment name: `npm`
+
+  Allow direct `npm publish`, not only staged publishing. The fields are case-sensitive, and npm does not check them
+  when you save. A new trusted publisher expires unless it publishes within 2 days, so add it shortly before the
+  first release that uses it. Once a release has published this way, you can set Settings → Publishing access to
+  "Require two-factor authentication and disallow tokens".
+- **GitHub:** the repository's Settings → Environments → New environment `npm`:
+  - Required reviewers: `cozuya`. Leave "Prevent self-review" off: the tag is pushed under that account.
+  - Deployment branches and tags: Selected branches and tags, with the tag rule `v*` only.
+
+  Then a second environment, `npm-dry-run`, for dry runs: required reviewer `cozuya`, "Prevent self-review" off,
+  and Deployment branches and tags: Selected branches and tags, with the branch rule `main` only.
+
+## Fallback: the manual path
+
+If the pipeline cannot publish to npm (for example, trusted publishing is not set up), publish the same tarball by
+hand (steps 0–6 below). Then, if the tag is not pushed yet, push it as in step 3 above; if a run for it already
+failed, choose **Re-run failed jobs** on that run (pushing the same tag again starts nothing). The pipeline then
+finds exactly those bytes on npm, publishes nothing again, and makes the GitHub release. If the pipeline itself
+cannot run, finish with step 7 below.
 
 Every step below is **owner only**. Agents prepare and check the package; they do not change repository
 visibility, publish to npm, push tags or create GitHub releases. Run the steps in order. Each one says what you
@@ -88,6 +179,7 @@ on the hosted service, which is a separate decision, not part of this check.
 
 ```sh
 npm login --registry=https://registry.npmjs.org/
+# A prerelease (X.Y.Z-alpha.N, -beta.N, -rc.N) goes to `next`, as the pipeline would publish it, not `latest`.
 npm publish ./release-pack/coldharvest-0.1.0.tgz --registry=https://registry.npmjs.org/ --tag latest --otp <code>
 npm view coldharvest dist-tags --registry=https://registry.npmjs.org/   # latest: '0.1.0'
 ```
@@ -128,21 +220,26 @@ Then repeat the `--version` and `--help` checks of step 4 with
 
 ```sh
 released=<released commit>
-git tag -a v0.1.0 "$released" -m "coldharvest 0.1.0"
+# The sha256 line is the package's, from step 3: the tag starts the release pipeline, which checks it.
+git tag -a v0.1.0 "$released" -m "coldharvest 0.1.0" -m "sha256: <sha256 from step 3>"
 git push origin v0.1.0
 # Stop here unless this prints the released commit.
 git ls-remote origin 'refs/tags/v0.1.0^{}'
 ```
 
-The tag starts **Standalone archives** (`.github/workflows/standalone.yml`, #169). On GitHub-hosted runners it builds
+The push starts the release pipeline, which finds the package already on npm and makes the GitHub release: wait
+for it, and stop there when it succeeds. Only if the pipeline cannot run at all, run **Standalone archives**
+(`.github/workflows/standalone.yml`, #169) by hand on the tag (`gh workflow run standalone.yml --ref v0.1.0`). On
+GitHub-hosted runners it builds
 `coldharvest-0.1.0-<platform>-<arch>.tar.gz` for Linux (x64, arm64) and macOS (Apple silicon): the release
 package with its dependencies and the official Node 24.12.0, checked on each target with no Node on PATH. It
-attaches them with `SHA256SUMS` to a **draft** release for the tag. While the repository is private, those runners
-bill Actions minutes (macOS at a higher rate). When the run has finished, add the npm package and the notes, then
-publish the draft:
+keeps them as run artifacts. When the run has finished, create the release with them, the npm package and the
+notes:
 
 ```sh
-gh release upload v0.1.0 ./release-pack/coldharvest-0.1.0.tgz
+gh run download <run id> --repo cozuya/coldharvest-client --pattern 'standalone-*' --dir assets
+mv assets/standalone-*/coldharvest-0.1.0-*.tar.gz assets/
+(cd assets && sha256sum coldharvest-0.1.0-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
 cat > release-notes.md <<'NOTES'
 npm install -g coldharvest, or npx coldharvest go. Without Node.js: the standalone archive for your platform (README).
 SHA-256 of the npm package: <sha256 from step 3>; the archives' are in SHA256SUMS.
@@ -159,13 +256,14 @@ What you need:
 
 Model use is paid through a subscription signed in to that tool or an API key.
 NOTES
-gh release edit v0.1.0 --title "coldharvest 0.1.0" --notes-file release-notes.md
-gh release edit v0.1.0 --draft=false
+gh release create v0.1.0 --repo cozuya/coldharvest-client --verify-tag \
+  --title "coldharvest 0.1.0" --notes-file release-notes.md \
+  assets/coldharvest-0.1.0-*.tar.gz assets/SHA256SUMS ./release-pack/coldharvest-0.1.0.tgz
 ```
 
 The "What you need" list is the README's, word for word; change both together.
 
-If a draft release was made first, the workflow uploads to it instead; it never changes a published release. Intel Macs
+Intel Macs
 get no archive: they cannot run solves. The archives are unsigned: there is no Apple
 Developer account (owner, #169), and the README gives the one line for the macOS warning. There is no native
 Windows build; on Windows, WSL uses the Linux archive. `pnpm pack:binary` builds the archive for the machine it

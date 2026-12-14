@@ -1,0 +1,375 @@
+name: Release
+
+# The one release pipeline (docs/release.md). Pushing an annotated tag `vX.Y.Z` on main packs and audits the npm
+# package and builds the standalone archives; then it waits for the owner's approval of the `npm` environment, publishes
+# the already-built tarball to npm by trusted publishing (OIDC, with provenance; no token or secret exists), waits until
+# the registry serves exactly those bytes, and publishes the GitHub release. The npm trusted publisher names this file.
+#
+# A manual run is always a dry run of an existing tag: everything up to and including the approval, then
+# `npm publish --dry-run`; it creates or changes no release and keeps its outputs as run artifacts.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'An existing annotated release tag, e.g. v0.1.3'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run (a manual run is always one; a release starts only from a pushed tag)'
+        required: true
+        type: boolean
+        default: true
+      sha256:
+        description: 'Expected sha256 of the npm package, when the tag message has no sha256 line'
+        required: false
+        type: string
+
+permissions: {}
+
+# One release at a time; a release in progress is never cancelled. A dry run (a manual run) waits in its own group, so
+# one held at its approval never delays or replaces a tagged release.
+concurrency:
+  group: release-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    name: pack
+    if: github.repository == 'cozuya/coldharvest-client'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.tag.outputs.commit }}
+      tag_object: ${{ steps.tag.outputs.tag_object }}
+      version: ${{ steps.tag.outputs.version }}
+      dist_tag: ${{ steps.tag.outputs.dist_tag }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      dry_run: ${{ steps.tag.outputs.dry_run }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      sha1: ${{ steps.pack.outputs.sha1 }}
+    steps:
+      - name: Choose the tag
+        id: choose
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            tag=$REF_NAME
+            dry_run=false
+          else
+            tag=$INPUT_TAG
+            if [ "$INPUT_DRY_RUN" != true ]; then
+              echo "A manual run is a dry run only. A release starts from pushing its annotated tag."
+              exit 1
+            fi
+            dry_run=true
+          fi
+          # Strict: vMAJOR.MINOR.PATCH, or a numbered alpha, beta or rc prerelease.
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "Not a release tag: $tag"
+            exit 1
+          fi
+          printf 'tag=%s\ndry_run=%s\n' "$tag" "$dry_run" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ steps.choose.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ steps.choose.outputs.tag }}
+          DRY_RUN: ${{ steps.choose.outputs.dry_run }}
+          INPUT_SHA256: ${{ inputs.sha256 }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # The annotated tag object itself, as on the remote (a checkout can leave a lightweight copy).
+          git fetch --no-tags --force origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/heads/main:refs/remotes/origin/main"
+          if [ "$(git cat-file -t "refs/tags/$TAG")" != tag ]; then
+            echo "$TAG is not an annotated tag."
+            exit 1
+          fi
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+            echo "The checkout is not $TAG's commit."
+            exit 1
+          fi
+          # A pushed tag builds the commit that push named, even if the tag has moved since.
+          if [ "$EVENT" = push ] && [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "$TAG now names $commit, not the pushed $GITHUB_SHA."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "$TAG ($commit) is not on main."
+            exit 1
+          fi
+          version=${TAG#v}
+          packed=$(sed -n "s/^export const RELEASE_VERSION = '\(.*\)';$/\1/p" scripts/pack-release.mts)
+          if [ "$packed" != "$version" ]; then
+            echo "$TAG names $version, but this commit packs '$packed'."
+            exit 1
+          fi
+          # The owner's expected package checksum: a `sha256: <hex>` line of the tag message.
+          expected=$(git tag -l --format='%(contents)' "$TAG" | sed -n 's/^sha256: \([0-9a-f]\{64\}\)$/\1/p')
+          if [ "$(printf '%s\n' "$expected" | grep -c .)" -gt 1 ]; then
+            echo "$TAG's message has more than one sha256 line."
+            exit 1
+          fi
+          if [ -z "$expected" ] && [ "$DRY_RUN" = true ]; then
+            expected=$INPUT_SHA256
+          fi
+          if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "$TAG's message has no 'sha256: <64 hex>' line for the npm package."
+            exit 1
+          fi
+          case "$version" in
+            *-*) dist_tag=next; prerelease=true ;;
+            *) dist_tag=latest; prerelease=false ;;
+          esac
+          {
+            printf 'tag=%s\ncommit=%s\nversion=%s\n' "$TAG" "$commit" "$version"
+            printf 'tag_object=%s\n' "$(git rev-parse "refs/tags/$TAG")"
+            printf 'dist_tag=%s\nprerelease=%s\ndry_run=%s\nexpected=%s\n' "$dist_tag" "$prerelease" "$DRY_RUN" "$expected"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.12.0'
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - name: Pack and audit the npm package
+        id: pack
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          EXPECTED: ${{ steps.tag.outputs.expected }}
+          DRY_RUN: ${{ steps.tag.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # The owner packs under the same umask (docs/release.md): file modes are part of the tarball's bytes.
+          umask 022
+          pnpm pack:release
+          tgz="release-pack/coldharvest-$VERSION.tgz"
+          sha256=$(sha256sum "$tgz" | cut -d' ' -f1)
+          sha1=$(sha1sum "$tgz" | cut -d' ' -f1)
+          echo "sha256 $sha256, sha1 $sha1"
+          if [ "$sha256" != "$EXPECTED" ]; then
+            echo "The packed $tgz is $sha256, not the expected $EXPECTED: nothing is published."
+            exit 1
+          fi
+          mkdir -p out
+          cp "$tgz" out/
+          # The release notes, written in the bump commit. A dry run of an older tag may lack them.
+          if [ -f "release-notes/$VERSION.md" ]; then
+            cp "release-notes/$VERSION.md" out/notes.md
+          elif [ "$DRY_RUN" = true ]; then
+            echo "::warning::release-notes/$VERSION.md is missing; a release would stop here."
+          else
+            echo "release-notes/$VERSION.md is missing: nothing is published."
+            exit 1
+          fi
+          printf 'sha256=%s\nsha1=%s\n' "$sha256" "$sha1" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package
+          path: out/
+          if-no-files-found: error
+          # A rerun of the run replaces its own artifact.
+          overwrite: true
+
+  archives:
+    name: archives
+    needs: pack
+    permissions:
+      contents: read
+    uses: ./.github/workflows/standalone.yml
+    with:
+      ref: ${{ needs.pack.outputs.commit }}
+
+  publish:
+    name: publish-npm
+    needs: [pack, archives]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The owner approves this deployment: nothing below runs until then. Everything it publishes is built above. A dry
+    # run (dispatched from main) waits for approval in `npm-dry-run` instead: the trusted publisher names only `npm`,
+    # whose deployments are limited to `v*` tags, so a dry run's token can publish nothing.
+    environment: ${{ needs.pack.outputs.dry_run == 'true' && 'npm-dry-run' || 'npm' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+          path: out
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.12.0'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Publish to npm
+        shell: bash
+        env:
+          TAG: ${{ needs.pack.outputs.tag }}
+          COMMIT: ${{ needs.pack.outputs.commit }}
+          TAG_OBJECT: ${{ needs.pack.outputs.tag_object }}
+          VERSION: ${{ needs.pack.outputs.version }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+          DIST_TAG: ${{ needs.pack.outputs.dist_tag }}
+          DRY_RUN: ${{ needs.pack.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # A path npm reads as a local file (a bare `out/x.tgz` is GitHub repository shorthand).
+          tgz="$PWD/out/coldharvest-$VERSION.tgz"
+          # After the approval, the tag is still the annotated tag that was read (its checksum line included) and still
+          # names the packed commit: a moved, replaced or deleted tag publishes nothing.
+          remote=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          object=$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$TAG" '$2 == ref { print $1 }')
+          tagged=$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref { print $1 }')
+          if [ "$object" != "$TAG_OBJECT" ] || [ "$tagged" != "$COMMIT" ]; then
+            echo "$TAG is now '${object:-nothing}' naming '${tagged:-nothing}', not the packed $TAG_OBJECT ($COMMIT): nothing is published."
+            exit 1
+          fi
+          test "$(sha256sum "$tgz" | cut -d' ' -f1)" = "$SHA256"
+          # Trusted publishing needs npm 11.5.1 or later.
+          npm_version=$(npm --version)
+          if [ "$(printf '%s\n11.5.1\n' "$npm_version" | sort -V | head -1)" != 11.5.1 ]; then
+            echo "npm $npm_version is older than 11.5.1, which trusted publishing needs."
+            exit 1
+          fi
+          # Trusted publishing only: no token may be used.
+          unset NODE_AUTH_TOKEN
+          # Already published by hand (docs/release.md, the fallback): exactly these bytes, or nothing more is done.
+          served=$(npm view "coldharvest@$VERSION" dist.shasum --registry=https://registry.npmjs.org/ 2>/dev/null || true)
+          if [ -n "$served" ]; then
+            if [ "$served" != "$(sha1sum "$tgz" | cut -d' ' -f1)" ]; then
+              echo "coldharvest@$VERSION is already published with other bytes (sha1 $served): nothing is published."
+              exit 1
+            fi
+            echo "coldharvest@$VERSION is already published with exactly these bytes: it is not published again."
+            if [ "$DRY_RUN" = true ]; then
+              # A dry run of a released tag still shows what npm would send. Only npm's refusal of the existing
+              # version is expected; any other failure fails the dry run.
+              if ! npm publish "$tgz" --access public --tag "$DIST_TAG" --dry-run 2>&1 | tee publish.log; then
+                grep -q 'cannot publish over the previously published versions' publish.log
+                echo "::warning::npm publish --dry-run refused the already published coldharvest@$VERSION, as expected."
+              fi
+            fi
+            exit 0
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            npm publish "$tgz" --access public --tag "$DIST_TAG" --dry-run
+          else
+            # Explicit: a publish that cannot carry provenance fails instead of publishing without it.
+            npm publish "$tgz" --access public --tag "$DIST_TAG" --provenance
+          fi
+      - name: Wait until the registry serves these bytes
+        if: needs.pack.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.pack.outputs.version }}
+          SHA1: ${{ needs.pack.outputs.sha1 }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 40); do
+            shasum=$(npm view "coldharvest@$VERSION" dist.shasum --registry=https://registry.npmjs.org/ 2>/dev/null || true)
+            if [ "$shasum" = "$SHA1" ]; then
+              if url=$(npm view "coldharvest@$VERSION" dist.tarball --registry=https://registry.npmjs.org/) &&
+                curl -fsSL --proto '=https' "$url" -o served.tgz && [ "$(sha256sum served.tgz | cut -d' ' -f1)" = "$SHA256" ]; then
+                echo "The registry serves coldharvest@$VERSION as built: $SHA256."
+                exit 0
+              fi
+            fi
+            sleep 15
+          done
+          echo "The registry does not serve coldharvest@$VERSION with sha1 $SHA1 after 10 minutes."
+          exit 1
+
+  release:
+    name: github-release
+    needs: [pack, archives, publish]
+    if: needs.pack.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+          path: assets
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: standalone-*
+          merge-multiple: true
+          path: assets
+      - name: Publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.pack.outputs.tag }}
+          COMMIT: ${{ needs.pack.outputs.commit }}
+          VERSION: ${{ needs.pack.outputs.version }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+          PRERELEASE: ${{ needs.pack.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd assets
+          # The tag still names the commit everything was built from.
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          if [ "$tagged" != "$COMMIT" ]; then
+            echo "$TAG now names $tagged, not the built $COMMIT."
+            exit 1
+          fi
+          for target in linux-x64 linux-arm64 darwin-arm64; do
+            test -f "coldharvest-$VERSION-$target.tar.gz"
+          done
+          test "$(sha256sum "coldharvest-$VERSION.tgz" | cut -d' ' -f1)" = "$SHA256"
+          sha256sum coldharvest-*-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          # A prerelease is not `latest`: its install lines name the version.
+          package=coldharvest
+          if [ "$PRERELEASE" = true ]; then package="coldharvest@$VERSION"; fi
+          {
+            echo "npm install -g $package, or npx $package go. Without Node.js: the standalone archive for your platform (README)."
+            echo "SHA-256 of the npm package: $SHA256; the archives' are in SHA256SUMS."
+            echo
+            cat notes.md
+          } > ../release-notes.md
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          assets=(coldharvest-*-*.tar.gz "coldharvest-$VERSION.tgz" SHA256SUMS)
+          # A published release is never changed. A draft is what an interrupted `gh release create` leaves (it
+          # uploads to a draft, then publishes it): it is completed with exactly these assets and notes.
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "A published $TAG release already exists: it is not changed."
+              exit 1
+            fi
+            # Nothing but this build's assets is ever made public with it.
+            unexpected=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+              grep -vxF -f <(printf '%s\n' "${assets[@]}") || true)
+            if [ -n "$unexpected" ]; then
+              echo "The $TAG draft holds assets this build did not make: $unexpected"
+              exit 1
+            fi
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+              --title "coldharvest $VERSION" --notes-file ../release-notes.md --draft=false
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
+            --title "coldharvest $VERSION" --notes-file ../release-notes.md "${assets[@]}"
