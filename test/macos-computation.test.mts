@@ -199,7 +199,7 @@ def fail(*args, **kwargs):
     raise RuntimeError('synthetic private exception text')
 if sys.argv[1] == '--job':
     sample = g['coalition_footprint']
-    def sample_or_fail(cid, child=None):
+    def sample_or_fail(cid, child=None, limit=None):
         if child is None and stage == 'admission':
             fail()
         if child is not None and stage == 'footprint sampling':
@@ -209,7 +209,7 @@ if sys.argv[1] == '--job':
                     fail()
                 time.sleep(.01)
             fail()
-        return sample(cid, child)
+        return sample(cid, child, limit)
     g['coalition_footprint'] = sample_or_fail
     g['job'](*sys.argv[2:])
 else:

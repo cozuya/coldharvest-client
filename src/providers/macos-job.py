@@ -93,6 +93,9 @@ def members(cid):
 def sample_footprint(cid):
     # rusage_info_v0 includes the kernel's physical footprint ledger, which also
     # charges compressed pages. The UUID occupies its first two 64-bit words.
+    # Returns (members measured, their total footprint, whether every member found
+    # was readable). An incomplete total is still a lower bound: membership of a
+    # resource coalition is fixed for a process's life.
     size = lib.proc_listallpids(None, 0)
     if size <= 0:
         raise RuntimeError('process inventory unavailable')
@@ -102,6 +105,7 @@ def sample_footprint(cid):
         raise RuntimeError('incomplete process inventory')
     total = 0
     measured = 0
+    complete = True
     for pid in pids[:count]:
         if pid <= 1:
             continue
@@ -124,29 +128,82 @@ def sample_footprint(cid):
             except OSError:
                 still_belonging = False
             if still_belonging:
-                return None
-    return measured, total
+                complete = False
+    return measured, total, complete
 
 
-def coalition_footprint(cid, child=None):
+# A sample is complete only when every member the coalition counts was read.
+# Lean and lake start and reap short-lived processes: one that is exiting is
+# still counted for a moment while its footprint can no longer be read. Each
+# tick reads within one consistency window, backing off between reads; a tick
+# with no complete sample is unknown, and the job fails only when no tick has had
+# a complete sample for UNKNOWN_SECONDS_ALLOWED. The window stays one tick long
+# so the disk guard keeps its cadence.
+SAMPLE_WINDOW = .15
+SAMPLE_PAUSES = (.005, .01, .02)
+UNKNOWN_SECONDS_ALLOWED = 3
+
+
+class IncompleteSample(RuntimeError):
+    def __init__(self):
+        super().__init__('incomplete verification memory sample')
+
+
+def member_count(cid):
+    try:
+        return members(cid)
+    except (OSError, RuntimeError):
+        return None  # Unknown: no sample can be complete, but the readable members still count.
+
+
+def footprint_scan(cid):
+    try:
+        return sample_footprint(cid)
+    except (OSError, RuntimeError):
+        return None
+
+
+def coalition_footprint(cid, child=None, limit=None):
     # A missing member cannot be interpreted as zero footprint. Retry a sample
-    # across concurrent forks and exits; fail unavailable if membership is unstable.
-    deadline = time.monotonic() + .15
+    # across concurrent forks and exits; report it incomplete if membership stays unstable.
+    # The members read are a lower bound. A scan sums readings taken moments
+    # apart, so an over-limit scan is confirmed by an immediate second scan; two
+    # in a row are an overrun, complete or not, before any exit check can discard it.
+    deadline = time.monotonic() + SAMPLE_WINDOW
+    reads = 0
     while time.monotonic() < deadline:
         # A finishing child can still be counted while its task has no
         # readable footprint. Reap it before treating a mismatch as failure.
         if child is not None and child.poll() is not None:
             return None
-        expected = members(cid)
-        sample = sample_footprint(cid)
-        if sample is not None:
-            measured, total = sample
-            if measured == expected == members(cid):
+        expected = member_count(cid)
+        scan = footprint_scan(cid)
+        if scan is not None and limit is not None and scan[1] > limit:
+            scan = footprint_scan(cid)
+            if scan is not None and scan[1] > limit:
+                return scan[1]
+            # Unconfirmed: the confirming scan is an ordinary reading, complete or not.
+        if scan is not None:
+            measured, total, complete = scan
+            if complete and expected is not None and measured == expected == member_count(cid):
                 return total
-        time.sleep(.005)
+        time.sleep(SAMPLE_PAUSES[min(reads, len(SAMPLE_PAUSES) - 1)])
+        reads += 1
     if child is not None and child.poll() is not None:
         return None
-    raise RuntimeError('incomplete verification memory sample')
+    raise IncompleteSample()
+
+
+def watch_footprint(cid, child, limit, unknown_since):
+    # One sampling tick: (footprint, or None if unknown this tick; when the current unknown stretch began, or None).
+    started = time.monotonic()
+    try:
+        return coalition_footprint(cid, child, limit), None
+    except IncompleteSample:
+        since = started if unknown_since is None else unknown_since
+        if time.monotonic() - since >= UNKNOWN_SECONDS_ALLOWED:
+            raise
+        return None, since
 
 
 def watch_volumes(guard, descriptors):
@@ -339,10 +396,13 @@ def job(address, target, parent):
         control.sendall(b'P')
         started = True
         stage = 'exit reporting'
+        unknown_since = None
         while child.poll() is None:
             sampled_at = time.monotonic()
             stage = 'footprint sampling'
-            footprint = coalition_footprint(own, child) if memory else None
+            footprint = None
+            if memory:
+                footprint, unknown_since = watch_footprint(own, child, memory['maxBytes'], unknown_since)
             if disk:
                 stage = 'disk sampling'
                 disk_stop = check_volumes(disk, volumes, baseline)
