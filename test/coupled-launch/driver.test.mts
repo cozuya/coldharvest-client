@@ -210,6 +210,13 @@ test('U1c/U2: a solve stopped at its usage limit pauses the attempt for resume; 
     ]);
     const paused = await started.session.refresh(f.signal);
     assert.deepEqual([paused.status, paused.pauseReason, paused.lease], ['paused', 'usage_exhausted', null]);
+    // #164: a drive taking the attempt back after an outage stops at this pause and says it as this drive did, from the
+    // journal, ahead of the reset countdown a `resume` would give, with the options the command passes. No lease.
+    const taken = await driveWorkflow({ ...driver(f, started, native).options, recovering: true });
+    assert.equal(taken.kind, 'usage_exhausted', JSON.stringify(taken));
+    if (taken.kind === 'usage_exhausted') assert.deepEqual(taken.stops, stop.stops);
+    const still = await started.session.refresh(f.signal);
+    assert.deepEqual([still.status, still.pauseReason, still.lease], ['paused', 'usage_exhausted', null]);
     // The reset is kept in the local journal only, where `ch resume` reads it.
     const { pendingUsageReset } = await import('../../src/launch/usage-pause.ts');
     const entry = await started.session.entry();
@@ -273,6 +280,12 @@ test('U1b: a solve that reaches its time limit pauses the attempt for one more s
       assert(!events.some((event) => event.kind === 'time_limit_final'));
       const paused = await started.session.refresh(f.signal);
       assert.deepEqual([paused.status, paused.pauseReason, paused.lease], ['paused', 'time_limit', null]);
+      // #164: a drive taking the attempt back after an outage (this pause was delivered before the service went away)
+      // stops at the pause: it takes no lease, and the held session waits for the participant's `resume`.
+      const taken = await driveWorkflow({ ...driver(f, started, native).options, recovering: true });
+      assert.deepEqual([taken.kind, taken.kind === 'limit_paused' && taken.reason], ['limit_paused', 'time_limit']);
+      const still = await started.session.refresh(f.signal);
+      assert.deepEqual([still.status, still.pauseReason, still.lease], ['paused', 'time_limit', null]);
       // `resume` runs the held session to the end.
       const again = await driveWorkflow(driver(f, started, native).options);
       assert.equal(again.kind, 'finished', JSON.stringify(again));

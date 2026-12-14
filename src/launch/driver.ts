@@ -10,7 +10,7 @@ import {
   supportsInterruptResume,
   supportsResumablePause,
 } from '@coldharvest/contracts/go-v2';
-import { pendingUsageReset } from './usage-pause.ts';
+import { journaledUsageStops, pendingUsageReset } from './usage-pause.ts';
 import { JournalError } from '../persistence/journal.ts';
 import type { LaunchExecutor } from '../providers/types.ts';
 import { ProviderError } from '../providers/types.ts';
@@ -78,6 +78,12 @@ export type DriverStop =
    * lanes finished, and the service paused the attempt (`time_limit`) with a fresh session held for `ch resume`.
    */
   | { kind: 'time_limit'; stops: readonly TimeLimitStop[]; workflow: LaunchWorkflow }
+  /**
+   * #164: a drive that took the attempt back after an outage found it paused at a limit that the drive it replaced
+   * reached (that receipt was delivered before the service went away). Owed receipts were delivered; no lease was
+   * taken. Continuing past the limit is the participant's `resume`.
+   */
+  | { kind: 'limit_paused'; reason: 'usage_exhausted' | 'time_limit'; workflow: LaunchWorkflow }
   /** The lease ended. Work already dispatched keeps its receipts; `resume` continues. */
   | { kind: 'lease'; end: Exclude<LeaseEnd, { reason: 'released' }>; workflow: LaunchWorkflow }
   /** A task cannot continue on this client (see the task error's reason). */
@@ -434,6 +440,21 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
    * then the pause the service took. A timed-out solve is promised another session only when its slot holds one; the
    * others are said to have no extension left. Null when the service did not pause for them.
    */
+  /**
+   * #164: a limit found here, said with the usage stops this journal recorded for the same pause: a drive taking the
+   * attempt back may deliver one provider's stop after another's landed before the outage. Each is said once.
+   */
+  const limitAcross = async (after: LaunchWorkflow, found: Limits): Promise<DriverStop | null> => {
+    const stop = limitStop(after, found);
+    if (!stop || !options.recovering || stop.kind === 'decision' || after.pauseReason !== 'usage_exhausted')
+      return stop;
+    const journaled = journaledUsageStops((await session.entry()).executions);
+    const usage = stop.kind === 'usage_exhausted' ? [...stop.stops] : [];
+    for (const kept of journaled) if (!usage.some((known) => known.provider === kept.provider)) usage.push(kept);
+    if (!usage.length) return stop;
+    const time = stop.kind === 'time_limit' ? stop.stops : stop.kind === 'usage_exhausted' ? stop.time : undefined;
+    return { kind: 'usage_exhausted', stops: usage, ...(time?.length ? { time } : {}), workflow: after };
+  };
   const limitStop = (after: LaunchWorkflow, found: Limits): DriverStop | null => {
     const decision = decisionOf(after);
     if (decision) return { kind: 'decision', decision, workflow: after };
@@ -593,6 +614,21 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
       await release(releaseReason(before));
     return before.kind === 'finished' ? before : { ...before, workflow: await held() };
   }
+  /**
+   * #164: a drive taking the attempt back after an outage never continues past a limit pause, whichever delivery
+   * reached it (`--now` was said of the pause the command was given, not of this one). A usage pause is said as the
+   * drive it replaced would have said it, from the stops this journal recorded.
+   */
+  async function recoveryPause(at: LaunchWorkflow): Promise<DriverStop | null> {
+    if (!options.recovering || at.status !== 'paused' || decisionOf(at)) return null;
+    if (at.pauseReason === 'usage_exhausted') {
+      const stops = journaledUsageStops((await session.entry()).executions);
+      return stops.length
+        ? { kind: 'usage_exhausted', stops, workflow: at }
+        : { kind: 'limit_paused', reason: 'usage_exhausted', workflow: at };
+    }
+    return at.pauseReason === 'time_limit' ? { kind: 'limit_paused', reason: 'time_limit', workflow: at } : null;
+  }
   async function preLease(): Promise<DriverStop | null> {
     // A decision the participant already took is settled before anything is scheduled: a Close or a
     // Withdraw whose request never reached the service must not be overtaken by new work.
@@ -669,11 +705,15 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
     }
     const current = await session.refresh(interrupt);
     if (recovered.usage.length || recovered.time.length) {
-      const stop = limitStop(current, recovered);
+      const stop = await limitAcross(current, recovered);
       if (stop) return stop;
     }
     // U1c: a usage pause waits for its provider's stated reset. This is read after the owed receipts were delivered,
     // so a usage stop whose delivery a lost reply left owed counts too. Nothing is dispatched and no lease is taken.
+    // #164: a drive taking the attempt back says the limit as the drive it replaced would have (it did run providers),
+    // ahead of the reset countdown a `resume` of that pause would give.
+    const paused = await recoveryPause(current);
+    if (paused) return paused;
     if (!options.resumeNow) {
       const waiting = pendingUsageReset(current, (await session.entry()).executions, Date.now());
       if (waiting) return { kind: 'usage_wait', waiting, workflow: current };
@@ -688,15 +728,19 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
     // U1c: the lease is asked for only on a projection with no pending usage reset (`--now` aside); a request built on
     // an older revision than the service's is refused, and asked again on the current one.
     let waiting: { provider: string; resetsAt: string } | null = null;
+    // #164: a recovering drive checks the very revision its lease request is built on, not only an earlier read.
+    let held = null as DriverStop | null;
     const admit = async (at: LaunchWorkflow) => {
-      waiting = options.resumeNow ? null : pendingUsageReset(at, (await session.entry()).executions, Date.now());
-      return !waiting;
+      held = await recoveryPause(at);
+      waiting =
+        held || options.resumeNow ? null : pendingUsageReset(at, (await session.entry()).executions, Date.now());
+      return !waiting && !held;
     };
     const lease = async (): Promise<LaunchWorkflow | DriverStop> => {
       for (let conflict = 0; ; conflict++) {
         try {
           const at = await acquireLease(options, interrupt, admit);
-          return waiting ? { kind: 'usage_wait', waiting, workflow: at } : at;
+          return waiting ? { kind: 'usage_wait', waiting, workflow: at } : (held ?? at);
         } catch (error) {
           if (!(error instanceof LaunchServiceError) || error.code !== 'REVISION_CONFLICT' || conflict >= 2)
             throw error;
@@ -715,7 +759,7 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
       // U1c/U1b: a dispatch this reconciliation started stopped at a limit. That is a new stop, which `--now` (said of
       // the pause the command was given) does not override: the next session is the participant's to start.
       if (found.usage.length || found.time.length) {
-        const stop = limitStop(workflow, found);
+        const stop = await limitAcross(workflow, found);
         if (stop) return stop;
       }
       // U1c: a dispatch this reconciliation ran may itself have stopped at a usage limit with a stated reset.
@@ -780,6 +824,8 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
       let stopping = false;
       // #157: the next candidate is put to the participant at most once per drive.
       let asked = !options.nextCandidate;
+      // #164: in a drive taking the attempt back, the work dispatched when it entered this loop.
+      let owed: Set<string> | null = null;
       const note = (lane: Lane) => {
         lanes.delete(lane.provider);
         inFlight.delete(lane.taskId);
@@ -805,7 +851,7 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
             if ((found.usage.length || found.time.length) && (!first || first.stop.kind === 'lease')) {
               // A refresh that fails here is reported as any other (the catch below): no stop is invented. A sibling
               // whose outcome is unknown is the participant's first: a reset countdown would not settle it.
-              const stop = limitStop(await session.refresh(scope.signal), found);
+              const stop = await limitAcross(await session.refresh(scope.signal), found);
               if (stop) return await handBack(stop);
               if (!first) {
                 // The service did not pause (the attempt moved on): its own flow goes on.
@@ -825,6 +871,9 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
             // With nothing in flight: owed receipts, the end of the workflow, and the participant's turn.
             await reconcile(current, scope.signal, false);
             if (terminal(current)) return handBack(await finish(AbortSignal.any([scope.signal, interrupt])));
+            // #164: a limit pause the kept receipts below reached (a sibling's, after this drive took the attempt back).
+            const paused = await recoveryPause(current);
+            if (paused) return await handBack(paused);
             const decision = decisionOf(current);
             if (decision) return await handBack({ kind: 'decision', decision, workflow: current });
             const next = asked ? null : nextUp(current);
@@ -836,8 +885,16 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
               continue;
             }
           }
+          // #164: a drive taking the attempt back settles the work dispatched before it took it (kept receipts, or a
+          // dispatch the outage stopped before its provider started) before it starts anything: a limit the drive it
+          // replaced reached is known only once those land. Work dispatched later is never held back by it.
+          owed ??= new Set(
+            options.recovering ? current.tasks.filter((t) => t.state === 'dispatched').map((t) => t.id) : []
+          );
+          const kept = current.tasks.some((task) => task.state === 'dispatched' && owed!.has(task.id));
           for (const header of current.tasks) {
             if (!['awaiting_input', 'ready', 'dispatched'].includes(header.state) || inFlight.has(header.id)) continue;
+            if (kept && !(header.state === 'dispatched' && owed.has(header.id))) continue;
             if (!providers.has(header.id)) {
               const task = await session.task(header.id, scope.signal);
               const { model } = task.profile;

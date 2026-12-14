@@ -2839,6 +2839,11 @@ async function launchOnce(
     const asksOnResume = command.kind === 'resume' && entry.command === 'go' && entry.asksNext === true;
     // #164: how many times this command has taken its attempt back after its lease lapsed.
     let reconnections = 0;
+    // #164: when this command stops waiting for the service. One limit covers consecutive waits until a drive's writes
+    // land again (a delivery, or a provider started on a dispatch): reads that answer while writes do not never extend
+    // it, and such a wait does not count as another reconnection either.
+    let waitUntil: number | null = null;
+    let outages = 0;
     // #164: whether the last wait for the service ran out without an answer.
     let waited = false;
     // go-v2.55: a refused model's record, awaited before the command ends; a failed one is said.
@@ -2848,6 +2853,8 @@ async function launchOnce(
         let completedHere = false;
         // #164: whether this drive's lease ended while it ran (not a lease it could not take to begin with).
         let lapsed = false;
+        let lapse: unknown = null;
+        let progressed = false;
         // Whether this drive held the lease at some point: a transient failure after that is an outage, not a refusal.
         let entered = false;
         let stop = await driveWorkflow({
@@ -2871,6 +2878,13 @@ async function launchOnce(
           interrupt: signal,
           events: (event) => {
             if (event.kind === 'contact' && event.end !== 'authentication') lapsed = true;
+            if (
+              event.kind === 'delivered' ||
+              (event.kind === 'task' && event.event.kind === 'phase' && event.event.phase === 'running')
+            ) {
+              progressed = true;
+              waitUntil = null;
+            }
             if (event.kind === 'workflow') {
               entered = true;
               notices.working = true;
@@ -2962,8 +2976,11 @@ async function launchOnce(
         }).catch(async (error: unknown): Promise<DriverStop> => {
           // #164: the service stopped answering while this drive held the lease and a lane was delivering (before the
           // lease window closed): every lane has ended and its result is kept, so this is the same lapse.
-          if (!entered || signal.aborted || !outage(error)) throw error;
+          // A drive taking the attempt back after an outage may meet it again before its lease (reads can answer before
+          // writes do): that is the same lapse, within the same cap. A first drive that never held the lease is refused.
+          if ((!entered && reconnections === 0) || signal.aborted || !outage(error)) throw error;
           lapsed = true;
+          lapse = error;
           void present({ kind: 'contact', end: 'unreachable' });
           return { kind: 'lease', end: { reason: 'unreachable' }, workflow: (await session.entry()).workflow! };
         });
@@ -2976,7 +2993,7 @@ async function launchOnce(
           stop.end.reason !== 'authentication' &&
           !signal.aborted &&
           !heldElsewhere(stop.workflow, session.workerId) &&
-          reconnections < 10;
+          (outages < 10 || (!progressed && reconnections > 0));
         const decision = stop.kind === 'decision' || stop.kind === 'decision_refused';
         show(() =>
           decision || reconnect
@@ -2985,30 +3002,24 @@ async function launchOnce(
         );
         await settled;
         if (reconnect) {
+          // A drive that took the attempt back and wrote nothing: the next one waits a growing back-off first.
+          const stalled = !progressed && reconnections > 0;
+          if (!stalled) outages++;
           reconnections++;
-          const back = await awaitService((scope) => session.refresh(scope), signal, options.reconnect).catch(
-            (error: unknown) => {
-              if (signal.aborted) return { kind: 'interrupted' as const };
-              throw error;
-            }
-          );
+          const clock = options.reconnect?.now ?? Date.now;
+          waitUntil ??= clock() + (options.reconnect?.limitMs ?? 30 * 60_000);
+          const back = await awaitService((scope) => session.refresh(scope), signal, {
+            ...options.reconnect,
+            limitMs: Math.max(0, waitUntil - clock()),
+            after: { error: lapse, round: reconnections, stalled },
+          }).catch((error: unknown) => {
+            if (signal.aborted) return { kind: 'interrupted' as const };
+            throw error;
+          });
           if (back.kind === 'restored') {
-            // What the service answered: a pause it took for a limit meanwhile (its receipt may already have been
-            // delivered) is the participant's to continue past, and another command's live lease carries the attempt.
+            // What the service answered: another command's live lease carries the attempt. Otherwise this command
+            // takes it back, delivering what was kept first; a limit pause found then stops it (`limit_paused`).
             const answered = (await session.entry()).workflow ?? stop.workflow;
-            const paused =
-              answered.status === 'paused' && limitPauses.includes(answered.pauseReason ?? '')
-                ? pauseWords(answered.pauseReason ?? null)
-                : null;
-            if (paused) {
-              show(() => progress.finish('undelivered'));
-              await settled;
-              await showStatement().catch(() => {});
-              await ui.line(
-                `The service answers again. This attempt paused while it was away: ${paused} Your work is saved: run ${name} resume to continue, or ${name} close to end it.`
-              );
-              return EXIT.ok;
-            }
             if (!heldElsewhere(answered, session.workerId)) {
               await ui.line('The service answers again. Delivering what was kept and continuing this attempt.');
               continue;
@@ -3016,6 +3027,9 @@ async function launchOnce(
             stop = { ...stop, workflow: answered };
           }
           if (back.kind === 'interrupted') {
+            // A lease this worker may still hold (a 503 can end a drive well inside it) is given back, so `resume`
+            // is not refused as active elsewhere; it has its own short deadlines.
+            await giveBackLease(session, 'participant_interrupted').catch(() => {});
             show(() => progress.finish('interrupted'));
             await settled;
             await showStatement().catch(() => {});
@@ -3866,6 +3880,13 @@ async function launchOnce(
       case 'time_limit':
         // U1b (go-v2.33): another session is held for `resume`; what the stopped one kept is carried into it.
         for (const limit of stop.stops) await ui.line(timeLimitLine(limit, name), Number.MAX_SAFE_INTEGER);
+        return EXIT.setup;
+      case 'limit_paused':
+        // #164: what was kept is delivered; the limit reached before the service went away is the participant's.
+        await ui.line(
+          `This attempt paused while the service was away: ${pauseWords(stop.reason)} Your work is saved: run ${name} resume to continue.`,
+          Number.MAX_SAFE_INTEGER
+        );
         return EXIT.setup;
       case 'blocked':
         await ui.line(
@@ -5265,8 +5286,6 @@ function terminalPrompts(ui: LocalUi): LaunchPrompts {
   };
 }
 
-/** #164: pauses for a limit, which only the participant's own `resume` continues past. */
-const limitPauses: readonly string[] = ['usage_exhausted', 'time_limit'];
 /** #164: the stops that end a command with its next step as the last line. */
 const endsWithNextStep: readonly DriverStop['kind'][] = [
   'interrupted',
@@ -5276,6 +5295,7 @@ const endsWithNextStep: readonly DriverStop['kind'][] = [
   'usage_exhausted',
   'usage_wait',
   'time_limit',
+  'limit_paused',
   'blocked',
 ];
 

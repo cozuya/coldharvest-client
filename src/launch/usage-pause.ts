@@ -68,6 +68,20 @@ export function knownUsageReset(
   }
   return waiting;
 }
+/**
+ * #164: the usage stops this journal recorded for an attempt the service paused at its usage limit: each provider's
+ * latest dispatch, when that stopped at its limit. A command that takes the attempt back after an outage says them as
+ * the drive it replaced would have (add credit, or wait for the reset).
+ */
+export function journaledUsageStops(executions: LaunchInvocation['executions']): UsageStop[] {
+  const latest = new Map<string, LaunchInvocation['executions'][number]>();
+  for (const execution of executions) if (execution.dispatch) latest.set(execution.provider, execution);
+  return [...latest.values()].flatMap((execution) =>
+    execution.usageStop
+      ? [{ provider: execution.provider, mode: execution.mode, resetsAt: execution.usageStop.resetsAt ?? null }]
+      : []
+  );
+}
 /** What `ch resume` says, without dispatching, before the reset it waits on. */
 export function usageWaitLine(
   waiting: { provider: string; resetsAt: string },

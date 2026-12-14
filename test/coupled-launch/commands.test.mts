@@ -68,14 +68,14 @@ async function died(run: Promise<{ code: number; output: string }>, cause: RegEx
   return result;
 }
 /** The service's own refusal of one request, as it arrives on the wire. */
-const refusal = (status: number, code: string, message = 'Synthetic.') => ({
+const refusal = (status: number, code: string, message = 'Synthetic.', retryAfterSeconds: number | null = null) => ({
   status,
   mediaType: 'application/json',
   requestIdHeader: null,
   body: new TextEncoder().encode(
     JSON.stringify({
       protocol: 'go-v2',
-      error: { code, message, retryAfterSeconds: null, currentRevision: null },
+      error: { code, message, retryAfterSeconds, currentRevision: null },
       requestId: '00000000-0000-4000-8000-0000000000aa',
     })
   ),
@@ -1166,6 +1166,175 @@ test('#164: API outages cost nothing: a result returned while the API is down, a
         JSON.stringify([...dispatched])
       );
       assert.equal(workflow.tasks.filter((task) => task.state === 'closed').length, 0, JSON.stringify(workflow.tasks));
+    },
+    { wallClock: true }
+  );
+});
+
+test('#164 hosted: while the website answers that the API is away (503 MONGO_UNAVAILABLE), a result is kept and delivered once it is back', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      let scouting!: () => void;
+      const scoutStarted = new Promise<void>((resolve) => (scouting = resolve));
+      let releaseScout!: () => void;
+      const scoutReleased = new Promise<void>((resolve) => (releaseScout = resolve));
+      const dispatched = new Map<string, number>();
+      const executor: LaunchOptions['executor'] = (task, root) => {
+        const inner = c.native.executor(task, root);
+        return {
+          ...inner,
+          dispatchLaunch: async (...args) => {
+            dispatched.set(task.id, (dispatched.get(task.id) ?? 0) + 1);
+            if (task.profile.role === 'scout') {
+              scouting();
+              await scoutReleased;
+            }
+            return inner.dispatchLaunch(...args);
+          },
+        };
+      };
+      // The website's answer for every research request while its API does not answer (apps/web/server/app.ts): the
+      // API itself keeps running, so only that answer can end the drive.
+      // Then reads answer again before writes do (a database failing over): a refused write after the command took
+      // the attempt back is the same outage, waited out again.
+      let away: 'all' | 'writes' | false = false;
+      const answered: string[] = [];
+      let writesRefused = 0;
+      const website: NonNullable<LaunchOptions['httpClient']> = {
+        request: async (url, message, signal) => {
+          if (!away || (away === 'writes' && message.method === 'GET')) return f.http.request(url, message, signal);
+          if (away === 'writes') writesRefused++;
+          answered.push(`${message.method} ${url.pathname}`);
+          return refusal(503, 'MONGO_UNAVAILABLE', 'The research service is unavailable.', 1);
+        },
+      };
+      const run = c.run(
+        { kind: 'go', path: null },
+        { executor, httpClient: website, reconnect: { firstDelayMs: 500, maxDelayMs: 2000 } }
+      );
+      await scoutStarted;
+      away = 'all';
+      releaseScout();
+      // The API stays away until a delivery was refused and the command then asked again twice (its reconnect reads).
+      const probesAfterDelivery = () => {
+        const delivery = answered.findIndex((request) => !request.startsWith('GET '));
+        return delivery < 0 ? 0 : answered.slice(delivery + 1).filter((request) => request.startsWith('GET ')).length;
+      };
+      for (let waited = 0; probesAfterDelivery() < 2; waited += 250) {
+        assert.ok(waited < 120_000, answered.join(' '));
+        await delay(250);
+      }
+      away = 'writes';
+      for (let waited = 0; writesRefused < 2; waited += 250) {
+        assert.ok(waited < 120_000, answered.join(' '));
+        await delay(250);
+      }
+      away = false;
+      const result = await run;
+      assert.equal(result.code, EXIT.ok, result.output);
+      assert.match(result.output, ended);
+      const said = [
+        ...result.output.matchAll(
+          /Lost contact with the service\.|The service answers again\. Delivering what was kept and continuing this attempt\./g
+        ),
+      ].map((m) => m[0].slice(0, 4));
+      // Lost once; taken back after each wait (the refused writes after the first one included), never left for resume.
+      assert.equal(said[0], 'Lost', result.output);
+      assert.ok(said.filter((line) => line === 'The ').length >= 2, result.output);
+      assert.equal(said.at(-1), 'The ', result.output);
+      assert.doesNotMatch(result.output, /Run ch resume|MONGO_UNAVAILABLE/);
+      assert.equal((await c.latest()).workflow!.status, 'completed');
+      assert.ok(
+        [...dispatched.values()].every((count) => count === 1),
+        JSON.stringify([...dispatched])
+      );
+    },
+    { wallClock: true }
+  );
+});
+
+test('#164 hosted: limits reached on both sides of an outage are both said, after the kept sibling is delivered first', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      const resetsAt = Math.floor(Date.now() / 1000) + 3 * 3600;
+      const limited = (task: LaunchTask) =>
+        task.profile.role === 'solve' && task.profile.model.provider === 'anthropic' && !task.retryOfTaskId;
+      // The sibling solve stops at its OpenAI allowance; its receipt is kept through the outage.
+      c.native.state.scenario = (task) =>
+        limited(task)
+          ? { mode: 'native_limit', limitResetsAt: resetsAt }
+          : task.profile.role === 'solve' && !task.retryOfTaskId
+            ? { ...roleScenario(task), mode: 'allowance' }
+            : roleScenario(task);
+      const solves: string[] = [];
+      let limitTask = '';
+      let limitDelivered!: () => void;
+      const limitLanded = new Promise<void>((resolve) => (limitDelivered = resolve));
+      // The website: the stopped solve's report lands, then the API goes away just as its sibling delivers.
+      let away = false;
+      const answered: string[] = [];
+      const website: NonNullable<LaunchOptions['httpClient']> = {
+        request: async (url, message, signal) => {
+          if (away) {
+            answered.push(`${message.method} ${url.pathname}`);
+            return refusal(503, 'MONGO_UNAVAILABLE', 'The research service is unavailable.', 1);
+          }
+          const reply = await f.http.request(url, message, signal);
+          if (limitTask && url.pathname === `/v2/tasks/${limitTask}/failure` && reply.status < 300) limitDelivered();
+          return reply;
+        },
+      };
+      const executor: LaunchOptions['executor'] = (task, root) => {
+        const inner = c.native.executor(task, root);
+        return {
+          ...inner,
+          dispatchLaunch: async (...args) => {
+            if (task.profile.role !== 'solve') return inner.dispatchLaunch(...args);
+            solves.push(task.id);
+            if (limited(task)) limitTask = task.id;
+            else {
+              await limitLanded;
+              away = true;
+            }
+            return inner.dispatchLaunch(...args);
+          },
+        };
+      };
+      const run = c.run(
+        { kind: 'go', path: null },
+        { executor, httpClient: website, reconnect: { firstDelayMs: 500, maxDelayMs: 2000 } }
+      );
+      // Back after the sibling's delivery was refused and the command asked twice: well inside its lease.
+      const probesAfterDelivery = () => {
+        const delivery = answered.findIndex((request) => !request.startsWith('GET '));
+        return delivery < 0 ? 0 : answered.slice(delivery + 1).filter((request) => request.startsWith('GET ')).length;
+      };
+      for (let waited = 0; probesAfterDelivery() < 2; waited += 250) {
+        assert.ok(waited < 120_000, answered.join(' '));
+        await delay(250);
+      }
+      away = false;
+      const result = await run;
+      // The kept receipt was delivered first, and nothing new started; both stops are said, each once.
+      assert.equal(result.code, EXIT.setup, result.output);
+      assert.match(result.output, /Anthropic usage limit \(resets [^)]+\)\. Your work is saved: run \S+ resume then\./);
+      assert.match(result.output, /OpenAI usage limit\. Your work is saved: run \S+ resume when your usage resets\./);
+      assert.equal(result.output.match(/Anthropic usage limit/g)?.length, 1, result.output);
+      assert.equal(solves.length, 2, JSON.stringify(solves));
+      const paused = (await c.latest()).workflow!;
+      assert.deepEqual([paused.status, paused.pauseReason], ['paused', 'usage_exhausted']);
     },
     { wallClock: true }
   );

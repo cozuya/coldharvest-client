@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { claudeUsageReset, codexUsageReset } from '../src/providers/types.ts';
 import {
+  journaledUsageStops,
   knownUsageReset,
   pendingUsageReset,
   remaining,
@@ -11,6 +12,25 @@ import {
 } from '../src/launch/usage-pause.ts';
 
 const utc = 'UTC';
+test('#164: the usage stops a journal recorded are each provider’s latest dispatch that stopped at its limit', () => {
+  const run = (provider: string, mode: string, usageStop?: { resetsAt: string | null }, dispatch = true) =>
+    ({ provider, mode, dispatch: dispatch ? {} : null, ...(usageStop ? { usageStop } : {}) }) as never;
+  assert.deepEqual(
+    journaledUsageStops([
+      run('anthropic', 'subscription', { resetsAt: '2026-12-09T12:00:00.000Z' }),
+      run('openai', 'api_key', { resetsAt: null }),
+      // A later dispatch that ran supersedes an earlier stop; an undispatched call is not a dispatch.
+      run('google', 'subscription', { resetsAt: null }),
+      run('google', 'subscription'),
+      run('anthropic', 'subscription', undefined, false),
+    ]),
+    [
+      { provider: 'anthropic', mode: 'subscription', resetsAt: '2026-12-09T12:00:00.000Z' },
+      { provider: 'openai', mode: 'api_key', resetsAt: null },
+    ]
+  );
+  assert.deepEqual(journaledUsageStops([]), []);
+});
 const at = (iso: string) => Date.parse(iso) / 1000;
 
 test("U1c: a stop's line names the provider, the reset when it was stated, and ch resume", () => {
