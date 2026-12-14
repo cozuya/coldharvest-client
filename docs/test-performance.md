@@ -157,7 +157,9 @@ the cases, their timeouts and their assertions are unchanged. The four shards to
 (2026-12-13: 513 passed, 1 skipped, as the single file). Add a case to the suite as `shard()(name, …)`, not to a
 shard file: `shard()` hands back node:test's `test` (or a no-op for another shard's case) and the call stays at the
 suite's line, so each case keeps its own location for `--test-rerun-failures`. The suite imported without a shard
-registers nothing.
+registers nothing. `shard(group)` registers every case of one named group in the same shard, so they run one after
+another: the live- and incomplete-inventory cases, which build thousands of files at once, and the cases with a 2.5 s deadline that
+such load overran on the 3-core macOS runner are one group. Every other case keeps its shard.
 
 ¹ Full command times and CPU figures come from `/usr/bin/time -v`; Node runner time excludes parent
 packing and Mongo lifecycle work. GNU time and the monotonic wrapper differ slightly on this host.

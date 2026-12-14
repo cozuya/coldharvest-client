@@ -3712,6 +3712,10 @@ shard()(
 // #15 C03: a computation-enabled go-v1.4 solve runs Codex commands in its own sandboxed scratch. Native
 // computation requires a supported native sandbox (covered in next-contract).
 const solveHost = { skip: !supportsNativeComputation() && 'native computation unavailable' };
+// The live- and incomplete-inventory cases build thousands of files and directories at once; the cases with a 2.5 s
+// deadline run beside them could see that load overrun their deadline before the first command (macOS, 3 cores). One
+// shard runs them apart.
+const burstApart = 'inventory burst and short deadlines';
 async function computationFixture(provider: 'openai' | 'anthropic' = 'openai', mode = 'success', timeoutMs = 10000) {
   const f = await profiledFixture(provider, mode, timeoutMs);
   const next = await researchNextFixtures('on');
@@ -4025,7 +4029,7 @@ shard()(
   }
 );
 
-shard()(
+shard(burstApart)(
   'Codex computation: a deadline during a running command stops the native group and keeps scratch',
   solveHost,
   async () => {
@@ -4175,7 +4179,7 @@ shard()(
   }
 );
 
-shard()(
+shard(burstApart)(
   'Claude Code computation: a deadline during a running command stops the group and keeps scratch',
   solveHost,
   async () => {
@@ -4476,7 +4480,7 @@ for (const provider of ['openai', 'anthropic'] as const) {
 
 for (const provider of ['openai', 'anthropic'] as const)
   for (const fill of ['files', 'directories'] as const)
-    shard()(`${provider} computation live inventory past its bound stops on ${fill}`, solveHost, async () => {
+    shard(burstApart)(`${provider} computation live inventory past its bound stops on ${fill}`, solveHost, async () => {
       const f =
         provider === 'openai'
           ? await computationFixture('openai', 'exec_hang', 15000)
@@ -4724,7 +4728,7 @@ shard()('Codex cancellation during sandbox probe cleanup retains an unsubmitted 
   assert.deepEqual(await f.executor.dispatch(prepared, signal()), outcome);
 });
 
-shard()(
+shard(burstApart)(
   'Codex computation: a cutoff during a running command keeps the partial record and produced files',
   solveHost,
   async () => {
@@ -5010,7 +5014,7 @@ shard()('Codex computation readiness helper bytes never become pre-submission wo
 });
 
 for (const limit of ['files', 'scratch_bytes'])
-  shard()(
+  shard(burstApart)(
     'Codex computation preserves a proven ' + limit + ' overrun in an incomplete inventory',
     solveHost,
     async () => {
