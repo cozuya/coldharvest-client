@@ -43,12 +43,12 @@ works. To try it without installing, run `npx coldharvest go`.
 Without Node.js: the [latest release](https://github.com/cozuya/coldharvest-client/releases/latest) has a standalone
 archive for Linux (x64, arm64) and macOS (Apple silicon) that carries its own Node.js. On Windows, use WSL and the
 Linux archive. Download the archive for your machine and `SHA256SUMS` into one folder. In that folder, set `archive`
-to its name (`coldharvest-0.1.1-linux-x64.tar.gz`, `coldharvest-0.1.1-linux-arm64.tar.gz` or
-`coldharvest-0.1.1-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum
+to its name (`coldharvest-0.1.2-linux-x64.tar.gz`, `coldharvest-0.1.2-linux-arm64.tar.gz` or
+`coldharvest-0.1.2-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum
 matches:
 
 ```sh
-archive=coldharvest-0.1.1-linux-x64.tar.gz
+archive=coldharvest-0.1.2-linux-x64.tar.gz
 grep " $archive\$" SHA256SUMS | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; } &&
   mkdir -p ~/.local/share ~/.local/bin &&
   tar -xzf "$archive" -C ~/.local/share &&
@@ -61,7 +61,7 @@ stops the steps. For the short name, if `command -v ch` prints nothing, run
 `ln -s ~/.local/bin/coldharvest ~/.local/bin/ch`: it follows the `coldharvest` link, so it needs no change when you
 update. To update, run the same steps with the newer release's archive, then remove the older version's folder
 from `~/.local/share`. A `ch` you linked to a version's folder before goes with it: link it again as above. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
-`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.1-darwin-arm64` once. The guided install of Claude Code
+`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.2-darwin-arm64` once. The guided install of Claude Code
 or Codex in `coldharvest setup` uses npm; without it, install them with their own installers first.
 
 ## First run
