@@ -35,6 +35,7 @@ import {
   type VerificationAuditFormat,
   replayRecord,
   verificationReplayTimeoutMs,
+  verificationRunCopy,
 } from './verification-runner.ts';
 import {
   auditVerificationSource,
@@ -1143,7 +1144,10 @@ export async function checkVerificationProject(
     if (!replay) return fail('No project module to replay.');
     // A stopped replay keeps the command that stopped; a complete one records every module it checked.
     const complete = replay.outcome === 'exited' && replay.exitCode === 0 && !replay.outputLimited;
-    replay = { ...replay, ...(complete && { args: replayRecord(modules) }), stdout, stderr };
+    replay = verificationRunCopy(
+      { ...replay, ...(complete && { args: replayRecord(modules) }), stdout, stderr },
+      replay
+    );
     checker.kernelReplay = replay;
     const kernelLog = fileEvidence('evidence/kernel-check.log', verificationCommandLog(replay));
     result.files.push(kernelLog);

@@ -119,7 +119,68 @@ export function verificationCommandStop(phase: string, run: VerificationCommandR
     return 'The verification volume ran below 4 GiB free. Free space before retrying.';
   if (run.diskLimit === 'growth')
     return 'The verification volume grew by more than 2 GiB. Retry with other disk writes paused.';
-  return phase + ' ' + run.outcome + '.';
+  const reason = verificationUnavailableReason(run);
+  return phase + ' ' + run.outcome + (reason ? ': ' + reason : '') + '.';
+}
+
+/**
+ * CH-55532: why a command ended `unavailable`, kept beside its run and never in the run's persisted record (whose
+ * schema is strict). Fixed text only: no path, argument or command output.
+ */
+const unavailableReasons = new WeakMap<VerificationCommandRun, string>();
+export function unavailableBecause<T extends VerificationCommandRun>(run: T, reason: string): T {
+  unavailableReasons.set(run, reason);
+  return run;
+}
+
+/** A copy of a run keeps the reason recorded for the run it was made from. */
+export function verificationRunCopy<T extends VerificationCommandRun>(copy: T, from: VerificationCommandRun): T {
+  const reason = unavailableReasons.get(from);
+  return reason ? unavailableBecause(copy, reason) : copy;
+}
+
+/**
+ * CH-55532: why a command ended `unavailable`, in fixed text; null for any other outcome. A fixed diagnostic line the
+ * client itself writes names the stage; otherwise the reason the runner recorded, the output bound or the signal.
+ */
+export function verificationUnavailableReason(run: VerificationCommandRun): string | null {
+  if (run.outcome !== 'unavailable') return null;
+  // The macOS controller's line can follow a child's unfinished stderr line, so it is matched where a line ends.
+  const stage =
+    /ColdHarvest macOS solve job failed during (admission|footprint sampling|disk sampling|exit reporting|teardown)\.$/mu.exec(
+      run.stderr
+    )?.[1];
+  if (stage) return 'the macOS job failed during ' + stage;
+  if (/ColdHarvest could not start or confirm cleanup of the macOS solve job\.$/mu.test(run.stderr))
+    return 'the macOS job could not start or confirm its cleanup';
+  if (/^sandbox-exec:/mu.test(run.stderr)) return 'the macOS sandbox refused to run it';
+  if (/^bwrap:/mu.test(run.stderr)) return 'Bubblewrap refused to run it';
+  if (/^Failed to (?:start transient scope unit|connect to bus|create bus connection)/mu.test(run.stderr))
+    return 'its memory scope could not be started';
+  const recorded = unavailableReasons.get(run);
+  if (recorded) return recorded;
+  if (run.outputLimited) return 'its output exceeded the evidence bound';
+  return 'no cause was reported';
+}
+
+function signalName(number: number): NodeJS.Signals | null {
+  return (Object.entries(osConstants.signals) as [NodeJS.Signals, number][]).find(([, n]) => n === number)?.[0] ?? null;
+}
+
+/** The reason a finished process left a command `unavailable`, from its fixed state. */
+export function processReason(
+  child: Pick<NativeProcess, 'localProcessStopped' | 'macControlFailed' | 'failure' | 'exitSignal' | 'exitCode'>
+): string {
+  if (!child.localProcessStopped) return 'its process could not be confirmed stopped';
+  if (child.macControlFailed) return 'the macOS job reported a control failure';
+  if (child.failure === 'missing_binary') return 'its sandbox or Lean program could not be started';
+  if (child.failure === 'output_limit') return 'its output exceeded the evidence bound';
+  if (child.failure) return 'its process failed (' + child.failure + ')';
+  if (child.exitSignal) return 'Lean ended by ' + child.exitSignal;
+  // Bubblewrap reports a signal-killed child as 128 + signal.
+  if (child.exitCode !== null && child.exitCode > 128)
+    return 'Lean ended by ' + (signalName(child.exitCode - 128) ?? 'exit code ' + child.exitCode);
+  return 'no cause was reported';
 }
 
 export type VerificationAuditFormat = 'legacy' | 'compact' | 'qualified' | 'elided';
@@ -317,7 +378,10 @@ export async function runVerificationSandbox(
           }
         : {};
     if (launch.solveDirectory && !child.localProcessStopped)
-      return { ...interrupted, stdout, stderr, outcome: 'unavailable', ...auditEvidence };
+      return unavailableBecause(
+        { ...interrupted, stdout, stderr, outcome: 'unavailable', ...auditEvidence },
+        'its process could not be confirmed stopped'
+      );
     if (child.macDiskLimit)
       return {
         ...interrupted,
@@ -339,7 +403,7 @@ export async function runVerificationSandbox(
               exitCode: launch.solveDirectory && child.exitCode === 137 ? null : child.exitCode,
               stderr,
             });
-    return {
+    const result: VerificationCommandRun = {
       args: recorded,
       stdout,
       stderr,
@@ -348,11 +412,17 @@ export async function runVerificationSandbox(
       outputLimited: child.failure === 'output_limit',
       ...auditEvidence,
     };
+    return outcome === 'unavailable' ? unavailableBecause(result, processReason(child)) : result;
   };
   if (process.platform === 'darwin') {
     try {
       if (process.arch !== 'arm64' || boundedBuild || limitPublicationResources || macBinding.unconfirmed)
-        return { ...interrupted, outcome: 'unavailable' };
+        return unavailableBecause(
+          { ...interrupted, outcome: 'unavailable' },
+          macBinding.unconfirmed
+            ? 'an earlier macOS job could not be confirmed stopped'
+            : 'this Mac cannot run it in the verification sandbox'
+        );
       if (writableBuild) await fs.mkdir(path.join(project, '.lake', 'packages'), { recursive: true, mode: 0o700 });
       return await withMacVerificationJob(
         await fs.realpath(project),
@@ -373,11 +443,14 @@ export async function runVerificationSandbox(
             stderr: publicDiagnostics(result.stderr),
           };
           if (isAudit && result.exitCode === 0) rawAuditStdout.set(sanitized, result.stdout);
-          return sanitized;
+          const reason = unavailableReasons.get(result);
+          return reason ? unavailableBecause(sanitized, reason) : sanitized;
         }
       );
     } catch {
-      return signal.aborted ? interrupted : { ...interrupted, outcome: 'unavailable' };
+      return signal.aborted
+        ? interrupted
+        : unavailableBecause({ ...interrupted, outcome: 'unavailable' }, 'the macOS job could not be started');
     } finally {
       if (!macBinding.unconfirmed && (await samePrivateDirectory(capture, captureIdentity)))
         await removeVerificationScratch(capture);
@@ -535,7 +608,10 @@ export async function runVerificationSandbox(
     auditStopAttempted = true;
     if (await closePublicationAuditScope(audit.unit)) return checked;
     if (checked.auditObservation) checked.auditObservation.scopeStopUnconfirmed = true;
-    return { ...checked, outcome: 'unavailable', exitCode: null };
+    return unavailableBecause(
+      { ...checked, outcome: 'unavailable', exitCode: null },
+      'its memory scope could not be confirmed stopped'
+    );
   } finally {
     try {
       if (audit && !auditStopAttempted) await closePublicationAuditScope(audit.unit);

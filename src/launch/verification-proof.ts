@@ -4,6 +4,7 @@ import { providerName } from '../ui/names.ts';
 import { displayPath } from '../text.ts';
 import { VerificationProofSetupError } from './verification-scratch.ts';
 import type { InformalProof } from './verification-archive.ts';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -75,6 +76,7 @@ import {
   executionLeftEvidence,
 } from './verification-phase.ts';
 import { verificationPinFilesFor } from './verification-pins.ts';
+import { verificationUnavailableReason } from './verification-runner.ts';
 import {
   assertVerificationSourceInventory,
   auditVerificationSource,
@@ -443,9 +445,12 @@ export type ModuleStatement = Extract<SavedModuleStatement, { outcome: 'derived'
  */
 export class ModuleStatementFailure extends VerificationProofSetupError {
   readonly permanent: boolean;
-  constructor(cause: string, permanent: boolean) {
-    super(moduleStatementStop(cause));
+  /** CH-55532: the private fixed-text record of why its Lean commands stopped, when one was kept. */
+  readonly diagnostics: string | null;
+  constructor(cause: string, permanent: boolean, diagnostics: string | null = null, retry = !permanent) {
+    super(moduleStatementStop(cause, retry));
     this.permanent = permanent;
+    this.diagnostics = diagnostics;
   }
 }
 
@@ -478,10 +483,42 @@ export function afterModuleStatement(
 }
 
 /** V3 (CH-119): why a check stops before its next proof round when its module-form statement cannot be derived. */
-export const moduleStatementStop = (cause: string) =>
+export const moduleStatementStop = (cause: string, retry = false) =>
   'The approved statement could not be checked in the module form every proof starts from: ' +
   cause.replace(/\.?$/u, '.') +
-  ' No further proof round was sent.';
+  ' No further proof round was sent.' +
+  (retry ? ' Run verify again to retry this step; the approved statement and the work already paid for are kept.' : '');
+
+/** CH-55532: a check stopped by its module-form statement shows where the reason its commands stopped was kept. */
+async function reportModuleStatementStop(options: ProofOptions, failure: ModuleStatementFailure, total: number | null) {
+  if (failure.diagnostics) await options.ui.path(failure.diagnostics, 'Lean diagnostics:');
+  return reportSaved(options, failure.message, total);
+}
+
+/**
+ * CH-55532: a derivation that may pass next time keeps why its Lean commands stopped, as a private record in the
+ * check's folder: each command's outcome, exit code and fixed-text reason, never its arguments or output.
+ */
+export async function retainModuleStatementDiagnostics(
+  directory: string,
+  error: VerificationDraftError
+): Promise<string | null> {
+  if (!error.commands.length) return null;
+  const name = 'module-statement-diagnostics-' + randomUUID() + '.json';
+  await retainVerificationJson(directory, name, {
+    cause: error.message,
+    commands: error.commands.map((run) => ({
+      outcome: run.outcome,
+      // The receipt keeps an exit code only for an exited command; the observed one is kept here.
+      exitCode: run.auditObservation?.exitCode ?? run.exitCode,
+      signal: run.auditObservation?.signal ?? null,
+      outputLimited: run.outputLimited,
+      diskLimit: run.diskLimit ?? null,
+      reason: verificationUnavailableReason(run),
+    })),
+  });
+  return path.join(directory, name);
+}
 
 async function readModuleOutcome(
   directory: string,
@@ -572,7 +609,7 @@ export async function deriveModuleStatement(
   const converted = proofMainSource(source.toString('utf8'));
   if (converted === source.toString('utf8')) return null;
   if (verificationSha256(source) !== approval.statement.source.sha256)
-    throw new ModuleStatementFailure('the retained approved statement differs', false);
+    throw new ModuleStatementFailure('the retained approved statement differs', false, null, false);
   const saved = await readModuleOutcome(directory, approval);
   if (saved?.outcome === 'equal') return null;
   if (saved?.outcome === 'failed') throw new ModuleStatementFailure(saved.cause, true);
@@ -592,15 +629,20 @@ export async function deriveModuleStatement(
   // Only an outcome Lean decided is saved: the converted statement did not elaborate, its printed type or formats
   // differ, or its table differs beyond auxiliary proofs. Anything else (the sandbox, a timeout, memory, an unreadable
   // file) is tried again next time.
-  const fail = async (cause: string, permanent: boolean): Promise<never> => {
+  const fail = async (
+    cause: string,
+    permanent: boolean,
+    diagnostics: string | null = null,
+    retry = !permanent
+  ): Promise<never> => {
     if (permanent) await retainVerificationJson(directory, moduleStatementFile, { ...key, outcome: 'failed', cause });
-    throw new ModuleStatementFailure(cause, permanent);
+    throw new ModuleStatementFailure(cause, permanent, diagnostics, retry);
   };
   const approved = await captureVerificationSources(
     path.join(directory, approval.projectDirectory ?? 'statement-project')
   ).catch(() => null);
   if (!approved || canonicalTransportJson(verificationInventory(approved)) !== canonicalTransportJson(approval.sources))
-    return fail('the retained approved project differs from the approval', false);
+    return fail('the retained approved project differs from the approval', false, null, false);
   const sources = approved.map((file) =>
     file.relativePath === approval.statement.relativePath ? { ...file, bytes, sha256: verificationSha256(bytes) } : file
   );
@@ -629,11 +671,16 @@ export async function deriveModuleStatement(
   })().catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
   if (!macBinding.unconfirmed) await fs.rm(root, { recursive: true, force: true });
   signal.throwIfAborted();
-  if (observed instanceof Error)
+  if (observed instanceof Error) {
+    const permanent = leanDecided(observed) && !macBinding.unconfirmed;
     return fail(
       observed.message || 'the Lean statement build failed',
-      leanDecided(observed) && !macBinding.unconfirmed
+      permanent,
+      !permanent && observed instanceof VerificationDraftError
+        ? await retainModuleStatementDiagnostics(directory, observed).catch(() => null)
+        : null
     );
+  }
   const { frozen } = observed;
   const differs = (
     [
@@ -994,7 +1041,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         break;
       }
       if (next === 'pause')
-        return reportSaved(options, (statement as ModuleStatementFailure).message, verificationSpend(receipts()));
+        return reportModuleStatementStop(options, statement as ModuleStatementFailure, verificationSpend(receipts()));
     }
     const admission = await readVerificationJson(round, 'admission.json', proofCap);
     const total = verificationSpend(receipts());
@@ -1233,7 +1280,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         ? await referenceTables()
         : { approved: approvedTable, moduleForm: undefined as string | undefined };
     if (tables instanceof ModuleStatementFailure)
-      return reportSaved(options, tables.message, verificationSpend(receipts()));
+      return reportModuleStatementStop(options, tables, verificationSpend(receipts()));
     if (checked) checked = withNamedDrift(checked, tables, approval.frozen);
     // V3: a round refused before V3 whose table is exactly the module-form table is checked again, in full, against
     // that table. Its verdict is kept beside the first, which stays as it was.
@@ -1268,7 +1315,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       const checkStarted = performance.now();
       const reference = await referenceTables();
       if (reference instanceof ModuleStatementFailure)
-        return reportSaved(options, reference.message, verificationSpend(receipts()));
+        return reportModuleStatementStop(options, reference, verificationSpend(receipts()));
       const { moduleForm } = reference;
       checked = await runStage(
         ui,

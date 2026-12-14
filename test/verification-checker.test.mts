@@ -28,6 +28,11 @@ import {
   verificationCommandOutcome,
   replayRecord,
   verificationCommandRetryable,
+  verificationCommandStop,
+  verificationRunCopy,
+  verificationUnavailableReason,
+  unavailableBecause,
+  processReason,
 } from '../src/launch/verification-runner.ts';
 import {
   assertVerificationSourceInventory,
@@ -308,6 +313,86 @@ test('V2: the kernel replay names every project module, within the receipt argum
   assert.equal(long.length, 48);
   assert.deepEqual(long.slice(0, 47), ['/lean/bin/leanchecker', ...modules(46)]);
   assert.equal(long.at(-1), '(and 14 more project modules)');
+});
+
+test('CH-55532: an unavailable command says why, in fixed text only', () => {
+  const run = (stderr: string, extra: object = {}) => ({
+    args: ['/private/path/lean'],
+    stdout: '',
+    stderr,
+    outcome: 'unavailable' as const,
+    exitCode: null,
+    outputLimited: false,
+    ...extra,
+  });
+  // The client's own diagnostic lines name the stage; nothing else from stderr is repeated.
+  const noise = 'error at /Users/someone/secret/Main.lean: token sk-SYNTHETIC\n';
+  for (const [stderr, reason] of [
+    ['ColdHarvest macOS solve job failed during footprint sampling.', 'the macOS job failed during footprint sampling'],
+    ['ColdHarvest macOS solve job failed during admission.', 'the macOS job failed during admission'],
+    ['ColdHarvest macOS solve job failed during disk sampling.', 'the macOS job failed during disk sampling'],
+    ['ColdHarvest macOS solve job failed during exit reporting.', 'the macOS job failed during exit reporting'],
+    ['ColdHarvest macOS solve job failed during teardown.', 'the macOS job failed during teardown'],
+    [
+      'ColdHarvest could not start or confirm cleanup of the macOS solve job.',
+      'the macOS job could not start or confirm its cleanup',
+    ],
+    ['sandbox-exec: sandbox_apply: Operation not permitted', 'the macOS sandbox refused to run it'],
+    ['bwrap: Creating new namespace failed', 'Bubblewrap refused to run it'],
+    ['Failed to connect to bus: No medium found', 'its memory scope could not be started'],
+  ]) {
+    assert.equal(verificationUnavailableReason(run(noise + stderr + '\n' + noise)), reason, stderr);
+    assert.equal(
+      verificationCommandStop('Lean statement inspection', run(noise + stderr)),
+      'Lean statement inspection unavailable: ' + reason + '.'
+    );
+  }
+  // The controller's line can follow a child's unfinished line; a stage outside the fixed set, or text after the line,
+  // is not a stage.
+  assert.equal(
+    verificationUnavailableReason(run('partial outputColdHarvest macOS solve job failed during teardown.')),
+    'the macOS job failed during teardown'
+  );
+  for (const stderr of [
+    'ColdHarvest macOS solve job failed during /Users/x.',
+    'ColdHarvest macOS solve job failed during footprint sampling. /Users/x',
+  ])
+    assert.equal(verificationUnavailableReason(run(stderr)), 'no cause was reported', stderr);
+  assert.equal(
+    verificationUnavailableReason(run('', { outputLimited: true })),
+    'its output exceeded the evidence bound'
+  );
+  assert.equal(verificationUnavailableReason(run(noise)), 'no cause was reported');
+  // The reason the runner recorded follows a copy of the run (the kernel replay copies its last run), and only then.
+  const recorded = unavailableBecause(run(''), 'its process could not be confirmed stopped');
+  assert.equal(
+    verificationCommandStop('Lean kernel replay', verificationRunCopy({ ...recorded, stdout: 'all' }, recorded)),
+    'Lean kernel replay unavailable: its process could not be confirmed stopped.'
+  );
+  assert.equal(verificationUnavailableReason({ ...recorded }), 'no cause was reported');
+  assert.equal(verificationUnavailableReason(verificationRunCopy(run(''), run(''))), 'no cause was reported');
+  // A finished process's own state names the reason.
+  const child = { localProcessStopped: true, macControlFailed: false, failure: null, exitSignal: null, exitCode: null };
+  for (const [state, reason] of [
+    [{ localProcessStopped: false }, 'its process could not be confirmed stopped'],
+    [{ macControlFailed: true }, 'the macOS job reported a control failure'],
+    [{ failure: 'missing_binary' }, 'its sandbox or Lean program could not be started'],
+    [{ failure: 'output_limit' }, 'its output exceeded the evidence bound'],
+    [{ failure: 'transport' }, 'its process failed (transport)'],
+    [{ exitSignal: 'SIGSEGV' }, 'Lean ended by SIGSEGV'],
+    [{ exitCode: 134 }, 'Lean ended by SIGABRT'],
+    [{ exitCode: 1 }, 'no cause was reported'],
+  ] as const)
+    assert.equal(processReason({ ...child, ...state } as never), reason, JSON.stringify(state));
+  // Other outcomes keep their wording.
+  for (const outcome of ['exited', 'timeout', 'oom', 'interrupted'] as const) {
+    assert.equal(verificationUnavailableReason({ ...run(''), outcome }), null, outcome);
+    assert.equal(verificationCommandStop('Lean build', { ...run(''), outcome }), 'Lean build ' + outcome + '.');
+  }
+  assert.equal(
+    verificationCommandStop('Lean build', run('', { diskLimit: 'free_space' })),
+    'The verification volume ran below 4 GiB free. Free space before retrying.'
+  );
 });
 
 test('signal-killed and resource-limited sandbox commands are not proof failures', () => {

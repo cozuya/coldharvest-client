@@ -26,6 +26,7 @@ import {
   leanDecided,
   ModuleStatementFailure,
   moduleStatementStop,
+  retainModuleStatementDiagnostics,
   referenceTablesFor,
   roundSeed,
   roundUnsent,
@@ -585,6 +586,77 @@ test('V3: a saved failed derivation stops the check before any proof round; a sa
     ['`CH.N._proof_1', [], 3, null],
   ]);
   assert.doesNotMatch(JSON.stringify(definitionDrift(approvedTable, odd, 'CH.main')), /\\u001b/u);
+});
+
+test('CH-55532: a derivation that may pass next time says so and keeps why its commands stopped', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-v3-diagnostics-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.chmod(root, 0o700);
+  const build = {
+    args: ['/Users/someone/lake'],
+    stdout: 'built',
+    stderr: '',
+    outcome: 'exited',
+    exitCode: 0,
+    outputLimited: false,
+  };
+  const inspect = {
+    args: ['/Users/someone/lean', '--run', '/Users/someone/driver.lean'],
+    stdout: '{"private":"/Users/someone/secret"}',
+    stderr:
+      '/Users/someone/secret/Main.lean:1:0: warning\nColdHarvest macOS solve job failed during footprint sampling.\n',
+    outcome: 'unavailable',
+    exitCode: null,
+    outputLimited: false,
+    // The receipt keeps no exit code for an unavailable command; the record keeps the observed one.
+    auditObservation: { exitCode: 125, signal: null },
+  };
+  const error = new VerificationDraftError(
+    'Lean statement inspection unavailable: the macOS job failed during footprint sampling.',
+    [build, inspect] as never,
+    true
+  );
+  const saved = await retainModuleStatementDiagnostics(root, error);
+  assert.ok(
+    saved &&
+      path.dirname(saved) === root &&
+      /^module-statement-diagnostics-[0-9a-f-]{36}\.json$/u.test(path.basename(saved))
+  );
+  assert.equal((await fs.stat(saved)).mode & 0o777, 0o600);
+  const text = await fs.readFile(saved, 'utf8');
+  assert.deepEqual(JSON.parse(text), {
+    cause: 'Lean statement inspection unavailable: the macOS job failed during footprint sampling.',
+    commands: [
+      { outcome: 'exited', exitCode: 0, signal: null, outputLimited: false, diskLimit: null, reason: null },
+      {
+        outcome: 'unavailable',
+        exitCode: 125,
+        signal: null,
+        outputLimited: false,
+        diskLimit: null,
+        reason: 'the macOS job failed during footprint sampling',
+      },
+    ],
+  });
+  // No argument, output or other stderr is kept.
+  assert.doesNotMatch(text, /someone|private|warning|driver/u);
+  assert.equal(await retainModuleStatementDiagnostics(root, new VerificationDraftError('no command')), null);
+  // The stop says a retry continues; a failure Lean decided keeps its final wording.
+  const transient = new ModuleStatementFailure(error.message, false, saved);
+  assert.equal(transient.diagnostics, saved);
+  assert.equal(
+    transient.message,
+    'The approved statement could not be checked in the module form every proof starts from: ' +
+      'Lean statement inspection unavailable: the macOS job failed during footprint sampling. No further proof round ' +
+      'was sent. Run verify again to retry this step; the approved statement and the work already paid for are kept.'
+  );
+  // Lean's verdict, and a retained file that differs, cannot pass on a retry: neither says to retry.
+  assert.match(new ModuleStatementFailure('did not elaborate', true).message, /No further proof round was sent\.$/u);
+  assert.match(
+    new ModuleStatementFailure('the retained approved statement differs', false, null, false).message,
+    /differs\. No further proof round was sent\.$/u
+  );
+  assert.equal(new ModuleStatementFailure('did not elaborate', true).diagnostics, null);
 });
 
 test('V3: only a failure Lean decided is saved; any other is tried again, and a stale saved outcome is replaced', async (t) => {
