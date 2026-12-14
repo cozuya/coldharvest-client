@@ -155,6 +155,8 @@ export async function readCitationSources(
   const evidence: z.infer<typeof citationSources> = [];
   let unavailable: string | null = null;
   let retryMessage: string | null = null;
+  // The stop a publisher's refusal set; it is the reported stop only if no later stop replaced it.
+  let refusal: string | null = null;
   for (const citation of hypotheses) {
     const { url: citationUrl, theorem } = citation;
     let source: (typeof evidence)[number]['source'] = null;
@@ -214,10 +216,13 @@ export async function readCitationSources(
           error.status < 500 &&
           ![408, 425, 429].includes(error.status)) ||
           error.message === 'Response exceeded the lookup size limit.')
-      )
+      ) {
         unavailable = 'The cited edition was unavailable for independent review. ' + error.message;
+        if (error.status === 401 || error.status === 403) refusal = unavailable;
+      }
     }
     evidence.push({ citationUrl, source });
   }
-  return { citations: evidence, unavailable, retryMessage };
+  // A publisher refused the reported edition: a new draft can cite an open one.
+  return { citations: evidence, unavailable, retryMessage, refused: unavailable !== null && unavailable === refusal };
 }

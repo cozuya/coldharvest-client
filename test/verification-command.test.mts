@@ -31,6 +31,7 @@ import { PromptCancelled } from '../src/ui/local.ts';
 import { terminalShowsVerbatim } from '../src/text.ts';
 import { seedVerificationScratch } from '../src/launch/verification-scratch.ts';
 import { archivedCitationEditions, readCitationSources } from '../src/launch/verification-citations.ts';
+import { LookupUnavailable } from '../src/launch/novelty-http.ts';
 import { readInformalProofFiles } from '../src/launch/verification-archive.ts';
 import { catalogResolution } from './helpers/launch-native.mts';
 import { recordCandidate, recordLeanPlan } from './helpers/standing-record.mts';
@@ -8116,6 +8117,25 @@ test('scoped reviews bind the citation source and stop hidden assumptions and ci
     assert.equal(delivery.status, 'incomplete');
     assert.match(delivery.cause, /did not supply a readable statement/);
     assert.equal(delivery.review, null);
+  });
+  await t.test('a refused edition settles the draft and says a new draft can cite an open edition', async (subtest) => {
+    const f = await fixture(subtest, {
+      toolchain,
+      scope: { checked: 'Every natural number equals itself.', omissions: [], hypotheses: [hypothesis] },
+    });
+    f.options.lookup = async () => {
+      throw new LookupUnavailable('Access was refused (HTTP 403).', 403);
+    };
+    await f.run(f.index.attemptId, true);
+    assert.deepEqual(f.phases(), ['verify_statement']);
+    const delivery = await f.saved('delivery.json');
+    assert.equal(delivery.status, 'incomplete');
+    assert.equal(
+      delivery.cause,
+      'The cited edition was unavailable for independent review. Access was refused (HTTP 403).'
+    );
+    assert.equal(delivery.review, null);
+    assert.match(f.shown.join('\n'), /without a subscription\. Running verify again drafts a new statement/);
   });
   for (const assessment of ['faithful', 'unmatched', 'restates_claim'] as const) {
     await t.test(assessment, async (subtest) => {

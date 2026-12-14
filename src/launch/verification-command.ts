@@ -2708,8 +2708,8 @@ async function prepareStatement(
   const retainedCitations = hypotheses.length
     ? await readVerificationJson(reviewRoot, 'cited-sources.json', citationSources)
     : null;
-  const { citations, unavailable, retryMessage } = retainedCitations
-    ? { citations: retainedCitations, unavailable: null, retryMessage: null }
+  const { citations, unavailable, retryMessage, refused } = retainedCitations
+    ? { citations: retainedCitations, unavailable: null, retryMessage: null, refused: false }
     : await readCitationSources(hypotheses, signal, options.lookup);
   if (hypotheses.length) {
     if (
@@ -2728,7 +2728,7 @@ async function prepareStatement(
     if (!previousReview && citations.some((item) => item.source === null)) {
       if (unavailable) {
         await ui.line(unavailable);
-        return (
+        const settled =
           (await settleEarly(
             'incomplete',
             unavailable,
@@ -2740,8 +2740,13 @@ async function prepareStatement(
               capMicrousd,
             },
             reviewedStatementFiles(source, sources, installation.pin)
-          )) ?? EXIT.setup
-        );
+          )) ?? EXIT.setup;
+        // Only once the stop is delivered does the next verify draft again.
+        if (refused && settled === EXIT.ok)
+          await ui.line(
+            'The review reads each cited edition without a subscription. Running verify again drafts a new statement, which can cite an openly readable edition of the same theorem.'
+          );
+        return settled;
       }
       // A transient lookup failure can be retried from the frozen draft. No review
       // request or immutable citation record exists yet.

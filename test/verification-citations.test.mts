@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { readCitationSources, citationSources } from '../src/launch/verification-citations.ts';
+import { LookupUnavailable } from '../src/launch/novelty-http.ts';
+import { phaseInstructions } from '../src/launch/verification-phase.ts';
 
 const citation = {
   paper: 'Przeździecki, An almost full embedding of the category of graphs into the category of abelian groups',
@@ -261,4 +263,68 @@ test('inline subpart references neither displace the main theorem nor end its st
   assert.match(source.excerpts[0]!, /Main Theorem 2/);
   assert.match(source.definitions!.find((item) => item.term === 'Definition 1.1')?.passage ?? '', /pair of stones/);
   assert.ok(source.definitions!.some((item) => item.term === 'Widgets' && item.passage === null));
+});
+
+test('a publisher refusal stops the review unread and is marked as one a new draft can avoid', async (t) => {
+  const paywalled = {
+    ...citation,
+    edition: 'Elsevier version of record, PII S0000000000000000',
+    url: 'https://www.sciencedirect.com/science/article/pii/S0000000000000000',
+  };
+  const refusing = (status: number) => async () => {
+    throw new LookupUnavailable(`Access was refused (HTTP ${status}).`, status);
+  };
+  for (const status of [401, 403]) {
+    const result = await readCitationSources([paywalled], t.signal, refusing(status));
+    assert.equal(result.citations[0]!.source, null);
+    assert.equal(
+      result.unavailable,
+      `The cited edition was unavailable for independent review. Access was refused (HTTP ${status}).`
+    );
+    assert.equal(result.refused, true);
+  }
+  // Another permanent stop is not a refusal, and a transient one leaves the draft to be retried.
+  const missing = await readCitationSources([paywalled], t.signal, async () => {
+    throw new LookupUnavailable('HTTP 404.', 404);
+  });
+  assert.match(missing.unavailable!, /HTTP 404/);
+  assert.equal(missing.refused, false);
+  const busy = await readCitationSources([paywalled], t.signal, async () => {
+    throw new LookupUnavailable('HTTP 429.', 429);
+  });
+  assert.equal(busy.unavailable, null);
+  assert.equal(busy.refused, false);
+  // With several citations, the refusal is reported only when it is the stop the participant is shown.
+  const second = { ...paywalled, url: 'https://journal.example.org/article/2', theorem: 'Theorem 2' };
+  const reads = (statuses: Record<string, number>) => async (url: URL) => {
+    const status = statuses[url.href]!;
+    throw new LookupUnavailable(status === 403 ? 'Access was refused (HTTP 403).' : `HTTP ${status}.`, status);
+  };
+  const refusedThenMissing = await readCitationSources(
+    [paywalled, second],
+    t.signal,
+    reads({ [paywalled.url]: 403, [second.url]: 404 })
+  );
+  assert.match(refusedThenMissing.unavailable!, /HTTP 404/);
+  assert.equal(refusedThenMissing.refused, false);
+  const missingThenRefused = await readCitationSources(
+    [paywalled, second],
+    t.signal,
+    reads({ [paywalled.url]: 404, [second.url]: 403 })
+  );
+  assert.match(missingThenRefused.unavailable!, /HTTP 403/);
+  assert.equal(missingThenRefused.refused, true);
+});
+
+test('the statement drafter is told the review reads each cited edition without a subscription', () => {
+  const statement = phaseInstructions.statement;
+  assert.match(statement, /retrieves each cited edition itself, without credentials or a subscription/);
+  assert.match(statement, /Cite an edition of the paper anyone can open/);
+  // The client finds the theorem by its locator in the retrieved edition, whose numbering can differ.
+  assert.match(statement, /give the theorem locator as that edition numbers it/);
+  assert.match(statement, /Cite a paywalled version of record only when the paper has no open edition/);
+  // Another work quoting the theorem is not offered as its edition: the review would not establish it.
+  assert.doesNotMatch(statement, /attributes it/);
+  // The reviewer's rules are unchanged: it still judges only the retrieved edition.
+  assert.match(phaseInstructions.review, /Mark the citation unmatched if its edition cannot be established/);
 });
