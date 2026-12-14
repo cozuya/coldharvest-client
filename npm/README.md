@@ -56,11 +56,11 @@ always works.
 Each [GitHub release](https://github.com/cozuya/coldharvest-client/releases) has a standalone archive for Linux
 (x64, arm64) and macOS (Apple silicon). It carries its own Node.js. On Windows, use WSL and the Linux archive.
 Download the archive for your machine and `SHA256SUMS` into one folder. In that folder, set `archive` to its name
-(`coldharvest-0.1.0-linux-x64.tar.gz`, `coldharvest-0.1.0-linux-arm64.tar.gz` or
-`coldharvest-0.1.0-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum matches:
+(`coldharvest-0.1.1-linux-x64.tar.gz`, `coldharvest-0.1.1-linux-arm64.tar.gz` or
+`coldharvest-0.1.1-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum matches:
 
 ```sh
-archive=coldharvest-0.1.0-linux-x64.tar.gz
+archive=coldharvest-0.1.1-linux-x64.tar.gz
 grep " $archive\$" SHA256SUMS | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; } &&
   mkdir -p ~/.local/share ~/.local/bin &&
   tar -xzf "$archive" -C ~/.local/share &&
@@ -70,7 +70,7 @@ coldharvest login
 
 `~/.local/bin` must be on your PATH. For the short name, also link `ch` to the same file if `command -v ch` prints
 nothing. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
-`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.0-darwin-arm64` once. The guided install of Claude Code
+`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.1-darwin-arm64` once. The guided install of Claude Code
 or Codex in `coldharvest setup` uses npm; without it, install them with their own installers first.
 
 ## What runs where
