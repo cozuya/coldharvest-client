@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { launcherOnlyPath, packStandalone, toolEnvironment } from '../../scripts/pack-binary.mts';
 import { RELEASE_VERSION } from '../../scripts/pack-release.mts';
 
@@ -38,6 +39,20 @@ test('the standalone archive runs with no Node on PATH and talks only to its ori
     !fs.existsSync(path.join(top, 'lib', 'dist', 'development')),
     'the release package, not the development one'
   );
+  // #167: the client knows it runs from an archive, so its update advice is the releases page and not npm. Read from
+  // where the files are: true under the archive's own Node, false when another Node runs the same files.
+  const installedFrom = (node: string) =>
+    spawnSync(
+      node,
+      [
+        '--input-type=module',
+        '-e',
+        `import(${JSON.stringify(pathToFileURL(path.join(top, 'lib', 'dist', 'context.js')).href)}).then((m) => console.log(m.standaloneInstall()))`,
+      ],
+      { env: toolEnvironment(), encoding: 'utf8' }
+    ).stdout.trim();
+  assert.equal(installedFrom(path.join(top, 'runtime', 'node')), 'true');
+  assert.equal(installedFrom(process.execPath), 'false');
   const home = path.join(tmp, 'home');
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
   fs.symlinkSync(path.join(top, 'bin', 'coldharvest'), path.join(home, 'bin', 'coldharvest'));

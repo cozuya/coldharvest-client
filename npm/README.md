@@ -64,12 +64,16 @@ archive=coldharvest-0.1.1-linux-x64.tar.gz
 grep " $archive\$" SHA256SUMS | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; } &&
   mkdir -p ~/.local/share ~/.local/bin &&
   tar -xzf "$archive" -C ~/.local/share &&
+  { case $(readlink ~/.local/bin/coldharvest) in "$HOME"/.local/share/coldharvest-*) rm ~/.local/bin/coldharvest ;; esac; } &&
   ln -s ~/.local/share/"${archive%.tar.gz}"/bin/coldharvest ~/.local/bin/coldharvest
 coldharvest login
 ```
 
-`~/.local/bin` must be on your PATH. For the short name, also link `ch` to the same file if `command -v ch` prints
-nothing. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
+`~/.local/bin` must be on your PATH. Only a link to an earlier archive is replaced; any other `coldharvest` there
+stops the steps. For the short name, if `command -v ch` prints nothing, run
+`ln -s ~/.local/bin/coldharvest ~/.local/bin/ch`: it follows the `coldharvest` link, so it needs no change when you
+update. To update, run the same steps with the newer release's archive, then remove the older version's folder
+from `~/.local/share`. A `ch` you linked to a version's folder before goes with it: link it again as above. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
 `xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.1-darwin-arm64` once. The guided install of Claude Code
 or Codex in `coldharvest setup` uses npm; without it, install them with their own installers first.
 

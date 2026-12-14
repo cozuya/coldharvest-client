@@ -386,7 +386,7 @@ test('C2: a refusal carries the service’s own sentence, shown safe for the ter
 
 test('E2: a reply naming a newer contract is told once per service, and never decides anything', async () => {
   const { newerContract, LaunchService: Service } = await import('../src/launch/service.ts');
-  const { outdatedLine } = await import('../src/launch/commands.ts');
+  const { outdatedLine, updateAdvice } = await import('../src/launch/commands.ts');
   const { researchContractRevision } = await import('@coldharvest/contracts/go-v2');
   const minor = Number(/^go-v2\.(\d+)$/.exec(researchContractRevision)![1]);
   assert.equal(newerContract(`go-v2.${minor + 1}`), true);
@@ -407,6 +407,17 @@ test('E2: a reply naming a newer contract is told once per service, and never de
   for (let i = 0; i < 2; i++) assert.deepEqual(await svc.call('guestClaim', {}, body, receipt, signal), reply);
   assert.deepEqual(told, [`go-v2.${minor + 1}`]);
   assert.equal(outdatedLine({ kind: 'release' }, 'ch'), 'This ch is out of date: run npm i -g coldharvest');
+  // #167: a standalone archive cannot be updated by npm.
+  assert.equal(
+    outdatedLine({ kind: 'release' }, 'ch', true),
+    'This ch is out of date: install the latest standalone archive from https://github.com/cozuya/coldharvest-client/releases/latest'
+  );
+  assert.equal(
+    updateAdvice({ kind: 'release' }, true),
+    'install the latest standalone archive from https://github.com/cozuya/coldharvest-client/releases/latest'
+  );
+  assert.equal(updateAdvice({ kind: 'release' }), 'npm install -g coldharvest@latest, or run npx coldharvest@latest');
+  assert.equal(updateAdvice({ kind: 'development' } as never, true), 'rebuild this checkout from the latest main');
   assert.equal(
     outdatedLine({ kind: 'development' } as never, 'coldharvest'),
     'This coldharvest is out of date: run pnpm install:local in your checkout'

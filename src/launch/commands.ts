@@ -314,13 +314,22 @@ export const LAUNCH_CONTRIBUTION_VERSION = '2026-12-13-launch-v3';
 export const waitWords = (seconds: number) =>
   seconds < 120 ? `${seconds} second${seconds === 1 ? '' : 's'}` : `about ${Math.ceil(seconds / 60)} minutes`;
 /** #150: what a command says, once, when the service first asks it to slow down. */
+/** #167: where the standalone archives are; one installed from there is updated from there, not by npm. */
+export const STANDALONE_RELEASES = 'https://github.com/cozuya/coldharvest-client/releases/latest';
+/** How to update this ColdHarvest, for a client too old for the service (PROTOCOL_UNSUPPORTED). */
+export const updateAdvice = (profile: Pick<BuildProfile, 'kind'>, standalone = false) =>
+  profile.kind !== 'release'
+    ? 'rebuild this checkout from the latest main'
+    : standalone
+      ? `install the latest standalone archive from ${STANDALONE_RELEASES}`
+      : 'npm install -g coldharvest@latest, or run npx coldharvest@latest';
 /**
  * E2 (go-v2.30): the one line a command prints when the service speaks a newer contract than this build. A source
  * install (the local development build) is updated from its checkout; a release build from npm.
  */
-export const outdatedLine = (profile: Pick<BuildProfile, 'kind'>, name: string) =>
+export const outdatedLine = (profile: Pick<BuildProfile, 'kind'>, name: string, standalone = false) =>
   profile.kind === 'release'
-    ? `This ${name} is out of date: run npm i -g coldharvest`
+    ? `This ${name} is out of date: ${standalone ? `install the latest standalone archive from ${STANDALONE_RELEASES}` : 'run npm i -g coldharvest'}`
     : `This ${name} is out of date: run pnpm install:local in your checkout`;
 /** U1b (go-v2.33): why an attempt paused, in plain words; null for a reason this client does not know. */
 export function pauseWords(reason: string | null): string | null {
@@ -716,7 +725,7 @@ async function launchOnce(
           const told = handoff ?? next;
           if (told.outdatedTold) return;
           told.outdatedTold = true;
-          await ui.line(outdatedLine(context.profile, name));
+          await ui.line(outdatedLine(context.profile, name, context.standalone));
         },
         holds:
           options.serviceHolds ??
@@ -5015,9 +5024,7 @@ async function launchOnce(
       }
       // C2: the service's own words come first whenever it sent some; this client's text stands in only without them.
       const said = serviceWords(error);
-      const update = releaseBuild
-        ? 'npm install -g coldharvest@latest, or run npx coldharvest@latest'
-        : 'rebuild this checkout from the latest main';
+      const update = updateAdvice(context.profile, context.standalone);
       // #164: the request ID is said first, so what to do stays the last line.
       if (error.requestId) await ui.line(`Request ID: ${error.requestId}`);
       await ui.line(

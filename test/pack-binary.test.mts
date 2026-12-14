@@ -14,6 +14,7 @@ import {
   standaloneProblem,
   toolEnvironment,
 } from '../scripts/pack-binary.mts';
+import { standaloneInstall } from '../src/context.ts';
 
 function scratch(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-standalone-'));
@@ -65,6 +66,17 @@ test('the launcher runs the Node and client beside it, through any chain of link
       'two words',
     ]);
   }
+  // #167: the client the launcher runs knows it is an archive's (its update advice is the releases page, not npm),
+  // through a linked Node as well; any other Node running the same files, or another layout, is not.
+  const cli = path.join(top, 'lib', 'dist', 'cli.js');
+  assert.equal(standaloneInstall(path.join(top, 'runtime', 'node'), cli), true);
+  fs.symlinkSync(path.join(top, 'runtime', 'node'), path.join(root, 'linked-node'));
+  assert.equal(standaloneInstall(path.join(root, 'linked-node'), cli), true);
+  assert.equal(standaloneInstall(process.execPath, cli), false);
+  assert.equal(
+    standaloneInstall(path.join(top, 'runtime', 'node'), path.join(root, 'elsewhere', 'dist', 'cli.js')),
+    false
+  );
 });
 
 test('production modules join the release package without replacing what it bundles, and no link is carried', (t) => {

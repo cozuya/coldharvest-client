@@ -1,6 +1,6 @@
 // Process boundary for the CLI. Command handlers receive this context instead of reading process
 // globals, so tests can supply captured streams, a fixed invocation directory, and an environment.
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,6 +93,8 @@ export interface CliContext {
   readonly version: string;
   // Compiled-in build profile (label and fixed backend origin); never chosen at run time.
   readonly profile: BuildProfile;
+  // A standalone archive (#167): its own Node runs it, and npm cannot update it.
+  readonly standalone?: boolean;
   readonly env: Readonly<NodeJS.ProcessEnv>;
   readonly stdin?: Readable & { readonly isTTY?: boolean };
   readonly stdout: OutputStream;
@@ -126,6 +128,22 @@ export async function usableCommandName(
   }
 }
 
+/**
+ * #167: whether this ColdHarvest runs from a standalone archive, whose launcher runs `runtime/node` beside the package
+ * (`lib/`). Read from where the files are, not from the environment, which every process this one starts inherits.
+ */
+export function standaloneInstall(
+  execPath: string = process.execPath,
+  cliPath: string = fileURLToPath(new URL('./cli.js', import.meta.url))
+): boolean {
+  try {
+    const archive = path.dirname(path.dirname(path.dirname(cliPath)));
+    return realpathSync(execPath) === realpathSync(path.join(archive, 'runtime', 'node'));
+  } catch {
+    return false;
+  }
+}
+
 export function packageVersion(): string {
   const metadata = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
     readonly version?: unknown;
@@ -155,6 +173,7 @@ export async function processContext(
         : 'coldharvest',
     version: packageVersion(),
     profile,
+    standalone: standaloneInstall(),
     env: process.env,
     stdin: process.stdin,
     stdout: process.stdout,
