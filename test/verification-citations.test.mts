@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { readCitationSources, citationSources } from '../src/launch/verification-citations.ts';
 import { LookupUnavailable } from '../src/launch/novelty-http.ts';
 import { phaseInstructions } from '../src/launch/verification-phase.ts';
+import { citedDefinitions } from '../src/launch/verification-definitions.ts';
 
 const citation = {
   paper: 'Przeździecki, An almost full embedding of the category of graphs into the category of abelian groups',
@@ -327,4 +328,195 @@ test('the statement drafter is told the review reads each cited edition without 
   assert.doesNotMatch(statement, /attributes it/);
   // The reviewer's rules are unchanged: it still judges only the retrieved edition.
   assert.match(phaseInstructions.review, /Mark the citation unmatched if its edition cannot be established/);
+});
+
+// L. A. Shemetkov, Local definitions of formations of finite groups, arXiv:1103.6259v1: the opening of §1 and §3
+// through Theorem 3.2, as Poppler extracts them (CH-124214).
+const shemetkov = `arXiv:1103.6259v1 [math.GR] 31 Mar 2011
+Local definitions of formations of finite groups
+L.A. Shemetkov
+1. Introduction
+Recall that a formation is a group class closed
+under taking homomorphic images and subdirect products (see [1]). A formation
+F is said to be p-saturated (p a prime) if the condition:
+G/N ∈ F for a G-invariant p-subgroup N of Φ(G)
+always implies G ∈ F.
+If a formation is p-saturated for any prime p, then it is called saturated.
+3. Local and ω-local satellites
+The following type of a local deﬁnition was proposed by W. Gaschütz [1].
+Definition 3.1. Let f be a local deﬁnition such that
+\\
+f (p)
+f (A) =
+p∈π(A)
+
+for any group A 6= 1. Let an f -rule be deﬁned as follows: a chief factor H/K
+of a group G is f -central if G/CG (H/K) ∈ f (H/K). Then f is called a local
+satellite.
+Definition 3.2 (see [4], p. 387). Let A be a group of operators for a group
+G, and f a local satellite.
+(i) We say that A acts f -centrally on an A-composition factor H/K of G if
+A/CA (H/K) ∈ f (p) for every prime p ∈ π(H/K).
+The convenient notation LF (f ) for a group class with a local satellite f was
+introduced by Doerk and Hawkes [4]. Clearly, LF (f ) is a non-empty formation.
+Proposition 3.1. Let f be a local satellite. Then LF (f ) consists precisely of π-groups G.
+We remember the reader that a formation F is saturated if G/Φ(G) ∈ F
+always implies G ∈ F (by deﬁnition, the empty set is a saturated formation).
+The following remarkable result is known as the Gaschütz–Lubeseder–Schmid
+theorem, see [4], Theorem IV.4.6.
+Theorem 3.2.
+A non-empty formation has a local satellite if and only if
+it is saturated.
+It is straightforward to verify that if F is a non-empty formation, then NF
+is a formation with a local satellite f such that f (p) = F for every prime p.
+Definition 3.3.
+Let ω be a set of primes. A formation F is called ω-
+saturated if for every prime p ∈ ω, G/(Φ(G) ∩ Op (G)) ∈ F always implies G ∈ F.
+`;
+
+test('a term named by “is called” is read from the numbered definition it closes (CH-124214)', async (t) => {
+  const result = await readCitationSources(
+    [
+      {
+        binders: [1],
+        paper: 'L. A. Shemetkov, Local definitions of formations of finite groups (2011)',
+        theorem: 'Theorem 3.2',
+        edition: 'arXiv:1103.6259v1',
+        url: 'https://arxiv.org/pdf/1103.6259v1',
+        statement:
+          'A nonempty formation of finite groups is saturated if and only if it is local (Gaschütz–Lubeseder–Schmid).',
+      },
+    ],
+    t.signal,
+    async (url) => ({ url, status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from(shemetkov) })
+  );
+  const source = result.citations[0]!.source!;
+  assert.match(source.excerpts[0]!, /Theorem 3\.2\.\nA non-empty formation has a local satellite/);
+  const passage = (term: string) => source.definitions!.find((entry) => entry.term === term)?.passage;
+  // The whole of Definition 3.1, read from its heading (the naming sentence is far below it), and not the next one.
+  const satellite = passage('local satellite')!;
+  assert.match(satellite, /Definition 3\.1\. Let f be a local deﬁnition/u);
+  assert.match(satellite, /G\/CG \(H\/K\) ∈ f \(H\/K\)\. Then f is called a local\nsatellite\.$/u);
+  assert.doesNotMatch(satellite, /Definition 3\.2/);
+  assert.match(passage('saturated')!, /then it is called saturated/);
+  assert.match(passage('formation')!, /a formation is a group class closed/);
+  // Strict: every word of a named term must occur in the theorem or the claim. “ω-saturated” and terms the
+  // definition itself uses (“local deﬁnition”) are not searched.
+  assert.deepEqual(source.definitions!.map((entry) => entry.term).sort(), [
+    'formation',
+    'local satellite',
+    'saturated',
+  ]);
+  assert.equal(source.unsearchedTerms, undefined);
+});
+
+test('“is termed” and “we call” name terms too, cut at the first function word and kept only if the theorem uses them', async (t) => {
+  const paper = [
+    'Section 2. Preliminaries',
+    'We call such a class a',
+    'Fitting class of groups if it is closed under normal subgroups.',
+    'Definition 2.1. Let G be a group. We call G a quasi tame group when every quotient is tame.',
+    'Theorem 2.2. Every supersoluble group in a Fitting class is a quasi tame group.',
+    // “in a” are theorem words too: the term still ends at the first function word.
+    'Remark 2.3. A group whose every chief factor is cyclic is termed a supersoluble group in a sense due to Huppert.',
+  ].join('\n');
+  const result = await readCitationSources(
+    [
+      {
+        binders: [1],
+        paper: 'Synthetic groups',
+        theorem: 'Theorem 2.2',
+        edition: 'v1',
+        url: 'https://math.example.org/groups/v1',
+        statement: 'Every supersoluble group in a Fitting class is quasi tame.',
+      },
+    ],
+    t.signal,
+    async (url) => ({ url, status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from(paper) })
+  );
+  const definitions = result.citations[0]!.source!.definitions!;
+  const passage = (term: string) => definitions.find((entry) => entry.term === term)?.passage;
+  // Definition 2.1 was closed by Theorem 2.2, so the remark is read where it stands.
+  assert.match(passage('supersoluble group')!, /is termed a supersoluble group/);
+  assert.doesNotMatch(passage('supersoluble group')!, /Definition 2\.1/);
+  // “a Fitting class of groups if …” ends at “of”; the longest phrase the theorem uses is “Fitting class”.
+  assert.match(passage('Fitting class')!, /We call such a class a\nFitting class of groups/);
+  // Inside a numbered definition, the passage includes its heading and stops before the next result.
+  assert.match(passage('quasi tame group')!, /Definition 2\.1\. Let G be a group\. We call G a quasi tame group/u);
+  assert.doesNotMatch(passage('quasi tame group')!, /Theorem 2\.2/u);
+  assert.deepEqual(
+    definitions.map((entry) => entry.term).sort(),
+    ['Fitting class', 'quasi tame group', 'supersoluble group'],
+    JSON.stringify(definitions)
+  );
+});
+
+test('a naming sentence is only a fallback, names the whole term and stays within its definition', () => {
+  const lookup = (paper: string, theorem: string) => {
+    const { definitions } = citedDefinitions(paper, theorem, theorem);
+    return (term: string) => definitions.find((entry) => entry.term === term);
+  };
+  const filler = (length: number) =>
+    'Remarks on the history follow here. '.repeat(Math.ceil(length / 36)).slice(0, length);
+  // An earlier incidental “is called” does not displace the passage that defines the term.
+  let find = lookup(
+    'In old texts a lattice is called formation.\n' +
+      filler(2600) +
+      '\nA formation is a group class closed under quotients.',
+    'Every formation is nice.'
+  );
+  assert.match(find('formation')!.passage!, /A formation is a group class closed under quotients/);
+  // An article after “we call” is not the named symbol; a demonstrative phrase is the object.
+  find = lookup(
+    'We call a group G p-nilpotent if its p′-residual is trivial.\nWe call this class a Fitting class of groups.',
+    'Every group G in a Fitting class is p-nilpotent.'
+  );
+  assert.match(find('p-nilpotent')!.passage!, /We call a group G p-nilpotent if/);
+  assert.match(find('Fitting class')!.passage!, /We call this class a Fitting class/);
+  assert.equal(find('group G'), undefined);
+  assert.equal(find('group'), undefined);
+  // Adjacent naming clauses are each read, and a name wrapped at a hyphen is joined.
+  find = lookup(
+    'Such maps are called proper and are termed perfect when their fibers are compact.\nA formation is called ω-\nsaturated if it is closed under Frattini extensions.',
+    'Every perfect map has an ω-saturated image.'
+  );
+  assert.match(find('perfect')!.passage!, /are termed perfect when/);
+  assert.match(find('ω-saturated')!.passage!, /is called ω-\nsaturated/);
+  // The whole named phrase must be the theorem's term: a graph homomorphism is not a definition of a graph.
+  find = lookup(
+    'A graph X is a set with a binary relation.\n' +
+      filler(1200) +
+      '\nA map is called a graph homomorphism if it preserves edges.',
+    'Every graph is finite.'
+  );
+  assert.match(find('graph')!.passage!, /A graph X is a set with a binary relation/);
+  // A heading at the start of the text, in capitals, anchors its definition.
+  find = lookup(
+    'DEFINITION 1.1. Let f assign a formation to each prime.\nThen f is called a satellite.',
+    'Every satellite is local.'
+  );
+  assert.match(find('satellite')!.passage!, /^DEFINITION 1\.1\. Let f assign/u);
+  // A section heading closes the definition before it.
+  find = lookup(
+    'Definition 1.1. Let X be a space.\n2. Applications\nA map is called proper if preimages of compact sets are compact.',
+    'Every proper map is closed.'
+  );
+  assert.doesNotMatch(find('proper')!.passage!, /Definition 1\.1/);
+  // A definition too long for one passage is read from its naming sentence, so the passage names the term.
+  find = lookup(
+    'Introductory words without any full stop at all, continuing for eighty characters\n' +
+      'Definition 3.1. Let f be a map such that ' +
+      filler(800).replaceAll('. ', ', ') +
+      '\nThen f is called a local satellite.',
+    'A formation has a local satellite.'
+  );
+  assert.match(find('local satellite')!.passage!, /Then f is called a local satellite\./);
+  // A symbol after the name ends it, and an article alone is not the object of “we call”.
+  find = lookup(
+    'A class is called a saturated formation F. We call a widget.',
+    'Every saturated formation F is a widget.'
+  );
+  assert.match(find('saturated formation')!.passage!, /is called a saturated formation F/);
+  assert.equal(find('saturated formation F'), undefined);
+  assert.equal(find('widget'), undefined);
 });
