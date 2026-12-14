@@ -226,7 +226,7 @@ Source-only development tooling: [bounded evidence capture](evidence-tooling.md)
 | `pnpm test:live [--backend-checkout <path>]` | Operator-only development-login handshake: installs into a disposable prefix, uses an isolated credential home, and calls the fixed local backend, recording both commits. It never starts, resets or stops the backend. Exit 0 means a validated development receipt, 1 failure, 2 `LIVE_BACKEND_BLOCKED` when no listener exists. This does not qualify research execution. Ctrl+C stops it; the next run cleans its abandoned temporary directory. |
 
 
-Unit tests use six workers; packed integration stays serial. The coupled runner supports one to six
+Unit tests use six workers (a CI lane uses one per core on a smaller runner); packed integration stays serial. The coupled runner supports one to six
 process-isolated workers with one disposable Mongo replica set and separate database pairs per case.
 See [test performance and qualification](test-performance.md) for measured defaults and commands. CI runs `pnpm check`,
 `pnpm format:test` and `pnpm test:integration` on Node 24.12.0 and current 24.x, sequentially, on

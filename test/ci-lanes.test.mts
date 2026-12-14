@@ -2,10 +2,31 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { report, runLane, supportedNode, ciGitEnvironment, requireGitSupport } from '../scripts/ci-lanes.mts';
+import {
+  report,
+  runLane,
+  supportedNode,
+  ciGitEnvironment,
+  requireGitSupport,
+  laneTestConcurrency,
+} from '../scripts/ci-lanes.mts';
+/**
+ * The Git a lane runs: the system Git where it supports --no-lazy-fetch, else the first such Git on this process's PATH
+ * (inside a lane on a hosted Mac, the workflow's chosen Git, since the image's system Git predates the option).
+ */
+function laneGit() {
+  for (const search of ['/usr/bin:/bin:/usr/sbin:/sbin', process.env.PATH ?? '']) {
+    const git = spawnSync('/bin/sh', ['-c', 'command -v git'], {
+      env: { PATH: search },
+      encoding: 'utf8',
+    }).stdout.trim();
+    if (git && spawnSync(git, ['--no-lazy-fetch', 'version'], { env: ciGitEnvironment() }).status === 0) return git;
+  }
+  throw new Error('No Git with --no-lazy-fetch support: ordinary checks require one.');
+}
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 function fixture(t: TestContext, fail = '', dirty = false) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-ci-test-'));
@@ -36,7 +57,7 @@ function fixture(t: TestContext, fail = '', dirty = false) {
 const args=process.argv.slice(2),store=process.env.PNPM_CONFIG_STORE_DIR;
 if(!store)process.exit(19);
 if(args[0]==='--version'){console.log('11.25.0');process.exit(0);}
-fs.appendFileSync(${JSON.stringify(path.join(temp, 'calls'))},JSON.stringify({args,store,cwd:process.cwd(),env:Object.fromEntries(['PATH','NPM_CONFIG_PREFIX','NPM_CONFIG_CACHE','NPM_CONFIG_USERCONFIG','XDG_STATE_HOME','TMPDIR'].map(k=>[k,process.env[k]]))})+'\\n');
+fs.appendFileSync(${JSON.stringify(path.join(temp, 'calls'))},JSON.stringify({args,store,cwd:process.cwd(),env:Object.fromEntries(['PATH','NPM_CONFIG_PREFIX','NPM_CONFIG_CACHE','NPM_CONFIG_USERCONFIG','XDG_STATE_HOME','TMPDIR','CH_TEST_CONCURRENCY'].map(k=>[k,process.env[k]]))})+'\\n');
 if(args[0]==='install'){if(args[1]!=='--frozen-lockfile')process.exit(20);fs.mkdirSync('node_modules');}
 if(${JSON.stringify(dirty)}&&args[0]==='check')fs.writeFileSync('tracked','changed');
 if(args[0]===${JSON.stringify(fail)})process.exit(7);
@@ -206,14 +227,18 @@ console.error('unknown option: --no-lazy-fetch');process.exit(129);\n`,
   );
   assert.throws(() => requireGitSupport(env), /require Git with --no-lazy-fetch support/);
   assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), ['--no-lazy-fetch', 'version']);
-  // Exercise the same restricted system search used by the actual lane, not an ambient Homebrew Git.
-  assert.doesNotThrow(() => requireGitSupport({ ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }));
+  // Exercise the same restricted search the actual lane uses: its Git's directory, then the system's.
+  const git = laneGit();
+  assert.doesNotThrow(() =>
+    requireGitSupport({ ...process.env, PATH: [path.dirname(git), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':') })
+  );
 });
 test("the workflow's chosen Git (CH_CI_GIT) is the lane's Git, ahead of the system one; a relative path is refused", (t) => {
   const f = fixture(t);
   const marker = path.join(f.root, '..', 'git-calls');
   const chosen = path.join(f.root, '..', 'chosen git');
-  const system = execFileSync('/bin/sh', ['-c', 'PATH=/usr/bin:/bin command -v git'], { encoding: 'utf8' }).trim();
+  // The Git that the chosen one stands in for: one with --no-lazy-fetch, as a lane's must be.
+  const system = laneGit();
   fs.writeFileSync(
     chosen,
     `#!/bin/sh\nprintf '%s\\n' "$1" >> ${JSON.stringify(marker)}\nexec ${JSON.stringify(system)} "$@"\n`,
@@ -238,6 +263,11 @@ test('actual lane driver uses a clean exact clone, frozen install, isolated tool
     calls.map((x) => x.args),
     [['install', '--frozen-lockfile'], ['check'], ['format:test'], ['test:integration']]
   );
+  // Unit tests run six files at once, or one per core on a smaller runner (a hosted macOS runner has three).
+  for (const call of calls) assert.equal(call.env.CH_TEST_CONCURRENCY, String(laneTestConcurrency()));
+  assert.deepEqual([1, 3, 4, 6, 16, 0].map(laneTestConcurrency), [1, 3, 4, 6, 6, 1]);
+  const scripts = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8')).scripts;
+  assert.match(scripts.test, / --test-concurrency="\$\{CH_TEST_CONCURRENCY:-6\}" /);
   // c#160: the lane has the selected Node's own npx beside its npm.
   const npx = path.join(f.root, 'current/bin/npx');
   assert.equal(

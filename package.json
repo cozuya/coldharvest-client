@@ -25,7 +25,7 @@
     "build": "node scripts/build.mts",
     "build:release": "node scripts/build.mts --release",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node scripts/build.mts && node --import ./test/helpers/real-tmpdir.mjs --test --test-concurrency=6 test/*.test.mjs test/*.test.mts",
+    "test": "node scripts/build.mts && node --import ./test/helpers/real-tmpdir.mjs --test --test-concurrency=\"${CH_TEST_CONCURRENCY:-6}\" test/*.test.mjs test/*.test.mts",
     "check": "pnpm format:check && pnpm typecheck && pnpm test && node scripts/check-package.mjs && pnpm test:preview",
     "build:preview": "node scripts/build-preview.mts",
     "test:preview": "pnpm build:preview && node --import ./test/helpers/real-tmpdir.mjs --test --test-concurrency=1 test/preview/*.test.mts",

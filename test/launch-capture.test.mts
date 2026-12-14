@@ -47,6 +47,19 @@ const files = (count: number, size = 64): CaptureFile[] =>
     bytes: Buffer.from(`synthetic ${index} ${'x'.repeat(size)}`),
   }));
 
+/** Whether the volume holding a directory treats names differing only in case as one. */
+async function foldsCase(directory: string) {
+  const probe = path.join(directory, 'case-probe');
+  await fs.writeFile(probe, '');
+  try {
+    return await fs
+      .access(path.join(directory, 'CASE-PROBE'))
+      .then(() => true)
+      .catch(() => false);
+  } finally {
+    await fs.rm(probe);
+  }
+}
 test('the grouped delivery publishes exactly what the whole-capture form does', async () => {
   const directory = await temporary();
   // 700 files (three groups by count), one that names the host (tokenized in what is published), one
@@ -56,6 +69,10 @@ test('the grouped delivery publishes exactly what the whole-capture form does', 
   produced[4] = { path: 'spool/run.lock', bytes: Buffer.from('lock'), root: 'runtime' };
   produced[5] = { path: 'Data', bytes: Buffer.from('a file') };
   produced[6] = { path: 'data/x.txt', bytes: Buffer.from('under a directory') };
+  // A host that folds case (macOS's default volume) cannot hold both, so its executor could never produce them:
+  // there the pair does not collide, and the collision is covered where names keep their case.
+  const folds = await foldsCase(directory);
+  if (folds) produced[5] = { path: 'Data.txt', bytes: Buffer.from('a file') };
   const binding = await writeCapture(directory, produced);
   const whole = publicComputation((await readComputationEvidence(directory, binding))!, 'openai')!;
   const { transfer, seen, keep } = discardingTransfer();
@@ -75,10 +92,10 @@ test('the grouped delivery publishes exactly what the whole-capture form does', 
   // The snapshot holds the research files once per path, the log, and no runtime file.
   assert.equal(capture.producedPaths.includes('spool/run.lock'), false);
   assert.deepEqual(
-    [capture.producedPaths.includes('Data'), capture.producedPaths.includes('data/x.txt')],
-    [true, false]
+    [capture.producedPaths.includes(produced[5].path), capture.producedPaths.includes('data/x.txt')],
+    [true, folds]
   );
-  assert.equal(capture.producedPaths.length, 700 - 2 + 1);
+  assert.equal(capture.producedPaths.length, 700 - (folds ? 1 : 2) + 1);
   // The files went in three groups (256 at most each), before the one command output.
   assert.deepEqual(seen.batches, [256, 256, 188, 1]);
 });

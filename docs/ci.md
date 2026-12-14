@@ -29,6 +29,10 @@ if unavailable; all observer coverage stays enabled. Apart from `CH_CI_GIT`, the
 `/usr/bin:/bin:/usr/sbin:/sbin`. Check a Git with `<git> --no-lazy-fetch version`; the workflow never installs or
 upgrades Git.
 
+A lane runs `pnpm test` with six test files at once, or one per core on a runner with fewer (a hosted macOS
+runner has three), through `CH_TEST_CONCURRENCY`; a test's own deadlines are then not spent waiting for a core.
+Outside a lane, `pnpm test` runs six.
+
 The job summary records SHA/tree, runner OS, actual Node versions, run/attempt and both
 lane outcomes. Complete command logs and per-lane receipts are retained as the seven-day
 `client-checks-<os>-<run>-<attempt>` artifact, containing only the results directory. The temporary

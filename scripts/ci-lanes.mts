@@ -1,5 +1,6 @@
 // Source-only ordinary CI orchestration. No provider calls, qualification or runner setup.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -79,6 +80,10 @@ export function supportedNode(lane: Lane, version: string) {
     ? version === 'v24.12.0'
     : /^v24\.(\d+)\.\d+$/.test(version) && Number(version.split('.')[1]) >= 12;
 }
+/** Test files run at once in a lane: six, or one per core on a smaller runner. */
+export function laneTestConcurrency(cores = os.availableParallelism()) {
+  return Math.max(1, Math.min(6, cores));
+}
 function writeReceipt(file: string, receipt: Receipt) {
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(receipt, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(`${file}.tmp`, file);
@@ -136,6 +141,9 @@ function toolEnvironment(directory: string, pnpm: string, git?: string): NodeJS.
     XDG_DATA_HOME: path.join(directory, 'data'),
     XDG_STATE_HOME: path.join(directory, 'state'),
     TMPDIR: path.join(directory, 'tmp'),
+    // `pnpm test` runs up to six test files at once; a hosted runner with fewer cores runs one per core, so a test's
+    // own deadlines are not spent waiting for a core (a hosted macOS runner has three).
+    CH_TEST_CONCURRENCY: String(laneTestConcurrency()),
   };
   const npmVersion = spawnSync('npm', ['--version'], { env: selected, encoding: 'utf8', timeout: 30_000 });
   if (npmVersion.error || npmVersion.status !== 0) throw new Error('Selected npm configuration is unusable.');
