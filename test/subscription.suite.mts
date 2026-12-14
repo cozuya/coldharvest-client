@@ -421,7 +421,7 @@ async function fixture(provider: 'openai' | 'anthropic' = 'openai', mode = 'succ
     sandboxMode?: string;
     accountDelayMs?: number;
     computationBurst?: string;
-    fillScratch?: { files?: number; directories?: number; growBytes?: number };
+    fillScratch?: { burst?: string; files?: number; directories?: number; growBytes?: number };
     batchedCommands?: boolean;
     uncountedCommand?: 'completed' | 'started' | 'local_shell';
     execCommands?: {
@@ -4481,9 +4481,15 @@ for (const provider of ['openai', 'anthropic'] as const)
         provider === 'openai'
           ? await computationFixture('openai', 'exec_hang', 15000)
           : await claudeComputationFixture('bash_hang', 15000);
-      // Thousands of entries first, then a file that keeps growing beyond the walk's 4,096-entry bound.
-      f.scenario.fillScratch =
-        fill === 'files' ? { files: 5000, growBytes: 65536 } : { directories: 4100, growBytes: 65536 };
+      // Thousands of entries first, then a file that keeps growing beyond the walk's 4,096-entry bound. The entries
+      // appear in one rename after submission: made one by one, they race the live monitor, which may correctly
+      // stop the process above its file bound before the inventory passes the walk's bound.
+      const burst = path.join(f.root, 'computation-burst');
+      await fs.mkdir(burst);
+      for (let entry = 0; entry < (fill === 'files' ? 5000 : 4100); entry++)
+        if (fill === 'files') await fs.writeFile(path.join(burst, `fill-${entry}`), '');
+        else await fs.mkdir(path.join(burst, `directory-${entry}`));
+      f.scenario.fillScratch = { burst, growBytes: 65536 };
       (f.request.task.profile as any).computation.limits.scratchBytes = 1024 * 1024 * 1024;
       await f.setScenario();
       const prepared = await f.executor.prepare(f.request, signal());

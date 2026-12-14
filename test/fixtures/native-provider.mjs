@@ -170,9 +170,11 @@ function damageSubmitted() {
 const hostText = (text) => typeof text === 'string'
   ? text.replaceAll('{scratch}', process.cwd()).replaceAll('{tmpdir}', process.env.TMPDIR ?? '').replaceAll('{home}', process.env.HOME ?? '')
   : text;
-// A live command filling scratch before it hangs: many entries, then optionally a growing file.
+// A live command filling scratch before it hangs: many entries, then optionally a growing file. `burst` names a
+// directory prepared before launch, moved into scratch whole so the live monitor never sees part of it.
 function fillScratch(fill) {
   if (!fill) return;
+  if (fill.burst) fs.renameSync(fill.burst, path.join(process.cwd(), 'generated'));
   let directory = process.cwd();
   if (fill.longPaths) {
     directory = path.join(directory, ...Array(3).fill('d'.repeat(240)));
