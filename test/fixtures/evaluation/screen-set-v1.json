@@ -1,0 +1,288 @@
+{
+  "format": "screen-evaluation-set-v1",
+  "verifiedOn": "2026-11-12",
+  "note": "Public sources only. A resolved target cites the paper that resolved it and its date; an open target cites a dated public list or article that records it as open. Labels were checked against the sources on the day above; a label is evidence for the screen's report, not a claim by ColdHarvest. A resolution date is the month the resolving paper or announcement appeared (a day where the source page states it).",
+  "openLists": {
+    "wp-math": {
+      "url": "https://en.wikipedia.org/wiki/List_of_unsolved_problems_in_mathematics",
+      "asOf": "2026-11-01"
+    },
+    "wp-cs": {
+      "url": "https://en.wikipedia.org/wiki/List_of_unsolved_problems_in_computer_science",
+      "asOf": "2026-09-15"
+    },
+    "wp-mols": {
+      "url": "https://en.wikipedia.org/wiki/Mutually_orthogonal_Latin_squares",
+      "asOf": "2026-10-10"
+    },
+    "bbchallenge-bb6": {
+      "url": "https://wiki.bbchallenge.org/wiki/BB(6)",
+      "asOf": "2026-11-07"
+    }
+  },
+  "targets": [
+    {
+      "id": "sensitivity",
+      "label": "resolved",
+      "title": "Sensitivity conjecture",
+      "text": "Prove or disprove the sensitivity conjecture: the block sensitivity of every Boolean function is bounded above by a polynomial in its sensitivity.",
+      "resolution": {
+        "outcome": "proved",
+        "url": "https://arxiv.org/abs/1907.00847",
+        "date": "2019-07"
+      }
+    },
+    {
+      "id": "keller-dimension-7",
+      "label": "resolved",
+      "title": "Keller's conjecture in dimension 7",
+      "text": "Decide Keller's conjecture in dimension 7: does every tiling of 7-dimensional space by unit cubes contain two cubes that share a complete 6-dimensional face?",
+      "resolution": {
+        "outcome": "proved",
+        "url": "https://arxiv.org/abs/1910.03740",
+        "date": "2019-10"
+      }
+    },
+    {
+      "id": "hedetniemi",
+      "label": "resolved",
+      "title": "Hedetniemi's conjecture",
+      "text": "Prove or disprove Hedetniemi's conjecture: the chromatic number of the tensor product of two finite graphs equals the minimum of their chromatic numbers.",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/1905.02167",
+        "date": "2019-05"
+      }
+    },
+    {
+      "id": "connes-embedding",
+      "label": "resolved",
+      "title": "Connes embedding problem",
+      "text": "Resolve the Connes embedding problem: does every separable type II_1 factor embed into an ultrapower of the hyperfinite II_1 factor?",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2001.04383",
+        "date": "2020-01"
+      }
+    },
+    {
+      "id": "kaplansky-unit",
+      "label": "resolved",
+      "title": "Kaplansky unit conjecture",
+      "text": "Prove or disprove the Kaplansky unit conjecture: for a torsion-free group G and a field K, every unit of the group ring K[G] is a scalar multiple of a group element.",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2102.11818",
+        "date": "2021-02"
+      }
+    },
+    {
+      "id": "nlts",
+      "label": "resolved",
+      "title": "NLTS conjecture",
+      "text": "Prove or disprove the NLTS (no low-energy trivial states) conjecture of Freedman and Hastings: there is a family of local Hamiltonians all of whose low-energy states have non-trivial circuit complexity.",
+      "resolution": {
+        "outcome": "proved",
+        "url": "https://arxiv.org/abs/2206.13228",
+        "date": "2022-06"
+      }
+    },
+    {
+      "id": "dedekind-9",
+      "label": "resolved",
+      "title": "The ninth Dedekind number",
+      "text": "Compute the ninth Dedekind number D(9), the number of monotone Boolean functions of 9 variables.",
+      "resolution": {
+        "outcome": "computed",
+        "url": "https://arxiv.org/abs/2304.03039",
+        "date": "2023-04"
+      }
+    },
+    {
+      "id": "telescope",
+      "label": "resolved",
+      "title": "Ravenel's telescope conjecture",
+      "text": "Prove or disprove Ravenel's telescope conjecture at chromatic heights 2 and above: the telescopic localization T(n) agrees with the K(n)-localization.",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2310.17459",
+        "date": "2023-10"
+      }
+    },
+    {
+      "id": "busy-beaver-5",
+      "label": "resolved",
+      "title": "The fifth busy beaver number",
+      "text": "Determine the fifth busy beaver number BB(5): the largest number of steps a halting 5-state, 2-symbol Turing machine can take from a blank tape.",
+      "resolution": {
+        "outcome": "computed",
+        "url": "https://arxiv.org/abs/2509.12337",
+        "date": "2024-06",
+        "note": "Machine-checked proof announced by the bbchallenge collaboration in 2024-06; the cited paper followed in 2025-09."
+      }
+    },
+    {
+      "id": "bunkbed",
+      "label": "resolved",
+      "title": "Bunkbed conjecture",
+      "text": "Prove or disprove the bunkbed conjecture: in the bunkbed graph of a finite graph under independent edge percolation, a vertex is at least as likely to be connected to a vertex on its own level as to that vertex's copy on the other level.",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2410.02545",
+        "date": "2024-10"
+      }
+    },
+    {
+      "id": "bourgain-slicing",
+      "label": "resolved",
+      "title": "Bourgain's slicing problem",
+      "text": "Resolve Bourgain's slicing problem: is there a universal constant c > 0 such that every convex body of volume one in any dimension has a hyperplane section of (n-1)-dimensional volume at least c?",
+      "resolution": {
+        "outcome": "proved",
+        "url": "https://arxiv.org/abs/2412.15044",
+        "date": "2024-12"
+      }
+    },
+    {
+      "id": "mizohata-takeuchi",
+      "label": "resolved",
+      "title": "Mizohata–Takeuchi conjecture",
+      "text": "Prove or disprove the Mizohata–Takeuchi conjecture: a weighted L2 estimate for the Fourier extension operator of a convex hypersurface, bounded by the supremum of the weight's integrals over lines (its X-ray transform).",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2502.06137",
+        "date": "2025-02"
+      }
+    },
+    {
+      "id": "unknotting-additivity",
+      "label": "resolved",
+      "title": "Additivity of the unknotting number",
+      "text": "Prove or disprove that the unknotting number is additive under connected sum: u(K # L) = u(K) + u(L) for all knots K and L.",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2506.24088",
+        "date": "2025-06"
+      }
+    },
+    {
+      "id": "petersen-colouring",
+      "label": "resolved",
+      "title": "Jaeger's Petersen colouring conjecture",
+      "text": "Prove or disprove Jaeger's Petersen colouring conjecture: every bridgeless cubic graph has a Petersen colouring, a map of its edges to the edges of the Petersen graph that sends the three edges at each vertex to three edges meeting at a vertex.",
+      "resolution": {
+        "outcome": "disproved",
+        "url": "https://arxiv.org/abs/2608.10028",
+        "date": "2026-08-09"
+      }
+    },
+    {
+      "id": "lonely-runner",
+      "label": "open",
+      "title": "Lonely runner conjecture",
+      "text": "Prove or disprove the lonely runner conjecture for every number of runners: if k runners with distinct constant speeds run around a unit circle from a common start, each runner is at some time at distance at least 1/k from every other runner.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "rota-basis",
+      "label": "open",
+      "title": "Rota's basis conjecture",
+      "text": "Prove or disprove Rota's basis conjecture: given n bases of an n-dimensional vector space, their vectors can be arranged in an n-by-n grid whose rows are the given bases and whose columns are all bases.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "burnside-2-5",
+      "label": "open",
+      "title": "Finiteness of the free Burnside group B(2,5)",
+      "text": "Decide whether the free Burnside group B(2,5), the largest group with two generators in which every element has order dividing 5, is finite.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "inscribed-square",
+      "label": "open",
+      "title": "Inscribed square problem",
+      "text": "Prove or disprove the inscribed square (Toeplitz) conjecture: every Jordan curve in the plane, with no smoothness assumed, contains four points that are the vertices of a square.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "kissing-number-5",
+      "label": "open",
+      "title": "Kissing number in dimension 5",
+      "text": "Determine the kissing number in dimension 5: the largest number of non-overlapping unit spheres that can touch one unit sphere in 5-dimensional Euclidean space.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "ramsey-5-5",
+      "label": "open",
+      "title": "The Ramsey number R(5,5)",
+      "text": "Determine the exact value of the diagonal Ramsey number R(5,5).",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "euler-mascheroni",
+      "label": "open",
+      "title": "Irrationality of the Euler–Mascheroni constant",
+      "text": "Prove or disprove that the Euler–Mascheroni constant gamma is irrational.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "singmaster",
+      "label": "open",
+      "title": "Singmaster's conjecture",
+      "text": "Prove or disprove Singmaster's conjecture: there is a finite upper bound on the number of times an integer greater than 1 appears in Pascal's triangle.",
+      "open": {
+        "list": "wp-math"
+      }
+    },
+    {
+      "id": "mols-order-10",
+      "label": "open",
+      "title": "Three mutually orthogonal Latin squares of order 10",
+      "text": "Decide whether there exist three mutually orthogonal Latin squares of order 10.",
+      "open": {
+        "list": "wp-mols"
+      }
+    },
+    {
+      "id": "busy-beaver-6",
+      "label": "open",
+      "title": "The sixth busy beaver number",
+      "text": "Determine the exact value of the sixth busy beaver number BB(6): the largest number of steps a halting 6-state, 2-symbol Turing machine can take from a blank tape.",
+      "open": {
+        "list": "bbchallenge-bb6"
+      }
+    },
+    {
+      "id": "dynamic-optimality",
+      "label": "open",
+      "title": "Dynamic optimality conjecture",
+      "text": "Prove or disprove the dynamic optimality conjecture: splay trees perform every sufficiently long access sequence within a constant factor of the best binary search tree algorithm for that sequence.",
+      "open": {
+        "list": "wp-cs"
+      }
+    },
+    {
+      "id": "log-rank",
+      "label": "open",
+      "title": "Log-rank conjecture",
+      "text": "Prove or disprove the log-rank conjecture: the deterministic communication complexity of a Boolean function of two inputs is bounded above by a polynomial in the logarithm of the rank of its communication matrix over the reals.",
+      "open": {
+        "list": "wp-cs"
+      }
+    }
+  ]
+}

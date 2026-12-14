@@ -1,0 +1,455 @@
+// Command-line parsing only: no terminal, filesystem, or network access happens here.
+import { parseProblemRef, transportLimits, type problemRefSchema } from '@coldharvest/contracts/go-v1';
+import { idSchema } from '@coldharvest/contracts/go-v2';
+import type { z } from 'zod';
+import { isVerificationPrefix } from './launch/verification-selector.ts';
+import { displayToken } from './text.ts';
+
+export type AliasAction = 'install' | 'remove' | 'status';
+export type CommandProvider = 'openai' | 'anthropic';
+export type ProblemRef = z.infer<typeof problemRefSchema>;
+
+export type Command =
+  | { readonly kind: 'welcome' }
+  | { readonly kind: 'help' }
+  | { readonly kind: 'version' }
+  | { readonly kind: 'login' | 'setup' | 'logout' }
+  // `path` is exactly what the user supplied; resolving it against the invocation cwd is separate.
+  // `workTypes` and `fields` are a one-off selection for this attempt (`--work-type KEY`, `--field KEY`,
+  // each repeatable); a list is present only when its option was given.
+  | {
+      readonly kind: 'go';
+      readonly path: string | null;
+      readonly workTypes?: readonly string[];
+      readonly fields?: readonly string[];
+      // `--choose`: after the ranking, ask which candidate to start (Start / Show other candidates) instead of
+      // starting the top pick at once.
+      readonly choose?: true;
+    }
+  // A new attempt on one existing catalog target (number or canonical ID), never a search. `fresh` asks for
+  // an attempt that is given none of the earlier attempts' findings.
+  | {
+      readonly kind: 'run';
+      readonly problem: ProblemRef;
+      readonly fresh: boolean;
+      /** Answers Yes to "Run anyway?" after the preview's warnings, as a terminal would be asked. */
+      readonly yes?: true;
+      // go-v2.46: a human hint given on the command line, published with the run (text, a file path, or both).
+      readonly hint?: { readonly text: string | null; readonly file: string | null };
+    }
+  // go-v1.7: describe a problem in your own words; the text comes only from the interactive editor.
+  | { readonly kind: 'target' }
+  /** U1c: `--now` resumes a usage pause before the provider's stated reset. */
+  | { readonly kind: 'resume'; readonly now?: true }
+  | { readonly kind: 'close' }
+  // #57 R7c: runs a trivial task on each subscription route of the latest plan. It calls the providers.
+  | { readonly kind: 'helpers'; readonly subfield?: string }
+  | { readonly kind: 'check'; readonly novelty?: true; readonly verify?: true; readonly publish?: true }
+  | {
+      readonly kind: 'novelty' | 'verify';
+      readonly selector: string | null;
+      readonly yes: boolean;
+      readonly formalizer?: CommandProvider;
+    }
+  | {
+      readonly kind: 'publish';
+      readonly all?: boolean;
+      readonly draftAttemptId?: string;
+      readonly formalizer?: CommandProvider;
+    }
+  // #67 H03: writes, or rebuilds, the latest attempt's results folder from the service's public artifacts.
+  | { readonly kind: 'sync'; readonly path: string | null; readonly relocate?: true }
+  | { readonly kind: 'seed'; readonly count: number }
+  // R2 (go-v2.36): hidden `admin recritique <result revision ID>`, one more critique of a stored result.
+  | { readonly kind: 'recritique'; readonly resultRevisionId: string }
+  | { readonly kind: 'alias'; readonly action: AliasAction };
+
+export type ParseResult =
+  | { readonly ok: true; readonly command: Command }
+  | { readonly ok: false; readonly message: string };
+
+const HELP_FLAGS = new Set(['--help', '-h']);
+const VERSION_FLAGS = new Set(['--version', '-v']);
+const ALIAS_ACTIONS: ReadonlySet<string> = new Set<AliasAction>(['install', 'remove', 'status']);
+const COMMANDS: ReadonlySet<string> = new Set([
+  'login',
+  'go',
+  'alias',
+  'setup',
+  'logout',
+  'resume',
+  'close',
+  'check',
+  'helpers',
+  'novelty',
+  'seed',
+  'admin',
+  'sync',
+  'verify',
+  'publish',
+  'run',
+  'target',
+]);
+
+const ok = (command: Command): ParseResult => ({ ok: true, command });
+const fail = (message: string): ParseResult => ({ ok: false, message });
+
+interface Operands {
+  readonly positionals: readonly string[];
+  readonly path: string | null;
+  readonly help: boolean;
+  readonly fresh: boolean;
+  readonly all: boolean;
+  readonly yes: boolean;
+  readonly novelty: boolean;
+  readonly verify: boolean;
+  readonly publish: boolean;
+  readonly relocate: boolean;
+  readonly choose: boolean;
+  readonly now: boolean;
+  readonly formalizer?: CommandProvider;
+  readonly workTypes: readonly string[];
+  readonly fields: readonly string[];
+  readonly hint: string | null;
+  readonly hintFile: string | null;
+}
+/** The most keys one selection may name, and a key's longest length, in the research contract. */
+const SELECTION_KEYS = 100;
+const SELECTION_KEY_LENGTH = 200;
+
+// Splits a command's arguments into positionals and the options it accepts. `--` ends option
+// parsing so a path such as `-results` stays usable. A lone `-` is an ordinary positional.
+function operands(
+  command: string,
+  args: readonly string[],
+  {
+    acceptsPath,
+    acceptsFresh,
+    acceptsSelection = false,
+  }: { acceptsPath: boolean; acceptsFresh: boolean; acceptsSelection?: boolean }
+) {
+  const selection = { '--work-type': new Set<string>(), '--field': new Set<string>() };
+  const positionals: string[] = [];
+  let path: string | null = null;
+  let help = false;
+  let fresh = false;
+  let all = false;
+  let yes = false;
+  let formalizer: CommandProvider | undefined;
+  let novelty = false;
+  let verify = false;
+  let publish = false;
+  let relocate = false;
+  let choose = false;
+  let now = false;
+  let hint: string | null = null;
+  let hintFile: string | null = null;
+  let optionsEnded = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (optionsEnded || arg === '-' || !arg.startsWith('-')) {
+      positionals.push(arg);
+    } else if (arg === '--') {
+      optionsEnded = true;
+    } else if (HELP_FLAGS.has(arg)) {
+      help = true;
+    } else if (
+      (command === 'novelty' || command === 'verify' || command === 'publish') &&
+      (arg === '--formalizer' || arg.startsWith('--formalizer='))
+    ) {
+      if (formalizer) return `The ${command} command accepts --formalizer only once.`;
+      const provider = arg === '--formalizer' ? args[++i] : arg.slice('--formalizer='.length);
+      if (provider !== 'openai' && provider !== 'anthropic') return '--formalizer requires openai or anthropic.';
+      formalizer = provider;
+    } else if ((command === 'novelty' || command === 'verify' || command === 'run') && arg === '--yes') {
+      if (yes) return 'The ' + command + ' command accepts --yes only once.';
+      yes = true;
+    } else if (command === 'publish' && arg === '--all') {
+      if (all) return 'The publish command accepts --all only once.';
+      all = true;
+    } else if (command === 'check' && arg === '--novelty') {
+      if (novelty) return 'The check command accepts --novelty only once.';
+      novelty = true;
+    } else if (command === 'check' && arg === '--verify') {
+      if (verify) return 'The check command accepts --verify only once.';
+      verify = true;
+    } else if (command === 'check' && arg === '--publish') {
+      if (publish) return 'The check command accepts --publish only once.';
+      publish = true;
+    } else if (command === 'go' && arg === '--choose') {
+      if (choose) return 'The go command accepts --choose only once.';
+      choose = true;
+    } else if (command === 'resume' && arg === '--now') {
+      if (now) return 'The resume command accepts --now only once.';
+      now = true;
+    } else if (command === 'sync' && arg === '--relocate') {
+      if (relocate) return 'The sync command accepts --relocate only once.';
+      relocate = true;
+    } else if (command === 'run' && /^--hint(?:-file)?(?:=|$)/.test(arg)) {
+      // go-v2.46: a human hint for this run's solvers, as text or one text file; `ch run` only.
+      const option = arg.startsWith('--hint-file') ? '--hint-file' : '--hint';
+      const value = arg === option ? args[++i] : arg.slice(option.length + 1);
+      if ((option === '--hint' ? hint : hintFile) !== null) return `\`run\` accepts ${option} only once.`;
+      // A following option is never taken as the value (`--hint --fresh`); `--hint=<text>` can still say anything.
+      if (
+        value === undefined ||
+        value.trim().length === 0 ||
+        (arg === option && (value.startsWith('--') || value === '-h'))
+      )
+        return option === '--hint' ? '`run --hint` needs the hint text.' : '`run --hint-file` needs a file path.';
+      if (option === '--hint') hint = value;
+      else hintFile = value;
+    } else if (acceptsFresh && arg === '--fresh') {
+      if (fresh) return `\`${command}\` accepts --fresh only once.`;
+      fresh = true;
+    } else if (acceptsSelection && /^--(?:work-type|field)(?:=|$)/.test(arg)) {
+      const option = arg.startsWith('--field') ? '--field' : '--work-type';
+      const value = arg === option ? args[++i] : arg.slice(option.length + 1);
+      // The value is a registry key, taken exactly as given; a second mention of one key adds nothing.
+      if (value === undefined || value.length === 0) return `\`${command} ${option}\` needs a key.`;
+      if (value.length > SELECTION_KEY_LENGTH)
+        return `\`${command} ${option}\` accepts a key of at most ${SELECTION_KEY_LENGTH} characters.`;
+      selection[option].add(value);
+      if (selection[option].size > SELECTION_KEYS)
+        return `\`${command}\` accepts ${option} at most ${SELECTION_KEYS} times.`;
+    } else if (acceptsPath && (arg === '--path' || arg.startsWith('--path='))) {
+      if (path !== null) return `\`${command}\` accepts --path only once.`;
+      const value = arg === '--path' ? args[++i] : arg.slice('--path='.length);
+      if (value === undefined) return `\`${command} --path\` needs a directory.`;
+      path = value;
+    } else {
+      return `Unknown option for \`${command}\`: ${displayToken(arg)}`;
+    }
+  }
+  return {
+    positionals,
+    ...(formalizer && { formalizer }),
+    path,
+    help,
+    fresh,
+    all,
+    yes,
+    novelty,
+    verify,
+    publish,
+    relocate,
+    choose,
+    now,
+    workTypes: [...selection['--work-type']],
+    fields: [...selection['--field']],
+    hint,
+    hintFile,
+  } satisfies Operands;
+}
+
+function emptyPath(value: string | null) {
+  return value !== null && value.length === 0;
+}
+
+export function parseArguments(argv: readonly string[]): ParseResult {
+  const [first, ...rest] = argv;
+  if (first === undefined) return ok({ kind: 'welcome' });
+  if (HELP_FLAGS.has(first) || first === 'help') {
+    if (rest.length === 0) return ok({ kind: 'help' });
+    const [topic, ...extra] = rest;
+    if (topic !== undefined && COMMANDS.has(topic) && extra.length === 0) return ok({ kind: 'help' });
+    return fail(`Unexpected arguments after \`${first}\`: ${rest.map(displayToken).join(' ')}`);
+  }
+  if (VERSION_FLAGS.has(first)) {
+    if (rest.length === 0) return ok({ kind: 'version' });
+    return fail(`Unexpected arguments after \`${first}\`: ${rest.map(displayToken).join(' ')}`);
+  }
+  if (first.startsWith('-')) return fail(`Unknown option: ${displayToken(first)}`);
+  if (!COMMANDS.has(first)) return fail(`Unknown command: ${displayToken(first)}`);
+
+  if (first === 'helpers') {
+    if ((rest.length === 1 || (rest.length === 2 && rest[0] === 'refresh')) && HELP_FLAGS.has(rest.at(-1)!))
+      return ok({ kind: 'help' });
+    if (rest[0] === 'refresh') {
+      if (rest.length === 1 || (rest.length === 2 && rest[1] === '--due')) return ok({ kind: 'helpers' });
+      if (rest.length === 3 && rest[1] === '--subfield' && /^[a-z0-9_-]+\.[a-z0-9_-]+$/.test(rest[2]!))
+        return ok({ kind: 'helpers', subfield: rest[2]! });
+    }
+    return fail('Use helpers refresh [--due | --subfield KEY].');
+  }
+  const acceptsPath = first === 'sync';
+  const parsed = operands(first, rest, {
+    acceptsPath,
+    acceptsFresh: first === 'run',
+    acceptsSelection: first === 'go',
+  });
+  if (typeof parsed === 'string') return fail(parsed);
+  const result = commandFor(first, parsed);
+  // `<command> --help` shows help, but surplus or invalid arguments still fail as usage errors.
+  // A missing required argument (`run --help`, `alias --help`) is not an error when asking for help.
+  if (parsed.help && (result.ok || (parsed.positionals.length === 0 && !emptyPath(parsed.path))))
+    return ok({ kind: 'help' });
+  return result;
+}
+
+function commandFor(
+  first: string,
+  {
+    positionals,
+    path,
+    fresh,
+    all,
+    yes,
+    novelty,
+    verify,
+    publish,
+    relocate,
+    choose,
+    now,
+    formalizer,
+    workTypes,
+    fields,
+    hint,
+    hintFile,
+  }: Operands
+): ParseResult {
+  if (emptyPath(path)) return fail(`\`${first} --path\` needs a non-empty directory.`);
+  switch (first) {
+    case 'login':
+    case 'setup':
+    case 'logout':
+      if (positionals.length) return fail(`\`${first}\` takes no arguments.`);
+      return ok({ kind: first });
+    case 'publish': {
+      if (!positionals.length) return ok({ kind: 'publish', ...(all && { all }), ...(formalizer && { formalizer }) });
+      if (
+        !all &&
+        !formalizer &&
+        positionals.length === 2 &&
+        positionals[0] === 'draft' &&
+        (idSchema.safeParse(positionals[1]).success ||
+          isVerificationPrefix(positionals[1]!) ||
+          /^CH-[1-9][0-9]{0,28}$/i.test(positionals[1]!))
+      )
+        return ok({
+          kind: 'publish',
+          draftAttemptId: /^CH-/i.test(positionals[1]!) ? positionals[1]!.toUpperCase() : positionals[1]!,
+        });
+      return fail('Use `publish` or `publish draft <attempt ID>`.');
+    }
+    case 'go': {
+      if (positionals.length > 1) return fail('`go` accepts at most one results path.');
+      const supplied = positionals[0] ?? null;
+      if (emptyPath(supplied)) return fail('`go` needs a non-empty results path when one is supplied.');
+      return ok({
+        kind: 'go',
+        path: supplied,
+        ...(workTypes.length ? { workTypes } : {}),
+        ...(fields.length ? { fields } : {}),
+        ...(choose ? { choose: true as const } : {}),
+      });
+    }
+    case 'alias': {
+      const [action, ...extra] = positionals;
+      if (action === undefined || !ALIAS_ACTIONS.has(action) || extra.length)
+        return fail('`alias` needs exactly one action: install, status, or remove.');
+      return ok({ kind: 'alias', action: action as AliasAction });
+    }
+    case 'close':
+      if (positionals.length) return fail('`close` takes no arguments; it closes only the latest open attempt.');
+      return ok({ kind: 'close' });
+    case 'resume':
+      if (positionals.length) return fail('`resume` takes no arguments; it resumes only the latest invocation.');
+      return ok({ kind: 'resume', ...(now ? { now: true as const } : {}) });
+    case 'check':
+      if (positionals.length) return fail('`check` takes no arguments; it checks the routes of the latest plan.');
+      if (novelty && verify) return fail('`check` accepts either --novelty or --verify.');
+      if (publish && (novelty || verify)) return fail('`check --publish` must be used by itself.');
+      if (publish) return ok({ kind: 'check', publish: true });
+      if (verify) return ok({ kind: 'check', verify: true });
+      return ok({ kind: 'check', ...(novelty ? { novelty: true as const } : {}) });
+    case 'novelty':
+    case 'verify': {
+      const selector = positionals[0] ?? null;
+      const catalog = selector !== null && /^CH-[1-9][0-9]{0,28}$/i.test(selector);
+      const prefix = selector !== null && isVerificationPrefix(selector);
+      // HW-C2: verify also takes another participant's result by its public run number (or result ID).
+      const run =
+        first === 'verify' &&
+        selector !== null &&
+        /^[1-9][0-9]{0,15}$/.test(selector) &&
+        Number.isSafeInteger(Number(selector));
+      if (
+        positionals.length > 1 ||
+        (selector !== null && !catalog && !prefix && !run && !idSchema.safeParse(selector).success)
+      )
+        return fail(
+          'Usage: ' +
+            first +
+            (first === 'verify'
+              ? ' [CH-number, attempt ID or prefix, run number or result ID] [--yes].'
+              : ' [CH-number, attempt ID or prefix] [--yes].')
+        );
+      if (first === 'verify' && yes && !selector) return fail('Usage: verify <CH-number or attempt ID> --yes.');
+      return ok({
+        kind: first,
+        selector: catalog ? selector.toUpperCase() : selector,
+        yes,
+        ...(formalizer && { formalizer }),
+      });
+    }
+    case 'seed': {
+      const [count, ...extra] = positionals;
+      if (!count || !/^[1-9][0-9]*$/.test(count) || extra.length || Number(count) > transportLimits.adminCycles)
+        return fail(`Usage: seed <count>, with a whole-number count from 1 to ${transportLimits.adminCycles}.`);
+      return ok({ kind: 'seed', count: Number(count) });
+    }
+    case 'admin': {
+      const [action, resultRevisionId, ...extra] = positionals;
+      if (
+        action !== 'recritique' ||
+        !resultRevisionId ||
+        !idSchema.safeParse(resultRevisionId).success ||
+        extra.length ||
+        all ||
+        yes ||
+        novelty ||
+        verify ||
+        publish ||
+        relocate ||
+        choose ||
+        now ||
+        formalizer ||
+        path !== null
+      )
+        return fail('Usage: admin recritique <result revision ID>.');
+      return ok({ kind: 'recritique', resultRevisionId });
+    }
+    case 'sync':
+      if (positionals.length) return fail(`\`${first}\` takes no positional arguments; use --path <directory>.`);
+      // #106: relocation names the Linux folder that becomes the attempt's results folder.
+      if (relocate && path === null) return fail('Usage: sync --path <directory> --relocate.');
+      return ok({ kind: 'sync', path, ...(relocate && { relocate: true as const }) });
+    case 'run': {
+      const [value, ...extra] = positionals;
+      // The catalog label `CH-<n>` (as the preview shows it) names the same problem as the bare number.
+      const problem =
+        value === undefined || extra.length
+          ? null
+          : parseProblemRef(/^CH-[1-9][0-9]*$/i.test(value) ? value.slice(3) : value);
+      // A malformed reference never reaches the service or a provider.
+      if (!problem)
+        return fail(
+          '`run` needs exactly one problem: its catalog number (e.g. 12 or CH-12) or its problem ID. Add --fresh for an attempt without the earlier findings.'
+        );
+      return ok({
+        kind: 'run',
+        problem,
+        fresh,
+        ...(yes && { yes: true as const }),
+        ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
+      });
+    }
+    case 'target':
+      // The description is typed or pasted into the editor, never taken from argv or shell history.
+      if (positionals.length) return fail('`target` takes no arguments; describe the problem in the editor it opens.');
+      return ok({ kind: 'target' });
+    default:
+      return fail(`Unknown command: ${displayToken(first)}`);
+  }
+}

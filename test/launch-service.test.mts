@@ -1,0 +1,438 @@
+import { researchErrorStatus } from '@coldharvest/contracts/go-v2';
+// The go-v2 service codec: only registry-valid requests leave, and a reply must answer the request (#50 B06).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { researchOperations, transportLimits } from '@coldharvest/contracts/go-v2';
+import type { HttpClient, HttpReply } from '../src/http.ts';
+import {
+  decodeLaunchMessage,
+  encodeLaunchMessage,
+  launchMutation,
+  LaunchService,
+  LaunchServiceError,
+  requireLaunchProfile,
+  serviceWords,
+} from '../src/launch/service.ts';
+import { workflowFixture } from './helpers/launch-fixtures.mts';
+
+const json = (status: number, value: unknown): HttpReply => ({
+  status,
+  body: Buffer.from(JSON.stringify(value)),
+  mediaType: 'application/json',
+  requestIdHeader: null,
+});
+const code = (expected: string) => (error: unknown) => error instanceof LaunchServiceError && error.code === expected;
+const receipt = 'r'.repeat(43);
+const profile = LOCAL_DEVELOPMENT;
+import { LOCAL_DEVELOPMENT, releaseProfile, releaseStateFolder } from '../src/profile.ts';
+function service(
+  reply: (request: { url: URL; method: string; headers: Record<string, string>; body: Uint8Array | null }) => HttpReply
+) {
+  const sent: { url: URL; method: string; headers: Record<string, string>; body: Uint8Array | null }[] = [];
+  const client: HttpClient = {
+    async request(url, message) {
+      const request = { url, method: message.method, headers: { ...message.headers }, body: message.body };
+      sent.push(request);
+      return reply(request);
+    },
+  };
+  return { service: new LaunchService(profile, client), sent };
+}
+const signal = new AbortController().signal;
+
+test('only the build profile’s own endpoint is served, with no origin option', () => {
+  requireLaunchProfile(profile);
+  assert.throws(
+    () => requireLaunchProfile({ ...profile, backendOrigin: 'http://127.0.0.1:3031' } as never),
+    code('AUTH_REQUIRED')
+  );
+  assert.throws(
+    () => new LaunchService({ label: 'PRODUCTION', backendOrigin: profile.backendOrigin } as never),
+    code('AUTH_REQUIRED')
+  );
+  // A release profile is a bare https origin; a hand-made one with plain http or a path is refused.
+  for (const backendOrigin of ['http://coldharvest.example', 'https://coldharvest.example/v2'])
+    assert.throws(
+      () => new LaunchService({ kind: 'release', label: null, backendOrigin } as never),
+      code('AUTH_REQUIRED')
+    );
+  for (const operation of Object.values(researchOperations)) assert.match(operation.path, /^\/v2\//);
+});
+
+test('c#160: a release build serves its compiled origin and no other valid one', () => {
+  const built = releaseProfile('https://coldharvest.example');
+  requireLaunchProfile(releaseProfile('https://coldharvest.example'), built);
+  for (const other of [LOCAL_DEVELOPMENT, releaseProfile('https://rehearsal.coldharvest.example')])
+    assert.throws(() => requireLaunchProfile(other, built), code('AUTH_REQUIRED'));
+  // The development build (tests and rehearsals) may stand in for a release.
+  requireLaunchProfile(built, LOCAL_DEVELOPMENT);
+});
+
+test('a release build sends /v2 to its https origin, with no browser Origin, and never the development login', async () => {
+  const release = releaseProfile('https://coldharvest.example');
+  const sent: { url: URL; headers: Record<string, string> }[] = [];
+  const s = new LaunchService(release, {
+    async request(url, message) {
+      sent.push({ url, headers: { ...message.headers } });
+      return json(200, {});
+    },
+  });
+  await s.call('registries', {}, undefined, receipt, signal).catch(() => {});
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.url.origin, 'https://coldharvest.example');
+  assert.match(sent[0]!.url.pathname, /^\/v2\//);
+  assert.ok(!Object.keys(sent[0]!.headers).some((name) => name.toLowerCase() === 'origin'));
+  await assert.rejects(
+    s.call('devLogin', {}, { idempotencyKey: randomUUID() } as never, null, signal),
+    code('DEV_MODE_UNAVAILABLE')
+  );
+  assert.equal(sent.length, 1, 'the development login never leaves a release build');
+});
+
+test('a request the registry does not allow never leaves the client', async () => {
+  const { service: s, sent } = service(() => json(500, {}));
+  const workflowId = randomUUID();
+  await assert.rejects(s.call('getWorkflow', { workflowId: 'x' }, undefined, receipt, signal), code('INVALID_REQUEST'));
+  await assert.rejects(s.call('getWorkflow', { workflowId }, undefined, 'short', signal), code('AUTH_REQUIRED'));
+  await assert.rejects(
+    s.call('getWorkflow', { workflowId }, undefined, receipt, signal, { extra: '1' }),
+    code('INVALID_REQUEST')
+  );
+  await assert.rejects(
+    s.call('pause', { workflowId }, { ...launchMutation(randomUUID()), reason: 'x' } as never, receipt, signal),
+    code('INVALID_REQUEST')
+  );
+  assert.throws(
+    () => encodeLaunchMessage('startTarget', {}, { text: 'x'.repeat(transportLimits.jsonBytes) }),
+    code('INVALID_REQUEST')
+  );
+  assert.equal(sent.length, 0);
+  const message = encodeLaunchMessage('getTargetHistory', { targetRef: 'target-1' }, undefined, { cursor: 'abc' });
+  assert.equal(message.pathname, '/v2/catalog/targets/target-1/history?cursor=abc');
+  assert.equal(message.body, null);
+});
+
+test('#110: a telemetry acknowledgment must name the execution it was sent for', () => {
+  const executionId = randomUUID();
+  const body = {
+    ...launchMutation(randomUUID()),
+    dispatchId: randomUUID(),
+    clientExecutionId: randomUUID(),
+    part: {
+      kind: 'execution' as const,
+      execution: {
+        harness: { name: 'codex' as const, version: null },
+        rawStreams: [],
+        responses: { observed: 0, omitted: 0, completeness: 'unavailable' as const, reasons: [] },
+        toolCalls: { observed: 0, omitted: 0, completeness: 'unavailable' as const, reasons: [] },
+        retrieval: {
+          searches: 0,
+          fetches: 0,
+          failedSearches: 0,
+          failedFetches: 0,
+          completeness: 'unavailable' as const,
+        },
+        elapsedMs: null,
+      },
+    },
+  };
+  const message = encodeLaunchMessage('recordTelemetry', { executionId }, body);
+  const ack = (id: string) =>
+    json(researchOperations.recordTelemetry.successStatus, {
+      protocol: 'go-v2',
+      idempotencyKey: body.idempotencyKey,
+      replayed: false,
+      executionId: id,
+      stored: 1,
+    });
+  assert.equal(decodeLaunchMessage(message, ack(executionId)).stored, 1);
+  assert.throws(() => decodeLaunchMessage(message, ack(randomUUID())), code('INVALID_RESPONSE'));
+});
+
+test('a reply is validated, mapped to its code, and bound to the request it answers', async () => {
+  const workflow = workflowFixture();
+  const message = encodeLaunchMessage('getWorkflow', { workflowId: workflow.id }, undefined);
+  assert.deepEqual(decodeLaunchMessage(message, json(200, { protocol: 'go-v2', workflow })).workflow.id, workflow.id);
+  // Another workflow, another protocol, another shape, or a non-JSON body is never a success.
+  for (const reply of [
+    json(200, { protocol: 'go-v2', workflow: workflowFixture() }),
+    json(200, { protocol: 'go-v1', workflow }),
+    json(200, { protocol: 'go-v2', workflow: { ...workflow, extra: 1 } }),
+    { ...json(200, { protocol: 'go-v2', workflow }), mediaType: 'text/html' },
+    { ...json(200, {}), body: Buffer.from('<html>') },
+  ])
+    assert.throws(() => decodeLaunchMessage(message, reply), code('INVALID_RESPONSE'));
+  const failure = (status: number, errorCode: string, currentRevision: number | null = null) =>
+    json(status, {
+      protocol: 'go-v2',
+      error: {
+        code: errorCode,
+        message: 'Private text that is never shown.',
+        retryAfterSeconds: null,
+        currentRevision,
+      },
+      requestId: '11111111-1111-4111-8111-111111111111',
+    });
+  const conflict = (() => {
+    try {
+      decodeLaunchMessage(message, failure(409, 'REVISION_CONFLICT', 7));
+    } catch (error) {
+      return error as LaunchServiceError;
+    }
+    return assert.fail('expected a refusal');
+  })();
+  assert.deepEqual(
+    [conflict.code, conflict.currentRevision, conflict.operation, conflict.requestId, conflict.message],
+    [
+      'REVISION_CONFLICT',
+      7,
+      'getWorkflow',
+      '11111111-1111-4111-8111-111111111111',
+      'ColdHarvest service: REVISION_CONFLICT.',
+    ]
+  );
+  assert.throws(() => decodeLaunchMessage(message, failure(401, 'AUTH_EXPIRED')), code('AUTH_EXPIRED'));
+  // A code under the wrong status is not trusted.
+  assert.throws(() => decodeLaunchMessage(message, failure(500, 'AUTH_EXPIRED')), code('INVALID_RESPONSE'));
+  // A mutation's reply echoes its key and its invocation.
+  const key = randomUUID(),
+    lease = { workerId: workflow.lease!.workerId, generation: 1 };
+  const pause = encodeLaunchMessage(
+    'pause',
+    { workflowId: workflow.id },
+    { ...launchMutation(key), workflowRevision: 1, lease, reason: 'participant_interrupted' }
+  );
+  const reply = { protocol: 'go-v2', idempotencyKey: key, replayed: false, workflow };
+  assert.equal(decodeLaunchMessage(pause, json(200, reply)).workflow.id, workflow.id);
+  assert.throws(
+    () => decodeLaunchMessage(pause, json(200, { ...reply, idempotencyKey: randomUUID() })),
+    code('INVALID_RESPONSE')
+  );
+});
+
+test('a snapshot acknowledgment is bound to the manifest that was sent', () => {
+  const manifest = { id: randomUUID(), sha256: 'b'.repeat(64), byteLength: 20 },
+    key = randomUUID();
+  const message = encodeLaunchMessage(
+    'finalizeSnapshot',
+    {},
+    {
+      ...launchMutation(key),
+      authority: {
+        kind: 'dispatch',
+        executionId: randomUUID(),
+        dispatchId: randomUUID(),
+        clientExecutionId: randomUUID(),
+      },
+      runId: randomUUID(),
+      executionId: randomUUID(),
+      captureId: randomUUID(),
+      manifest,
+    }
+  );
+  const reply = { protocol: 'go-v2', snapshotId: randomUUID(), manifestSha256: manifest.sha256 };
+  assert.equal(decodeLaunchMessage(message, json(200, reply)).manifestSha256, manifest.sha256);
+  assert.throws(
+    () => decodeLaunchMessage(message, json(200, { ...reply, manifestSha256: 'c'.repeat(64) })),
+    code('INVALID_RESPONSE')
+  );
+});
+
+test('authentication and content headers follow the operation', async () => {
+  const workflow = workflowFixture();
+  const { service: s, sent } = service(() => json(200, { protocol: 'go-v2', workflow }));
+  await s.call('getWorkflow', { workflowId: workflow.id }, undefined, receipt, signal);
+  assert.deepEqual(
+    [sent[0]!.url.href, sent[0]!.method, sent[0]!.headers.authorization, sent[0]!.headers['content-type']],
+    [`http://127.0.0.1:3030/v2/workflows/${workflow.id}`, 'GET', `Bearer ${receipt}`, undefined]
+  );
+  assert.equal('x-ch-protocol' in sent[0]!.headers, false);
+});
+
+test('a chunk carries its digest and authority; content replies are bounded by the request', async () => {
+  const artifactId = randomUUID(),
+    body = Buffer.from('synthetic chunk'),
+    sha256 = createHash('sha256').update(body).digest('hex');
+  const authority = {
+    kind: 'dispatch' as const,
+    executionId: randomUUID(),
+    dispatchId: randomUUID(),
+    clientExecutionId: randomUUID(),
+  };
+  const artifact = {
+    id: artifactId,
+    sha256,
+    byteLength: body.byteLength,
+    availability: 'upload_pending',
+    receivedBytes: body.byteLength,
+    mediaType: 'application/octet-stream',
+  };
+  let { service: s, sent } = service(() => json(200, { protocol: 'go-v2', artifact }));
+  const request = { params: { artifactId, offset: '0' }, headers: { sha256 }, authority, body };
+  assert.equal((await s.putChunk(request, receipt, signal)).artifact.receivedBytes, body.byteLength);
+  assert.equal(sent[0]!.method, 'PUT');
+  assert.equal(sent[0]!.headers['x-coldharvest-sha256'], sha256);
+  assert.match(sent[0]!.headers['x-coldharvest-authority']!, /^[A-Za-z0-9_-]+$/);
+  assert.equal(sent[0]!.headers['content-type'], 'application/octet-stream');
+  await assert.rejects(
+    s.putChunk({ ...request, headers: { sha256: 'a'.repeat(64) } }, receipt, signal),
+    code('INVALID_REQUEST'),
+    'a digest that is not the body never leaves'
+  );
+  await assert.rejects(s.putChunk({ ...request, body: Buffer.alloc(0) }, receipt, signal), code('INVALID_REQUEST'));
+  assert.equal(sent.length, 1);
+  // A reply for another artifact, or one that acknowledges less than was sent, is invalid.
+  for (const wrong of [
+    { ...artifact, id: randomUUID() },
+    { ...artifact, receivedBytes: 1 },
+  ]) {
+    ({ service: s } = service(() => json(200, { protocol: 'go-v2', artifact: wrong })));
+    await assert.rejects(s.putChunk(request, receipt, signal), code('INVALID_RESPONSE'));
+  }
+  const bytes = (value: Uint8Array): HttpReply => ({
+    status: 200,
+    body: value,
+    mediaType: 'application/octet-stream',
+    requestIdHeader: null,
+  });
+  ({ service: s, sent } = service(() => bytes(body)));
+  const content = await s.getContent(
+    { params: { artifactId }, query: { offset: '0', bytes: String(body.byteLength) } },
+    receipt,
+    signal
+  );
+  assert.deepEqual(Buffer.from(content), body);
+  assert.equal(sent[0]!.url.search, `?offset=0&bytes=${body.byteLength}`);
+  ({ service: s } = service(() => bytes(Buffer.concat([body, body]))));
+  await assert.rejects(
+    s.getContent({ params: { artifactId }, query: { offset: '0', bytes: String(body.byteLength) } }, receipt, signal),
+    code('INVALID_RESPONSE')
+  );
+  await assert.rejects(
+    s.getContent({ params: { artifactId }, query: { offset: '0', bytes: '0' } }, receipt, signal),
+    code('INVALID_REQUEST')
+  );
+});
+
+test('missing policy identifies the selected provider and mode and discards arbitrary server text', () => {
+  const message = encodeLaunchMessage('session', {}, undefined);
+  for (const [reason, expected] of [
+    ['The active policy does not offer anthropic / api_key.', 'Anthropic API key is not offered by the active policy.'],
+    [
+      'The active policy does not offer openai / subscription.',
+      'OpenAI subscription is not offered by the active policy.',
+    ],
+    ['private server text', undefined],
+  ]) {
+    const response = json(researchErrorStatus.POLICY_UNAVAILABLE, {
+      protocol: 'go-v2',
+      error: { code: 'POLICY_UNAVAILABLE', message: reason, retryAfterSeconds: null, currentRevision: null },
+      requestId: '11111111-1111-4111-8111-111111111111',
+    });
+    assert.throws(
+      () => decodeLaunchMessage(message, response),
+      (e: unknown) => e instanceof LaunchServiceError && e.code === 'POLICY_UNAVAILABLE' && e.policyRoute === expected
+    );
+  }
+});
+
+test('guest claim uses both ordinary receipts and rejects an unrelated guest acknowledgment', async () => {
+  const guestParticipantId = randomUUID(),
+    participantId = randomUUID();
+  const body = { ...launchMutation(randomUUID()), guestParticipantId, guestReceipt: 'g'.repeat(43) };
+  const reply = { ...launchMutation(body.idempotencyKey), replayed: false, guestParticipantId, participantId };
+  const fixture = service(() => json(200, reply));
+  const response = await fixture.service.call('guestClaim', {}, body, receipt, signal);
+  assert.deepEqual(response, reply);
+  assert.equal(fixture.sent[0]!.headers.authorization, 'Bearer ' + receipt);
+  assert.deepEqual(JSON.parse(Buffer.from(fixture.sent[0]!.body!).toString()), body);
+  const message = encodeLaunchMessage('guestClaim', {}, body);
+  assert.throws(
+    () => decodeLaunchMessage(message, json(200, { ...reply, guestParticipantId: randomUUID() })),
+    code('INVALID_RESPONSE')
+  );
+  assert.throws(
+    () => decodeLaunchMessage(message, json(200, { ...reply, idempotencyKey: randomUUID() })),
+    code('INVALID_RESPONSE')
+  );
+  await assert.rejects(fixture.service.call('guestClaim', {}, body, null, signal), code('AUTH_REQUIRED'));
+});
+
+test('C2: a refusal carries the service’s own sentence, shown safe for the terminal; its generic sentence is not', () => {
+  const words = (message: string | null) =>
+    serviceWords(new LaunchServiceError('RATE_LIMITED', null, undefined, null, undefined, 60, message));
+  // The hosted rehearsal's new-guest budget: a stop is added where the sentence has none.
+  assert.equal(
+    words('Too many new guest installs from this address. Sign in, or retry later'),
+    'Too many new guest installs from this address. Sign in, or retry later.'
+  );
+  // Terminal controls and line breaks never reach the terminal.
+  const controlled = words('Paused\u001b[31m for\nmaintenance.\u0007')!;
+  assert.doesNotMatch(controlled, /[\u0000-\u001f\u007f]/u);
+  assert.match(controlled, /^Paused.* for maintenance\.$/u);
+  // The service's generic sentence and an empty one leave this client's own words for the code.
+  for (const message of [
+    'Local research request failed (FORBIDDEN).',
+    'Research request failed (RATE_LIMITED)',
+    ' ',
+    null,
+  ])
+    assert.equal(words(message), null, String(message));
+  // A failure this client found itself carries no sentence; a decoded refusal keeps the one it was sent.
+  assert.equal(serviceWords(new LaunchServiceError('INVALID_RESPONSE')), null);
+});
+
+test('E2: a reply naming a newer contract is told once per service, and never decides anything', async () => {
+  const { newerContract, LaunchService: Service } = await import('../src/launch/service.ts');
+  const { outdatedLine } = await import('../src/launch/commands.ts');
+  const { researchContractRevision } = await import('@coldharvest/contracts/go-v2');
+  const minor = Number(/^go-v2\.(\d+)$/.exec(researchContractRevision)![1]);
+  assert.equal(newerContract(`go-v2.${minor + 1}`), true);
+  for (const header of [null, '', researchContractRevision, `go-v2.${minor - 1}`, 'go-v3.1', 'go-v2.x', 'garbage'])
+    assert.equal(newerContract(header), false, String(header));
+  const told: string[] = [];
+  const guestParticipantId = randomUUID(),
+    participantId = randomUUID();
+  const body = { ...launchMutation(randomUUID()), guestParticipantId, guestReceipt: 'g'.repeat(43) };
+  const reply = { ...launchMutation(body.idempotencyKey), replayed: false, guestParticipantId, participantId };
+  const client: HttpClient = {
+    async request() {
+      return { ...json(200, reply), contractHeader: `go-v2.${minor + 1}` };
+    },
+  };
+  const svc = new Service(profile, client, { outdated: (revision) => void told.push(revision) });
+  // The reply is used as it is; the line is told once, however many replies name the newer revision.
+  for (let i = 0; i < 2; i++) assert.deepEqual(await svc.call('guestClaim', {}, body, receipt, signal), reply);
+  assert.deepEqual(told, [`go-v2.${minor + 1}`]);
+  assert.equal(outdatedLine({ kind: 'release' }, 'ch'), 'This ch is out of date: run npm i -g coldharvest');
+  assert.equal(
+    outdatedLine({ kind: 'development' } as never, 'coldharvest'),
+    'This coldharvest is out of date: run pnpm install:local in your checkout'
+  );
+});
+
+test('c#160: each release origin keeps its own home run index; the development build keeps ~/.coldharvest', async () => {
+  const { runIndexNameFor, runIndexName } = await import('../src/persistence/run-index-file.ts');
+  assert.equal(runIndexNameFor(LOCAL_DEVELOPMENT), '.coldharvest');
+  assert.equal(runIndexName, '.coldharvest');
+  const one = runIndexNameFor(releaseProfile('https://coldharvest.example'));
+  assert.match(one, /^\.coldharvest-release-coldharvest\.example-[0-9a-f]{12}$/);
+  assert.notEqual(one, runIndexNameFor(releaseProfile('https://rehearsal.coldharvest.example')));
+  assert.notEqual(one, '.coldharvest');
+  // Every build's private data stays under the one folder solve sandboxes deny and publication refuses.
+  const { runIndexLockDirFor, runIndexLockName } = await import('../src/persistence/run-index-file.ts');
+  assert.equal(runIndexLockName, '.coldharvest.locks');
+  assert.equal(runIndexLockDirFor(LOCAL_DEVELOPMENT), '.coldharvest.locks');
+  const release = releaseProfile('https://coldharvest.example');
+  assert.equal(path.dirname(runIndexLockDirFor(release)), '.coldharvest.locks');
+  // A long host keeps the name short, with the origin's digest.
+  const long = releaseProfile(`https://${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.example`);
+  assert.ok(runIndexNameFor(long).length < 120 && path.basename(runIndexLockDirFor(long)).length < 120);
+  assert.equal(runIndexNameFor(long).slice(-12), releaseStateFolder(long).slice(-12));
+  const { scanPublicationPath } = await import('../src/launch/publish/privacy.ts');
+  const inside = path.join('.coldharvest.locks', path.basename(runIndexLockDirFor(release)), 'index.jsonl');
+  for (const name of [one, `${one}.locks`, '.coldharvest', '.coldharvest.locks', inside])
+    assert.throws(() => scanPublicationPath(path.join('results', name)), /private material/, name);
+});

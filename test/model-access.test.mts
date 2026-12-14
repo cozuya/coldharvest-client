@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
+import { endLine } from '../src/launch/ends.ts';
+import { maintenanceRefusal, maintenanceUnderWay } from '../src/launch/maintenance.ts';
+import {
+  modelAccessBody,
+  modelUnavailable,
+  modelUnavailableLine,
+  probeRoute,
+  probeVerdict,
+  withModelAccess,
+} from '../src/launch/model-access.ts';
+import { LaunchServiceError } from '../src/launch/service.ts';
+
+const mythos = { provider: 'anthropic', mode: 'subscription', model: 'claude-mythos-5-2' } as const;
+const at = '2026-12-13T12:00:00.000Z';
+/** A provider outcome with only the fields these rules read. */
+const outcome = (value: Record<string, unknown>) => ({ launch: null, research: null, ...value }) as never;
+const refusal = outcome({ failure: 'unsupported_capability', detail: 'HTTP 404 (model_not_found)' });
+
+test('go-v2.55: what was found is sent with a start only to a session that knows the field', () => {
+  const stored = withModelAccess(withModelAccess(undefined, { ...mythos, access: 'available', probedAt: at }), {
+    ...mythos,
+    access: 'unavailable',
+    probedAt: at,
+  });
+  // A later result replaces the earlier one for its model; an older one (a refusal delivered late) does not.
+  assert.deepEqual(stored, [{ ...mythos, access: 'unavailable', probedAt: at }]);
+  const newer = withModelAccess(stored, { ...mythos, access: 'available', probedAt: '2026-12-14T00:00:00.000Z' });
+  assert.deepEqual(withModelAccess(newer, { ...mythos, access: 'unavailable', probedAt: at }), newer);
+  assert.deepEqual(modelAccessBody(stored, 'go-v2.55'), { modelAccess: [{ ...mythos, access: 'unavailable' }] });
+  // An older session's service would refuse it; nothing found sends nothing, and the service stages its fallback.
+  assert.deepEqual(modelAccessBody(stored, 'go-v2.54'), {});
+  assert.deepEqual(modelAccessBody(stored, undefined), {});
+  assert.deepEqual(modelAccessBody([], 'go-v2.55'), {});
+  // A model this client does not probe is not sent.
+  assert.deepEqual(
+    modelAccessBody([{ ...mythos, model: 'claude-other', access: 'available', probedAt: at }], 'go-v2.55'),
+    {}
+  );
+});
+
+test('go-v2.55: only the plan clearly refusing the model reads as unavailable', () => {
+  assert.equal(probeVerdict(null), null);
+  assert.equal(probeVerdict(refusal), 'unavailable');
+  // Model output after all: the refusal is not the plan's answer about the model.
+  assert.equal(
+    probeVerdict(
+      outcome({ failure: 'unsupported_capability', detail: 'model_not_found', launch: { outputCaptured: true } })
+    ),
+    'available'
+  );
+  assert.equal(probeVerdict(outcome({ failure: null, detail: null, research: {} })), 'available');
+  // Another model answering in its place says nothing about the probed one.
+  assert.equal(probeVerdict(outcome({ failure: 'model_rollback', launch: { outputCaptured: true } })), null);
+  // Any other failure says nothing about the plan.
+  for (const failure of ['provider_auth', 'retryable_throttle', 'unsupported_capability'])
+    assert.equal(probeVerdict(outcome({ failure, detail: 'no-subagent control' })), null);
+});
+
+test('go-v2.55: a refused Mythos run settles as model_unavailable and ends with the same-command step', () => {
+  const profile = profileFixture('solve', 'subscription');
+  const onMythos = { ...profile, model: { ...profile.model, provider: 'anthropic', modelId: mythos.model } };
+  assert.equal(modelUnavailable({ state: 'failed' }, refusal, onMythos), true);
+  // Another model, an uncertain end, or another failure keeps the settlement as it was.
+  assert.equal(modelUnavailable({ state: 'failed' }, refusal, profile), mythos.model === profile.model.modelId);
+  assert.equal(modelUnavailable({ state: 'unknown' }, refusal, onMythos), false);
+  assert.equal(
+    modelUnavailable({ state: 'failed' }, outcome({ failure: 'unsupported_capability', detail: 'HTTP 400' }), onMythos),
+    false
+  );
+  const line = "Your Claude plan can't use Mythos 5.2 right now; run the same command again to start on Fable 5.2.";
+  assert.equal(modelUnavailableLine(mythos.model), line);
+  assert.equal(endLine({ command: 'go', status: 'closed', closeReason: 'model_unavailable' }), line);
+});
+
+test('go-v2.55: the probe runs the route check’s novelty task on a subscription lane of the same provider', () => {
+  const lane = { outputRole: 'novelty_check', profile: profileFixture('novelty', 'subscription') };
+  const anthropic = { ...lane, profile: { ...lane.profile, model: { ...lane.profile.model, provider: 'anthropic' } } };
+  const route = probeRoute(mythos, [anthropic] as never);
+  assert.equal(route?.modelId, mythos.model);
+  assert.equal(route?.profile.model.modelId, mythos.model);
+  assert.equal(route?.role, 'novelty_check');
+  const openai = { ...lane, profile: { ...lane.profile, model: { ...lane.profile.model, provider: 'openai' } } };
+  assert.equal(probeRoute(mythos, [openai] as never), null);
+});
+
+test('go-v2.54: maintenance refusals and the under-way notice in the contract’s words', () => {
+  const now = Date.parse('2026-12-13T12:00:00.000Z');
+  const window = {
+    startsAt: '2026-12-13T13:00:00.000Z',
+    endsAt: '2026-12-13T14:00:00.000Z',
+    message: 'Mongo \u001b[31mupgrade',
+  };
+  const scheduled = new LaunchServiceError(
+    'MAINTENANCE_SCHEDULED',
+    null,
+    undefined,
+    null,
+    undefined,
+    null,
+    null,
+    window
+  );
+  const notice = maintenanceRefusal(scheduled, now)!;
+  assert.match(notice, /^Maintenance at \S+ \(in 1 h(our)?\)\. New runs are paused/u);
+  // The operator's note is the service's text: shown without terminal controls.
+  assert.ok(notice.includes('Mongo') && !notice.includes('\u001b'), notice);
+  const active = new LaunchServiceError('IN_MAINTENANCE', null, undefined, null, undefined, null, null, window);
+  assert.match(maintenanceRefusal(active, now)!, /^ColdHarvest is down for maintenance until /u);
+  // Without a window, the service's message or this client's.
+  assert.match(maintenanceRefusal(new LaunchServiceError('IN_MAINTENANCE'), now)!, /maintenance/iu);
+  assert.equal(maintenanceRefusal(new LaunchServiceError('FORBIDDEN'), now), null);
+  assert.equal(maintenanceRefusal(new Error('x'), now), null);
+  assert.match(maintenanceUnderWay(window, now)!, /may interrupt this; its progress is kept/u);
+  assert.match(maintenanceUnderWay(window, Date.parse('2026-12-13T13:30:00.000Z'))!, /down for maintenance/u);
+  assert.equal(maintenanceUnderWay(window, Date.parse('2026-12-13T14:00:00.000Z')), null);
+});

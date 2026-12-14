@@ -1,0 +1,880 @@
+// The `submit` tool's own server (#57 R6), driven over stdio exactly as a harness drives an MCP server.
+import { afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { fixtureId } from '@coldharvest/contracts/go-v2/fixtures';
+import { modelOutputGrammar, outputContextSchema, submitToolDescription } from '@coldharvest/contracts/go-v2';
+import {
+  acceptedSubmissionFile,
+  readSubmissions,
+  submissionIssues,
+  submissionLogFile,
+  submitServerCommand,
+} from '../src/launch/submit.ts';
+import { parseLaunchResearch } from '../src/providers/types.ts';
+import { catalogResolution, launchOutput, nativeFixture, rankedScout } from './helpers/launch-native.mts';
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+});
+/** Starts the server for a prepared request and exchanges the given messages, in order. */
+async function exchange(directory: string, messages: Record<string, unknown>[]) {
+  const { command, args } = submitServerCommand(directory);
+  const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '',
+    stderr = '';
+  child.stdout.on('data', (bytes) => (stdout += bytes));
+  child.stderr.on('data', (bytes) => (stderr += bytes));
+  for (const message of messages) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  child.stdin.end();
+  const code = await new Promise<number | null>((resolve) => child.once('close', resolve));
+  assert.equal(code, 0, stderr);
+  return stdout
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { id: number; result?: any; error?: any });
+}
+/** As `exchange`, but each reply is awaited before the next message, as a harness keeps the tool open while it works. */
+async function exchangeInTurn(directory: string, messages: Record<string, unknown>[]) {
+  const { command, args } = submitServerCommand(directory);
+  const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const replies: { id: number; result?: any; error?: any }[] = [];
+  for (const message of messages) {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    const { value } = await lines.next();
+    replies.push(JSON.parse(value as string));
+  }
+  child.stdin.end();
+  await new Promise((resolve) => child.once('close', resolve));
+  return replies;
+}
+async function prepared(role: 'novelty' | 'scout' | 'solve_preparation' | 'target_resolution' = 'novelty') {
+  const f = await nativeFixture(roots, 'anthropic', role);
+  const directory = path.join(f.root, 'execution');
+  await fs.mkdir(directory, { mode: 0o700 });
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request: f.request }));
+  return { directory, request: f.request };
+}
+const call = (id: number, value: unknown) => ({
+  id,
+  method: 'tools/call',
+  params: { name: 'submit', arguments: value },
+});
+const novelty = (): Record<string, any> => ({ ...launchOutput('novelty'), targetVersionId: fixtureId(2) });
+
+test('the server offers one tool whose input is the role grammar, and nothing else', async () => {
+  const { directory, request } = await prepared();
+  const replies = await exchange(directory, [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/list' },
+    { id: 3, method: 'ping' },
+    { id: 4, method: 'resources/list' },
+    { id: 5, method: 'tools/call', params: { name: 'other', arguments: {} } },
+  ]);
+  assert.deepEqual(
+    replies.map((reply) => reply.id),
+    [1, 2, 3, 4, 5]
+  );
+  assert.deepEqual(replies[0]!.result.capabilities, { tools: {} });
+  assert.deepEqual(replies[1]!.result.tools, [
+    { name: 'submit', description: submitToolDescription, inputSchema: request.task.launch.grammar },
+  ]);
+  assert.equal(replies[3]!.error.code, -32601);
+  assert.equal(replies[4]!.error.code, -32602);
+  // Nothing was submitted, so nothing was written.
+  assert.deepEqual(await readSubmissions(directory), { calls: 0, accepted: 0, rejected: 0 });
+  await assert.rejects(fs.access(path.join(directory, submissionLogFile)), { code: 'ENOENT' });
+});
+
+test('a rejection names paths and rules only; the first accepted value is the output; later calls are counted', async () => {
+  const { directory } = await prepared();
+  const invalid = { ...novelty(), verdict: 'SYNTHETIC-PRIVATE-TEXT' };
+  const foreign = { ...novelty(), targetVersionId: fixtureId(9) };
+  const second = { ...novelty(), explanation: 'A later, different submission.' };
+  const replies = await exchange(directory, [
+    { id: 1, method: 'initialize', params: {} },
+    call(2, invalid),
+    call(3, foreign),
+    call(4, novelty()),
+    call(5, second),
+    call(6, 'not an object'),
+  ]);
+  const text = (index: number) => replies[index]!.result.content[0].text as string;
+  // The schema failure, as path and rule with the rule in plain words; the submitted text is never echoed.
+  assert.equal(replies[1]!.result.isError, true);
+  assert.match(text(1), /^rejected\nverdict: [a-z_]+ — [^\n]+$/);
+  assert(!text(1).includes('SYNTHETIC-PRIVATE-TEXT'));
+  // A value that binds another task's target is rejected by the same rule delivery applies.
+  assert.match(text(2), /^rejected\n.*input_references/);
+  assert.deepEqual([text(3), replies[3]!.result.isError], ['accepted', undefined]);
+  assert.equal(text(4), 'accepted');
+  assert.equal(replies[5]!.result.isError, true);
+  const submissions = await readSubmissions(directory);
+  assert.deepEqual([submissions.calls, submissions.accepted, submissions.rejected], [5, 2, 3]);
+  // The output is the first accepted value, not the later one.
+  assert.deepEqual(submissions.output, novelty());
+  // The log holds decisions and sizes only.
+  const log = await fs.readFile(path.join(directory, submissionLogFile), 'utf8');
+  assert(!log.includes('SYNTHETIC-PRIVATE-TEXT') && !log.includes('A later, different submission.'));
+  assert.deepEqual(
+    log
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const row = JSON.parse(line);
+        return [row.call, row.accepted, row.output, row.issues.length > 0];
+      }),
+    [
+      [1, false, false, true],
+      [2, false, false, true],
+      [3, true, true, false],
+      [4, true, false, false],
+      [5, false, false, true],
+    ]
+  );
+  assert.equal((await fs.stat(path.join(directory, acceptedSubmissionFile))).mode & 0o777, 0o600);
+});
+
+test('an accepted value that no longer matches its log line is not used', async () => {
+  const { directory } = await prepared();
+  await exchange(directory, [call(1, novelty())]);
+  await fs.writeFile(
+    path.join(directory, acceptedSubmissionFile),
+    JSON.stringify({ ...novelty(), explanation: 'replaced' })
+  );
+  const submissions = await readSubmissions(directory);
+  assert.deepEqual([submissions.calls, submissions.accepted, 'output' in submissions], [1, 1, false]);
+});
+
+test('submit names what delivery would only skip: a scout candidate outside the selected fields', async () => {
+  const { directory } = await prepared('scout');
+  const scout = rankedScout(2);
+  scout.outcome.candidates[1].fields = [{ key: 'another-field', originalLabel: 'Another' }];
+  const replies = await exchange(directory, [call(1, scout), call(2, rankedScout(1))]);
+  assert.match(
+    replies[0]!.result.content[0].text,
+    /^rejected\noutcome\.candidates\.1\.fields: selected_fields — a candidate may use only the fields selected for this task\.$/
+  );
+  assert.equal(replies[1]!.result.content[0].text, 'accepted');
+});
+
+test('a log line cut short loses nothing: earlier lines stand, and a restarted server appends after a repaired log', async () => {
+  const { directory } = await prepared();
+  const log = path.join(directory, submissionLogFile);
+  await exchange(directory, [call(1, { ...novelty(), verdict: 'not_a_verdict' })]);
+  // The server was stopped inside its next append: the last line is a fragment with no line end.
+  await fs.appendFile(log, '{"call":2,"accepted":tr');
+  assert.deepEqual(await readSubmissions(directory), { calls: 1, accepted: 0, rejected: 1 });
+  // The harness starts the server again, and the first acceptance of the execution happens now.
+  const replies = await exchange(directory, [call(1, novelty()), call(2, { ...novelty(), explanation: 'Later.' })]);
+  assert.deepEqual(
+    replies.map((reply) => reply.result.content[0].text),
+    ['accepted', 'accepted']
+  );
+  const submissions = await readSubmissions(directory);
+  assert.deepEqual([submissions.calls, submissions.accepted, submissions.rejected], [3, 2, 1]);
+  assert.deepEqual(submissions.output, novelty());
+  // Every line of the log is complete again.
+  for (const line of (await fs.readFile(log, 'utf8')).trim().split('\n')) JSON.parse(line);
+});
+
+test('an accepted value whose log line never arrived is still the output, and is never replaced', async () => {
+  const { directory } = await prepared();
+  const log = path.join(directory, submissionLogFile);
+  await exchange(directory, [call(1, { ...novelty(), verdict: 'not_a_verdict' }), call(2, novelty())]);
+  // The server was stopped after it wrote the accepted value and before it wrote that call's line.
+  const lines = (await fs.readFile(log, 'utf8')).split('\n');
+  await fs.writeFile(log, `${lines[0]}\n`);
+  const orphaned = await readSubmissions(directory);
+  assert.deepEqual([orphaned.calls, orphaned.accepted, orphaned.rejected], [2, 1, 1]);
+  assert.deepEqual(orphaned.output, novelty());
+  // A restarted server restores the line and keeps that value as the output.
+  const replies = await exchange(directory, [call(1, { ...novelty(), explanation: 'After the restart.' })]);
+  assert.equal(replies[0]!.result.content[0].text, 'accepted');
+  const after = await readSubmissions(directory);
+  assert.deepEqual([after.calls, after.accepted, after.rejected], [3, 2, 1]);
+  assert.deepEqual(after.output, novelty());
+  assert.deepEqual(
+    (await fs.readFile(log, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => [JSON.parse(line).call, JSON.parse(line).output]),
+    [
+      [1, false],
+      [2, true],
+      [3, false],
+    ]
+  );
+  // Nothing is left half-written beside the two files.
+  assert.deepEqual(
+    (await fs.readdir(directory)).filter((name) => name.endsWith('.tmp')),
+    []
+  );
+});
+
+test('the verdict is the reading delivery itself applies: what delivery normalizes is accepted', async () => {
+  const { directory, request } = await prepared();
+  // A source URL without its trailing slash: delivery rewrites it (R1a), so the tool does not refuse it.
+  const bare = novelty();
+  bare.retrieval.sources[0].url = 'https://example.com';
+  const replies = await exchange(directory, [call(1, bare)]);
+  assert.equal(replies[0]!.result.content[0].text, 'accepted');
+  const submissions = await readSubmissions(directory);
+  // The value is kept as submitted; delivery reads it the same way, and records what it normalized.
+  assert.deepEqual(submissions.output, bare);
+  const read = parseLaunchResearch(request.task.launch, submissions.output);
+  assert.equal((read.output.retrieval as any).sources[0].url, 'https://example.com/');
+  assert.equal(read.applied.length, 1);
+});
+
+test('the tool never accepts what delivery would refuse: a value that cannot be transported is rejected', async () => {
+  const { directory, request } = await prepared('solve_preparation');
+  const prompt = (preparedPrompt: string) => ({
+    kind: 'solve_preparation',
+    targetVersionId: fixtureId(2),
+    preparedPrompt,
+  });
+  // A lone surrogate passes the schema and cannot be sent: delivery refuses it, so the tool does, correctably.
+  const replies = await exchange(directory, [
+    call(1, prompt('Synthetic \ud800 prompt.')),
+    call(2, prompt('Synthetic prompt.')),
+  ]);
+  assert.equal(
+    replies[0]!.result.content[0].text,
+    'rejected\n(root): field_shape — the value does not have the shape the schema asks for at this path.'
+  );
+  assert.equal(replies[1]!.result.content[0].text, 'accepted');
+  const submissions = await readSubmissions(directory);
+  assert.deepEqual([submissions.calls, submissions.accepted, submissions.rejected], [2, 1, 1]);
+  assert.doesNotThrow(() => parseLaunchResearch(request.task.launch, submissions.output));
+});
+
+test('submit refuses a re-screen that does not keep a lead of the screen it continues', () => {
+  // The service refuses it on delivery (first live gate, server #50 B06L); the tool says so first, by rule.
+  const context = outputContextSchema.parse({
+    targetVersionId: fixtureId(2),
+    resultRevisionId: null,
+    snapshotId: null,
+    findingIds: [],
+    artifactIds: [],
+    offeredTargetIds: [],
+    selectedFieldKeys: [],
+    producedPaths: [],
+  });
+  const output = { ...launchOutput('novelty'), targetVersionId: fixtureId(2) };
+  const priorLeads = [{ id: 'lead-1', url: 'https://example.com/synthetic', role: 'original' }];
+  assert.deepEqual(submissionIssues({ outputRole: 'novelty', context, priorLeads }, output), [
+    { path: 'retrieval.materialLeads', rule: 'rescreen_prior_leads_kept' },
+  ]);
+  // A first screen has none to keep: the same output is accepted.
+  assert.deepEqual(submissionIssues({ outputRole: 'novelty', context }, output), []);
+});
+
+test('the actual submit server rejects a changed catalog standard/date then accepts the corrected value', async () => {
+  const { directory, request } = await prepared('target_resolution');
+  const { card, output } = catalogResolution();
+  request.task.launch.catalogTargets = [card];
+  request.task.launch.context.offeredTargetIds = [card.targetId];
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  const bad = structuredClone(output);
+  bad.candidate.successStandard = 'SYNTHETIC-PRIVATE-WRONG';
+  bad.candidate.documentedStatus.asOf.value = '2025';
+  const replies = await exchange(directory, [call(1, bad), call(2, output)]);
+  assert.equal(replies[0]!.result.isError, true);
+  assert.match(replies[0]!.result.content[0].text, /candidate.successStandard: input_references/);
+  assert.match(replies[0]!.result.content[0].text, /candidate.documentedStatus: input_references/);
+  assert(!JSON.stringify(replies[0]).includes('SYNTHETIC-PRIVATE-WRONG'));
+  assert.notEqual(replies[1]!.result.isError, true);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, acceptedSubmissionFile), 'utf8')), output);
+  const counts = await readSubmissions(directory);
+  assert.deepEqual([counts.calls, counts.accepted, counts.rejected], [2, 1, 1]);
+  assert.deepEqual(parseLaunchResearch(request.task.launch, output).output, output);
+});
+
+test('submit refuses a blocked_everywhere lead the service would refuse, and a go-v2.1 receipt still reads (#67 H05)', async () => {
+  const { checkLaunchReceipt } = await import('../src/providers/types.ts');
+  const { withoutRevisionDefaults } = await import('@coldharvest/contracts/go-v2');
+  const context = outputContextSchema.parse({
+    targetVersionId: fixtureId(2),
+    resultRevisionId: null,
+    snapshotId: null,
+    findingIds: [],
+    artifactIds: [],
+    offeredTargetIds: [],
+    selectedFieldKeys: [],
+    producedPaths: [],
+  });
+  const base: any = { ...launchOutput('novelty'), targetVersionId: fixtureId(2) };
+  const walled = 'https://example.org/synthetic-walled';
+  const output = {
+    ...base,
+    retrieval: {
+      ...base.retrieval,
+      materialLeads: [
+        {
+          id: 'walled',
+          source: { url: walled, title: null, locator: null, role: 'prior_art', sourceId: null },
+          access: 'unavailable',
+          disposition: 'blocked_everywhere',
+          comparison: null,
+        },
+      ],
+    },
+  };
+  const listed = 'blocked_everywhere_listed';
+  const issues = (exclusions?: { blockedForEveryone: string[]; blockedForOthers: string[]; aloneInRole: boolean }) =>
+    submissionIssues({ outputRole: 'novelty', context, ...(exclusions ? { exclusions } : {}) }, output);
+  // Given no source access rule, or a source no other provider is blocked from: refused, while it can be fixed.
+  assert.deepEqual(issues(), [{ path: 'retrieval.materialLeads', rule: listed }]);
+  assert.deepEqual(issues({ blockedForEveryone: [], blockedForOthers: [], aloneInRole: false }), [
+    { path: 'retrieval.materialLeads', rule: listed },
+  ]);
+  // Every other provider blocked (a refusal in this task completes it), or this provider alone in the role: accepted.
+  assert.deepEqual(issues({ blockedForEveryone: [], blockedForOthers: [`url:${walled}`], aloneInRole: false }), []);
+  assert.deepEqual(issues({ blockedForEveryone: [], blockedForOthers: [], aloneInRole: true }), []);
+  // A receipt kept by the go-v2.1 client (no sourceId) is read as the same output.
+  const legacy = withoutRevisionDefaults(base) as Record<string, unknown>;
+  assert.doesNotMatch(JSON.stringify(legacy), /sourceId/u);
+  assert.doesNotThrow(() =>
+    checkLaunchReceipt({ outputRole: 'novelty', context } as never, {
+      launch: 'launch-output-v1',
+      role: 'novelty',
+      output: legacy,
+      applied: [],
+    })
+  );
+});
+
+test('the status tool acknowledges only its public field and leaves submit accounting untouched', async () => {
+  const { directory, request } = await prepared();
+  const status = (id: number, args: unknown) => ({
+    id,
+    method: 'tools/call',
+    params: { name: 'status', arguments: args },
+  });
+  assert.equal((await exchange(directory, [status(1, { line: 'Working' })]))[0]!.error?.code, -32602);
+  request.task.launch.context.declaredStatus = true;
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  const [listed, ok, mixed] = await exchange(directory, [
+    { id: 1, method: 'tools/list' },
+    status(2, { line: 'Checking the lemma' }),
+    status(3, { line: 'Checking', private: 'SYNTHETIC-PRIVATE' }),
+  ]);
+  assert.equal(listed!.result.tools[0].name, 'submit');
+  assert.deepEqual(listed!.result.tools[0].inputSchema, request.task.launch.grammar);
+  assert.equal(listed!.result.tools[1].name, 'status');
+  assert.deepEqual(ok!.result.content, [{ type: 'text', text: 'Checking the lemma' }]);
+  assert.equal(mixed!.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(mixed), /SYNTHETIC-PRIVATE/);
+  assert.deepEqual(await readSubmissions(directory), { calls: 0, accepted: 0, rejected: 0 });
+  assert.deepEqual((await fs.readdir(directory)).sort(), ['prepared.json']);
+  await exchange(directory, [call(4, novelty())]);
+  assert.deepEqual((await readSubmissions(directory)).output, novelty());
+});
+
+test('an unused statement check context is recoverable and an expired dispatch cannot build', async () => {
+  const { executionMayHaveStarted } = await import('../src/providers/storage.ts');
+  const { checkStatement } = await import('../src/launch/statement-check.ts');
+  const { directory } = await prepared('solve_preparation');
+  await fs.writeFile(
+    path.join(directory, 'statement-check-context.json'),
+    JSON.stringify({ deadlineMs: 10000, sources: [] }),
+    { mode: 0o600 }
+  );
+  assert.equal(await executionMayHaveStarted(directory), false);
+  await fs.writeFile(path.join(directory, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }));
+  const draft = {
+    kind: 'verify_statement',
+    declaration: 'ok',
+    relativePath: 'Main.lean',
+    source: 'theorem ok : True := by sorry',
+  };
+  const replies = await Promise.all(
+    Array.from({ length: 7 }, () => checkStatement(directory, draft, new AbortController().signal))
+  );
+  assert.equal(replies.filter(([item]) => item?.message.includes('Too little time')).length, 4);
+  assert.equal(replies.filter(([item]) => item?.message.includes('four statement checks')).length, 3);
+});
+
+test('overlapping statement tools share the same build lock', async () => {
+  const { acquirePathLock } = await import('../src/persistence/path-lock.ts');
+  const { checkStatement } = await import('../src/launch/statement-check.ts');
+  const { directory } = await prepared('solve_preparation');
+  await fs.writeFile(
+    path.join(directory, 'statement-check-context.json'),
+    JSON.stringify({ deadlineMs: 180_000, sources: [] }),
+    { mode: 0o600 }
+  );
+  await fs.writeFile(path.join(directory, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }));
+  const release = await acquirePathLock(
+    path.join(directory, 'statement-check-lock'),
+    path.join(directory, 'statement-check-build')
+  );
+  try {
+    const [message] = await checkStatement(
+      directory,
+      {
+        kind: 'verify_statement',
+        declaration: 'ok',
+        relativePath: 'Main.lean',
+        source: 'theorem ok : True := by sorry',
+      },
+      new AbortController().signal
+    );
+    assert.match(message!.message, /already running/);
+  } finally {
+    await release();
+  }
+});
+
+test('a matching advisory display refusal survives the provider deadline', {
+  skip: !process.env.COLDHARVEST_TEST_LEAN_ROOT,
+  timeout: 240_000,
+}, async (t) => {
+  const { checkStatement, checkStatementSubmission, prepareStatementCheck } = await import(
+    '../src/launch/statement-check.ts'
+  );
+  const { ensureVerificationToolchain } = await import('../src/launch/verification-toolchain.ts');
+  const toolchain = await ensureVerificationToolchain({
+    root: process.env.COLDHARVEST_TEST_LEAN_ROOT!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const { directory } = await prepared('solve_preparation');
+  const dispatch = path.join(directory, 'dispatch.json');
+  await fs.writeFile(dispatch, JSON.stringify({ startedAt: new Date().toISOString() }), { mode: 0o600 });
+  await prepareStatementCheck(directory, toolchain, [], 240_000);
+  const contextPath = path.join(directory, 'statement-check-context.json');
+  const context = await fs.readFile(contextPath, 'utf8');
+  const draft = {
+    kind: 'verify_statement',
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    source: 'module\npublic theorem main (f : Nat → Nat) (g : {n : Nat} → Nat) : f 0 = @g 0 → True := by sorry\n',
+  };
+  // #65: the check names the cause and gives the same repair hint as a refused submission.
+  const [check] = await checkStatement(directory, draft, t.signal);
+  assert.match(check!.message, /grouped binder types/);
+  assert.match(check!.message, /distinct named project defs/);
+  const verdict = (await fs.readdir(directory)).find((name) => name.startsWith('statement-display-verdict-'));
+  assert.ok(verdict);
+  const corrupt = (await prepared('solve_preparation')).directory;
+  await fs.writeFile(path.join(corrupt, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }), {
+    mode: 0o600,
+  });
+  await fs.writeFile(path.join(corrupt, 'statement-check-context.json'), context, { mode: 0o600 });
+  await fs.writeFile(path.join(corrupt, verdict), '{', { mode: 0o600 });
+  assert.match((await checkStatementSubmission(corrupt, draft, t.signal, false))!.reply, /grouped binder types/);
+  await fs.writeFile(dispatch, JSON.stringify({ startedAt: new Date(Date.now() - 240_000).toISOString() }));
+  // A different draft or prepared context cannot reuse the old refusal.
+  assert.equal(
+    await checkStatementSubmission(directory, { ...draft, source: draft.source + '\n' }, t.signal, false),
+    null
+  );
+  await fs.writeFile(contextPath, context + '\n');
+  assert.equal(await checkStatementSubmission(directory, draft, t.signal, false), null);
+  await fs.writeFile(contextPath, context);
+  const refusal = await checkStatementSubmission(directory, draft, t.signal, false);
+  assert.equal(refusal?.issue.rule, 'statement_display_limit');
+  assert.match(refusal!.reply, /grouped binder types/);
+  assert.match(refusal!.reply, /distinct named project defs/);
+});
+
+test('#65: a grouped-binder draft restated with distinct named defs passes the approval display', {
+  skip: !process.env.COLDHARVEST_TEST_LEAN_ROOT,
+  timeout: 240_000,
+}, async (t) => {
+  const { checkStatement, prepareStatementCheck } = await import('../src/launch/statement-check.ts');
+  const { ensureVerificationToolchain } = await import('../src/launch/verification-toolchain.ts');
+  const toolchain = await ensureVerificationToolchain({
+    root: process.env.COLDHARVEST_TEST_LEAN_ROOT!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const { directory } = await prepared('solve_preparation');
+  await fs.writeFile(path.join(directory, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }), {
+    mode: 0o600,
+  });
+  await prepareStatementCheck(directory, toolchain, [], 240_000);
+  const draft = (source: string) => ({
+    kind: 'verify_statement',
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    source,
+  });
+  const [grouped] = await checkStatement(
+    directory,
+    draft('module\npublic theorem main (f : Nat → Nat) (g : {n : Nat} → Nat) : f 0 = @g 0 → True := by sorry\n'),
+    t.signal
+  );
+  assert.match(grouped!.message, /grouped binder types/);
+  // Separate parentheses were already used above. The hint's restatement gives each domain its own def.
+  assert.deepEqual(
+    await checkStatement(
+      directory,
+      draft(
+        'module\n@[expose] public def Step : Type := Nat → Nat\n@[expose] public def Pick : Type := {n : Nat} → Nat\n' +
+          'public theorem main (f : Step) (g : Pick) : f 0 = @g 0 → True := by sorry\n'
+      ),
+      t.signal
+    ),
+    []
+  );
+});
+
+test('a disconnect during statement inspection preserves the draft without accepting it', async () => {
+  const { directory, request } = await prepared('solve_preparation');
+  request.task.launch.outputRole = 'verify_statement';
+  request.task.launch.grammar = modelOutputGrammar('verify_statement', 'anthropic', 'subscription');
+  request.task.launch.statementCheck = true;
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  await fs.writeFile(path.join(directory, 'statement-check-context.json'), JSON.stringify({ displayRepair: true }), {
+    mode: 0o600,
+  });
+  const draft = {
+    kind: 'verify_statement',
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    source: 'module\npublic theorem main : True := by sorry\n',
+  };
+  // Close stdin immediately after delivering the complete tool call.
+  await exchange(directory, [call(1, draft)]);
+  const { readPendingStatementSubmission } = await import('../src/launch/statement-check.ts');
+  assert.deepEqual(await readPendingStatementSubmission(directory), draft);
+  assert.equal((await readSubmissions(directory)).output, undefined);
+});
+
+test('an older statement preparation retains an accepted submit on immediate EOF', async () => {
+  const { directory, request } = await prepared('solve_preparation');
+  request.task.launch.outputRole = 'verify_statement';
+  request.task.launch.grammar = modelOutputGrammar('verify_statement', 'anthropic', 'subscription');
+  request.task.launch.statementCheck = true;
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  await fs.writeFile(path.join(directory, 'statement-check-context.json'), JSON.stringify({ deadlineMs: 180_000 }), {
+    mode: 0o600,
+  });
+  const draft = {
+    kind: 'verify_statement',
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    source: 'module\npublic theorem main : True := by sorry\n',
+  };
+  await exchange(directory, [call(1, draft)]);
+  assert.deepEqual(await readSubmissions(directory), { calls: 1, accepted: 1, rejected: 0, output: draft });
+  await exchange(directory, [call(2, { ...draft, source: draft.source + '-- later\n' })]);
+  assert.deepEqual(await readSubmissions(directory), { calls: 2, accepted: 2, rejected: 0, output: draft });
+});
+
+test('private repair recovery refuses linked or non-private submission artifacts', async () => {
+  const { directory } = await prepared('solve_preparation');
+  const output = path.join(directory, acceptedSubmissionFile);
+  const log = path.join(directory, submissionLogFile);
+  const outside = path.join(path.dirname(directory), 'unrelated.json');
+  await fs.writeFile(outside, '{}', { mode: 0o600 });
+  await fs.symlink(outside, output);
+  await assert.rejects(readSubmissions(directory, false, { privateFiles: true }));
+  await fs.unlink(output);
+  await fs.writeFile(output, '{}', { mode: 0o600 });
+  await fs.writeFile(log, '', { mode: 0o644 });
+  await fs.chmod(log, 0o644);
+  await assert.rejects(readSubmissions(directory, false, { privateFiles: true }));
+  await fs.chmod(log, 0o600);
+  const session = path.join(directory, '.native-session');
+  await fs.mkdir(session, { mode: 0o700 });
+  const fingerprint = path.join(session, 'credential-fingerprint.json');
+  await fs.symlink(outside, fingerprint);
+  await assert.rejects(readSubmissions(directory, true, { privateFiles: true }));
+  await fs.unlink(fingerprint);
+  const { writeCredentialFingerprint } = await import('../src/providers/credential-fingerprint.ts');
+  await writeCredentialFingerprint(directory, 'SYNTHETIC-only-fixture-key');
+  assert.deepEqual(await readSubmissions(directory, true, { privateFiles: true }), {
+    calls: 1,
+    accepted: 1,
+    rejected: 0,
+    output: {},
+  });
+  await fs.writeFile(output, JSON.stringify('SYNTHETIC-only-fixture-key'));
+  await assert.rejects(readSubmissions(directory, true, { privateFiles: true }), /Private account data/);
+});
+
+test('reconnecting before the repair reply replays it, then an unchanged follow-up ends the tool repair', async () => {
+  const { directory, request } = await prepared('solve_preparation');
+  request.task.launch.outputRole = 'verify_statement';
+  request.task.launch.grammar = modelOutputGrammar('verify_statement', 'anthropic', 'subscription');
+  request.task.launch.statementCheck = true;
+  const write = (file: string, value: unknown) =>
+    fs.writeFile(path.join(directory, file), JSON.stringify(value), { mode: 0o600 });
+  const draft = {
+    kind: 'verify_statement',
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    source: 'module\npublic theorem main : True := by sorry\n',
+  };
+  const feedback = 'rejected\nsource: statement_display_limit\nSynthetic complete-display refusal.';
+  await write('prepared.json', { request });
+  await write('statement-check-context.json', { displayRepair: true });
+  await write('statement-display-repair.json', { draft, cause: 'Synthetic complete-display refusal.', feedback });
+
+  async function submit(id: number) {
+    const { command, args } = submitServerCommand(directory);
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    try {
+      const lines = createInterface({ input: child.stdout });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...call(id, draft) }) + '\n');
+      const response = await lines[Symbol.asyncIterator]().next();
+      assert.ok(response.value);
+      return JSON.parse(response.value).result.content[0].text;
+    } finally {
+      child.stdin.end();
+      assert.equal(await closed, 0);
+    }
+  }
+
+  assert.equal(await submit(1), feedback);
+  assert.equal((await readSubmissions(directory)).output, undefined);
+  // A second new server observes the recorded reply and accepts one last attempt.
+  assert.equal(await submit(1), 'accepted');
+  assert.deepEqual(await readSubmissions(directory), { calls: 2, accepted: 1, rejected: 1, output: draft });
+});
+
+test('CH-110 statement diagnostics precede the one accepted submit and four calls persist across tool restarts', {
+  skip: !process.env.COLDHARVEST_TEST_LEAN_ROOT,
+  timeout: 240_000,
+}, async (t) => {
+  const { prepareStatementCheck } = await import('../src/launch/statement-check.ts');
+  const { ensureVerificationToolchain } = await import('../src/launch/verification-toolchain.ts');
+  const { freezeVerificationType } = await import('../src/launch/verification-checker.ts');
+  const toolchain = await ensureVerificationToolchain({
+    root: process.env.COLDHARVEST_TEST_LEAN_ROOT!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const { directory, request } = await prepared('solve_preparation');
+  request.task.launch.outputRole = 'verify_statement';
+  request.task.launch.grammar = modelOutputGrammar('verify_statement', 'anthropic', 'subscription');
+  request.task.launch.statementCheck = true;
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  await fs.writeFile(path.join(directory, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }));
+  await prepareStatementCheck(directory, toolchain, [], 200_000);
+  const stored = await fs.readFile(path.join(directory, 'statement-check-context.json'));
+  await prepareStatementCheck(
+    directory,
+    toolchain,
+    [{ relativePath: 'New.lean', module: 'New', bytes: Buffer.from('module'), sha256: 'a'.repeat(64) }],
+    200_000
+  );
+  assert.deepEqual(await fs.readFile(path.join(directory, 'statement-check-context.json')), stored);
+  const body = (sum: string) => ({
+    kind: 'verify_statement',
+    relativePath: 'CH110.lean',
+    declaration: 'sumBound',
+    scope: null,
+    source:
+      'module\npublic import Mathlib.Algebra.BigOperators.Group.Finset.Basic\npublic import Mathlib.Data.Fintype.Fin\npublic import Mathlib.Algebra.Group.Nat.Defs\nopen scoped BigOperators\npublic theorem sumBound (n : Nat) (b : Fin 3 → Nat) : (∑ i : Fin 3, ' +
+      sum +
+      ') ≤ 3 * n := by sorry\n',
+  });
+  async function check(draft: unknown) {
+    // Start a new MCP process for each call, as a reconnecting native harness may do.
+    const { command, args } = submitServerCommand(directory);
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], signal: t.signal });
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    const lines = createInterface({ input: child.stdout });
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'check_statement', arguments: draft },
+        }) + '\n'
+      );
+      const result = await lines[Symbol.asyncIterator]().next();
+      assert.ok(result.value);
+      return JSON.parse(JSON.parse(result.value).result.content[0].text).diagnostics;
+    } finally {
+      child.stdin.end();
+      await closed;
+    }
+  }
+  const first = await check(body('n - b i'));
+  assert.deepEqual(Object.keys(first[0]).sort(), ['column', 'file', 'line', 'message']);
+  assert.equal(first[0].file, 'CH110.lean');
+  assert.equal(first[0].line, 6);
+  assert.ok(first[0].column > 0);
+  assert.match(first[0].message, /Unknown identifier .*i/);
+  const corrected = body('(n - b i)');
+  assert.deepEqual(await check(corrected), []);
+  const forbidden = await check({ ...corrected, source: 'module\naxiom bad : True\n' });
+  assert.equal(forbidden[0].line, 2);
+  assert.match(forbidden[0].message, /Forbidden Lean source mechanism: axiom/);
+  const mismatch = await check({ ...corrected, source: 'module\npublic def bad : Nat := true\n' });
+  assert.match(mismatch[0].message, /Bool[\s\S]*Nat/);
+  assert.match((await check(corrected))[0].message, /four statement checks/);
+  assert.equal((await readSubmissions(directory)).calls, 0);
+  const { command, args } = submitServerCommand(directory);
+  const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], signal: t.signal });
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  try {
+    const lines = createInterface({ input: child.stdout });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...call(2, corrected) }) + '\n');
+    const result = await lines[Symbol.asyncIterator]().next();
+    assert.ok(result.value);
+    assert.equal(JSON.parse(result.value).result.content[0].text, 'accepted');
+  } finally {
+    child.stdin.end();
+    await closed;
+  }
+  assert.equal((await readSubmissions(directory)).calls, 1);
+  assert.deepEqual((await readSubmissions(directory)).output, corrected);
+  const project = await fs.mkdtemp(path.join(directory, 'post-submit-'));
+  await fs.writeFile(path.join(project, corrected.relativePath), corrected.source);
+  const frozen = await freezeVerificationType(
+    { leanPath: project, scratchRoot: directory, toolchain, signal: t.signal },
+    corrected.declaration,
+    corrected.relativePath
+  );
+  assert.equal(frozen.frozen.declaration, corrected.declaration);
+});
+
+test('paid submit declines private account data before writing and checks the accepted value on recovery', async () => {
+  const { directory, request } = await prepared();
+  const { nativeKeyEnvironment } = await import('../src/providers/process.ts');
+  request.task.model.mode = 'api_key';
+  const marker = 'fixture-private-account-value';
+  await nativeKeyEnvironment({}, request.task.model, marker, directory, 'dispatch');
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  const clean = novelty();
+  const sensitive = { ...clean, summary: 'The report included ' + marker };
+  const [refused, accepted] = await exchange(directory, [call(1, sensitive), call(2, clean)]);
+  assert.equal(refused?.result.isError, true);
+  assert.match(refused?.result.content[0].text, /private account data/i);
+  assert.ok(accepted?.result && !accepted.result.isError);
+  assert.deepEqual((await readSubmissions(directory, true)).output, clean);
+  for (const name of [submissionLogFile, acceptedSubmissionFile, '.native-session/credential-fingerprint.json'])
+    assert(!(await fs.readFile(path.join(directory, name))).includes(marker));
+  await fs.writeFile(path.join(directory, acceptedSubmissionFile), JSON.stringify(sensitive));
+  await assert.rejects(readSubmissions(directory, true), /private account data/i);
+});
+
+test('scout latency (L2): a scout whose only fault is menu notes is accepted without them, and told which were dropped', async () => {
+  const recorded = JSON.parse(
+    await fs.readFile(new URL('./fixtures/submit-rejections/scout-menu-notes-undated.json', import.meta.url), 'utf8')
+  );
+  const { directory, request } = await prepared('scout');
+  const launch = (request.task as any).launch;
+  launch.context = outputContextSchema.parse({ ...launch.context, ...recorded.context });
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  // The recorded dogfood submission: two undated heavily_attempted notes, everything else valid.
+  const sent = structuredClone(recorded.output);
+  const replies = await exchange(directory, [call(1, sent)]);
+  const reply = replies[0]!.result;
+  assert.equal(reply.isError, undefined);
+  assert.match(
+    reply.content[0].text,
+    /^accepted\nDropped 2 menu notes that break the notes rule; your picks and everything else were accepted as sent\. Do not submit again\.\n/
+  );
+  assert.match(
+    reply.content[0].text,
+    /outcome\.menuNotes\.0 \(partId "synthetic-source:problems\/4#main#a"\): heavily_attempted needs/
+  );
+  // The output is the submission without those notes; the picks and the other notes are as sent.
+  const output = JSON.parse(await fs.readFile(path.join(directory, acceptedSubmissionFile), 'utf8'));
+  const kept = structuredClone(sent);
+  kept.outcome.menuNotes = sent.outcome.menuNotes.filter(
+    (note: { disposition: string; sources: { date?: string | null }[] }) =>
+      !(note.disposition === 'heavily_attempted' && !note.sources.some((source) => source.date))
+  );
+  assert.deepEqual(output, kept);
+  assert.deepEqual(output.outcome.picks, sent.outcome.picks);
+  assert.deepEqual(submissionIssues(launch, output), []);
+  const log = (await fs.readFile(path.join(directory, submissionLogFile), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    log.map(({ accepted, output, droppedNotes, issues }) => ({ accepted, output, droppedNotes, issues })),
+    [{ accepted: true, output: true, droppedNotes: 2, issues: [] }]
+  );
+  const read = await readSubmissions(directory, false);
+  assert.ok('output' in read);
+  // A pick fault is still a rejection, with nothing dropped: the model fixes its picks.
+  const second = await prepared('scout');
+  const secondLaunch = (second.request.task as any).launch;
+  secondLaunch.context = outputContextSchema.parse({ ...secondLaunch.context, ...recorded.context });
+  await fs.writeFile(path.join(second.directory, 'prepared.json'), JSON.stringify({ request: second.request }));
+  const picks = structuredClone(recorded.output);
+  picks.outcome.picks.push(structuredClone(picks.outcome.picks[0]));
+  const refused = (await exchange(second.directory, [call(1, picks)]))[0]!.result;
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /^rejected\n/);
+  await assert.rejects(fs.readFile(path.join(second.directory, acceptedSubmissionFile)));
+});
+
+test('verify V1 (CH-119): submit refuses a formalizer project that fails the source audit, in the checker’s words', async () => {
+  const f = await nativeFixture(roots, 'anthropic');
+  const executions = path.join(f.root, 'v1', 'executions');
+  const directory = path.join(executions, f.request.executionId);
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const request = structuredClone(f.request) as any;
+  request.task.launch.outputRole = 'formalize';
+  request.task.launch.grammar = modelOutputGrammar('formalize', 'anthropic', request.task.model.mode);
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  // The project lives in the execution's scratch directory, beside the executions root.
+  const scratch = path.join(f.root, 'v1', 'scratch', f.request.executionId);
+  await fs.mkdir(path.join(scratch, 'Proof'), { recursive: true });
+  await fs.mkdir(path.join(scratch, '.lake'), { recursive: true });
+  // V3: a top-level instance is accepted in a proof file; a dot directory is never project source.
+  await fs.writeFile(path.join(scratch, 'Main.lean'), 'module\ninstance finiteT : Inhabited Nat := ⟨0⟩\n');
+  await fs.writeFile(path.join(scratch, 'Proof', 'Gap.lean'), 'module\n\naxiom gap : False\n');
+  await fs.writeFile(path.join(scratch, 'Proof', 'Opt.lean'), 'set_option maxHeartbeats 0\n');
+  await fs.writeFile(path.join(scratch, '.lake', 'Ignored.lean'), 'axiom ignored : False\n');
+  // Links out of the working directory are never followed, to a file or to a directory.
+  const outside = path.join(f.root, 'v1', 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, 'Leaked.lean'), 'axiom leaked : False\n');
+  await fs.symlink(path.join(outside, 'Leaked.lean'), path.join(scratch, 'Linked.lean'));
+  await fs.symlink(outside, path.join(scratch, 'LinkedDir'));
+  const output = { kind: 'formalize', summary: 'Synthetic proof.', files: ['Main.lean', 'Proof/Gap.lean'] };
+  // A harness that closes the tool before the audit's verdict still has the call recorded.
+  assert.deepEqual(await exchange(directory, [call(1, output)]), []);
+  assert.deepEqual(await readSubmissions(directory), { calls: 1, accepted: 0, rejected: 1 });
+  const [refused] = await exchangeInTurn(directory, [call(2, output)]);
+  assert.equal(refused!.result.isError, true, JSON.stringify(refused));
+  const text: string = refused!.result.content[0].text;
+  assert.match(text, /^rejected\nfiles: the final check runs this source audit on every Lean file before it builds/);
+  assert.match(
+    text,
+    /\n {2}Proof\/Gap\.lean:3: Forbidden Lean source mechanism: axiom\. Remove the reserved mechanism\./
+  );
+  assert.match(text, /\n {2}Proof\/Opt\.lean:1: Forbidden Lean source mechanism: set_option\./);
+  assert.match(text, /\nFix every listed file, check it again with check-lean\.sh, and submit again\.$/);
+  assert.doesNotMatch(text, /Main\.lean|Ignored|Link|leaked/);
+  assert.deepEqual(await readSubmissions(directory), { calls: 2, accepted: 0, rejected: 2 });
+  const lines = (await fs.readFile(path.join(directory, submissionLogFile), 'utf8')).trim().split('\n');
+  for (const line of lines) assert.deepEqual(JSON.parse(line).issues, [{ path: 'files', rule: 'verify_source_audit' }]);
+  // Repaired, the same submission is accepted and is the output.
+  await fs.writeFile(path.join(scratch, 'Proof', 'Gap.lean'), 'module\n\ntheorem gap : True := trivial\n');
+  await fs.rm(path.join(scratch, 'Proof', 'Opt.lean'));
+  const [accepted] = await exchangeInTurn(directory, [call(3, output)]);
+  assert.equal(accepted!.result.isError, undefined, JSON.stringify(accepted));
+  assert.deepEqual((await readSubmissions(directory)).output, output);
+  // A later call that breaks the audit is told so; the first accepted output stays the output.
+  await fs.writeFile(path.join(scratch, 'Proof', 'Gap.lean'), 'module\n\naxiom gap : False\n');
+  const later = { ...output, summary: 'Edited after acceptance.' };
+  const [broken] = await exchangeInTurn(directory, [call(4, later)]);
+  assert.equal(broken!.result.isError, true);
+  assert.match(broken!.result.content[0].text, /Proof\/Gap\.lean:3: Forbidden Lean source mechanism: axiom/);
+  assert.deepEqual(await readSubmissions(directory), { calls: 4, accepted: 1, rejected: 3, output });
+});

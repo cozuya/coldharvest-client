@@ -1,0 +1,3681 @@
+import { spendBasis } from './spend-label.ts';
+import type { StageEstimateLine } from './stage-estimates.ts';
+import { macVerificationSpaceAvailable } from './verification-macos.ts';
+import { isVerificationPrefix, verificationHintSelector, verificationPrefixMatches } from './verification-selector.ts';
+import {
+  archivedCitationEditions,
+  citationEditionMatches,
+  citationSources,
+  readCitationSources,
+} from './verification-citations.ts';
+import { checklistLabels, verificationScopeDetails } from './verify-output.ts';
+import { rereviewInputs } from './verification-rereview.ts';
+import {
+  backTranslationDefinitions,
+  backTranslationLanes,
+  backTranslationReceipts,
+  backTranslationRecord,
+  parsedJudgement,
+  parsedTranslation,
+} from './verification-backtranslation.ts';
+import { runStage, type StageUi } from '../ui/stage.ts';
+import type { CardRow } from '../ui/card.ts';
+import { providerName } from '../ui/names.ts';
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import {
+  canonicalTransportJson,
+  researchOperations,
+  verifyToolchainSchema,
+  verificationContextSchema,
+  idSchema,
+  type VerifyTarget,
+  verifyTargetQuerySchema,
+  verificationReviewApproves,
+  verifyApprovedStatementSchema,
+  verifyDefaultCapMicrousd,
+  verifyEstimateOutputSchema,
+  verifyManifestSchema,
+  verifyReviewStoredOutputSchema,
+  verificationFidelityApproves,
+  verificationBackTranslationApproves,
+  verifyStatementEvidenceSchema,
+  verifyStatementOutputSchema,
+  type VerificationLane,
+  type VerificationLanes,
+  type VerifyBackTranslation,
+} from '@coldharvest/contracts/go-v2';
+import type { VerificationCheck } from '@coldharvest/contracts/go-v2';
+import { EXIT } from '../exit-codes.ts';
+import { ImmutableFileError, publishImmutable, settlePublishedFile } from '../persistence/atomic-file.ts';
+import { acquirePathLock, PathLockBusy } from '../persistence/path-lock.ts';
+import { privateDirectory, readPrivateBytes } from '../providers/storage.ts';
+import { usdText } from '../providers/usage-report.ts';
+import { readableVerificationStatement } from './verification-statement-text.ts';
+import { sanitizeTerminalText, terminalShowsVerbatim } from '../text.ts';
+import type { LocalUi } from '../ui/local.ts';
+import { readArtifactJson } from './artifacts.ts';
+import {
+  attemptsForTarget,
+  targetSelectorLine,
+  needsFidelityRereview,
+  needsNativeVerificationInventory,
+  verificationCandidates,
+  type NoveltyIndex,
+  type NoveltyIndexEntry,
+} from './novelty-index.ts';
+import type { LookupReader } from './novelty-http.ts';
+import { launchMutation, LaunchServiceError, type LaunchService } from './service.ts';
+import { outcomeWords } from './go-output.ts';
+import { archivedProof, archiveSchema, checkArchiveMembership, checkInformalProof } from './verification-archive.ts';
+import {
+  verificationAuditFormat,
+  freezeVerificationType,
+  withVerificationDraft,
+  VerificationDisplayLimitError,
+  VerificationDraftError,
+} from './verification-checker.ts';
+import {
+  estimateVerificationSources,
+  existingStatementProposal,
+  selectExistingVerificationOrigin,
+  readExistingVerificationSource,
+  stageVerificationStatement,
+  type StatementProposal,
+  type StatementOrigin,
+  verificationObservations,
+  writeVerificationSource,
+} from './verification-inputs.ts';
+import {
+  readVerificationJson,
+  dispatchedProofs,
+  type VerificationPhaseExecutor,
+  readVerificationPhaseReceipt,
+  readVerificationPhaseResearch,
+  historicalReviewAttempt,
+  retainVerificationJson,
+  runVerificationPhase,
+  savedVerificationProgress,
+  savedSpendText,
+  restoredPhase,
+  type VerificationSessionBudget,
+  spendMinimumLabel,
+} from './verification-phase.ts';
+import { routeReserveMicrousd } from './route-check.ts';
+import { verificationRates } from '../providers/usage-estimate.ts';
+import {
+  captureVerificationSources,
+  sameVerificationSources,
+  verificationSha256,
+  VerificationSourceTreeError,
+  type VerificationSource,
+} from './verification-snapshot.ts';
+import {
+  assertVerificationPlatform,
+  checkVerificationPinFiles,
+  ensureVerificationToolchain,
+  VerificationToolchainError,
+  writeVerificationPinFiles,
+} from './verification-toolchain.ts';
+import {
+  verificationWorkspace,
+  VerificationWorkspaceError,
+  verificationWorkspaceMessage,
+  ownVerificationWorkspace,
+  checkedEvidenceUnusable,
+} from './verification-workspace.ts';
+import {
+  clearVerificationCapPause,
+  deliverVerificationResult,
+  retainedVerificationCapPause,
+  retainedVerificationDelivery,
+  stageVerificationDelivery,
+  verificationFinishedLocally,
+  verificationJournalStartSchema,
+  verificationLocalScopeSchema as scopeSchema,
+} from './verification-delivery.ts';
+import {
+  localVerificationApprovalIds,
+  localVerificationApprovalDirectories,
+  verificationApprovalMatches,
+  retainSourceAuditRepair,
+  runVerificationProof,
+  resumedBudgetMessage,
+  verificationApproval,
+  verificationCapPauseMessage,
+  verificationLeadSources,
+  verificationInventory,
+  verificationSpend,
+  verificationStatementCheckpoint,
+} from './verification-proof.ts';
+import { verificationPinFilesFor, type VerificationLeanPin } from './verification-pins.ts';
+import { publicationLineageAvailable } from './publish/evidence.ts';
+import { publicationScanner, publicationTextCheck } from './publish/privacy.ts';
+import {
+  VerificationDraftExpired,
+  VerificationLease,
+  VerificationLeaseLost,
+  VerificationLeaseUnconfirmed,
+} from './verify-lease.ts';
+
+const routeText = (model: { provider: string; mode: string }) =>
+  providerName(model.provider) + ' (' + (model.mode === 'api_key' ? 'API key' : model.mode.replaceAll('_', ' ')) + ')';
+
+export const verificationWarning =
+  'Lean checks the proof of the formal statement. A model judges whether that statement matches the selected solve’s claim about the original problem.';
+
+export type VerificationFrozenCheckpoint = z.infer<typeof verificationStatementCheckpoint>;
+export type OnFrozenVerificationStatement = (
+  checkpoint: VerificationFrozenCheckpoint,
+  context: Scope['context']
+) => void;
+
+type Selection = { selector: string | null; yes: boolean; formalizer?: 'openai' | 'anthropic' };
+type Route = { provider: string; mode: string };
+const retainedDeliveryGone =
+  'The saved verification is no longer waiting to be published, and its results folder is on a Windows drive. Nothing was started.';
+type Candidate = ReturnType<typeof verificationCandidates>[number];
+type VerificationOutcome = number | { code: number; unsettledProof: true };
+type Options = {
+  /** go-v2.28: the session can deliver a receipt labelled a spend minimum (its login revision supports it). */
+  spendMinimumLabels?: boolean;
+  ui: StageUi &
+    Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
+    Partial<Pick<LocalUi, 'card' | 'outro'>>;
+  service: Pick<LaunchService, 'call' | 'getContent' | 'putVerificationChunk'>;
+  receipt: string;
+  index: Pick<NoveltyIndex, 'file' | 'readForVerification' | 'upsert'> & Partial<Pick<NoveltyIndex, 'read'>>;
+  localPaths: () => Promise<ReadonlyMap<string, string>>;
+  resultsPathAllowed?: (location: string | null, attemptId: string) => Promise<boolean>;
+  /** #112: deliver only the finished check from private state; the saved results folder is not written. */
+  retainedOnly?: boolean;
+  /** Whether a private journal directory, with everything below it, is on supported local storage. */
+  privatePathAllowed?: (location: string) => Promise<boolean>;
+  /** #106: where `sync --relocate` moved the attempt's results folder, if it did. */
+  relocatedFolder?: (attemptId: string) => Promise<string | null>;
+  executor: VerificationPhaseExecutor;
+  root: string;
+  toolchainRoot: string;
+  signal: AbortSignal;
+  commandName: string;
+  /** #164: this command as typed again (`verify CH-40`), for the next step a stop ends with. */
+  retryCommand?: string;
+  /** #92 B5: rebuilds the attempt's results folder after a check, which then holds verify.md. */
+  refreshResults?: (
+    attemptId: string,
+    signal: AbortSignal,
+    report: 'novelty.md' | 'verify.md'
+  ) => Promise<string | null>;
+  defaultProvider: string | null;
+  routes: readonly Route[];
+  lookup?: LookupReader;
+  privateTexts?: readonly string[];
+  checkPublicEvidence?: (value: string) => void;
+  attemptSelector?: () => Promise<string>;
+  host?: Pick<NodeJS.Process, 'platform' | 'arch'>;
+  toolchain?: typeof ensureVerificationToolchain;
+  // Source runner callback for the separately authorized statement checkpoint gate.
+  onStatementCheckpoint?: (approved: boolean) => Promise<void>;
+  onFrozenStatement?: OnFrozenVerificationStatement;
+  verificationStatementSpike?: true;
+  sessionBudget?: VerificationSessionBudget;
+  /** HW-C2 (go-v2.40): verifying another participant's public result, which has no local results folder or index. */
+  foreign?: ForeignVerification;
+  /**
+   * The participant's own attempt has no results folder on this machine (made on another machine, or the folder is
+   * gone): its check runs in a private workspace in this account's verification state and is recorded as the owner's
+   * own. Nothing is written to a results folder, and the run index keeps the folder it named.
+   */
+  folderless?: true;
+  /** Whether this machine ran the attempt's solve (publication needs its record of the solve's private inputs). */
+  solvedHere?: (attemptId: string) => Promise<boolean>;
+  /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
+  stageEstimate?: StageEstimateLine;
+};
+type ForeignVerification = {
+  runNumber: number;
+  solver: string;
+  /** The result's public research snapshot, which holds the solver's informal proof. */
+  snapshotId: string | null;
+  lease: VerificationLease;
+  /**
+   * The result refuses a new check (it is leased or already fully checked), so only this verifier's saved finish can be
+   * delivered: nothing is set aside or started over.
+   */
+  deliveryOnly?: true;
+};
+
+function candidateLabel({ attempt, lastCheck }: Candidate) {
+  const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
+  const { title } = attempt.problem;
+  return (
+    attempt.problem.target +
+    ' · ' +
+    sanitizeTerminalText(title, { maxLength: 120 }) +
+    ' · ' +
+    outcomeWords(supported.outcome, !!attempt.problem.refutation) +
+    ' · ' +
+    attempt.completedAt.slice(0, 10) +
+    (lastCheck ? ' · Last check ' + lastCheck.status : '') +
+    (lastCheck?.status === 'passed' && needsNativeVerificationInventory(lastCheck.checker)
+      ? ' · Recheck needed for publication'
+      : lastCheck && needsFidelityRereview(lastCheck, attempt.published)
+        ? ' · Fidelity review needed'
+        : '')
+  );
+}
+
+async function candidatesForVerification(
+  entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
+  selector: string | null,
+  options: Options
+) {
+  if (!selector) return verificationCandidates(entries);
+  const byId = entries.filter((entry) => entry.attemptId === selector);
+  const selected = byId.length ? byId : attemptsForTarget(entries, selector).entries;
+  const checks = selected.flatMap((entry) => {
+    const check = entry.verified?.at(-1);
+    return check?.status === 'passed' ? [check] : [];
+  });
+  let approvalIds: ReturnType<typeof localVerificationApprovalIds> | undefined;
+  return (
+    await Promise.all(
+      selected.map(async (entry) => {
+        const current = verificationCandidates([entry]);
+        const check = entry.verified?.at(-1);
+        if (
+          current.length ||
+          check?.status !== 'passed' ||
+          !check.manifest ||
+          check.resultRevisionId !== entry.eligibleResultId ||
+          // VF: a re-reviewed pass keeps its inherited proof; it has no local approval and is never offered a paid recheck.
+          check.inheritedProof
+        )
+          return current;
+        // An explicit recheck can replace a pass whose old manifest or local files lack publication evidence.
+        const manifest = await readArtifactJson(
+          options.service,
+          options.receipt,
+          check.manifest,
+          verifyManifestSchema,
+          options.signal
+        );
+        if (
+          !manifest.files.some(({ relativePath }) => relativePath === 'evidence/provenance.json') ||
+          (await checkedEvidenceUnusable(entry, check.id, check.manifest, manifest.files, options.root)) ||
+          !(await (approvalIds ??= localVerificationApprovalIds(options.root, checks, options.signal))).has(check.id) ||
+          // #142: missing scope, renewal, ancestor or prior approval receipts leave no
+          // publishable lineage. Offer the same explicit recheck; nothing is deleted.
+          !(await publicationLineageAvailable(options.root, check, manifest, options))
+        )
+          return verificationCandidates([entry], check.id);
+        return current;
+      })
+    )
+  ).flat();
+}
+
+async function chooseCandidate(
+  selection: Selection,
+  candidates: Candidate[],
+  options: Options,
+  /** #156: the attempts the selector names, resolved once against the whole index. */
+  named?: ReadonlySet<string>
+) {
+  const { ui, signal, commandName } = options;
+  const { selector, yes } = selection;
+  const matches = candidates.filter(
+    ({ attempt }) => !selector || selector === attempt.attemptId || !!named?.has(attempt.attemptId)
+  );
+  if (matches.length === 0) {
+    await ui.line('Nothing to verify');
+    return { code: EXIT.ok };
+  }
+  if (yes && selector && matches.length === 1) return { chosen: matches[0]! };
+  if (yes) {
+    await ui.line('Select one exact attempt with ' + commandName + ' verify <attempt ID> --yes.');
+    for (const candidate of matches) await ui.line(candidateLabel(candidate) + ' · ' + candidate.attempt.attemptId);
+    return { code: EXIT.usage };
+  }
+  const labels = matches.map(candidateLabel);
+  const counts = new Map<string, number>();
+  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const id = await ui.choose(
+    'Verify which attempt?',
+    matches.map((candidate, index) => ({
+      label: labels[index]! + (counts.get(labels[index]!)! > 1 ? ' · ' + candidate.attempt.attemptId : ''),
+      value: candidate.attempt.attemptId,
+    })),
+    matches[0]!.attempt.attemptId,
+    signal
+  );
+  if (id !== null) return { chosen: matches.find(({ attempt }) => attempt.attemptId === id)! };
+  await ui.line('Use an interactive terminal or ' + commandName + ' verify <target or attempt ID> --yes.');
+  return { code: EXIT.usage };
+}
+
+class SavedVerificationRouteUnavailable extends Error {
+  constructor(route: Route, command: string) {
+    const access = route.mode === 'subscription' ? 'subscription' : 'API-key';
+    super(
+      `This saved verification needs ${providerName(route.provider)} ${access} access. Enable it in ${command} setup, then run ${command} verify again to continue the saved check.`
+    );
+  }
+}
+
+function checkLanes(lanes: VerificationLanes, options: Options, retained?: readonly Route[], reviewComplete = false) {
+  const formalizer = lanes.proof.profile.model;
+  const review = lanes.review.profile.model;
+  const includes = (routes: readonly Route[], model: Route) =>
+    routes.some(({ provider, mode }) => provider === model.provider && mode === model.mode);
+  if (
+    retained
+      ? !includes(retained, formalizer) || !includes(retained, review)
+      : formalizer.provider !== options.defaultProvider ||
+        (review.provider === formalizer.provider &&
+          options.routes.some(({ provider }) => provider !== formalizer.provider))
+  )
+    throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
+  for (const route of reviewComplete ? [formalizer] : [formalizer, review]) {
+    if (includes(options.routes, route)) continue;
+    if (retained) throw new SavedVerificationRouteUnavailable(route, options.commandName);
+    throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
+  }
+}
+
+function verificationBudget(value: string): number | null {
+  const amount = value.trim();
+  if (!amount) return verifyDefaultCapMicrousd;
+  if (!/^[0-9]+(?:\.[0-9]{1,2})?$/u.test(amount)) return null;
+  const [dollars, cents = ''] = amount.split('.');
+  const microusd = Number(dollars) * 1_000_000 + Number(cents.padEnd(2, '0')) * 10_000;
+  return Number.isSafeInteger(microusd) && microusd > 0 ? microusd : null;
+}
+
+async function consent(
+  output: ReturnType<typeof verifyEstimateOutputSchema.parse> | null,
+  yes: boolean,
+  options: Options,
+  settled: number,
+  basis: string
+) {
+  const { ui, signal } = options;
+  const defaultAmount = Math.min(
+    verifyDefaultCapMicrousd,
+    options.sessionBudget?.remainingMicrousd ?? verifyDefaultCapMicrousd
+  );
+  const defaultCap = usdText(defaultAmount);
+  // #92 B5: the estimate and history were in the card above; without a card they are said here.
+  if (!ui.card) {
+    if (output)
+      await ui.line(
+        'Estimate ' +
+          output.minutes.low +
+          '–' +
+          output.minutes.high +
+          ' min · ' +
+          usdText(output.spendMicrousd.low) +
+          '–' +
+          usdText(output.spendMicrousd.high) +
+          ' ' +
+          basis +
+          ' · Cap ' +
+          defaultCap
+      );
+    else await ui.line('Verification cap ' + defaultCap + ' ' + basis + '.');
+  }
+  if (yes) {
+    // #92 B5: an unattended run still says what it may spend.
+    if (ui.card) await ui.line('Cap ' + defaultCap + ' ' + basis + ' (the default).');
+    return defaultAmount;
+  }
+  const minimum = settled + Math.max(routeReserveMicrousd, settled);
+  if (output) await ui.line('The estimate used ' + usdText(settled) + ' ' + basis + '.');
+  let typed = false;
+  for (;;) {
+    // #92 B5: one question starts, re-caps or declines the run; Enter starts at the default cap. Declining records
+    // the decision, so the next run does not offer this one as unfinished work.
+    if (!typed) {
+      const start = await ui.choose(
+        'Start Lean verification at the ' + defaultCap + ' cap?',
+        [
+          { value: 'start', label: 'Start at the ' + defaultCap + ' cap' },
+          { value: 'custom', label: 'Enter a different cap' },
+          { value: 'skip', label: 'Decline this verification' },
+        ],
+        'start',
+        signal
+      );
+      if (start === null || start === 'skip') return null;
+      typed = start === 'custom';
+    }
+    const amount = !typed
+      ? ''
+      : await ui.inputText(
+          'Spending cap in dollars (' + basis + ', Enter keeps ' + defaultCap + ')',
+          '',
+          (value) => {
+            const cap = verificationBudget(value);
+            if (cap === null) return 'Enter a positive dollar amount, such as 150 or 150.50.';
+            return undefined;
+          },
+          signal
+        );
+    const cap = amount === null ? null : verificationBudget(amount);
+    if (cap === null) return null;
+    if (cap < minimum) {
+      await ui.line(
+        'The next phase needs a total cap of at least ' + usdText(Math.ceil(minimum / 10_000) * 10_000) + '.'
+      );
+      const choice = await ui.choose(
+        'The ' + usdText(cap) + ' cap cannot admit the next phase.',
+        [
+          { value: 'pause', label: 'Keep this cap and pause' },
+          { value: 'edit', label: 'Enter a different cap' },
+          { value: 'decline', label: 'Decline this verification' },
+        ],
+        'pause',
+        signal
+      );
+      if (choice === 'edit') {
+        typed = true;
+        continue;
+      }
+      return choice === 'pause' ? cap : null;
+    }
+    return cap;
+  }
+}
+
+async function remainingVerificationSpend(
+  spent: readonly (number | null)[],
+  cap: number,
+  ui: Options['ui'],
+  basis: string
+) {
+  if (spent.some((value) => value === null)) {
+    await ui.line('Verification stopped because provider spend is unavailable.');
+    return null;
+  }
+  const total = spent.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+  if (total >= cap) {
+    await ui.line('Verification reached its ' + usdText(cap) + ' ' + basis + ' cap.');
+    return null;
+  }
+  const remaining = cap - total;
+  // Native harnesses control their own turns. As in route checks, reserve
+  // the largest amount observed so far, with a floor for the first dispatch.
+  const reserve = Math.max(routeReserveMicrousd, ...spent.map((value) => value ?? 0));
+  if (reserve > remaining) {
+    await ui.line('The remaining cap is too small to reserve ' + usdText(reserve) + ' for another verification phase.');
+    return null;
+  }
+  return remaining;
+}
+
+async function phaseRoom(
+  directory: string,
+  phase: 'statement' | 'review' | 'backtranslate' | 'backjudge',
+  spent: readonly (number | null)[],
+  cap: number,
+  selection: Selection,
+  options: Options,
+  resumed: boolean,
+  basis: string
+) {
+  const name = 'cap-before-' + phase + '.json';
+  const saved = await readVerificationJson(directory, name, consentSchema);
+  cap = saved?.capMicrousd ?? cap;
+  const remaining = await remainingVerificationSpend(spent, cap, options.ui, basis);
+  if (spent.includes(null)) await options.ui.path(directory, 'Saved verification:');
+  if (remaining !== null || !resumed || selection.yes || spent.includes(null)) return { cap, remaining };
+  const total = spent.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
+  const required = total + Math.max(routeReserveMicrousd, ...spent.map((amount) => amount ?? 0));
+  if (
+    !Number.isSafeInteger(required) ||
+    required <= cap ||
+    !(await options.ui.confirm('Raise the cap for this run to ' + usdText(required) + ' and continue?', options.signal))
+  )
+    return { cap, remaining: null };
+  await retainVerificationJson(directory, name, { capMicrousd: required });
+  return { cap: required, remaining: required - total };
+}
+
+type ReviewedStatement = NonNullable<VerificationCheck['statement']>;
+type RecordedReview = NonNullable<VerificationCheck['review']>;
+
+/**
+ * go-v2.43 (VF2): the blind back-translation of an approved review's type, then its judge, on the review lane's route.
+ * The judge runs only on a usable translation with known spend and room for its reserve. Spend is null when either
+ * call's is unknown. Each call gets the review's single retry after a measured operational failure (`earlier`).
+ * `paused` says why the paid work so far is kept for a later run rather than settled: a call interrupted before it was
+ * sent, or a judge the cap cannot admit.
+ */
+const unsendableDefinitions =
+  'The definitions the Lean type uses cannot all be sent to the blind translator, so this statement cannot be back-translated.';
+
+async function backTranslate(
+  ui: Options['ui'],
+  statement: ReviewedStatement,
+  context: z.infer<typeof verificationContextSchema>,
+  reviewLane: VerificationLane,
+  /** The project definitions the frozen type uses, resolved before the review was paid for. */
+  resolved: ReturnType<typeof backTranslationDefinitions>,
+  phase: Omit<Parameters<typeof runVerificationPhase>[3], 'remainingMicrousd' | 'beforeDispatch'>,
+  remainingMicrousd: number,
+  /** Before each dispatch: what this back-translation has spent so far, and the reserve the call must be admitted with. */
+  admit: (directory: string, spent: number, reserve: number) => Promise<void>,
+  /** The largest phase cost observed so far in the check, which the judge's reserve also covers. */
+  reserveFloor = 0,
+  /**
+   * When the room left cannot hold the judge's reserve: the room under a cap this run may raise, given the
+   * translation's spend (both calls when it was retried); null when it is not raised. Without it the judge is refused.
+   */
+  judgeRoom?: (translationSpend: readonly number[]) => Promise<number | null>
+) {
+  const lanes = backTranslationLanes(reviewLane);
+  const provider = providerName(reviewLane.profile.model.provider);
+  const options = { ...phase, targetVersionId: context.attempt.problem.targetVersionId };
+  const { definitions, complete } = resolved;
+  // A translation of a type whose definitions cannot all be sent could agree by accident; nothing is dispatched.
+  if (!complete)
+    return { backTranslation: undefined, spendMicrousd: 0, stopped: unsendableDefinitions, earlier: [], paused: null };
+  const translated = await runStage(
+    ui,
+    'Translating the Lean type back to mathematics without the problem…',
+    () =>
+      runVerificationPhase(
+        {
+          phase: 'backtranslate',
+          elaboratedType: statement.elaboratedType,
+          typeSha256: statement.typeSha256,
+          definitions,
+        },
+        lanes.translate,
+        {},
+        {
+          ...options,
+          remainingMicrousd,
+          reserveFloorMicrousd: reserveFloor,
+          // A retry is admitted with the failed call's cost as its reserve.
+          beforeDispatch: (directory, previousSpend) =>
+            admit(directory, previousSpend ?? 0, Math.max(previousSpend ?? 0, reserveFloor)),
+        }
+      ),
+    (value) =>
+      restoredPhase(value)
+        ? { hidden: true }
+        : value.interrupted || value.unsent
+          ? { text: 'The back-translation was interrupted', end: 'cancel' }
+          : parsedTranslation(value.output) !== null
+            ? 'Back-translated from the Lean type alone · ' + provider
+            : { text: 'The back-translation was not usable', end: 'error' }
+  );
+  phase.signal.throwIfAborted();
+  const earlier = translated.earlier ? [translated.earlier] : [];
+  const translation = parsedTranslation(translated.output);
+  const paid = translated.receipt.spendMicrousd;
+  // A translation that was retried paid for both calls; both leave the judge's room and set its reserve.
+  const failedFirst = translated.earlier?.receipt.spendMicrousd ?? 0;
+  let judged: Awaited<ReturnType<typeof runVerificationPhase>> | null = null;
+  let stopped: string | null = null;
+  // As an interrupted review: only a call that was never sent (and cost nothing) is repeated by a later run; one with
+  // measured spend is settled with the rest.
+  const resumable = (value: typeof translated) =>
+    value.interrupted && value.unsent && value.receipt.spendMicrousd === 0;
+  let paused: string | null = resumable(translated) ? 'The back-translation was interrupted.' : null;
+  if (paused === null && translation !== null && paid !== null) {
+    let left = remainingMicrousd - paid - failedFirst;
+    // The same reserve as any later phase: the largest observed cost on this route, with the floor.
+    const judgeFloor = Math.max(paid, failedFirst, reserveFloor);
+    const reserve = Math.max(routeReserveMicrousd, judgeFloor);
+    if (left < reserve && judgeRoom) {
+      const raised = await judgeRoom(translated.earlier ? [failedFirst, paid] : [paid]);
+      if (raised !== null) left = raised;
+    }
+    if (left < reserve) {
+      stopped = 'The cap cannot admit the back-translation judge.';
+      paused = stopped;
+    } else {
+      judged = await runStage(
+        ui,
+        'Judging the back-translation against the catalog problem…',
+        () =>
+          runVerificationPhase(
+            { phase: 'backjudge', context, statement, translation },
+            lanes.judge,
+            {},
+            {
+              ...options,
+              remainingMicrousd: left,
+              reserveFloorMicrousd: judgeFloor,
+              beforeDispatch: (directory, previousSpend) =>
+                admit(directory, paid + failedFirst + (previousSpend ?? 0), Math.max(judgeFloor, previousSpend ?? 0)),
+            }
+          ),
+        (value) => {
+          if (restoredPhase(value)) return { hidden: true };
+          if (value.interrupted || value.unsent)
+            return { text: 'The back-translation judge was interrupted', end: 'cancel' };
+          const judgement = parsedJudgement(value.output);
+          return judgement
+            ? 'Back-translation judged · ' + provider + ': ' + judgement.verdict
+            : { text: 'The back-translation judge was not usable', end: 'error' };
+        }
+      );
+      phase.signal.throwIfAborted();
+      if (judged.earlier) earlier.push(judged.earlier);
+      if (resumable(judged)) paused = 'The back-translation judge was interrupted.';
+    }
+  }
+  const backTranslation = backTranslationRecord(statement.typeSha256, translated, judged);
+  return {
+    backTranslation,
+    spendMicrousd: verificationSpend([
+      ...earlier.map(({ receipt }) => receipt),
+      ...backTranslationReceipts(backTranslation),
+    ]),
+    stopped,
+    earlier,
+    paused,
+  };
+}
+
+/** go-v2.43 (VF2): the blind translation and the judge's verdict, and whether it agrees with the reviewer. */
+async function showBackTranslation(ui: Options['ui'], review: RecordedReview, backTranslation: VerifyBackTranslation) {
+  const { translation, judge } = backTranslation;
+  if (translation.statement !== null) await ui.line('Back-translation: ' + translation.statement, 640);
+  if (judge?.verdict) {
+    await ui.line('Judged against the catalog problem: ' + judge.verdict + ' · ' + judge.reason, 320);
+    if (judge.verdict !== review.targetVerdict)
+      await ui.line(
+        'The judge found the statement ' +
+          judge.verdict +
+          ' and the reviewer found it ' +
+          review.targetVerdict +
+          ', so it is not approved.'
+      );
+  }
+}
+
+/** Each reason a review falls short, on its own line: the claim, the catalog problem and each checklist issue. */
+async function showReviewIssues(ui: Options['ui'], statement: ReviewedStatement, review: RecordedReview) {
+  if (review.verdict === 'matches' && statement.scope)
+    await ui.line('The reviewer did not approve the omissions and cited hypotheses in the proposed scope.');
+  else if (review.verdict === 'matches_scoped' && !verificationReviewApproves(statement, review))
+    await ui.line(
+      'The reviewer’s scoped match does not approve this exact scope with a faithful assessment of every citation.'
+    );
+  else if (review.verdict !== 'matches' && review.verdict !== 'matches_scoped')
+    await ui.line('Statement review: ' + review.verdict + ' · ' + review.note, 320);
+  if (!review.targetVerdict) {
+    await ui.line('The statement review has no fidelity review against the catalog problem, so it cannot approve.');
+    return;
+  }
+  if (review.targetVerdict !== 'faithful')
+    await ui.line('Against the catalog problem: ' + review.targetVerdict + ' · ' + review.targetNote, 320);
+  if (review.catalogClaim)
+    await ui.line(
+      'The catalog problem’s claim ' +
+        (review.catalogClaim.follows ? 'follows' : 'does not follow') +
+        ' from it · ' +
+        review.catalogClaim.note,
+      320
+    );
+  for (const item of Object.keys(checklistLabels) as (keyof typeof checklistLabels)[]) {
+    const { verdict, reason } = review.checklist![item];
+    if (verdict === 'issue') await ui.line(checklistLabels[item] + ': ' + reason, 320);
+  }
+}
+
+/**
+ * Why a reviewed statement was not approved, in the delivered cause, and whether that is a finding (`failed`) or work
+ * left unfinished (`incomplete`).
+ */
+function unapprovedOutcome(
+  statement: ReviewedStatement,
+  review: RecordedReview,
+  backTranslation: VerifyBackTranslation | undefined,
+  /** A declining review ends a re-review of a passed check as `failed`; a first review leaves it `incomplete`. */
+  declined: 'failed' | 'incomplete' = 'incomplete',
+  against = ''
+): { status: 'failed' | 'incomplete'; cause: string } {
+  if (!verificationReviewApproves(statement, review))
+    return {
+      status: declined,
+      cause: 'The statement review did not approve this exact claim and scope' + against + ' (' + review.verdict + ').',
+    };
+  if (!review.targetVerdict)
+    return { status: declined, cause: 'The statement review has no fidelity review against the catalog problem.' };
+  if (!verificationFidelityApproves(statement, review)) {
+    const issues = (Object.keys(checklistLabels) as (keyof typeof checklistLabels)[]).filter(
+      (item) => review.checklist![item].verdict === 'issue'
+    );
+    // go-v2.52: a stronger statement passes only when the catalog problem's claim follows from it.
+    const follows =
+      review.targetVerdict !== 'stronger'
+        ? ''
+        : !review.catalogClaim
+          ? ', with no assessment of whether the catalog problem’s claim follows from it'
+          : !review.catalogClaim.follows
+            ? ', and the catalog problem’s claim does not follow from it'
+            : review.verdict === 'matches_scoped'
+              ? ', which a scoped match cannot be'
+              : '';
+    return {
+      status: declined,
+      cause:
+        'The statement review found the Lean statement ' +
+        review.targetVerdict +
+        ' against the catalog problem' +
+        follows +
+        (issues.length
+          ? ', with issues in ' +
+            issues.map((item) => checklistLabels[item].replace(/^(?!Lean)./, (first) => first.toLowerCase())).join(', ')
+          : '') +
+        '.',
+    };
+  }
+  if (!backTranslation) return { status: 'incomplete', cause: 'The statement was not back-translated.' };
+  if (backTranslation.translation.statement === null)
+    return { status: 'incomplete', cause: 'The back-translation returned no usable statement.' };
+  if (!backTranslation.judge?.verdict)
+    return { status: 'incomplete', cause: 'The back-translation judge returned no usable verdict.' };
+  return {
+    status: 'failed',
+    cause:
+      'The back-translation judge found the statement ' +
+      backTranslation.judge.verdict +
+      ' against the catalog problem; the statement review found it ' +
+      review.targetVerdict +
+      '.',
+  };
+}
+
+async function localSources(leanPath: string) {
+  const exists = await fs.lstat(leanPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  return exists ? captureVerificationSources(leanPath) : [];
+}
+
+const startSchema = researchOperations.startVerificationCheck.body;
+const consentSchema = z.strictObject({ capMicrousd: z.number().int().positive().nullable() });
+type Scope = z.infer<typeof scopeSchema>;
+
+async function retainedInformalProof(directory: string, scope: Scope, options: Options, newlySelected = false) {
+  // The CH-40 preview retained this inventory separately from the immutable scope.
+  let archive = scope.informalProof ?? (await readVerificationJson(directory, 'informal-proof.json', archiveSchema));
+  if (archive) checkInformalProof(archive, scope.context, options);
+  const frozen = canonicalTransportJson(archive?.files ?? null);
+  let hasDispatch = false;
+  let hasDispatchedProof = false;
+  async function checkPhase(root: string, phase: 'estimate' | 'statement' | 'proof') {
+    for await (const input of dispatchedProofs(root, phase)) {
+      hasDispatch = true;
+      // Released clients could dispatch without this field before a preview first included the proof.
+      if (input.informalProof === undefined && !scope.informalProof && !hasDispatchedProof) continue;
+      if (canonicalTransportJson(input.informalProof ?? null) !== frozen)
+        throw new VerificationSourceTreeError('The saved informal proof inventory differs from the original dispatch.');
+      hasDispatchedProof = true;
+    }
+  }
+  await checkPhase(directory, 'estimate');
+  await checkPhase(directory, 'statement');
+  const rounds = (await fs.readdir(directory, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && /^proof-[1-9][0-9]*$/u.test(entry.name))
+    .map((entry) => Number(entry.name.slice(6)))
+    .sort((a, b) => a - b);
+  for (const round of rounds) await checkPhase(path.join(directory, 'proof-' + round), 'proof');
+  if (archive && !newlySelected && !hasDispatchedProof) await checkArchiveMembership(archive, scope.context, options);
+  if (!archive && !hasDispatch) {
+    archive = await archivedProof(scope.context, options);
+    checkInformalProof(archive, scope.context, options);
+    await retainVerificationJson(directory, 'informal-proof.json', archive);
+  }
+  return archive;
+}
+
+async function install(selection: Selection, options: Options) {
+  const { ui, signal, toolchainRoot } = options;
+  const installation = await (options.toolchain ?? ensureVerificationToolchain)({
+    root: toolchainRoot,
+    signal,
+    confirm: async ({ lean, mathlib, directory: destination, installedGiB }) => {
+      await ui.line('Install pinned Lean ' + lean + ' and the Mathlib cache at ' + mathlib + '.');
+      await ui.line('The download is about 5 GB and uses about ' + installedGiB + ' GiB installed.');
+      await ui.path(destination, 'Toolchain path:');
+      return selection.yes || (await ui.confirm('Install the pinned Lean toolchain?', signal)) === true;
+    },
+  });
+  if (
+    installation &&
+    process.platform === 'darwin' &&
+    !options.toolchain &&
+    !(await macVerificationSpaceAvailable(options.root))
+  )
+    throw new VerificationToolchainError('space');
+  return installation;
+}
+
+async function continueApproved(
+  directory: string,
+  start: z.infer<typeof startSchema>,
+  scope: Scope,
+  selection: Selection,
+  options: Options,
+  proofState: 'new' | 'resumed',
+  installation?: Awaited<ReturnType<typeof install>>
+): Promise<VerificationOutcome> {
+  const retained = await retainedVerificationDelivery(directory);
+  if (retained) return deliverVerificationResult(directory, scope.draft, start, retained, scope.leanPath, options);
+  const approval = await readVerificationJson(directory, 'approval.json', verificationApproval);
+  if (!approval) throw new Error('The verification approval is missing.');
+  checkLanes(scope.draft.lanes, options, start.routes, true);
+  const reviewer = scope.draft.lanes.review.profile.model;
+  const { provider, mode, modelId, effort } = approval.review.route;
+  // Independence belongs to the original statement draft and review. Only the proof author changes on reuse.
+  if (
+    !approval.reusedApprovalFrom &&
+    (provider !== reviewer.provider ||
+      mode !== reviewer.mode ||
+      modelId !== reviewer.modelId ||
+      effort !== reviewer.effort)
+  )
+    throw new VerificationDraftError('The saved review differs from the pinned route.');
+  if (options.onStatementCheckpoint) {
+    await options.onStatementCheckpoint(true);
+    return EXIT.ok;
+  }
+  const archive = await retainedInformalProof(directory, scope, options);
+  installation ??= await install(selection, options);
+  if (!installation) return EXIT.ok;
+  await clearVerificationCapPause(directory);
+  const proof = await runVerificationProof(approval, {
+    ...options,
+    context: scope.context,
+    leanPath: scope.leanPath,
+    startedAt: scope.startedAt,
+    installation,
+    directory,
+    yes: selection.yes,
+    resumed: proofState === 'resumed',
+    contextRef: scope.draft.context,
+    checkId: scope.draft.id,
+    lane: scope.draft.lanes.proof,
+    ...(archive ? { informalProof: archive.files } : {}),
+  });
+  if ('unsettledProof' in proof && proof.unsettledProof) return { code: proof.code, unsettledProof: true };
+  if ('code' in proof) return proof.code!;
+  return deliverVerificationResult(directory, scope.draft, start, proof.pending, scope.leanPath, options);
+}
+
+async function* verificationJournals(root: string) {
+  const items = await fs.readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const item of items) {
+    if (!item.isDirectory() || !item.name.startsWith('verify-')) continue;
+    const directory = path.join(root, item.name);
+    const start = await readVerificationJson(directory, 'start.json', verificationJournalStartSchema);
+    yield { directory, start };
+  }
+}
+
+async function spikeCanStart(root: string, attemptId: string, resultRevisionId: string) {
+  // A lost start acknowledgement or local setup failure can be retried. Check every
+  // journal for this result under the attempt lock, including closed and published ones.
+  const preflight = new Set([
+    'start.json',
+    'scope.json',
+    'informal-proof.json',
+    'lean-inputs.json',
+    'consent.json',
+    'lead.json',
+    'lead.lean',
+    'cap-before-statement.json',
+    'closed.json',
+  ]);
+  for await (const { directory, start } of verificationJournals(root)) {
+    if (!start) {
+      // A newly created directory may still be empty. A partial restore with any
+      // other files is uncertain unless its immutable scope identifies another result.
+      if (!(await fs.readdir(directory)).length) continue;
+      const scope = await readVerificationJson(directory, 'scope.json', scopeSchema);
+      if (
+        scope &&
+        (scope.context.attempt.attemptId !== attemptId || scope.context.claim.resultRevisionId !== resultRevisionId)
+      )
+        continue;
+      return false;
+    }
+    if (start.attemptId !== attemptId || start.resultRevisionId !== resultRevisionId) continue;
+    if (!start.planning) return false;
+    // An interrupted link/unlink publication can leave two names for one complete
+    // preflight file. Reconcile only proven links to the known final inode.
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      if (entry.isFile() && preflight.has(entry.name)) await settlePublishedFile(directory, entry.name);
+    }
+    const files = await fs.readdir(directory, { withFileTypes: true });
+    if (!files.every((entry) => entry.isFile() && preflight.has(entry.name))) return false;
+    // Only declining the cap explicitly closes a marked run before any phase.
+    // Setting aside work or closing a failed phase can follow native execution.
+    const closed = await readVerificationJson(directory, 'closed.json', z.object({ reason: z.string() }));
+    if (closed) {
+      const consent = await readVerificationJson(directory, 'consent.json', consentSchema);
+      if (closed.reason !== 'declined' || consent?.capMicrousd !== null) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * go-v2.52: whether a saved review approved its statement, for settling an interrupted publication of that statement
+ * only. The back-translation is not saved beside the review, so its own rule decides here; a stronger review with its
+ * catalog claim following counts. The proof and the finished check still require both reviews.
+ */
+export function savedReviewApproves(
+  statement: Parameters<typeof verificationFidelityApproves>[0],
+  review: NonNullable<Parameters<typeof verificationFidelityApproves>[1]>
+): boolean {
+  return review.checklist !== undefined
+    ? verificationFidelityApproves(statement, review)
+    : verificationReviewApproves(statement, review);
+}
+
+/** #106: the attempts with any saved verification on this machine, finished or not; each is bound to its folder. */
+
+export async function savedVerificationAttempts(root: string): Promise<ReadonlySet<string>> {
+  const attempts = new Set<string>();
+  for await (const { start } of verificationJournals(root)) if (start) attempts.add(start.attemptId);
+  return attempts;
+}
+
+/** #106: the per-attempt verification lock, also held while an attempt's results folder is relocated. */
+export async function lockVerificationAttempt(root: string, attemptId: string) {
+  await privateDirectory(root, true);
+  const real = await fs.realpath(root);
+  return acquirePathLock(real, path.join(real, attemptId)).catch((error) => {
+    if (!(error instanceof PathLockBusy)) throw error;
+    return null;
+  });
+}
+
+async function pendingVerification(root: string) {
+  const byAttempt = new Map<
+    string,
+    { directory: string; start: z.infer<typeof verificationJournalStartSchema>; time: number }
+  >();
+  for await (const { directory, start } of verificationJournals(root)) {
+    if (
+      !start ||
+      (await verificationFinishedLocally(directory)) ||
+      (await readVerificationJson(directory, 'closed.json', z.object({ reason: z.string() })))
+    )
+      continue;
+    const time = (await fs.stat(path.join(directory, 'start.json'))).mtimeMs;
+    const previous = byAttempt.get(start.attemptId);
+    if (!previous || time > previous.time) byAttempt.set(start.attemptId, { directory, start, time });
+  }
+  return byAttempt;
+}
+
+/**
+ * A phase that returned nothing usable: why (`reason`), what was saved, then (#164) the next step as the last line.
+ * An interrupted command says nothing more here: verify's cancellation line names the next step.
+ */
+export async function closeUnusablePhase(
+  directory: string,
+  phase: 'estimate' | 'statement' | 'review',
+  result: Awaited<ReturnType<typeof runVerificationPhase>>,
+  options: Options,
+  reason?: string
+) {
+  const again = `${options.commandName} ${options.retryCommand ?? 'verify'}`;
+  if (reason && !options.signal.aborted) await options.ui.line(reason);
+  if (result.interrupted || options.signal.aborted) {
+    const older = !options.signal.aborted && result.unsent === undefined && result.receipt.spendMicrousd === 0;
+    await options.ui.line(
+      older ? 'This older interrupted phase has no confirmed retry.' : 'Interrupted phase evidence is saved.'
+    );
+    await options.ui.path(directory, 'Saved verification:');
+    // `--yes` continues a saved phase without offering to set it aside, so the interactive step is given without it.
+    if (older)
+      await options.ui.line(
+        `Run ${again.replace(/ --yes\b/, '')} in a terminal, without --yes, to set it aside and start a new check.`
+      );
+    else if (!options.signal.aborted) await options.ui.line(`Run ${again} again to continue it.`);
+  } else if (result.receipt.spendMicrousd === null) {
+    await options.ui.line('Provider spend is unavailable. The pending verification is saved.');
+    await options.ui.path(directory, 'Saved verification:');
+    await options.ui.line(`Run ${again} again to reconcile it.`);
+  } else {
+    await retainVerificationJson(directory, 'closed.json', { reason: phase + ' returned no usable output' });
+    await options.ui.line(`The phase receipt is saved. Run ${again} again to start a new check.`);
+  }
+  options.signal.throwIfAborted();
+}
+
+async function apiReviewRoom(directory: string, cap: number, spent: number, selection: Selection, options: Options) {
+  let current = directory;
+  for (let number = 1; ; number++) {
+    const previous = await readVerificationPhaseReceipt(current, 'review');
+    if (previous?.failure !== 'insufficient cap' || !previous.recommendedMicrousd)
+      return { directory: current, cap, paused: false };
+    const refusedAt = current;
+    current = path.join(directory, 'review-retry-' + number);
+    const retained = await readVerificationJson(current, 'cap.json', consentSchema);
+    if (retained?.capMicrousd) {
+      cap = retained.capMicrousd;
+      continue;
+    }
+    const required = Math.max(cap + 1, spent + previous.recommendedMicrousd);
+    if (
+      selection.yes ||
+      !Number.isSafeInteger(required) ||
+      !(await options.ui.confirm(
+        'Raise the cap for the saved API-key review to ' + usdText(required) + '?',
+        options.signal
+      ))
+    ) {
+      await options.ui.line('The saved API-key review needs a higher cap to continue.');
+      return { directory: refusedAt, cap, paused: true };
+    }
+    options.signal.throwIfAborted();
+    await fs.mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    await retainVerificationJson(current, 'cap.json', { capMicrousd: required });
+    return { directory: current, cap: required, paused: false };
+  }
+}
+
+const leadIdentity = z.strictObject({
+  originSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  relativePath: z.string(),
+  libraryModule: z.string().nullable(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  byteLength: z.number().int().nonnegative(),
+});
+async function retainedLead(
+  directory: string,
+  context: Scope['context'],
+  origin: Extract<StatementOrigin, { kind: 'existing' }>,
+  options: Options
+) {
+  const originSha256 = verificationSha256(canonicalTransportJson(origin));
+  const saved = await readVerificationJson(directory, 'lead.json', leadIdentity);
+  if (saved) {
+    await settlePublishedFile(directory, 'lead.lean');
+    const bytes = await readPrivateBytes(directory, 'lead.lean', saved.byteLength);
+    if (
+      saved.originSha256 !== originSha256 ||
+      saved.relativePath !== origin.lead.file ||
+      bytes.byteLength !== saved.byteLength ||
+      verificationSha256(bytes) !== saved.sha256
+    )
+      throw new VerificationDraftError('The saved Lean lead changed.');
+    return { relativePath: saved.relativePath, libraryModule: saved.libraryModule, bytes };
+  }
+  const found = await readExistingVerificationSource(
+    context,
+    origin,
+    options.service,
+    options.receipt,
+    options.signal,
+    options.lookup
+  );
+  const { relativePath, libraryModule, bytes } = found;
+  await publishImmutable(directory, 'lead.lean', bytes);
+  await retainVerificationJson(directory, 'lead.json', {
+    originSha256,
+    relativePath,
+    libraryModule,
+    sha256: verificationSha256(bytes),
+    byteLength: bytes.byteLength,
+  });
+  return found;
+}
+
+function reviewedStatementFiles(source: Buffer, sources: readonly VerificationSource[], pin?: VerificationLeanPin) {
+  const metadata: [string, Buffer][] = [
+    ...Object.entries(verificationPinFilesFor(pin)),
+    ['evidence/statement.lean', source],
+  ];
+  return [
+    ...sources,
+    ...metadata.map(([relativePath, bytes]) => ({ relativePath, bytes, sha256: verificationSha256(bytes) })),
+  ];
+}
+
+async function prepareStatement(
+  chosen: Candidate,
+  entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
+  selection: Selection,
+  options: Options,
+  root: string,
+  {
+    retained,
+    setAside,
+  }: { retained?: { directory: string; start: z.infer<typeof verificationJournalStartSchema> }; setAside?: string } = {}
+): Promise<VerificationOutcome> {
+  const { ui, signal, service, receipt, commandName } = options;
+  let formalizer = selection.formalizer;
+  if (!retained) {
+    const routes = options.routes;
+    if (!formalizer && !selection.yes && routes.length > 1) {
+      const { lanes } = await service.call('listVerificationLanes', {}, undefined, receipt, signal);
+      const models = lanes
+        .map((lane) => lane.proof.profile.model)
+        .filter((model) => routes.some(({ provider, mode }) => provider === model.provider && mode === model.mode));
+      const initial = models.find((model) => model.provider === options.defaultProvider) ?? models[0];
+      if (initial) {
+        const chosen = await ui.choose(
+          'Choose the Lean formalizer',
+          models.map(({ provider, modelId }) => ({ value: provider, label: providerName(provider) + ' · ' + modelId })),
+          initial.provider,
+          signal
+        );
+        if (chosen !== 'openai' && chosen !== 'anthropic') {
+          await ui.line(
+            'Select a formalizer interactively, or use --formalizer openai or --formalizer anthropic with --yes.'
+          );
+          return EXIT.usage;
+        }
+        formalizer = chosen;
+      }
+    }
+    if (!routes.some(({ provider }) => provider === (formalizer ?? options.defaultProvider))) {
+      await ui.line(
+        'Enable access for ' +
+          (formalizer ? providerName(formalizer) : 'your default provider') +
+          ' in ' +
+          commandName +
+          ' setup to verify.'
+      );
+      return EXIT.setup;
+    }
+  }
+  // Refresh the selected attempt only, including checks written since the picker projection was saved.
+  const { attemptId, resultsPath } = chosen.attempt;
+  // HW-C2: another participant's result is not in this account's run index; the service's context stands in for it.
+  const latest = options.foreign
+    ? chosen.attempt
+    : options.folderless
+      ? { ...(await options.index.upsert(attemptId, null, signal, options.localPaths)), resultsPath }
+      : await options.index.upsert(attemptId, resultsPath, signal, options.localPaths);
+  if (
+    latest.resultsPath !== resultsPath &&
+    (await options.resultsPathAllowed?.(latest.resultsPath, attemptId)) === false
+  )
+    return EXIT.setup;
+  const last = latest.verified?.at(-1);
+  let reuseCandidate =
+    !retained &&
+    !options.verificationStatementSpike &&
+    last &&
+    last.status !== 'passed' &&
+    last.proofExecutions.length &&
+    !last.cause?.includes('stopped the proof under its safety policy') &&
+    !last.cause?.startsWith('Formalizer stopped: refusal') &&
+    last.resultRevisionId === chosen.resultRevisionId &&
+    // go-v2.43 (VF2): only an approval with its fidelity review and an agreeing back-translation is reused.
+    verificationBackTranslationApproves(last.statement, last.review, last.backTranslation)
+      ? last.id
+      : undefined;
+  // go-v2.42 (VF): a pass approved before the fidelity review is re-reviewed, never reused; its proof stands if approved.
+  // A re-review that stopped without a verdict (an operational stop, not a finding) leaves the pass it re-reviewed
+  // available for another re-review.
+  const rereviewBase =
+    last?.status === 'incomplete' && last.rereviewedFrom
+      ? latest.verified?.find((check) => check.id === last.rereviewedFrom)
+      : last;
+  let rereviewCandidate =
+    !retained &&
+    !options.foreign &&
+    !options.verificationStatementSpike &&
+    rereviewBase &&
+    rereviewBase.resultRevisionId === chosen.resultRevisionId &&
+    needsFidelityRereview(rereviewBase, latest.published)
+      ? rereviewBase.id
+      : undefined;
+  if (rereviewCandidate && !selection.yes) {
+    const choice = await ui.choose(
+      'Check ' +
+        rereviewCandidate +
+        ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?',
+      [
+        { value: 'rereview', label: 'Re-review the same statement; its proof stands if the review approves' },
+        { value: 'fresh', label: 'Draft, review and prove a new statement' },
+        { value: 'cancel', label: 'Cancel' },
+      ],
+      'rereview',
+      signal
+    );
+    if (choice === null || choice === 'cancel') return EXIT.ok;
+    if (choice === 'fresh') rereviewCandidate = undefined;
+  }
+  if (reuseCandidate && !selection.yes) {
+    const choice = await ui.choose(
+      'Use the statement approved in check ' + reuseCandidate + '?',
+      [
+        { value: 'reuse', label: 'Reuse the approved statement if its source and toolchain match' },
+        { value: 'fresh', label: 'Draft and review a new statement' },
+        { value: 'cancel', label: 'Cancel' },
+      ],
+      'reuse',
+      signal
+    );
+    if (choice === null || choice === 'cancel') return EXIT.ok;
+    if (choice === 'fresh') reuseCandidate = undefined;
+  }
+  const localStart = retained?.start ?? {
+    planning: 'observations-v1' as const,
+    ...(reuseCandidate && { reuseCandidate }),
+    ...(rereviewCandidate && { rereviewCandidate }),
+    ...launchMutation(randomUUID()),
+    attemptId,
+    resultRevisionId: chosen.resultRevisionId,
+    routes: [...options.routes],
+    ...(formalizer && { formalizer }),
+  };
+  const { planning, reuseCandidate: priorId, rereviewCandidate: rereviewId, ...request } = localStart;
+  const savedScope = retained && (await readVerificationJson(retained.directory, 'scope.json', scopeSchema));
+  // HW-C2: a saved check of another participant's result renews its lease from the start, including a resumed proof.
+  // #112: delivery-only uses the saved scope's binding and never opens the old workspace.
+  if (options.retainedOnly) {
+    if (!retained || !savedScope || !(await retainedVerificationDelivery(retained.directory))) {
+      await ui.line(retainedDeliveryGone);
+      return EXIT.setup;
+    }
+    return continueApproved(retained.directory, request, savedScope, selection, options, 'resumed');
+  }
+  const { leanPath } = await verificationWorkspace(latest, false, ownsFolder(options));
+  if (savedScope && savedScope.leanPath !== leanPath) throw new VerificationWorkspaceError('unsafe');
+  if (retained && savedScope && (await retainedVerificationDelivery(retained.directory))) {
+    // HW-C2: a saved finish only needs delivering; its draft may already be recorded (and gone).
+    if (options.foreign) await options.foreign.lease.hold(savedScope.draft.id, 'delivery');
+    return continueApproved(retained.directory, request, savedScope, selection, options, 'resumed');
+  }
+  // HW-C2: a saved check of another participant's result resumes only once its lease is confirmed.
+  if (savedScope && options.foreign) {
+    await options.foreign.lease.hold(savedScope.draft.id, 'saved');
+    signal.throwIfAborted();
+  }
+  const [current] = options.foreign ? [chosen] : await candidatesForVerification([latest], selection.selector, options);
+  if (!current || current.resultRevisionId !== request.resultRevisionId) {
+    await ui.line(
+      'The selected result changed or has a passing check. Run ' + commandName + ' verify to select again.'
+    );
+    return EXIT.setup;
+  }
+  const { platform, arch } = options.host ?? process;
+  const hostPin = assertVerificationPlatform(platform, arch);
+  await checkVerificationPinFiles(leanPath, signal, hostPin);
+  if (retained && savedScope && (await readVerificationJson(retained.directory, 'approval.json', verificationApproval)))
+    return continueApproved(retained.directory, request, savedScope, selection, options, 'resumed');
+  const historicalCheckpoint =
+    retained &&
+    savedScope &&
+    (await readVerificationJson(retained.directory, 'statement.json', verificationStatementCheckpoint));
+  const upgradedCheckpoint =
+    historicalCheckpoint &&
+    (await readVerificationJson(retained!.directory, 'statement-qualified.json', verificationStatementCheckpoint));
+  const oldCheckpoint = upgradedCheckpoint ?? historicalCheckpoint;
+  const savedReview =
+    retained &&
+    oldCheckpoint &&
+    (await readVerificationJson(
+      retained.directory,
+      'review.json',
+      z.object({ review: verificationApproval.shape.review })
+    ));
+  if (
+    oldCheckpoint &&
+    savedReview &&
+    savedReviewApproves(oldCheckpoint.statement, savedReview.review) &&
+    savedReview.review.typeSha256 === oldCheckpoint.frozen.typeSha256
+  ) {
+    // Publication may have linked the exact approved path before it removed its private staging link.
+    const target = path.join(leanPath, oldCheckpoint.frozen.relativePath);
+    const parent = path.dirname(target);
+    try {
+      if ((await fs.realpath(parent)) !== parent) throw new VerificationWorkspaceError('unsafe');
+      if ((await fs.lstat(target)).nlink > 1) await settlePublishedFile(parent, path.basename(target));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  const previousSources = await localSources(leanPath);
+  for (const { relativePath, bytes } of previousSources) {
+    options.checkPublicEvidence?.(relativePath);
+    options.checkPublicEvidence?.(bytes.toString('utf8'));
+  }
+  if (setAside) {
+    signal.throwIfAborted();
+    await retainVerificationJson(setAside, 'closed.json', { reason: 'participant started a separate run' });
+  }
+  const directory = retained?.directory ?? (await fs.mkdtemp(path.join(root, 'verify-')));
+  await retainVerificationJson(directory, 'start.json', localStart);
+  const draft = savedScope?.draft ?? (await service.call('startVerificationCheck', {}, request, receipt, signal));
+  // HW-C2: the result's lease is renewed for as long as this check of another participant's result runs.
+  // A replayed start retakes no lease (its stored reply is returned): it is confirmed like a saved draft first.
+  if (!savedScope && options.foreign) {
+    if (draft.replayed) {
+      await options.foreign.lease.hold(draft.id, 'saved');
+      signal.throwIfAborted();
+    } else void options.foreign.lease.hold(draft.id, 'fresh');
+  }
+  checkLanes(
+    draft.lanes,
+    { ...options, defaultProvider: request.formalizer ?? options.defaultProvider },
+    retained ? request.routes : undefined
+  );
+  const reviewerModel = draft.lanes.review.profile.model;
+  // go-v2.53 (#162): a new check's usual duration, by its formalizer's model as the service records checks.
+  if (!savedScope && !retained) {
+    const { provider, modelId } = draft.lanes.proof.profile.model;
+    const estimate = await options.stageEstimate?.('verify', { provider, model: modelId });
+    if (estimate) await ui.line('Lean verification: ' + estimate);
+  }
+  const basis = spendBasis([draft.lanes.proof.profile.model.mode, reviewerModel.mode]);
+  // C8: every lane's spend is held to the cap, so a model this client cannot price stops the check here, before any
+  // Lean or provider work, rather than after the statement phases. Only the lanes the check will run count: a proof
+  // retry that reuses an approved statement runs only its proof (checked again below if reuse falls back).
+  const freshLanes = [draft.lanes.estimate, draft.lanes.statement, draft.lanes.review, draft.lanes.proof];
+  const priceStop = async (lanes: readonly (typeof draft.lanes)[keyof typeof draft.lanes][]) => {
+    const unpriced = lanes.map((lane) => lane.profile.model).find((model) => !verificationRates(model));
+    if (!unpriced) return false;
+    await ui.line(
+      'Verification cannot ' +
+        (savedScope ? 'continue' : 'start') +
+        ': this CLI has no price for ' +
+        providerName(unpriced.provider) +
+        ' ' +
+        sanitizeTerminalText(unpriced.modelId, { maxLength: 120 }) +
+        ', so its spend cannot be held to a cap.' +
+        (savedScope ? ' The saved verification is kept.' : ' Nothing was run.')
+    );
+    // A fresh check that never dispatched is closed, so the next verify asks the service for current lanes instead
+    // of replaying these.
+    if (!savedScope) await retainVerificationJson(directory, 'closed.json', { reason: 'unpriced verification lane' });
+    return true;
+  };
+  // A saved fallback to a fresh check prices every lane again on resume.
+  const declined = async (name: string) =>
+    (await readVerificationJson(directory, name, z.object({ use: z.boolean() })))?.use === false;
+  if (
+    await priceStop(
+      priorId && !(await declined('reuse-approval.json'))
+        ? [draft.lanes.proof]
+        : rereviewId && !(await declined('rereview.json'))
+          ? [draft.lanes.review]
+          : freshLanes
+    )
+  )
+    return EXIT.setup;
+  const context =
+    savedScope?.context ?? (await readArtifactJson(service, receipt, draft.context, verificationContextSchema, signal));
+  if (
+    context.attempt.attemptId !== attemptId ||
+    context.claim.resultRevisionId !== current.resultRevisionId ||
+    canonicalTransportJson(context.attempt.problem) !== canonicalTransportJson(latest.problem)
+  )
+    throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
+  // go-v2.42/go-v2.43: a check started before statements were compared with the catalog problem has no frozen target
+  // (whether its scope was saved here or its start is replayed by the service), and the service checkpoints no new
+  // approval without one. It is closed before any further paid work, its saved work kept on this machine.
+  if (!context.target) {
+    await retainVerificationJson(directory, 'closed.json', { reason: 'scope without the catalog target' });
+    await ui.line(
+      'This saved check was started before statements were compared with the catalog problem, so it cannot be approved now. Its saved work is kept on this machine. Run verify again for a new check.'
+    );
+    await ui.path(directory, 'Saved verification:');
+    return EXIT.setup;
+  }
+  // An older scope keeps the inputs used for its already-dispatched phases.
+  const scope: Scope = savedScope ?? {
+    draft,
+    context,
+    leanPath,
+    startedAt: new Date().toISOString(),
+    informalProof: await archivedProof(context, options),
+  };
+  const archive = await retainedInformalProof(directory, scope, options, !savedScope);
+  await retainVerificationJson(directory, 'scope.json', scope);
+
+  async function retainLeanInputs(
+    upstream: { relativePath: string; bytes: Buffer } | null,
+    previousDirectory?: string
+  ) {
+    const inputs =
+      (await readVerificationJson(directory, 'lean-inputs.json', verificationLeadSources)) ??
+      (previousDirectory
+        ? await readVerificationJson(previousDirectory, 'lean-inputs.json', verificationLeadSources)
+        : null) ??
+      (await estimateVerificationSources(context, previousSources, upstream, service, receipt, signal));
+    for (const { relativePath, source } of inputs) {
+      options.checkPublicEvidence?.(relativePath);
+      if (source !== null) options.checkPublicEvidence?.(source);
+    }
+    await retainVerificationJson(directory, 'lean-inputs.json', inputs);
+    return inputs;
+  }
+
+  let preparedToolchain: Awaited<ReturnType<typeof install>> = null;
+  if (priorId) {
+    const prior = latest.verified?.find((check) => check.id === priorId);
+    if (!prior)
+      throw new VerificationDraftError(
+        'The previously approved verification is unavailable. Sync the attempt before continuing.'
+      );
+    const decided = await readVerificationJson(directory, 'reuse-approval.json', z.object({ use: z.boolean() }));
+    if (decided?.use !== false) {
+      const location = (await localVerificationApprovalDirectories(root, [prior], signal)).get(prior.id);
+      const approval = location && (await readVerificationJson(location, 'approval.json', verificationApproval));
+      if (
+        location &&
+        approval &&
+        verificationApprovalMatches(approval, prior) &&
+        verificationBackTranslationApproves(approval.statement, approval.review, approval.backTranslation) &&
+        prior.review &&
+        prior.statement &&
+        canonicalTransportJson(approval.review) === canonicalTransportJson(prior.review) &&
+        canonicalTransportJson(approval.statementExecution) === canonicalTransportJson(prior.statementExecution) &&
+        canonicalTransportJson({ ...approval.statement, source: prior.statement.source }) ===
+          canonicalTransportJson(prior.statement)
+      ) {
+        const pinned = await captureVerificationSources(
+          path.join(location, approval.projectDirectory ?? 'statement-project')
+        ).catch(() => {
+          signal.throwIfAborted();
+          return [];
+        });
+        const source = pinned.find((file) => file.relativePath === approval.statement.relativePath);
+        if (
+          source &&
+          source.sha256 === prior.statement.source.sha256 &&
+          canonicalTransportJson(verificationInventory(pinned)) === canonicalTransportJson(approval.sources)
+        ) {
+          preparedToolchain = await install(selection, options);
+          if (!preparedToolchain) {
+            await ui.line('Lean toolchain installation skipped.');
+            return EXIT.ok;
+          }
+        }
+        if (
+          source &&
+          preparedToolchain &&
+          canonicalTransportJson(preparedToolchain.evidence) === canonicalTransportJson(approval.toolchain)
+        ) {
+          await retainVerificationJson(directory, 'reuse-approval.json', { use: true });
+          await ui.line(
+            'Reusing the statement approved in check ' + prior.id + '. This check pays only for new proof work.'
+          );
+          const existingConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
+          const cap = existingConsent
+            ? existingConsent.capMicrousd
+            : await consent(null, selection.yes, options, 0, basis);
+          await retainVerificationJson(directory, 'consent.json', { capMicrousd: cap });
+          if (cap === null) {
+            await retainVerificationJson(directory, 'closed.json', { reason: 'declined' });
+            return EXIT.ok;
+          }
+          await retainLeanInputs(prior.statement.origin.kind === 'existing' ? source : null, location);
+          const projectDirectory = 'statement-project-reused';
+          const project = path.join(directory, projectDirectory);
+          await privateDirectory(project, true);
+          await writeVerificationPinFiles(project, preparedToolchain.pin);
+          for (const file of pinned) await writeVerificationSource(project, file.relativePath, file.bytes);
+          await publishImmutable(directory, 'statement.lean', source.bytes);
+          // Verify V2 (CH-119): a proof refused at the source audit is repaired from its own files.
+          const repair = await retainSourceAuditRepair(directory, location, prior.id);
+          if (repair === 'unreadable')
+            await ui.line(
+              'The Lean files check ' +
+                prior.id +
+                ' left at the source audit could not be read back intact. This check starts a new proof from the approved statement.'
+            );
+          else if (repair)
+            await ui.line(
+              'Starting from the ' +
+                repair.sources.length +
+                ' Lean files of check ' +
+                prior.id +
+                ', which stopped at the source audit before building: ' +
+                repair.cause
+            );
+          const { retriedExecutions: _previousRetries, ...previousApproval } = approval;
+          await retainVerificationJson(directory, 'approval.json', {
+            ...previousApproval,
+            projectDirectory,
+            estimate: null,
+            capMicrousd: cap,
+            reusedApprovalFrom: prior.id,
+          });
+          return continueApproved(directory, request, scope, selection, options, 'new', preparedToolchain);
+        }
+      }
+      if (decided?.use)
+        throw new VerificationDraftError(
+          'Restore the saved approval and its original project to continue this proof retry.'
+        );
+      await retainVerificationJson(directory, 'reuse-approval.json', { use: false });
+      await ui.line(
+        'The prior approved sources or toolchain could not be matched. This check needs a fresh draft and review.'
+      );
+      if (await priceStop(freshLanes)) return EXIT.setup;
+    }
+  }
+  if (rereviewId) {
+    const decided = await readVerificationJson(directory, 'rereview.json', z.object({ use: z.boolean() }));
+    const prior = latest.verified?.find((check) => check.id === rereviewId);
+    if (decided?.use !== false) {
+      if (!prior || !needsFidelityRereview(prior, latest.published))
+        throw new VerificationDraftError(
+          'The earlier passing check is unavailable. Sync the attempt before continuing.'
+        );
+      const inputs = await rereviewInputs(service, receipt, prior, signal);
+      // A statement whose definitions cannot all be back-translated can never be approved again: no review is paid for.
+      const resolved =
+        inputs &&
+        backTranslationDefinitions(
+          inputs.leanSources,
+          inputs.extra.typeRepresentation as string,
+          prior.statement!.declaration,
+          inputs.leanStatementPath
+        );
+      if (inputs && resolved?.complete) {
+        await retainVerificationJson(directory, 'rereview.json', { use: true });
+        return rereviewStatement(prior, inputs, resolved);
+      }
+      if (decided?.use)
+        throw new VerificationDraftError(
+          'The statement review of check ' + prior.id + ' can no longer be read back to continue this re-review.'
+        );
+      await retainVerificationJson(directory, 'rereview.json', { use: false });
+      await ui.line(
+        (inputs
+          ? 'The definitions the Lean statement of check ' +
+            prior.id +
+            ' uses cannot all be sent to a blind back-translation, so it cannot be re-reviewed.'
+          : 'The statement review of check ' + prior.id + ' cannot be read back.') +
+          ' This check drafts, reviews and proves a new statement.'
+      );
+      if (await priceStop(freshLanes)) return EXIT.setup;
+    }
+  }
+
+  /**
+   * go-v2.42 (VF): re-review the earlier passing check's exact frozen statement against the catalog problem. An approval
+   * finishes as a pass that inherits that check's proof unchanged; anything else is recorded and the proof is not used.
+   */
+  async function rereviewStatement(
+    prior: VerificationCheck,
+    inputs: NonNullable<Awaited<ReturnType<typeof rereviewInputs>>>,
+    resolvedDefinitions: ReturnType<typeof backTranslationDefinitions>
+  ): Promise<number> {
+    const statement = prior.statement!;
+    const reviewLane = draft.lanes.review;
+    const reviewer = reviewLane.profile.model;
+    // Only the review lane is billed: the review, the back-translation and its judge.
+    const rereviewBasis = spendBasis([reviewer.mode]);
+    await ui.line(
+      'Re-reviewing the statement of check ' +
+        prior.id +
+        ' against the catalog problem, with a blind back-translation. Its proof stands if both approve; this check pays only for the review on ' +
+        routeText(reviewer) +
+        '.'
+    );
+    if (reviewer.mode === 'api_key')
+      await ui.line('Review usage can incur charges on that ' + providerName(reviewer.provider) + ' API key.');
+    // The participant's own words reach a provider only after the privacy check every fresh review has.
+    options.checkPublicEvidence?.(JSON.stringify(inputs.extra));
+    const existingConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
+    let cap = existingConsent
+      ? existingConsent.capMicrousd
+      : await consent(null, selection.yes, options, 0, rereviewBasis);
+    await retainVerificationJson(directory, 'consent.json', { capMicrousd: cap });
+    if (cap === null) {
+      await retainVerificationJson(directory, 'closed.json', { reason: 'declined' });
+      return EXIT.ok;
+    }
+    // A cap below the review's reserve pauses before any dispatch (a resumed run may raise it); a review already
+    // dispatched is reconciled whatever the cap.
+    const dispatched = await fs.lstat(path.join(directory, 'review-dispatch.json')).then(
+      () => true,
+      () => false
+    );
+    // A cap raised before the review was dispatched stands after it.
+    cap = (await readVerificationJson(directory, 'cap-before-review.json', consentSchema))?.capMicrousd ?? cap;
+    if (!dispatched) {
+      const room = await phaseRoom(directory, 'review', [], cap, selection, options, !!existingConsent, rereviewBasis);
+      cap = room.cap;
+      if (room.remaining === null) {
+        await ui.line('Verification paused before the re-review. Run verify again to continue.');
+        await ui.path(directory, 'Saved verification:');
+        return EXIT.setup;
+      }
+    }
+    const phaseOptions = {
+      ...options,
+      report: (message: string) => ui.line(message),
+      quietRestore: !!ui.card,
+      checkId: draft.id,
+      contextRef: draft.context,
+      directory,
+      evidenceDirectory: directory,
+    };
+    const sameProvider = reviewer.provider === prior.formalizer.provider;
+    const reviewed = await runStage(
+      ui,
+      sameProvider
+        ? 'Re-reviewing the statement in a fresh session with the same provider…'
+        : 'Re-reviewing the statement with an independent provider…',
+      () =>
+        runVerificationPhase(
+          { phase: 'review', rereviewedFrom: prior.id, context, statement },
+          reviewLane,
+          inputs.extra,
+          {
+            ...phaseOptions,
+            remainingMicrousd: cap!,
+            beforeDispatch: async (dispatchDirectory, previousSpend = 0) => {
+              await options.sessionBudget?.admit(Math.max(routeReserveMicrousd, previousSpend), dispatchDirectory);
+            },
+          }
+        ),
+      (value) => {
+        if (restoredPhase(value)) return { hidden: true };
+        if (value.interrupted || value.unsent)
+          return { text: 'The statement re-review was interrupted', end: 'cancel' };
+        const parsed = verifyReviewStoredOutputSchema.safeParse(value.output);
+        return parsed.success
+          ? 'Statement re-reviewed · ' +
+              providerName(reviewer.provider) +
+              ': ' +
+              (parsed.data.targetVerdict ?? 'no fidelity review')
+          : { text: 'The statement re-review was not usable', end: 'error' };
+      }
+    );
+    const retried = reviewed.earlier ? [reviewed.earlier] : [];
+    const { provider, mode, modelId, effort } = draft.lanes.proof.profile.model;
+    const verdict = verifyReviewStoredOutputSchema.safeParse(reviewed.output);
+    let review: NonNullable<VerificationCheck['review']>;
+    if (!verdict.success)
+      review = {
+        ...reviewed.receipt,
+        typeSha256: statement.typeSha256,
+        verdict: null,
+        note: null,
+        targetVerdict: null,
+        targetNote: null,
+        checklist: null,
+      };
+    else {
+      const {
+        verdict: reviewVerdict,
+        note,
+        scopeReview,
+        targetVerdict,
+        targetNote,
+        checklist,
+        catalogClaim,
+      } = verdict.data;
+      review = {
+        ...reviewed.receipt,
+        typeSha256: statement.typeSha256,
+        verdict: reviewVerdict,
+        note,
+        ...(scopeReview !== undefined && { scopeReview }),
+        ...(targetVerdict !== undefined && { targetVerdict, targetNote: targetNote!, checklist: checklist! }),
+        // go-v2.52: stored only with a stronger verdict; the reviewer's null for any other verdict is left out.
+        ...(catalogClaim && { catalogClaim }),
+      };
+    }
+    const reviewSpend = verificationSpend([...retried.map(({ receipt }) => receipt), review]);
+    if (!verdict.success && (reviewSpend === null || (reviewed.interrupted && reviewed.unsent && reviewSpend === 0))) {
+      await closeUnusablePhase(directory, 'review', reviewed, options);
+      return EXIT.connectivity;
+    }
+    const reviewApproved =
+      verdict.success && inputs.sourcesAvailable && verificationFidelityApproves(statement, review);
+    if (reviewApproved && reviewSpend === null) {
+      await ui.line('Verification stopped because provider spend is unavailable.');
+      await ui.path(directory, 'Saved verification:');
+      return EXIT.setup;
+    }
+    if (verdict.success && !reviewApproved) await showReviewIssues(ui, statement, review);
+    let backTranslation: VerifyBackTranslation | undefined;
+    let stop: string | null = null;
+    if (reviewApproved) {
+      const paid = [...retried.map(({ receipt }) => receipt.spendMicrousd), review.spendMicrousd];
+      const room = await phaseRoom(directory, 'backtranslate', paid, cap, selection, options, true, rereviewBasis);
+      cap = room.cap;
+      if (room.remaining === null) stop = 'The cap cannot admit the back-translation.';
+      else {
+        const translated = await backTranslate(
+          ui,
+          statement,
+          context,
+          reviewLane,
+          resolvedDefinitions,
+          phaseOptions,
+          room.remaining,
+          async (dispatchDirectory, _spent, reserve) => {
+            await options.sessionBudget?.admit(
+              Math.max(routeReserveMicrousd, reserve, ...paid.map((amount) => amount ?? 0)),
+              dispatchDirectory
+            );
+          },
+          Math.max(0, ...paid.map((amount) => amount ?? 0))
+        );
+        ({ backTranslation } = translated);
+        stop = translated.stopped;
+        // A re-review is offered again rather than paused: its retried calls are recorded with it.
+        retried.push(...translated.earlier);
+        if (backTranslation) await showBackTranslation(ui, review, backTranslation);
+        if (translated.spendMicrousd === null) {
+          await ui.line('Verification stopped because provider spend is unavailable.');
+          await ui.path(directory, 'Saved verification:');
+          return EXIT.setup;
+        }
+      }
+    }
+    const spendMicrousd = verificationSpend([
+      ...retried.map(({ receipt }) => receipt),
+      review,
+      ...backTranslationReceipts(backTranslation),
+    ]);
+    // A pass is staged only within its cap: the finish refuses one above it. A rejection keeps its verdict.
+    if (
+      stop === null &&
+      spendMicrousd !== null &&
+      spendMicrousd > cap &&
+      reviewApproved &&
+      verificationBackTranslationApproves(statement, review, backTranslation)
+    )
+      stop = 'The re-review exceeded its ' + usdText(cap) + ' cap.';
+    const approved =
+      reviewApproved && stop === null && verificationBackTranslationApproves(statement, review, backTranslation);
+    if (approved)
+      await ui.line(
+        'The re-review and the back-translation approved the statement of check ' +
+          prior.id +
+          '. Its proof stands unchanged.'
+      );
+    signal.throwIfAborted();
+    const recorded = {
+      rereviewedFrom: prior.id,
+      estimate: null,
+      statement,
+      statementExecution: prior.statementExecution,
+      capMicrousd: cap,
+      elapsedMs: Math.max(0, Date.now() - Date.parse(scope.startedAt)),
+      ...(retried.length ? { retriedExecutions: retried } : {}),
+      ...(backTranslation && { backTranslation }),
+      review,
+      checker: null,
+      spendMicrousd,
+    };
+    const outcome = approved
+      ? null
+      : !verdict.success
+        ? {
+            status: 'incomplete' as const,
+            cause: reviewed.interrupted
+              ? 'Interrupted during the review phase.'
+              : 'The review phase returned no usable output.',
+          }
+        : !inputs.sourcesAvailable
+          ? {
+              status: 'incomplete' as const,
+              cause: 'A cited published statement was unavailable for independent review.',
+            }
+          : stop
+            ? { status: 'incomplete' as const, cause: stop }
+            : unapprovedOutcome(statement, review, backTranslation, 'failed', ' against the catalog problem');
+    const pending = await stageVerificationDelivery(
+      directory,
+      outcome
+        ? {
+            ...recorded,
+            // An unapproved re-review is never checkpointed.
+            unapprovedReview: true,
+            status: outcome.status,
+            cause: outcome.cause,
+            formalizer: { provider, mode, modelId, effort },
+            toolchain: null,
+            proofExecutions: [],
+          }
+        : {
+            ...recorded,
+            status: 'passed',
+            cause: null,
+            inheritedProof: true,
+            inheritedChecker: prior.checker,
+            formalizer: prior.formalizer,
+            toolchain: prior.toolchain,
+            proofExecutions: prior.proofExecutions,
+          },
+      outcome ? inputs.statementFiles : inputs.files
+    );
+    return deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+  }
+
+  // Resume the exact elaborated statement and any paid review before applying new selection rules.
+  const origin = oldCheckpoint?.statement.origin ??
+    selectExistingVerificationOrigin(context) ?? { kind: 'written' as const };
+  let existing: Awaited<ReturnType<typeof readExistingVerificationSource>> | null = null;
+  if (origin.kind === 'existing') {
+    await ui.line('Existing declaration ' + origin.lead.declaration + ' · ' + origin.lead.url, 5000);
+    await ui.line('The fidelity of this existing statement is its authors’ claim.');
+    try {
+      existing = await retainedLead(directory, context, origin, options);
+    } catch (error) {
+      signal.throwIfAborted();
+      await ui.line('The exact existing statement could not be prepared. ' + (error as Error).message);
+      return EXIT.setup;
+    }
+  }
+  const execute = {
+    ...options,
+    report: (message: string) => ui.line(message),
+    quietRestore: !!ui.card,
+    checkId: draft.id,
+    contextRef: draft.context,
+    directory,
+    evidenceDirectory: directory,
+  };
+  const { estimate, statement: statementLane, review: reviewLane, proof } = draft.lanes;
+  const { provider, mode, modelId, effort } = proof.profile.model;
+  const retriedExecutions: NonNullable<Parameters<typeof stageVerificationDelivery>[1]['retriedExecutions']> = [];
+  const retryReceipts = () => retriedExecutions.map(({ receipt }) => receipt);
+  const history = () => (retriedExecutions.length ? { retriedExecutions } : {});
+  const settleEarly = async (
+    status: 'failed' | 'incomplete',
+    cause: string,
+    partial: Partial<
+      Pick<
+        Parameters<typeof stageVerificationDelivery>[1],
+        'estimate' | 'statement' | 'statementExecution' | 'review' | 'toolchain' | 'capMicrousd'
+      >
+    >,
+    files: Parameters<typeof stageVerificationDelivery>[2] = [],
+    pauseForCap = false
+  ) => {
+    const spendMicrousd = verificationSpend([
+      ...retryReceipts(),
+      partial.estimate ?? null,
+      partial.statementExecution ?? null,
+      partial.review ?? null,
+    ]);
+    if (
+      pauseForCap &&
+      !files.length &&
+      !partial.estimate &&
+      !partial.statement &&
+      !partial.statementExecution &&
+      !partial.review
+    ) {
+      // Consent alone can be resumed, but contains no research to offer for publication.
+      await ui.line('Verification paused before any phase ran. Run verify again to reconsider the cap.');
+      return EXIT.setup;
+    }
+    if (spendMicrousd === null) return null;
+    if (!pauseForCap && !files.length && spendMicrousd === 0) {
+      const receipts = [partial.estimate, partial.statementExecution, partial.review];
+      const research = await Promise.all(
+        receipts.map((receipt) => receipt && readVerificationPhaseResearch(directory, receipt))
+      );
+      if (!research.some(Boolean)) return null;
+    }
+    const pending = await stageVerificationDelivery(
+      directory,
+      {
+        status,
+        cause,
+        formalizer: { provider, mode, modelId, effort },
+        estimate: null,
+        statement: null,
+        statementExecution: null,
+        review: null,
+        toolchain: null,
+        proofExecutions: [],
+        checker: null,
+        capMicrousd: verifyDefaultCapMicrousd,
+        elapsedMs: Math.max(0, Date.now() - Date.parse(scope.startedAt)),
+        ...partial,
+        ...history(),
+        spendMicrousd,
+      },
+      files,
+      pauseForCap
+    );
+    if (pauseForCap) {
+      await ui.line(verificationCapPauseMessage);
+      await ui.path(directory, 'Saved verification:');
+      signal.throwIfAborted();
+      return EXIT.setup;
+    }
+    if (signal.aborted) await ui.line('Measured interrupted verification saved as incomplete.');
+    signal.throwIfAborted();
+    return deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+  };
+  const settleUnusable = async (
+    phase: 'estimate' | 'statement' | 'review',
+    result: Awaited<ReturnType<typeof runVerificationPhase>>,
+    partial: Parameters<typeof settleEarly>[2],
+    files?: Parameters<typeof settleEarly>[3]
+  ) => {
+    if (result.failure === 'refusal') {
+      const stop =
+        providerName(result.receipt.route.provider) +
+        ' stopped the ' +
+        phase +
+        ' under its safety policy. Your check and the provider receipt are saved.';
+      await ui.line(stop);
+      if (result.receipt.spendMicrousd === null) {
+        await ui.path(directory, 'Saved verification:');
+        return EXIT.connectivity;
+      }
+      return await settleEarly('incomplete', stop, partial, files);
+    }
+    if (result.interrupted && result.unsent && result.receipt.spendMicrousd === 0) return null;
+    return settleEarly(
+      'incomplete',
+      result.interrupted
+        ? 'Interrupted during the ' + phase + ' phase.'
+        : 'The ' + phase + ' phase returned no usable output.',
+      partial,
+      files
+    );
+  };
+  const existingLean = await retainLeanInputs(existing);
+  const { files: informalProof, omitted } = archive ?? { files: [], omitted: 0 };
+  // #92 B5: the notes before the cap prompt are gathered into one card; an early end prints them as lines.
+  const pre: CardRow[] = [];
+  const preNote = async (row: CardRow) => {
+    if (ui.card) pre.push(row);
+    else await ui.line(typeof row === 'string' ? row : row.label + ': ' + row.value, 320);
+  };
+  const flushPre = async (estimateText: string | null) => {
+    if (!ui.card) {
+      if (estimateText) await ui.line('Estimate: ' + estimateText + '.');
+      return;
+    }
+    const rows: CardRow[] = [
+      basis === 'API-equivalent'
+        ? 'Costs are API-equivalent: subscription usage is shown at equivalent API prices.'
+        : 'API-key usage is billed to your account. Costs are estimated at API list rates.',
+      ...(options.foreign
+        ? [
+            {
+              label: 'Solved by',
+              value:
+                sanitizeTerminalText(options.foreign.solver, { maxLength: 64 }) + ' · run ' + options.foreign.runNumber,
+            },
+          ]
+        : []),
+      { label: 'Formalizer', value: routeText(proof.profile.model) },
+      { label: 'Reviewer', value: routeText(reviewerModel) },
+      ...(estimateText ? [{ label: 'Estimate', value: estimateText }] : []),
+      ...pre,
+    ];
+    pre.length = 0;
+    await ui.card({ tone: 'info', title: 'Lean verification of ' + chosen.attempt.problem.target, rows });
+  };
+  const flushAsLines = async () => {
+    for (const row of pre.splice(0)) await ui.line(typeof row === 'string' ? row : row.label + ': ' + row.value, 320);
+  };
+  // #92 B5: one row says what the informal proof is and whether any archived file was left out.
+  const proofFacts = [
+    ...(informalProof.length ? ['the saved proof for this result is used'] : []),
+    ...(archive && !informalProof.length && !omitted ? ['none archived for this result'] : []),
+    ...(omitted ? ['some archived files were unavailable, unreadable, or too large'] : []),
+  ];
+  if (proofFacts.length) await preNote({ label: 'Informal proof', value: proofFacts.join('; ') });
+  let forecast: NonNullable<z.infer<typeof verificationStatementCheckpoint>['estimate']> | null = null;
+  let historyEstimate: string | null = null;
+  const retainedConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
+  let showRetainedBudget = retainedConsent?.capMicrousd != null;
+  const reportResumedBudget = async (settled: number, cap: number) => {
+    if (showRetainedBudget) {
+      await ui.line(resumedBudgetMessage(settled, cap, basis));
+      showRetainedBudget = false;
+    }
+  };
+  if (!planning) {
+    const history = await verificationObservations(entries, context, proof.profile.model);
+    const planned = await runStage(
+      ui,
+      'Estimating the verification budget…',
+      () =>
+        runVerificationPhase(
+          { phase: 'estimate', context },
+          estimate,
+          { calibration: history.samples, existingLean, ...(archive ? { informalProof } : {}) },
+          {
+            ...execute,
+            remainingMicrousd: verifyDefaultCapMicrousd,
+            beforeDispatch: async (directory) => {
+              await options.sessionBudget?.admit(routeReserveMicrousd, directory);
+            },
+          }
+        ),
+      (value) =>
+        restoredPhase(value)
+          ? { hidden: true }
+          : value.interrupted || value.unsent
+            ? { text: 'The estimate was interrupted', end: 'cancel' }
+            : verifyEstimateOutputSchema.safeParse(value.output).success
+              ? 'Estimate ready · ' + providerName(estimate.profile.model.provider)
+              : { text: 'The estimate was not usable', end: 'error' }
+    );
+    const range = verifyEstimateOutputSchema.safeParse(planned.output);
+    if (!range.success) {
+      // #92 B5: the setup notes belong before whatever ends the run.
+      await flushAsLines();
+      const settled = await settleUnusable('estimate', planned, {
+        estimate: { ...planned.receipt, output: null },
+      });
+      if (settled !== null) return settled;
+      await closeUnusablePhase(
+        directory,
+        'estimate',
+        planned,
+        options,
+        'The provider did not return a usable verification estimate.'
+      );
+      return EXIT.connectivity;
+    }
+    signal.throwIfAborted();
+    if (planned.receipt.spendMicrousd === null) {
+      await flushAsLines();
+      await ui.line(
+        'Verification is paused because provider spend is unavailable. Run verify again to read the saved estimate’s spend.'
+      );
+      await ui.path(directory, 'Saved verification:');
+      return EXIT.setup;
+    }
+    forecast = { ...planned.receipt, output: range.data };
+    if (range.data.blockers.length) {
+      const blockers = range.data.blockers;
+      const name = 'estimate-details-' + planned.receipt.executionId + '.json';
+      try {
+        await retainVerificationJson(directory, name, range.data);
+        await ui.path(
+          path.join(directory, name),
+          'Estimate details (' +
+            blockers.length +
+            (blockers.length === 1 ? ' possible blocker):' : ' possible blockers):')
+        );
+      } catch {
+        for (const blocker of blockers) await ui.line('Possible blocker: ' + blocker, 320);
+      }
+    }
+  } else if (!retainedConsent) {
+    const { samples, unavailablePins, failed, incomplete, unknownSpend, unknownToolchain } =
+      await verificationObservations(
+        [...entries.filter((entry) => entry.attemptId !== attemptId), latest],
+        context,
+        proof.profile.model,
+        {
+          reviewer: reviewerModel,
+          origin: origin.kind,
+          pin: hostPin,
+          readManifest: async (ref) => {
+            try {
+              return await readArtifactJson(service, receipt, ref, verifyManifestSchema, signal);
+            } catch {
+              signal.throwIfAborted();
+              return null;
+            }
+          },
+        }
+      );
+    if (samples.length < 3) {
+      historyEstimate =
+        'none yet: ' +
+        samples.length +
+        ' comparable completed check' +
+        (samples.length === 1 ? '' : 's') +
+        ', 3 needed';
+    } else {
+      const times = samples.flatMap((sample) => (sample.elapsedMs === null ? [] : [sample.elapsedMs / 60_000]));
+      const spend = samples.map((sample) => sample.spendMicrousd);
+      historyEstimate =
+        usdText(Math.min(...spend)) +
+        '–' +
+        usdText(Math.max(...spend)) +
+        ' ' +
+        basis +
+        ' in ' +
+        samples.length +
+        ' comparable completed checks';
+      await preNote(
+        times.length >= 3
+          ? 'Provider dispatch time in ' +
+              times.length +
+              ' of these checks: ' +
+              Math.floor(Math.min(...times)) +
+              '–' +
+              Math.ceil(Math.max(...times)) +
+              ' min, excluding pre-dispatch preparation, separate Lean checks and pauses.'
+          : 'Too few comparable checks with complete provider timing (' + times.length + ' of 3 needed).'
+      );
+    }
+    if (unavailablePins)
+      await preNote('Could not verify the published toolchain pins for ' + unavailablePins + ' candidate checks.');
+    // Only the counts that are not zero.
+    const past = [
+      [failed, 'failed'],
+      [incomplete, 'incomplete'],
+      [unknownSpend, 'with unknown spend'],
+      [unknownToolchain, 'without toolchain pins'],
+    ]
+      .filter(([count]) => count)
+      .map(([count, what]) => count + ' ' + what);
+    if (past.length) await preNote({ label: 'Past checks', value: past.join(' · ') });
+  }
+  if (reviewerModel.mode === 'api_key' && !options.onFrozenStatement)
+    await preNote(
+      'Independent statement review uses ' +
+        providerName(reviewerModel.provider) +
+        ' with an API key. Review usage can incur charges on that key.'
+    );
+  const estimateText = forecast?.output
+    ? forecast.output.minutes.low +
+      '–' +
+      forecast.output.minutes.high +
+      ' min · ' +
+      usdText(forecast.output.spendMicrousd.low) +
+      '–' +
+      usdText(forecast.output.spendMicrousd.high) +
+      ' ' +
+      basis
+    : historyEstimate;
+  await flushPre(estimateText);
+  let capMicrousd = retainedConsent
+    ? retainedConsent.capMicrousd
+    : await consent(forecast?.output ?? null, selection.yes, options, forecast?.spendMicrousd ?? 0, basis);
+  signal.throwIfAborted();
+  await retainVerificationJson(directory, 'consent.json', { capMicrousd });
+  if (capMicrousd === null) {
+    await retainVerificationJson(directory, 'closed.json', { reason: 'declined' });
+    await ui.line('Verification skipped.');
+    return EXIT.ok;
+  }
+  if (retained) await clearVerificationCapPause(directory);
+  const spent: (number | null)[] = forecast ? [forecast.spendMicrousd] : [];
+  const statementRoom = await phaseRoom(
+    directory,
+    'statement',
+    spent,
+    capMicrousd,
+    selection,
+    options,
+    retainedConsent !== null,
+    basis
+  );
+  capMicrousd = statementRoom.cap;
+  if (statementRoom.remaining === null)
+    return (
+      (await settleEarly(
+        'incomplete',
+        'The cap cannot admit the next verification phase.',
+        { estimate: forecast, capMicrousd },
+        [],
+        true
+      )) ?? EXIT.setup
+    );
+  const installation = preparedToolchain ?? (await install(selection, options));
+  if (!installation) {
+    await ui.line('Lean toolchain installation skipped.');
+    return EXIT.ok;
+  }
+
+  let proposal: StatementProposal;
+  let displayRepair:
+    | { cause: string; replacement: boolean; response?: 'submitted' | 'unchanged' | 'none' | 'unconfirmed' | undefined }
+    | undefined;
+  let statementExecution = null;
+  if (origin.kind === 'existing' && existing) {
+    proposal = await existingStatementProposal(existing, origin.lead.declaration, installation);
+  } else {
+    const remainingMicrousd = statementRoom.remaining;
+    const drafted = await runStage(
+      ui,
+      'Drafting the main Lean statement…',
+      () =>
+        runVerificationPhase(
+          { phase: 'statement', context },
+          statementLane,
+          { existingLean, ...(archive ? { informalProof } : {}) },
+          {
+            ...execute,
+            statementCheck: { toolchain: installation, sources: previousSources },
+            remainingMicrousd,
+            ...(informalProof.length && {
+              archivedCitationEditions: () => archivedCitationEditions(informalProof, signal, options.lookup),
+            }),
+            beforeDispatch: async (directory, previousSpend = 0) => {
+              await options.sessionBudget?.admit(
+                Math.max(routeReserveMicrousd, previousSpend, forecast?.spendMicrousd ?? 0),
+                directory
+              );
+              await reportResumedBudget(statementRoom.cap - remainingMicrousd + previousSpend, statementRoom.cap);
+            },
+          }
+        ),
+      (value) =>
+        restoredPhase(value)
+          ? { hidden: true }
+          : value.interrupted || value.unsent
+            ? { text: 'The Lean statement draft was interrupted', end: 'cancel' }
+            : verifyStatementOutputSchema.safeParse(value.output).success
+              ? 'Lean statement drafted · ' + providerName(statementLane.profile.model.provider)
+              : { text: 'The Lean statement draft was not usable', end: 'error' }
+    );
+    if (drafted.earlier) {
+      retriedExecutions.push(drafted.earlier);
+      spent.push(drafted.earlier.receipt.spendMicrousd);
+    }
+    statementExecution = drafted.receipt;
+    displayRepair = drafted.statementDisplayRepair;
+    spent.push(drafted.receipt.spendMicrousd);
+    if (drafted.partialStatementDraft) {
+      const { draft, cause, replaced } = drafted.partialStatementDraft;
+      const lead = replaced
+        ? 'A replacement draft is saved without a usable provider result. The first draft was refused. '
+        : displayRepair?.response === 'unchanged'
+          ? 'The formalizer resubmitted the same undisplayable draft. '
+          : displayRepair?.response === 'submitted'
+            ? 'The formalizer submitted a replacement, but it could not be used. '
+            : displayRepair?.response === 'none'
+              ? 'The formalizer submitted no replacement after the display refusal. '
+              : displayRepair
+                ? 'No replacement submission could be confirmed after the display refusal. '
+                : '';
+      const failure = drafted.failure ? ' Provider execution: ' + drafted.failure.replaceAll('_', ' ') + '.' : '';
+      await ui.line(lead + cause + failure);
+      const staged = options.onFrozenStatement
+        ? null
+        : await settleEarly(
+            'incomplete',
+            lead + cause + failure,
+            { estimate: forecast, statementExecution, capMicrousd, toolchain: installation.evidence },
+            reviewedStatementFiles(Buffer.from(draft.source), previousSources, installation.pin),
+            true
+          );
+      if (staged !== null) return staged;
+      if (drafted.receipt.spendMicrousd === null)
+        await ui.line(
+          'Provider spend is unavailable. Run verify again to reconcile it before publishing the saved draft.'
+        );
+      await ui.path(directory, 'Saved verification:');
+      signal.throwIfAborted();
+      return EXIT.setup;
+    }
+    const output = verifyStatementOutputSchema.safeParse(drafted.output);
+    if (!output.success) {
+      const settled = await settleUnusable('statement', drafted, {
+        estimate: forecast,
+        statementExecution,
+        capMicrousd,
+      });
+      if (settled !== null) return settled;
+      await closeUnusablePhase(
+        directory,
+        'statement',
+        drafted,
+        options,
+        'The provider did not return a usable Lean draft.'
+      );
+      return EXIT.connectivity;
+    }
+    signal.throwIfAborted();
+    proposal = {
+      declaration: output.data.declaration,
+      relativePath: output.data.relativePath,
+      bytes: Buffer.from(output.data.source),
+      ...(output.data.scope !== undefined && { scope: output.data.scope }),
+    };
+  }
+
+  // A statement-only run stops after local freezing. It needs settled spend within
+  // the approved cap, including equality, and never admits a reviewer dispatch.
+  const draftSpend = verificationSpend([...retryReceipts(), forecast, statementExecution]);
+  if (options.onFrozenStatement && (draftSpend === null || draftSpend > capMicrousd)) {
+    await ui.line(
+      draftSpend === null ? 'Statement spend is unavailable.' : 'The statement exceeded its verification cap.'
+    );
+    await ui.path(directory, 'Saved verification:');
+    return EXIT.setup;
+  }
+  const reviewRoom = options.onFrozenStatement
+    ? { cap: capMicrousd, remaining: capMicrousd - (draftSpend ?? 0) }
+    : await phaseRoom(directory, 'review', spent, capMicrousd, selection, options, retained !== undefined, basis);
+  capMicrousd = reviewRoom.cap;
+  if (reviewRoom.remaining === null)
+    return (
+      (await settleEarly(
+        'incomplete',
+        'The cap cannot admit statement review.',
+        {
+          estimate: forecast,
+          statementExecution,
+          capMicrousd,
+          toolchain: installation.evidence,
+        },
+        reviewedStatementFiles(proposal.bytes, previousSources, installation.pin),
+        true
+      )) ?? EXIT.setup
+    );
+  signal.throwIfAborted();
+  const failDraft = async (
+    cause: string,
+    captured: readonly VerificationSource[],
+    diagnostics?: Buffer,
+    status: 'failed' | 'incomplete' = 'failed',
+    pause = false
+  ) => {
+    const files = reviewedStatementFiles(proposal.bytes, captured, installation.pin);
+    if (diagnostics)
+      files.push({ relativePath: 'evidence/build.log', bytes: diagnostics, sha256: verificationSha256(diagnostics) });
+    return settleEarly(
+      status,
+      cause,
+      {
+        estimate: forecast,
+        statementExecution,
+        capMicrousd: reviewRoom.cap,
+        toolchain: installation.evidence,
+      },
+      files,
+      pause
+    );
+  };
+  const savedProject = path.join(directory, oldCheckpoint?.projectDirectory ?? 'statement-project');
+  let staged: Awaited<ReturnType<typeof stageVerificationStatement>>;
+  try {
+    staged = oldCheckpoint
+      ? {
+          staging: savedProject,
+          relativePath: oldCheckpoint.frozen.relativePath,
+          sources: await captureVerificationSources(savedProject),
+        }
+      : await stageVerificationStatement(directory, previousSources, proposal);
+  } catch (error) {
+    if (!signal.aborted && !oldCheckpoint && error instanceof VerificationSourceTreeError) {
+      const settled = await failDraft(error.message, []);
+      if (settled !== null) return settled;
+      await retainVerificationJson(directory, 'closed.json', { reason: 'invalid draft project' });
+    }
+    throw error;
+  }
+  const { staging, relativePath, sources } = staged;
+  if (
+    oldCheckpoint &&
+    canonicalTransportJson(verificationInventory(sources)) !== canonicalTransportJson(oldCheckpoint.sources)
+  )
+    throw new VerificationDraftError('The retained Lean draft project changed.');
+  // A draft with no review that can never be presented for approval stops the same way on every run. Its saved
+  // work is staged like a cap pause, so an interactive verify can continue, publish it as incomplete or set
+  // it aside. Nothing is approved and no provider is called. The statement-only check stages nothing.
+  const pauseUndisplayable = async (
+    lead: string,
+    diagnostics?: Buffer,
+    cause = 'The complete Lean type cannot be displayed within the statement limit.'
+  ) => {
+    const report = displayRepair?.replacement
+      ? 'The formalizer submitted a replacement, but it cannot be displayed either.'
+      : lead;
+    await ui.line(report + ' ' + cause);
+    const staged = options.onFrozenStatement ? null : await failDraft(cause, sources, diagnostics, 'incomplete', true);
+    if (staged !== null) return staged;
+    await ui.line('Its source and receipts are saved. Run verify interactively to start a separate statement.');
+    await ui.path(directory, 'Saved verification:');
+    return EXIT.setup;
+  };
+  let observation: Awaited<ReturnType<typeof freezeVerificationType>>;
+  const format = verificationAuditFormat(oldCheckpoint?.frozen);
+  const historicalFormat = historicalCheckpoint && verificationAuditFormat(historicalCheckpoint.frozen);
+  const historicalAttempt =
+    historicalCheckpoint && (historicalFormat === 'legacy' || historicalFormat === 'compact')
+      ? await historicalReviewAttempt(directory)
+      : null;
+  const previousReview = historicalAttempt?.started ? historicalAttempt.directory : null;
+  let upgraded = !!upgradedCheckpoint;
+  let retireReview = false;
+  let retireCause = 'The historical review used a different statement display. Its usage and source are retained.';
+  const unshownCharacters = 'The complete Lean type contains characters a terminal cannot show verbatim.';
+  let stopCause: string | undefined;
+  let stopCommands: VerificationDraftError['commands'] = [];
+  try {
+    const observed = await runStage(ui, 'Checking the drafted statement with Lean…', () =>
+      withVerificationDraft(
+        {
+          leanPath: staging,
+          scratchRoot: directory,
+          toolchain: installation,
+          signal,
+          citedBinders: (oldCheckpoint ? oldCheckpoint.statement.scope : proposal.scope)?.hypotheses.map(
+            (item) => item.binders
+          ),
+        },
+        proposal.declaration,
+        relativePath,
+        proposal.libraryModule,
+        async (freeze, display) => {
+          let result = await freeze(format);
+          if (oldCheckpoint && (format === 'legacy' || format === 'compact')) {
+            if (canonicalTransportJson(oldCheckpoint.frozen) !== canonicalTransportJson(result.frozen))
+              throw new VerificationDraftError('The retained Lean statement no longer matches its source and printer.');
+            if (savedReview && !previousReview)
+              throw new VerificationSourceTreeError('The historical review dispatch could not be reconciled.');
+            const complete = <T>(reading: Promise<T>) =>
+              reading.catch((error: unknown) => {
+                if (!(error instanceof VerificationDisplayLimitError) || signal.aborted) throw error;
+                stopCause = error.message;
+                stopCommands = error.commands;
+                return null;
+              });
+            const shown = oldCheckpoint.frozen.elaboratedType;
+            if (previousReview) {
+              // Compare both complete printer layouts before retiring a review bound to the historical bytes.
+              // Only the display is read: the review keeps its own representation and hashes.
+              if ((await complete(display())) !== shown && (await complete(display(true))) !== shown)
+                retireReview = true;
+            } else {
+              // An unchanged complete display keeps the saved draft and its own representation. Only a
+              // display that needs upgrading needs a new expression table.
+              const text = await complete(display());
+              if (text === shown) return result;
+              const full = await complete(freeze(text === null ? 'preferred' : 'qualified'));
+              if (!full) return null;
+              result = full;
+              upgraded = true;
+            }
+          }
+          return result;
+        }
+      )
+    );
+    if (!observed) {
+      let diagnostics: Buffer | undefined;
+      if (stopCommands.length) {
+        const name = 'statement-diagnostics-' + randomUUID() + '.json';
+        await retainVerificationJson(directory, name, stopCommands);
+        await ui.path(path.join(directory, name), 'Lean diagnostics:');
+        diagnostics = Buffer.from(canonicalTransportJson(stopCommands) + '\n');
+      }
+      return pauseUndisplayable('The saved draft cannot be presented for a first approval.', diagnostics, stopCause);
+    }
+    // The saved statement is the inspectable approval record. Its qualified rendering
+    // must still be readable verbatim, including when opened in a terminal. An existing
+    // qualified checkpoint passed this check when it was frozen.
+    if (
+      (!oldCheckpoint || format === 'legacy' || format === 'compact') &&
+      !terminalShowsVerbatim(observed.frozen.elaboratedType)
+    ) {
+      if (!previousReview)
+        return pauseUndisplayable(
+          'The statement elaborated, but it cannot be presented for approval.',
+          undefined,
+          unshownCharacters
+        );
+      // A review that already ran is reconciled for its spend and never approves this display.
+      retireReview = true;
+      retireCause = unshownCharacters + ' The historical review’s usage and source are retained.';
+    }
+    observation = observed;
+  } catch (error) {
+    if (error instanceof VerificationDraftError) {
+      if (error.commands.length) {
+        const name = 'statement-diagnostics-' + randomUUID() + '.json';
+        await retainVerificationJson(directory, name, error.commands);
+        await ui.path(path.join(directory, name), 'Lean diagnostics:');
+      }
+      // A saved checkpoint may already have a paid review. A failed local reproduction cannot settle its cost.
+      if (oldCheckpoint && !signal.aborted) {
+        await ui.line(
+          'The saved statement could not be reproduced: ' + error.message + ' Its review and usage remain pending.'
+        );
+        await ui.path(directory, 'Saved verification:');
+        return EXIT.setup;
+      }
+      const diagnostics = error.commands.length
+        ? Buffer.from(canonicalTransportJson(error.commands) + '\n')
+        : undefined;
+      // The statement elaborated and only its approval display is unavailable. That is not a failed draft.
+      if (error instanceof VerificationDisplayLimitError && !signal.aborted)
+        return pauseUndisplayable(
+          'The statement elaborated, but it cannot be presented for approval.',
+          diagnostics,
+          error.message
+        );
+      if (!signal.aborted && !error.retryable) {
+        const outcome = error.commands.at(-1)?.outcome;
+        const settled = await failDraft(
+          error.message,
+          sources,
+          diagnostics,
+          outcome === 'timeout' || outcome === 'oom' ? 'incomplete' : 'failed'
+        );
+        if (settled !== null) return settled;
+        await retainVerificationJson(directory, 'closed.json', { reason: 'draft failed to elaborate' });
+      }
+    }
+    throw error;
+  }
+  const { frozen, source, typeRepresentation } = observation;
+  if (!source.equals(proposal.bytes) || !sameVerificationSources(sources, await captureVerificationSources(staging))) {
+    await ui.line('The Lean snapshot changed during statement preparation.');
+    return EXIT.setup;
+  }
+
+  await publishImmutable(directory, 'statement.lean', source);
+  // The review input uses a local content ID. Publication will bind these same bytes to its scoped server artifact.
+  const claimScope = oldCheckpoint ? oldCheckpoint.statement.scope : proposal.scope;
+  const parsedStatement = verifyStatementEvidenceSchema.safeParse({
+    ...(claimScope !== undefined && { scope: claimScope }),
+    declaration: frozen.declaration,
+    relativePath: frozen.relativePath,
+    elaboratedType: frozen.elaboratedType,
+    typeSha256: frozen.typeSha256,
+    source: {
+      id: oldCheckpoint?.statement.source.id ?? draft.id,
+      sha256: verificationSha256(source),
+      byteLength: source.byteLength,
+    },
+    origin,
+  });
+  if (!parsedStatement.success) {
+    const settled = await failDraft(
+      'The exact Lean type or source cannot be represented as a verification statement.',
+      sources
+    );
+    if (settled !== null) return settled;
+    await retainVerificationJson(directory, 'closed.json', { reason: 'unrepresentable draft statement' });
+    throw new VerificationDraftError(
+      'The exact Lean type or source cannot be represented as a verification statement.'
+    );
+  }
+  const statement = parsedStatement.data;
+  // go-v2.43 (VF2): an approval needs the blind back-translation, which is sent every project definition the type uses.
+  // A statement whose definitions cannot all be sent can never be approved, so no review is paid for.
+  const resolvedDefinitions = backTranslationDefinitions(
+    sources
+      .filter(({ relativePath }) => relativePath.endsWith('.lean'))
+      .map(({ relativePath, bytes }) => ({ relativePath, text: bytes.toString('utf8') })),
+    typeRepresentation,
+    frozen.declaration,
+    frozen.relativePath
+  );
+  // A statement-only run stops at freezing and pays for no review, so it is not held to this.
+  if (!resolvedDefinitions.complete && !oldCheckpoint && !previousReview && !options.onFrozenStatement) {
+    const settled = await failDraft(unsendableDefinitions, sources);
+    if (settled !== null) return settled;
+    await retainVerificationJson(directory, 'closed.json', { reason: 'unsendable definitions' });
+    throw new VerificationDraftError(unsendableDefinitions);
+  }
+  const checkpoint = {
+    ...(oldCheckpoint
+      ? oldCheckpoint.projectDirectory
+        ? { projectDirectory: oldCheckpoint.projectDirectory }
+        : {}
+      : { projectDirectory: path.basename(staging) }),
+    frozen,
+    statement,
+    statementExecution,
+    estimate: forecast,
+    capMicrousd: oldCheckpoint?.capMicrousd ?? capMicrousd,
+    toolchain: installation.evidence,
+    sources: verificationInventory(sources),
+  };
+  if (upgraded && historicalCheckpoint) {
+    const original = {
+      ...checkpoint,
+      frozen: historicalCheckpoint.frozen,
+      statement: {
+        ...checkpoint.statement,
+        elaboratedType: historicalCheckpoint.frozen.elaboratedType,
+        typeSha256: historicalCheckpoint.frozen.typeSha256,
+      },
+    };
+    if (canonicalTransportJson(original) !== canonicalTransportJson(historicalCheckpoint))
+      throw new VerificationDraftError('The upgraded statement does not match the original draft records.');
+  }
+  await retainVerificationJson(directory, upgraded ? 'statement-qualified.json' : 'statement.json', checkpoint);
+  if (options.onFrozenStatement) {
+    if (retireReview) {
+      await ui.line(
+        'This saved historical review requires normal verify to reconcile it. The statement-only check stopped.'
+      );
+      return EXIT.setup;
+    }
+    options.onFrozenStatement(checkpoint, context);
+    return EXIT.ok;
+  }
+  const spentBeforeReview = verificationSpend([...retryReceipts(), checkpoint.estimate, statementExecution]);
+  if (spentBeforeReview === null) return EXIT.setup;
+  const reviewRoot = upgraded ? path.join(directory, 'qualified-review') : directory;
+  if (upgraded) await fs.mkdir(reviewRoot, { recursive: true, mode: 0o700 });
+  const historicalCap =
+    historicalAttempt && historicalAttempt.directory !== directory
+      ? await readVerificationJson(historicalAttempt.directory, 'cap.json', consentSchema)
+      : null;
+  const reviewAttempt = previousReview
+    ? { directory: previousReview, cap: historicalCap?.capMicrousd ?? capMicrousd }
+    : reviewerModel.mode === 'api_key'
+      ? await apiReviewRoom(
+          reviewRoot,
+          historicalCap?.capMicrousd ?? capMicrousd,
+          spentBeforeReview,
+          selection,
+          options
+        )
+      : { directory: reviewRoot, cap: capMicrousd };
+  const pauseApiReview = (cap: number) =>
+    settleEarly(
+      'incomplete',
+      'The cap cannot admit the API-key statement review.',
+      {
+        estimate: checkpoint.estimate,
+        statement,
+        statementExecution,
+        toolchain: installation.evidence,
+        capMicrousd: cap,
+      },
+      reviewedStatementFiles(source, sources, installation.pin),
+      true
+    );
+  if ('paused' in reviewAttempt && reviewAttempt.paused) return (await pauseApiReview(reviewAttempt.cap)) ?? EXIT.setup;
+  capMicrousd = reviewAttempt.cap;
+  const reviewer = reviewLane.profile.model;
+  const sameProvider = reviewer.provider === proof.profile.model.provider;
+  const reviewLabel = previousReview
+    ? 'Reconciling the saved statement review…'
+    : sameProvider
+      ? 'Reviewing the statement in a fresh session with the same provider…'
+      : 'Reviewing the statement with an independent provider…';
+  const hypotheses = statement.scope?.hypotheses ?? [];
+  const retainedCitations = hypotheses.length
+    ? await readVerificationJson(reviewRoot, 'cited-sources.json', citationSources)
+    : null;
+  const { citations, unavailable, retryMessage } = retainedCitations
+    ? { citations: retainedCitations, unavailable: null, retryMessage: null }
+    : await readCitationSources(hypotheses, signal, options.lookup);
+  if (hypotheses.length) {
+    if (
+      citations.length !== hypotheses.length ||
+      !citations.every((item, i) => item.citationUrl === hypotheses[i]!.url)
+    )
+      throw new VerificationSourceTreeError('The retained source list differs from the proposed citations.');
+    if (
+      retainedCitations &&
+      citations.some((item, i) => item.source && !citationEditionMatches(hypotheses[i]!, item.source.url))
+    ) {
+      throw new VerificationSourceTreeError(
+        'The saved citation evidence does not identify the edition in this draft. Set the verification aside to start a new check.'
+      );
+    }
+    if (!previousReview && citations.some((item) => item.source === null)) {
+      if (unavailable) {
+        await ui.line(unavailable);
+        return (
+          (await settleEarly(
+            'incomplete',
+            unavailable,
+            {
+              estimate: checkpoint.estimate,
+              statement,
+              statementExecution,
+              toolchain: installation.evidence,
+              capMicrousd,
+            },
+            reviewedStatementFiles(source, sources, installation.pin)
+          )) ?? EXIT.setup
+        );
+      }
+      // A transient lookup failure can be retried from the frozen draft. No review
+      // request or immutable citation record exists yet.
+      await ui.line(
+        retryMessage ??
+          'Verification paused before review because a cited published statement could not be read. Run verify again to retry.'
+      );
+      await ui.path(directory, 'Saved verification:');
+      return EXIT.setup;
+    }
+    options.checkPublicEvidence?.(JSON.stringify(citations));
+    await retainVerificationJson(reviewRoot, 'cited-sources.json', citations);
+  }
+  let reviewCap = reviewAttempt.cap;
+  const reviewed = await runStage(
+    ui,
+    reviewLabel,
+    () =>
+      runVerificationPhase(
+        { phase: 'review', context, statement },
+        reviewLane,
+        {
+          typeRepresentation,
+          ...(citations.length && { citationSources: citations }),
+          ...(statement.scope && archive ? { informalProof } : {}),
+          ...(frozen.typeRepresentationFormat ? { typeRepresentationFormat: frozen.typeRepresentationFormat } : {}),
+        },
+        {
+          ...execute,
+          directory: reviewAttempt.directory,
+          recoverOnly: !!previousReview,
+          ...(reviewer.mode === 'api_key' && {
+            apiRetryRoom: async (root: string, paid: number) => {
+              const spent = spentBeforeReview + paid;
+              const choice = await apiReviewRoom(
+                root,
+                reviewCap,
+                spent,
+                previousReview ? { ...selection, yes: true } : selection,
+                options
+              );
+              reviewCap = choice.cap;
+              return { directory: choice.directory, remainingMicrousd: Math.max(0, choice.cap - spent) };
+            },
+          }),
+          remainingMicrousd: reviewCap - spentBeforeReview,
+          beforeDispatch: async (directory, previousSpend = 0) => {
+            await options.sessionBudget?.admit(
+              Math.max(
+                routeReserveMicrousd,
+                previousSpend,
+                ...retryReceipts().map((receipt) => receipt.spendMicrousd),
+                checkpoint.estimate?.spendMicrousd ?? 0,
+                statementExecution?.spendMicrousd ?? 0
+              ),
+              directory
+            );
+            await reportResumedBudget(spentBeforeReview + previousSpend, reviewCap);
+          },
+        }
+      ),
+    (value) => {
+      const parsed = verifyReviewStoredOutputSchema.safeParse(value.output);
+      if (restoredPhase(value)) return { hidden: true };
+      if (value.interrupted || value.unsent) return { text: 'The statement review was interrupted', end: 'cancel' };
+      return parsed.success
+        ? 'Statement reviewed · ' +
+            providerName(reviewer.provider) +
+            ': ' +
+            (parsed.data.verdict === 'matches'
+              ? statement.scope
+                ? 'did not review the proposed scope'
+                : 'matches the claim'
+              : parsed.data.verdict.replaceAll('_', ' '))
+        : { text: 'The statement review was not usable', end: 'error' };
+    }
+  );
+  capMicrousd = reviewCap;
+  if (reviewed.earlier) retriedExecutions.push(reviewed.earlier);
+  const verdict = verifyReviewStoredOutputSchema.safeParse(reviewed.output);
+  // #92 B5: the reviewed Lean statement on screen, up to 15 lines; the checkpoint file holds all of it.
+  if (
+    verdict.success &&
+    verificationFidelityApproves(statement, {
+      ...reviewed.receipt,
+      ...verdict.data,
+      catalogClaim: verdict.data.catalogClaim ?? undefined,
+      typeSha256: frozen.typeSha256,
+    })
+  ) {
+    if (statement.scope)
+      for (const row of verificationScopeDetails(statement.scope, false)) await ui.line(row.label + ': ' + row.value);
+    const readable = readableVerificationStatement(source, frozen.declaration, frozen.elaboratedType);
+    const typeLines = (
+      terminalShowsVerbatim(readable)
+        ? readable
+        : sanitizeTerminalText(readable, { multiline: true, maxLength: readable.length })
+    ).split('\n');
+    await ui.line('Lean statement ' + frozen.declaration + ':');
+    await ui.exact(typeLines.slice(0, 15).join('\n'));
+    if (typeLines.length > 15 && readable !== frozen.elaboratedType) {
+      await ui.line('(' + (typeLines.length - 15) + ' more lines in the approved source)');
+      await ui.path(path.join(directory, 'statement.lean'), 'Approved source:');
+    }
+    if (typeLines.length > 15 && readable === frozen.elaboratedType)
+      await ui.line(
+        '(' +
+          (typeLines.length - 15) +
+          (frozen.instanceElision
+            ? ' more lines in the Lean type with placeholders)'
+            : ' more lines in the expanded Lean type)')
+      );
+    const expanded = 'checked-type-' + verificationSha256(frozen.elaboratedType) + '.txt';
+    await publishImmutable(directory, expanded, Buffer.from(frozen.elaboratedType));
+    if (frozen.instanceElision)
+      await ui.line(frozen.instanceElision.elided + ' canonical instance arguments are shown as placeholders.');
+    await ui.path(
+      path.join(directory, expanded),
+      frozen.instanceElision ? 'Lean type with instance placeholders:' : 'Full expanded Lean type:'
+    );
+  }
+  // The reviewed statement stays findable whatever the review said.
+  await ui.path(path.join(directory, upgraded ? 'statement-qualified.json' : 'statement.json'), 'Full statement:');
+  if (!verdict.success) {
+    if (reviewed.failure === 'insufficient cap' && reviewed.recommendedMicrousd) {
+      await ui.line('The remaining cap cannot cover the API-key statement review.');
+      return (await pauseApiReview(capMicrousd)) ?? EXIT.setup;
+    }
+    const settled = await settleUnusable(
+      'review',
+      reviewed,
+      {
+        estimate: checkpoint.estimate,
+        statement,
+        statementExecution,
+        toolchain: installation.evidence,
+        capMicrousd,
+        // go-v2.42: a review with no verdict carries no fidelity review either.
+        review: {
+          ...reviewed.receipt,
+          typeSha256: frozen.typeSha256,
+          verdict: null,
+          note: null,
+          targetVerdict: null,
+          targetNote: null,
+          checklist: null,
+        },
+      },
+      reviewedStatementFiles(source, sources, installation.pin)
+    );
+    if (settled !== null) return settled;
+    await closeUnusablePhase(
+      directory,
+      'review',
+      reviewed,
+      options,
+      'Statement review did not return a usable verdict. Verification stopped before proof.'
+    );
+    return EXIT.connectivity;
+  }
+  signal.throwIfAborted();
+  const {
+    verdict: reviewVerdict,
+    note,
+    scopeReview,
+    targetVerdict,
+    targetNote,
+    checklist,
+    catalogClaim,
+  } = verdict.data;
+  const review = {
+    ...reviewed.receipt,
+    typeSha256: frozen.typeSha256,
+    verdict: reviewVerdict,
+    note,
+    ...(scopeReview !== undefined && { scopeReview }),
+    // go-v2.42 (VF): the fidelity review against the catalog problem, stored with the review.
+    ...(targetVerdict !== undefined && { targetVerdict, targetNote: targetNote!, checklist: checklist! }),
+    // go-v2.52: stored only with a stronger verdict; the reviewer's null for any other verdict is left out.
+    ...(catalogClaim && { catalogClaim }),
+  };
+  const sourcesAvailable = citations.every((item) => item.source !== null);
+  // go-v2.42 (VF): the review approves only with its fidelity review: a clean checklist and a faithful (or scoped
+  // weaker) type. go-v2.43 (VF2): the blind back-translation's judge must then agree with it.
+  const reviewApproved = sourcesAvailable && verificationFidelityApproves(statement, review);
+  if (!reviewApproved) await showReviewIssues(ui, statement, review);
+  if (reviewApproved && review.spendMicrousd === null) {
+    await ui.line('Verification stopped because provider spend is unavailable.');
+    await ui.path(directory, 'Saved verification:');
+    return EXIT.setup;
+  }
+  await retainVerificationJson(directory, 'review.json', { review, sameProvider });
+  let backTranslation: VerifyBackTranslation | undefined;
+  let backTranslationStop: string | null = null;
+  if (reviewApproved && !retireReview) {
+    const paid = [...retryReceipts(), checkpoint.estimate, statementExecution, review].flatMap((receipt) =>
+      receipt ? [receipt.spendMicrousd] : []
+    );
+    const room = await phaseRoom(
+      reviewAttempt.directory,
+      'backtranslate',
+      paid,
+      capMicrousd,
+      selection,
+      options,
+      retained !== undefined,
+      basis
+    );
+    capMicrousd = room.cap;
+    // go-v2.43 (VF2): a fresh run keeps the paid draft and its approving review for a later run that raises the cap.
+    // A resumed run has had its chance to raise it (under --yes it cannot), so it settles incomplete as before.
+    if (room.remaining === null && retained === undefined) {
+      await ui.line(
+        'The cap cannot admit the back-translation. The approved review is saved: run verify again to raise the cap and continue.'
+      );
+      await ui.path(directory, 'Saved verification:');
+      return EXIT.setup;
+    }
+    if (room.remaining === null) backTranslationStop = 'The cap cannot admit the back-translation.';
+    else {
+      const spentBefore = paid.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
+      const translated = await backTranslate(
+        ui,
+        statement,
+        context,
+        reviewLane,
+        resolvedDefinitions,
+        { ...execute, directory: reviewAttempt.directory },
+        room.remaining,
+        async (dispatchDirectory, spent, reserve) => {
+          await options.sessionBudget?.admit(
+            Math.max(routeReserveMicrousd, reserve, ...paid.map((amount) => amount ?? 0)),
+            dispatchDirectory
+          );
+          await reportResumedBudget(spentBefore + spent, capMicrousd ?? room.cap);
+        },
+        Math.max(0, ...paid.map((amount) => amount ?? 0)),
+        // A resumed run may raise the cap for the judge, under its own consent record; a fresh one pauses instead.
+        async (translationSpend) => {
+          const judge = await phaseRoom(
+            reviewAttempt.directory,
+            'backjudge',
+            [...paid, ...translationSpend],
+            room.cap,
+            selection,
+            options,
+            retained !== undefined,
+            basis
+          );
+          capMicrousd = judge.cap;
+          return judge.remaining;
+        }
+      );
+      ({ backTranslation } = translated);
+      backTranslationStop = translated.stopped;
+      retriedExecutions.push(...translated.earlier);
+      if (backTranslation && !translated.paused) await showBackTranslation(ui, review, backTranslation);
+      if (translated.spendMicrousd === null) {
+        await ui.line('Verification stopped because provider spend is unavailable.');
+        await ui.path(directory, 'Saved verification:');
+        return EXIT.setup;
+      }
+      // go-v2.43 (VF2): an unsent call keeps the paid draft and its approving review for the next run, as an
+      // interrupted review does. So does a judge the cap cannot admit, on a fresh run; a resumed one settles.
+      if (translated.paused && (!translated.stopped || retained === undefined)) {
+        await ui.line(
+          translated.paused +
+            (translated.stopped
+              ? ' The approved review and the back-translation are saved: run verify again to raise the cap and continue.'
+              : ' Its evidence and the approved review are saved: run verify again to continue.')
+        );
+        await ui.path(directory, 'Saved verification:');
+        return EXIT.setup;
+      }
+    }
+  }
+  const approved =
+    reviewApproved &&
+    backTranslationStop === null &&
+    verificationBackTranslationApproves(statement, review, backTranslation);
+  if (retireReview || !approved) {
+    await ui.line('Verification stopped before proof.');
+    if (!retireReview && options.onStatementCheckpoint) {
+      await options.onStatementCheckpoint(false);
+      await retainVerificationJson(directory, 'closed.json', { reason: 'review declined the statement' });
+      return EXIT.ok;
+    }
+    const outcome = retireReview
+      ? { status: 'incomplete' as const, cause: retireCause }
+      : !sourcesAvailable
+        ? {
+            status: 'incomplete' as const,
+            cause: 'A cited published statement was unavailable for independent review.',
+          }
+        : backTranslationStop
+          ? { status: 'incomplete' as const, cause: backTranslationStop }
+          : unapprovedOutcome(statement, review, backTranslation);
+    const pending = await stageVerificationDelivery(
+      directory,
+      {
+        ...history(),
+        // An unapproved statement is never checkpointed, whichever rule its review was written under.
+        unapprovedReview: true,
+        ...(backTranslation && { backTranslation }),
+        status: outcome.status,
+        cause: outcome.cause,
+        formalizer: { provider, mode, modelId, effort },
+        estimate: checkpoint.estimate,
+        statement,
+        review,
+        toolchain: verifyToolchainSchema.parse(installation.evidence),
+        statementExecution,
+        proofExecutions: [],
+        checker: null,
+        capMicrousd,
+        spendMicrousd: verificationSpend([
+          ...retryReceipts(),
+          checkpoint.estimate,
+          statementExecution,
+          review,
+          ...backTranslationReceipts(backTranslation),
+        ]),
+        elapsedMs: Math.max(0, Date.now() - Date.parse(scope.startedAt)),
+      },
+      reviewedStatementFiles(source, sources, installation.pin)
+    );
+    return deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+  }
+  // go-v2.52: a review with a catalog-claim assessment approves only with its back-translation, so both are bound.
+  if (!(await verifyApprovedStatementSchema.safeParseAsync({ statement, review, backTranslation })).success)
+    throw new VerificationDraftError('The statement review could not be bound to the exact Lean type.');
+  signal.throwIfAborted();
+  if ((await verificationWorkspace(latest, false, ownsFolder(options))).leanPath !== leanPath)
+    throw new VerificationWorkspaceError('unsafe');
+  const currentSources = await localSources(leanPath);
+  const stagedWithoutMain = sources.filter((entry) => entry.relativePath !== relativePath);
+  if (
+    !sameVerificationSources(previousSources, currentSources) ||
+    (oldCheckpoint &&
+      !sameVerificationSources(sources, currentSources) &&
+      !sameVerificationSources(stagedWithoutMain, currentSources))
+  ) {
+    await ui.line('The Lean workspace changed during statement review.');
+    return EXIT.setup;
+  }
+  await checkVerificationPinFiles(leanPath, signal, installation.pin);
+  if ((await verificationWorkspace(latest, true, ownsFolder(options))).leanPath !== leanPath)
+    throw new VerificationWorkspaceError('unsafe');
+  await writeVerificationPinFiles(leanPath, installation.pin);
+  await writeVerificationSource(leanPath, relativePath, source);
+  if (!sameVerificationSources(sources, await captureVerificationSources(leanPath))) {
+    await ui.line('The Lean workspace changed during statement publication.');
+    return EXIT.setup;
+  }
+  await retainVerificationJson(directory, 'approval.json', {
+    ...checkpoint,
+    ...history(),
+    capMicrousd,
+    review,
+    backTranslation,
+    sameProvider,
+  });
+  if (options.onStatementCheckpoint) await ui.line('Statement approved. The verification checkpoint is saved.');
+  return continueApproved(
+    directory,
+    request,
+    scope,
+    selection,
+    options,
+    showRetainedBudget ? 'resumed' : 'new',
+    installation
+  );
+}
+
+/**
+ * HW-C2 (go-v2.40): a run number, or a result ID that is none of this account's local attempts, names a public result
+ * the service looks up. Null: the selector is the participant's own (as before). A number: the command's exit code.
+ */
+async function findOthersResult(
+  selection: Selection,
+  entries: readonly NoveltyIndexEntry[],
+  options: Options
+): Promise<VerifyTarget | number | null> {
+  const { selector } = selection;
+  if (!selector) return null;
+  const run =
+    verifyTargetQuerySchema.safeParse({ run: selector }).success &&
+    (!isVerificationPrefix(selector) || !verificationPrefixMatches(entries, selector).length);
+  const result = !run && idSchema.safeParse(selector).success && !entries.some((e) => e.attemptId === selector);
+  if (!run && !result) return null;
+  const { ui, service, receipt, signal, commandName } = options;
+  try {
+    const { target } = await service.call(
+      'findVerificationTarget',
+      {},
+      undefined,
+      receipt,
+      signal,
+      run ? { run: selector } : { result: selector }
+    );
+    if (run ? String(target.runNumber) !== selector : target.resultRevisionId !== selector)
+      throw new LaunchServiceError('INVALID_RESPONSE', null, 'findVerificationTarget');
+    if (target.own) return target;
+    const named = 'Run ' + target.runNumber + ' (CH-' + target.targetNo + ')';
+    if (target.available) return target;
+    // A finish this verifier saved (its reply lost) is delivered even when the result now refuses a new check.
+    const saved = (await pendingVerification(options.root)).get(target.attemptId);
+    if (
+      saved?.start.resultRevisionId === target.resultRevisionId &&
+      (await retainedVerificationDelivery(saved.directory).catch(() => null))
+    )
+      return target;
+    if (target.refusal === 'leased' && target.lease)
+      await ui.line(
+        named +
+          ' is being verified by someone else until ' +
+          target.lease.expiresAt.slice(11, 16) +
+          ' UTC. Try again after that.'
+      );
+    else if (target.refusal === 'lean_full') await ui.line(named + ' already has a full Lean check on record.');
+    else if (target.refusal === 'not_allowed')
+      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login.');
+    else await ui.line(named + ' has no candidate proof to verify.');
+    return target.refusal === 'lean_full' ? EXIT.ok : target.refusal === 'not_supported' ? EXIT.usage : EXIT.setup;
+  } catch (error) {
+    if (!(error instanceof LaunchServiceError)) throw error;
+    if (error.code === 'NOT_FOUND') {
+      await ui.line(
+        run ? 'No public run ' + selector + ' was found.' : 'No local attempt or public result has this ID.'
+      );
+      // #156: a bare number is a run number; the participant's own attempt on that catalog number is `CH-N`.
+      if (run && verificationCandidates(attemptsForTarget(entries, 'CH-' + selector).entries).length)
+        await ui.line(
+          'To verify your attempt on CH-' + selector + ', run ' + commandName + ' verify CH-' + selector + '.'
+        );
+      return EXIT.usage;
+    }
+    if (error.code === 'FORBIDDEN') {
+      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login.');
+      return EXIT.setup;
+    }
+    throw error;
+  }
+}
+
+/**
+ * HW-C2: verify another participant's public candidate proof. The service's verification context stands in for the
+ * local run index entry (with no earlier checks, so no statement is reused across participants), the informal proof
+ * comes from the result's public snapshot, and the Lean workspace is private. The result's lease is renewed while the
+ * check runs; when another verifier or the solver takes it over, the check stops.
+ */
+async function verifyOthersResult(
+  target: VerifyTarget,
+  entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
+  selection: Selection,
+  options: Options
+): Promise<number> {
+  const { ui, service, receipt, signal } = options;
+  // A saved run of this result continues with the context it froze (its finish may already be recorded, the result
+  // now full); otherwise the service's current context is read.
+  const saved = (await pendingVerification(options.root)).get(target.attemptId);
+  const savedScope =
+    saved?.start.resultRevisionId === target.resultRevisionId
+      ? await readVerificationJson(saved.directory, 'scope.json', scopeSchema)
+      : null;
+  let context = savedScope?.context;
+  if (!context) {
+    // Between the lookup and this read the result may have gained a full check or left the public list.
+    const read = await service
+      .call('readVerificationContext', { attemptId: target.attemptId }, undefined, receipt, signal)
+      .catch(async (error: unknown) => {
+        if (!(error instanceof LaunchServiceError) || !['NOT_FOUND', 'REVISION_CONFLICT'].includes(error.code))
+          throw error;
+        await ui.line('Run ' + target.runNumber + ' can no longer be verified. Nothing was started.');
+        return null;
+      });
+    if (!read) return EXIT.setup;
+    context = await readArtifactJson(service, receipt, read.context, verificationContextSchema, signal);
+  }
+  if (context.attempt.attemptId !== target.attemptId || context.claim.resultRevisionId !== target.resultRevisionId)
+    throw new LaunchServiceError('INVALID_RESPONSE', null, 'readVerificationContext');
+  await ui.line(
+    'Run ' +
+      target.runNumber +
+      ' · ' +
+      context.attempt.problem.target +
+      ' · solved by ' +
+      sanitizeTerminalText(target.solver.label, { maxLength: 64 }) +
+      (target.lean ? ' · Lean on record: ' + target.lean : '')
+  );
+  await privateDirectory(options.root, true);
+  const others = path.join(await fs.realpath(options.root), 'others');
+  const workspace = path.join(others, target.attemptId);
+  // Each level is a private directory of this user, not a link.
+  await privateDirectory(others, true);
+  await privateDirectory(workspace, true);
+  const attempt: NoveltyIndexEntry = {
+    ...context.attempt,
+    version: 1,
+    participantId: target.attemptId,
+    resultsPath: workspace,
+    noveltyCheck: [],
+    verified: [],
+    published: [],
+  };
+  const lease = new VerificationLease(service, receipt, signal);
+  const foreign: ForeignVerification = {
+    runNumber: target.runNumber,
+    solver: target.solver.label,
+    snapshotId: target.snapshotId,
+    lease,
+    ...(!target.available && { deliveryOnly: true as const }),
+  };
+  try {
+    const code = await runChosen(
+      { attempt, resultRevisionId: target.resultRevisionId, lastCheck: null },
+      entries,
+      selection,
+      // No results folder: nothing local to allow, relocate or rebuild.
+      { ...ownFolderless(options), signal: lease.signal, foreign },
+      undefined
+    );
+    // A lease lost while the check ended early: its draft can never be finished either.
+    if (lease.lost || lease.expired) return await leaseGone(null);
+    if (lease.unconfirmed) return await leaseUnconfirmed();
+    // A check that leaves nothing to continue (finished, declined or closed) gives the result back to other
+    // verifiers at once. A saved run (a pause, an interrupt) keeps its lease until it lapses, so it can continue.
+    const saved = await pendingVerification(options.root).catch(() => null);
+    if (saved && !saved.has(target.attemptId)) await lease.release();
+    return code;
+  } catch (error) {
+    const code = error instanceof LaunchServiceError ? error.code : null;
+    if (lease.unconfirmed && !lease.lost) {
+      signal.throwIfAborted();
+      return await leaseUnconfirmed();
+    }
+    if (!lease.lost && !lease.expired && code !== 'LEASE_LOST' && code !== 'WORKFLOW_ACTIVE') throw error;
+    signal.throwIfAborted();
+    return await leaseGone(code);
+  } finally {
+    lease.stop();
+  }
+
+  async function leaseUnconfirmed() {
+    await ui.line(
+      new VerificationLeaseUnconfirmed().message +
+        ' The saved run is kept: run ' +
+        options.commandName +
+        ' verify ' +
+        target.runNumber +
+        ' to continue it.'
+    );
+    return EXIT.connectivity;
+  }
+
+  async function leaseGone(code: string | null) {
+    // The draft can never be finished: its saved run is closed so the next verify starts over.
+    const saved = (await pendingVerification(options.root).catch(() => null))?.get(target.attemptId);
+    if (saved)
+      await retainVerificationJson(saved.directory, 'closed.json', {
+        reason: lease.expired ? 'the saved draft expired' : 'another verifier holds the result',
+      });
+    await ui.line(
+      code === 'WORKFLOW_ACTIVE'
+        ? 'Someone else started verifying this result first. Nothing was recorded.'
+        : lease.expired
+          ? new VerificationDraftExpired().message +
+            ' Run ' +
+            options.commandName +
+            ' verify ' +
+            target.runNumber +
+            ' to start a new check.'
+          : new VerificationLeaseLost().message +
+            ' Its work was not recorded. Run ' +
+            options.commandName +
+            ' verify ' +
+            target.runNumber +
+            ' later to see whether it still needs Lean.'
+    );
+    return EXIT.setup;
+  }
+}
+
+function ownFolderless({
+  resultsPathAllowed: _allowed,
+  relocatedFolder: _relocated,
+  refreshResults: _refresh,
+  ...options
+}: Options): Options {
+  return options;
+}
+
+export async function runVerificationCommand(selection: Selection, options: Options): Promise<number> {
+  const check = publicationTextCheck(
+    publicationScanner({ privateTexts: options.privateTexts ?? [options.receipt], privateFileSha256: [] })
+  );
+  options = {
+    ...options,
+    checkPublicEvidence(value) {
+      try {
+        check(value);
+      } catch {
+        throw new VerificationSourceTreeError('Verification evidence contains credentials or private material.');
+      }
+    },
+  };
+  const { signal, ui } = options;
+  const entries = await options.index.readForVerification(await options.localPaths(), signal);
+  // #114: the account's verification journals, including each saved run, are checked before any is read or written,
+  // for another participant's result too.
+  if ((await options.privatePathAllowed?.(options.root)) === false) return EXIT.setup;
+  const others = await findOthersResult(selection, entries, options);
+  if (typeof others === 'number') return others;
+  if (others?.own) selection = { ...selection, selector: others.attemptId };
+  else if (others) return verifyOthersResult(others, entries, selection, options);
+  if (selection.selector && isVerificationPrefix(selection.selector)) {
+    const matches = verificationPrefixMatches(entries, selection.selector);
+    if (matches.length > 1) {
+      await ui.line('This prefix matches more than one local attempt. Use a longer prefix or a full attempt ID.');
+      return EXIT.usage;
+    }
+    if (!matches[0]) {
+      await ui.line('This prefix matches no local attempt. Check the ID or use a full attempt ID.');
+      return EXIT.usage;
+    }
+    selection = { ...selection, selector: matches[0].attemptId };
+  }
+  // #156: a number a target had before the 2026-12-09 renumbering, or one that cannot be trusted yet, names nothing;
+  // the last line says which number to use.
+  const numbered =
+    selection.selector && !entries.some(({ attemptId }) => attemptId === selection.selector)
+      ? attemptsForTarget(entries, selection.selector)
+      : null;
+  const moved = numbered && targetSelectorLine(selection.selector!, numbered, options.commandName + ' verify');
+  if (moved) {
+    await ui.line(moved);
+    return EXIT.usage;
+  }
+  const pending = await pendingVerification(options.root);
+  const candidates = await candidatesForVerification(entries, selection.selector, options);
+  let deliveryKey: string | undefined;
+  for (const attempt of entries) {
+    const saved = pending.get(attempt.attemptId);
+    if (
+      !saved ||
+      candidates.some((candidate) => candidate.attempt.attemptId === attempt.attemptId) ||
+      saved.start.resultRevisionId !== attempt.eligibleResultId ||
+      !(await retainedVerificationDelivery(saved.directory))
+    )
+      continue;
+    const recovery = verificationCandidates([{ ...attempt, verified: [] }])[0];
+    if (recovery) candidates.push(recovery);
+  }
+  // #156: the attempts a CH-N selector names, resolved once against the whole index, bound recovery as well.
+  const named = numbered ? new Set(numbered.entries.map(({ attemptId }) => attemptId)) : undefined;
+  const choice = await chooseCandidate(selection, candidates, options, named);
+  if (!choice.chosen) return choice.code;
+  if (
+    (await options.resultsPathAllowed?.(choice.chosen.attempt.resultsPath, choice.chosen.attempt.attemptId)) === false
+  ) {
+    // #112: a finished check waiting to be published needs no workspace: deliver it from Linux, write nothing to the
+    // saved folder, and run no provider or Lean work. Anything else still needs a supported results folder.
+    const saved = pending.get(choice.chosen.attempt.attemptId);
+    if (
+      !saved ||
+      saved.start.resultRevisionId !== choice.chosen.resultRevisionId ||
+      !(await retainedVerificationDelivery(saved.directory).catch(() => null)) ||
+      (await verificationFinishedLocally(saved.directory).catch(() => null))
+    )
+      return EXIT.setup;
+    await ui.line(
+      'Continuing publishes the finished verification from Linux. Its saved results folder is not changed; the receipt stays in private Linux state.'
+    );
+    options = { ...options, retainedOnly: true };
+    deliveryKey = saved.start.idempotencyKey;
+  }
+  // An own attempt with no results folder on this machine is checked from the published result in a private workspace,
+  // unless a saved check of it is bound to another workspace (that one is continued, or set aside, where it is).
+  // A saved check made in that workspace continues there even once a results folder is back (`ch sync`). A folder
+  // relocated meanwhile (#106) is not missing: the attempt's own path says so under its lock.
+  let chosen = choice.chosen;
+  if (!options.retainedOnly) {
+    await privateDirectory(options.root, true);
+    const workspace = await ownVerificationWorkspace(options.root, chosen.attempt.attemptId);
+    const own = path.dirname(workspace);
+    const saved = pending.get(chosen.attempt.attemptId);
+    const bound = saved && (await readVerificationJson(saved.directory, 'scope.json', scopeSchema).catch(() => null));
+    const savedHere = bound?.leanPath === path.join(workspace, 'lean');
+    const savedElsewhere = !!bound && !savedHere;
+    const missing = !bound && (await resultsFolderMissing(chosen.attempt.resultsPath));
+    const route = ownWorkspaceRoute({
+      savedHere,
+      savedElsewhere,
+      missing,
+      // Asked only when it decides anything: a folder that exists is checked again under the lock, as before.
+      relocated: missing && !!(await options.relocatedFolder?.(chosen.attempt.attemptId)),
+    });
+    if (route) {
+      // Each level is a private directory of this user, not a link.
+      await privateDirectory(own, true);
+      await privateDirectory(workspace, true);
+      await ui.line(
+        route === 'fresh'
+          ? 'No results folder on this machine; checking from the published result.'
+          : 'This check was started without a results folder; it continues from the published result.'
+      );
+      chosen = { ...chosen, attempt: { ...chosen.attempt, resultsPath: workspace } };
+      options = { ...ownFolderless(options), folderless: true };
+    }
+  }
+  return runChosen(chosen, entries, selection, options, deliveryKey);
+}
+
+/**
+ * Whether an own attempt's check runs in the private workspace: a saved check made there continues there (even once a
+ * results folder is back), and a new one starts there when no results folder exists here and none was relocated. A
+ * saved check bound to another workspace is continued, or set aside, where it is. Null: the results folder is used.
+ */
+export function ownWorkspaceRoute(found: {
+  savedHere: boolean;
+  savedElsewhere: boolean;
+  missing: boolean;
+  relocated: boolean;
+}): 'fresh' | 'saved' | null {
+  if (found.savedHere) return 'saved';
+  if (found.savedElsewhere || !found.missing || found.relocated) return null;
+  return 'fresh';
+}
+
+/** Whether a results folder is missing here: none is named, or the one named does not exist on this machine. */
+async function resultsFolderMissing(resultsPath: string | null): Promise<boolean> {
+  if (!resultsPath) return true;
+  return fs.lstat(resultsPath).then(
+    () => false,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return true;
+      throw error;
+    }
+  );
+}
+
+/** Whether the check's workspace is the attempt's own results folder, which carries its ownership record. */
+const ownsFolder = (options: Pick<Options, 'foreign' | 'folderless'>) => !options.foreign && !options.folderless;
+
+async function runChosen(
+  chosen: Candidate,
+  entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
+  selection: Selection,
+  options: Options,
+  deliveryKey: string | undefined
+): Promise<number> {
+  const { signal, ui } = options;
+  const { attempt } = chosen;
+  const { index, foreign } = options;
+  options = {
+    ...options,
+    // HW-C2: another participant's result is named by its run number, the selector that finds it again.
+    attemptSelector: foreign
+      ? async () => String(foreign.runNumber)
+      : async () => verificationHintSelector(attempt, (await index.read?.().catch(() => null)) ?? []),
+  };
+  if (selection.yes) await ui.line(candidateLabel(chosen));
+  // #92 B5: what verification does is said on every path, including a resumed run that skips the pre-run card; the
+  // routes, estimate and history are that card, shown before the cap question.
+  await ui.line(verificationWarning);
+  if (!ui.card) await ui.line('Subscription usage is shown at equivalent API prices.');
+  await privateDirectory(options.root, true);
+  const root = await fs.realpath(options.root);
+  const release = await acquirePathLock(root, path.join(root, chosen.attempt.attemptId)).catch((error) => {
+    if (!(error instanceof PathLockBusy)) throw error;
+    return null;
+  });
+  if (!release) {
+    await ui.line('Another verification is running for this attempt.');
+    return EXIT.setup;
+  }
+  try {
+    if (
+      options.verificationStatementSpike &&
+      !(await spikeCanStart(root, chosen.attempt.attemptId, chosen.resultRevisionId))
+    ) {
+      await ui.line('The statement spike requires a fresh verification or a forecast-free preflight with no dispatch.');
+      return EXIT.setup;
+    }
+    // #106: a relocation that finished before this lock leaves the selection naming the earlier folder.
+    const relocated = await options.relocatedFolder?.(chosen.attempt.attemptId);
+    const real = (location: string) => fs.realpath(location).catch(() => location);
+    const selectedFolder = chosen.attempt.resultsPath;
+    if (relocated && (!selectedFolder || (await real(relocated)) !== (await real(selectedFolder)))) {
+      await ui.line(
+        "This attempt's results folder was relocated. Run " +
+          options.commandName +
+          ' sync, then ' +
+          options.commandName +
+          ' verify again.'
+      );
+      return EXIT.setup;
+    }
+    const retained = (await pendingVerification(root)).get(chosen.attempt.attemptId);
+    // #112: another command may have published or set aside the saved check before this one took the lock.
+    if (
+      options.retainedOnly &&
+      (retained?.start.idempotencyKey !== deliveryKey ||
+        retained?.start.resultRevisionId !== chosen.resultRevisionId ||
+        !(await retainedVerificationDelivery(retained.directory).catch(() => null)) ||
+        (await verificationFinishedLocally(retained.directory).catch(() => null)))
+    ) {
+      await ui.line(retainedDeliveryGone);
+      return EXIT.setup;
+    }
+    let setAside: string | undefined;
+    if (
+      retained?.start.resultRevisionId === chosen.resultRevisionId &&
+      !(await verificationFinishedLocally(retained.directory))
+    ) {
+      // #92 B5: one choice that says what continuing keeps (the routes the saved run started with).
+      const saved = retained.start.routes.map((route) => routeText(route)).join(' and ');
+      // #92 B5: the question says where the saved run stopped and what it spent.
+      const progress = await savedVerificationProgress(retained.directory);
+      const last = progress.finished.at(-1);
+      // A finished check whose publication did not complete only needs publishing (carried B5-F31).
+      // Only the question's wording depends on it: a damaged record must not block setting the run aside.
+      const delivery = await retainedVerificationDelivery(retained.directory).catch(() => null);
+      // #92 B5: a run paused at its cap can also be published as it stands, as its pause message says.
+      const partial = selection.yes ? null : await retainedVerificationCapPause(retained.directory);
+      // A saved finish of another participant's result that refuses a new check can only be delivered (HW-C2).
+      const deliveryOnly = options.retainedOnly || !!options.foreign?.deliveryOnly;
+      const resume = selection.yes
+        ? 'continue'
+        : await ui.choose(
+            'A saved verification of ' +
+              chosen.attempt.problem.target +
+              (delivery
+                ? ' is saved and waiting to be published'
+                : last
+                  ? ' stopped after its ' + last
+                  : ' stopped before finishing a phase') +
+              (progress.restored || progress.unknownSpend ? ' · ' + savedSpendText(progress, usdText) : '') +
+              '.' +
+              (delivery
+                ? ' Continuing publishes it without more provider work.'
+                : ' Continuing keeps the routes it started with' + (saved ? ': ' + saved : '') + '.'),
+            [
+              { value: 'continue', label: 'Continue the saved verification' },
+              // #112: from a Windows-backed folder only the saved check can be published; nothing new starts.
+              ...(partial && !deliveryOnly
+                ? [{ value: 'publish', label: 'Publish the saved work as an incomplete check' }]
+                : []),
+              ...(deliveryOnly ? [] : [{ value: 'aside', label: 'Set it aside and start a new verification' }]),
+              { value: 'cancel', label: 'Cancel' },
+            ],
+            'continue',
+            signal
+          );
+      if (resume === null) {
+        await ui.line(
+          'Use an interactive terminal or ' + options.commandName + ' verify <target or attempt ID> --yes.'
+        );
+        return EXIT.usage;
+      }
+      if (resume === 'cancel') return EXIT.ok;
+      if (resume === 'continue') {
+        signal.throwIfAborted();
+        // The saved phases collapse to one line; each is used without being repeated.
+        if (ui.card && progress.restored)
+          await runStage(
+            ui,
+            'Restoring the saved verification…',
+            async () => progress,
+            () =>
+              'Restored ' +
+              progress.restored +
+              ' saved phase' +
+              (progress.restored === 1 ? '' : 's') +
+              ' · ' +
+              usdText(progress.spentMicrousd) +
+              (progress.minimum ? spendMinimumLabel : '') +
+              (progress.unknownSpend ? ' settled, the rest unavailable' : '')
+          );
+        const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
+        if (typeof outcome === 'number') return outcome;
+        if (deliveryOnly) return outcome.code;
+        if (selection.yes) {
+          await ui.line('Run verify interactively to start a separate verification with a new cap.');
+          return outcome.code;
+        }
+        if (
+          (await ui.confirm(
+            'Set aside this saved run and start a separate verification with your current provider settings and a new cap?',
+            signal
+          )) !== true
+        ) {
+          return outcome.code;
+        }
+      } else if (resume === 'publish' && partial) {
+        signal.throwIfAborted();
+        await retainVerificationJson(retained.directory, 'delivery.json', partial);
+        const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
+        return typeof outcome === 'number' ? outcome : outcome.code;
+      } else signal.throwIfAborted();
+      setAside = retained.directory;
+    }
+    const outcome = await prepareStatement(
+      chosen,
+      entries,
+      selection,
+      options,
+      root,
+      setAside ? { setAside } : undefined
+    );
+    return typeof outcome === 'number' ? outcome : outcome.code;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (
+      error instanceof SavedVerificationRouteUnavailable ||
+      error instanceof VerificationDraftError ||
+      error instanceof VerificationSourceTreeError ||
+      error instanceof VerificationToolchainError ||
+      error instanceof VerificationWorkspaceError ||
+      error instanceof ImmutableFileError
+    ) {
+      await ui.line(
+        error instanceof VerificationWorkspaceError
+          ? verificationWorkspaceMessage(error.reason, options.commandName)
+          : error.message
+      );
+      return EXIT.setup;
+    }
+    if (error instanceof LaunchServiceError && error.code === 'POLICY_UNAVAILABLE') {
+      await ui.line('The ColdHarvest service has no active verification policy for your default provider.');
+      return EXIT.setup;
+    }
+    throw error;
+  } finally {
+    await release();
+  }
+}

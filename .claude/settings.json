@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PROJECT_DIR}/scripts/format-on-agent-stop.mts"],
+            "timeout": 120,
+            "statusMessage": "Formatting changed ColdHarvest source"
+          }
+        ]
+      }
+    ]
+  }
+}

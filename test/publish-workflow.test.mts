@@ -1,0 +1,4855 @@
+import { publicationIneligibilityText, publicationLaneSchema } from '@coldharvest/contracts/go-v2';
+import { profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
+import {
+  draftPrivacy,
+  publicationAuthor,
+  publicationAuthorStopUnconfirmed,
+  savedPublicationAuthors,
+} from '../src/launch/publish/author.ts';
+import { legacyPublicationSpend, providerNatives } from './helpers/launch-native.mts';
+import { verificationCommandLog } from '../src/launch/verification-runner.ts';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkRehype from 'remark-rehype';
+import type { Element, ElementContent, Root, RootContent } from 'hast';
+import { verificationScopeDetails } from '../src/launch/verify-output.ts';
+import { publicationNovelty } from '../src/launch/publish/evidence.ts';
+import { publicationCollectionEntry, printedCollectionCredit } from '../src/launch/publish/collection.ts';
+import { publicationPoserAttribution, publicationPoserMaxLength } from '../src/launch/publish/poser.ts';
+import { publicationWorkflowUi } from '../src/launch/publish/command.ts';
+import { PassThrough } from 'node:stream';
+import { publicationHeadline } from '../src/launch/publish/presentation.ts';
+import {
+  announcementDraft,
+  editorialPublicationReadmeOpening,
+  publicationReadmeInstructions,
+  withoutDanglingReadmeLinks,
+  publicationReadmeAnchors,
+} from '../src/launch/publish/readme.ts';
+import { publicationRestatement } from '../src/launch/publish/restatement.ts';
+import { publicationScanner } from '../src/launch/publish/privacy.ts';
+import { reviewedProofCitations } from '../src/launch/publish/reviewed-proof.ts';
+import { SavedReadmeReviewError } from '../src/launch/publish/scope-review.ts';
+import { publicationManuscript } from './helpers/publication-announcement.mts';
+import { EXIT } from '../src/exit-codes.ts';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
+import type { PublicationGitHub } from '../src/launch/publish/github.ts';
+import {
+  publicationAttribution,
+  publicationRecoveryContexts,
+  publicationCapMicrousd,
+  publicationRoute,
+  type PublicationModelRequest,
+  type PublicationRoute,
+  PublicationMeasuredError,
+  PublicationStopError,
+} from '../src/launch/publish/model.ts';
+import { publicationAbout } from '../src/launch/publish/metadata.ts';
+import { formatRetainedPublicationOutreach } from '../src/launch/publish/outreach.ts';
+import { publicationDocuments, type PublicationSourceFile } from '../src/launch/publish/package.ts';
+import {
+  publicationWarning,
+  publicationWarnings,
+  runPublication,
+  type PublicationAttempt,
+  type PublicationEvidence,
+  type PublicationRecord,
+  type PublicationWorkflow,
+} from '../src/launch/publish/workflow.ts';
+
+const statement = 'theorem result : 1 = 1 := rfl';
+const date = '2026-11-18';
+const verifyFixture = '#!/bin/sh\nset -eu\ntest -s Verification.lean\ntest -s SOURCE_SHA256SUMS\ntest ! -e original\n';
+const repo = 'https://github.com/synthetic-author/checked-result';
+const authorName = 'Fixture Researcher';
+const route: PublicationRoute = {
+  role: 'publish',
+  provider: 'openai',
+  tier: 'frontier',
+  model: 'fixture-frontier',
+  effort: 'high',
+  mode: 'subscription',
+};
+
+function publicationAttempt(): PublicationAttempt {
+  return {
+    id: 'attempt-a',
+    target: 'CH-40',
+    title: 'A scoped question',
+    result: 'partial',
+    latestVerification: { id: 'verify-a', passed: true, checkedAt: '2026-11-19T19:00:00.000Z' },
+    latestNovelty: { id: 'novelty-a', verdict: 'inconclusive', checkedAt: date + 'T11:00:00.000Z' },
+    earlierRepos: [],
+  };
+}
+
+function source(path: string, value: string): PublicationSourceFile {
+  return {
+    path,
+    sha256: createHash('sha256').update(value).digest('hex'),
+    byteLength: Buffer.byteLength(value),
+    async *open() {
+      yield Buffer.from(value);
+    },
+  };
+}
+
+function evidence(): PublicationEvidence {
+  const paper = 'Paper Author — paper-author@example.test';
+  return {
+    selection: { attemptId: 'attempt-a', verifyCheckId: 'verify-a', noveltyCheckId: 'novelty-a' },
+    resultFacts: {
+      reviewedResult: 'A graph refutes the proposed reduction.',
+      mainDeclaration: 'Synthetic.result',
+      declarationFile: 'Synthetic/Supporting.lean',
+      axioms: [],
+    },
+    subjects: ['Graph Theory', 'Combinatorics', 'GRAPH THEORY', 'Algebra & Number Theory'],
+    publicEvidence: ['2026-11-18. The archived novelty search was inconclusive.'],
+    exclusions: { privateFileSha256: [], privateTexts: ['Private fixture observation'] },
+    package: {
+      checked: [
+        source('Synthetic/Supporting.lean', '-- Exact checked bytes\r\n'),
+        source('Verification.lean', statement),
+        source('lake-manifest.json', '{}\n'),
+        source('lakefile.toml', 'name = "Synthetic"\n'),
+        source('lean-toolchain', 'leanprover/lean4:v4.35.0\n'),
+        source('TOOLCHAIN.json', '{}\n'),
+        source('evidence/build.log', 'Build passed.\n'),
+        source('evidence/kernel-check.log', 'Replay passed.\n'),
+        source('evidence/verification.json', '{}\n'),
+      ],
+      proof: {
+        statement,
+        declarations: ['Synthetic.result'],
+        usesNativeDecide: false,
+        leanVersion: '4.35.0',
+        mathlibRevision: 'bbbbbbbb',
+      },
+      embedsThirdPartyMaterial: false,
+    },
+    outreach: {
+      statementReview: 'A graph refutes the proposed reduction.',
+      claim: {
+        kind: 'counterexample',
+        statement: 'There is a graph with no single-vertex reduction satisfying the bounds.',
+        refutedStatement: 'The reduction property holds for every graph in the class.',
+        scope: { kind: 'partial', remaining: 'Conjecture 40' },
+      },
+      papers: [{ text: paper, authors: [{ name: { start: 0, end: 12 }, contact: { start: 15, end: paper.length } }] }],
+      question: { url: 'https://papers.example.test/v2#section-5', location: 'Section 5, Question 1' },
+    },
+  };
+}
+
+function modelOutput(request: { context: Pick<PublicationModelRequest['context'], 'author' | 'copyright'> }) {
+  return {
+    slug: 'checked-result',
+    documents: {
+      ...Object.fromEntries(publicationDocuments.map((name) => [name, 'Generated ' + name + '\n'])),
+      LICENSE: 'Client supplies the license.',
+      NOTICE: null,
+      'CITATION.cff': JSON.stringify({
+        'cff-version': '1.2.0',
+        title: 'Author supplied an alternate title',
+        message: 'Cite this repository.',
+        authors: [{ 'family-names': request.context.author }],
+      }),
+      'verify.sh': verifyFixture,
+      'README.md': publicationManuscript(
+        'A synthetic proof',
+        'There is a graph with no single-vertex reduction satisfying the bounds.',
+        'Synthetic.result',
+        request.context.copyright,
+        date
+      ),
+    },
+  };
+}
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'publication-workflow-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workParent = join(root, 'work');
+  const recoveryParent = join(root, 'recovery');
+  await mkdir(workParent);
+  await mkdir(recoveryParent);
+  const events: string[] = [];
+  const lines: string[] = [];
+  const drafts: string[] = [];
+  const records: { attemptId: string; record: PublicationRecord }[] = [];
+  const picks: { value: string; label: string }[][] = [];
+  const requests: PublicationModelRequest[] = [];
+  const staged = new Map<string, string>();
+  const input = evidence();
+  const controller = new AbortController();
+  const account = { id: 123, login: 'synthetic-author', name: authorName, email: 'publisher@example.test' };
+  const github: PublicationGitHub = {
+    account,
+    async checkPrerequisites() {},
+    async confirmTopics() {},
+    async publish(parent, checked, suggestedSlug, prompt, preflight) {
+      events.push('git');
+      assert.equal(parent, recoveryParent);
+      const slug = await prompt({ initialValue: suggestedSlug, taken: false });
+      if (!slug) return null;
+      const destination = 'https://github.com/synthetic-author/' + slug;
+      assert.ok(preflight);
+      preflight.signal.throwIfAborted();
+      const history = await preflight.validate(destination);
+      assert.equal(typeof history, 'string');
+      const recoveryPath = await mkdtemp(join(recoveryParent, 'publication-git-'));
+      const recoveryHistory = join(recoveryPath, 'publication-history.json');
+      await writeFile(recoveryHistory, history!, { mode: 0o600 });
+      try {
+        await preflight.checkCurrent?.();
+      } catch (error) {
+        await rm(recoveryHistory);
+        throw error;
+      }
+      events.push('create');
+      staged.clear();
+      for (const name of await readdir(checked.root))
+        if (name.endsWith('.md')) staged.set(name, await readFile(join(checked.root, name), 'utf8'));
+      const verification = input.package.checked.find((file) => file.path === 'Verification.lean')!;
+      assert.equal(
+        createHash('sha256')
+          .update(await readFile(join(checked.root, 'Verification.lean')))
+          .digest('hex'),
+        verification.sha256
+      );
+      assert.equal(
+        await readFile(join(checked.root, 'Synthetic', 'Supporting.lean'), 'utf8'),
+        '-- Exact checked bytes\r\n'
+      );
+      events.push('push');
+      return {
+        repo: destination,
+        createdAt: '2026-11-20T00:00:00.000Z',
+        commit: 'a'.repeat(40),
+        visibilityAtCreation: 'private',
+        githubRepositoryId: 100 + records.length,
+        recoveryPath,
+        async acknowledgeRecorded() {
+          events.push('acknowledge');
+          return null;
+        },
+      };
+    },
+  };
+  const options: PublicationWorkflow = {
+    commandName: 'ch',
+    async reviewReadme() {
+      return { verdict: 'approved', spendMicrousd: 0 };
+    },
+    async readAttempts() {
+      return [publicationAttempt()];
+    },
+    async resolveRoute() {
+      return publicationRoute('openai', [{ ...route, provider: 'anthropic', model: 'other-frontier' }, route]);
+    },
+    now: new Date('2026-11-20T12:00:00.000Z'),
+    signal: controller.signal,
+    workParent,
+    recoveryParent,
+    ui: {
+      async choose(_message, choices, initial) {
+        events.push('pick');
+        picks.push([...choices]);
+        return initial;
+      },
+      async line(message) {
+        lines.push(message);
+      },
+      async confirm() {
+        return true;
+      },
+    },
+    async handoff(_, publication) {
+      events.push('draft');
+      assert.ok(publication.email);
+      drafts.push(formatRetainedPublicationOutreach(publication.email));
+    },
+    async promptSlug({ initialValue }) {
+      events.push('slug');
+      return initialValue;
+    },
+    async connectGitHub() {
+      events.push('login');
+      return github;
+    },
+    async readEvidence(selection) {
+      events.push('evidence');
+      return { ...input, selection: input.selection.attemptId === selection.attemptId ? input.selection : selection };
+    },
+    async author(request, meter) {
+      requests.push(request);
+      return meter.request(3_000_000, async () => {
+        events.push('model');
+        return { output: modelOutput(request), spendMicrousd: 2_250_000 };
+      });
+    },
+    certifyProof: async () => 'a'.repeat(64),
+    runner: {
+      async run(work, entry) {
+        events.push('replay');
+        assert.match(work, /publication-replay-/);
+        assert.equal(entry, './verify.sh');
+        assert.match(await readFile(join(work, entry), 'utf8'), /exec .+replay-lean\.sh/);
+        // Exercise forwarding using a fixture replay in the already isolated temporary copy.
+        await writeFile(join(work, 'scripts/replay-lean.sh'), verifyFixture);
+        await promisify(execFile)(entry, [], { cwd: work });
+        await writeFile(join(work, 'Verification.lean'), 'A replay-only mutation.');
+        return { exitCode: 0 };
+      },
+    },
+    async record(attemptId, record) {
+      events.push('record');
+      records.push({ attemptId, record });
+    },
+  };
+  const stagedFiles = () => staged;
+  return { options, input, github, events, lines, drafts, records, picks, requests, controller, stagedFiles };
+}
+
+test('publication drafts checked documents within the same cap for each dedicated provider and access mode', async (t) => {
+  for (const provider of ['openai', 'anthropic'] as const) {
+    for (const mode of ['api_key', 'subscription'] as const) {
+      const issued = {
+        role: 'publish',
+        tier: 'publication',
+        provider,
+        mode,
+        model: provider === 'openai' ? 'gpt-6.1-terra' : 'claude-sonnet-5-5',
+        effort: 'medium',
+      } as const;
+      const { options, records, requests } = await fixture(t);
+      options.resolveRoute = async () => publicationRoute(provider, [issued]);
+      assert.equal(await runPublication(options), 0);
+      assert.deepEqual(requests[0]?.route, issued);
+      assert.equal(requests[0]?.maxSpendMicrousd, 15_000_000);
+      assert.equal(records[0]?.record.model, issued.model);
+      assert.equal(records[0]?.record.spendUsd, 2.25);
+      assert.equal(records[0]?.record.noveltyCheckId, 'novelty-a');
+    }
+  }
+  assert.deepEqual(publicationRoute(route.provider, [route]), route);
+});
+
+test('refutation publication links the edition and keeps a partial checked witness scoped', async (t) => {
+  const { options, input, github, drafts, requests } = await fixture(t);
+  const assertion = {
+    statement: 'Every graph in the class admits the proposed reduction.',
+    sourceVersion: 'Second edition',
+  };
+  input.outreach.question = { ...input.outreach.question, location: 'Theorem 3', assertion };
+  input.outreach.claim.outcome = 'partial';
+  input.outreach.claim.scope = {
+    kind: 'partial',
+    covered: 'The class of graphs admitted by the verified witness.',
+    remaining: 'The rest of the published assertion falls outside this formalization.',
+  };
+  const publish = github.publish.bind(github);
+  github.publish = async (parent, checked, suggest, prompt, preflight) => {
+    const readme = await readFile(join(checked.root, 'README.md'), 'utf8');
+    assert.match(readme, /Published assertion.*Theorem 3, Second edition/);
+    assert.match(readme, /Partial answer/);
+    assert.doesNotMatch(readme, /The rest of the published assertion falls outside/);
+    const provenance = await readFile(join(checked.root, 'PROVENANCE.md'), 'utf8');
+    assert.ok(provenance.includes(assertion.statement));
+    assert.ok(readme.includes(input.package.proof.statement));
+    return publish(parent, checked, suggest, prompt, preflight);
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(requests[0]!.context.originalQuestion.assertion, assertion);
+  assert.match(requests[0]!.instructions.join('\n'), /exact published assertion/);
+  assert.match(drafts[0]!, /Subject: Lean-checked result: A scoped question/);
+  assert.match(drafts[0]!, /addresses only part of the original question/);
+  assert.doesNotMatch(drafts[0]!, /Theorem 3|Second edition|Outside the checked scope/);
+});
+
+test('identical drafting text has separate recovery bindings for each selected check and authenticated account', async (t) => {
+  const { options, github, input } = await fixture(t);
+  const current = publicationAttempt();
+  options.readAttempts = async () => [current];
+  options.readEvidence = async (selection) => ({ ...input, selection });
+  let account = { ...github.account };
+  options.connectGitHub = async () => ({ ...github, account });
+  const bindings: string[] = [];
+  options.recoverAuthors = async function* (_request, binding) {
+    bindings.push(binding);
+  };
+  options.ui.confirm = async () => false;
+  const check = () => runPublication(options);
+  await check();
+  await check();
+  assert.equal(bindings[0], bindings[1]);
+  account = { ...account, id: account.id + 1 };
+  await check();
+  account = { ...github.account, login: 'second-author' };
+  await check();
+  account = github.account;
+  current.latestNovelty = { ...current.latestNovelty!, id: 'novelty-b' };
+  await check();
+  current.latestNovelty = publicationAttempt().latestNovelty;
+  current.latestVerification = { ...current.latestVerification!, id: 'verify-b' };
+  await check();
+  assert.equal(new Set(bindings.slice(1)).size, 5);
+});
+
+test('runs the independent workflow through clean replay, private push, history and exact copyable draft', async (t) => {
+  const { options, events, lines, drafts, records, picks, requests } = await fixture(t);
+  options.showPublished = true;
+  options.readAttempts = async () => [
+    { ...publicationAttempt(), earlierRepos: ['https://github.com/synthetic-author/earlier'] },
+  ];
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(events, [
+    'pick',
+    'login',
+    'evidence',
+    'model',
+    'replay',
+    'git',
+    'slug',
+    'create',
+    'push',
+    'record',
+    'draft',
+    'acknowledge',
+  ]);
+  assert.equal(picks[0]?.length, 1);
+  assert.match(
+    picks[0]?.[0]?.label ?? '',
+    /CH-40.*A scoped question.*Verified 2026-11-19.*Novelty checked 2026-11-18.*earlier/
+  );
+  assert.match(lines.at(-1)!, /^Pushed https:\/\/github\.com\/synthetic-author\/.* · private · (?:\d+m )?\d+s$/);
+  assert.deepEqual(lines.slice(0, -1), [
+    publicationWarning,
+    'Subscription usage is shown at equivalent API prices. Usage can exceed $15 in one session. The allowance covers drafting and README scope review. The ledger is checked before repository creation.',
+    'Preparing the checked proof…',
+    'Writing publication documents…',
+    'Publication documents written · $2.25 API-equivalent',
+    'Reviewing README scope…',
+    'Publication spend: $2.25 API-equivalent.',
+    'Checking publication package…',
+    'Creating private repository…',
+  ]);
+  const request = requests[0]!;
+  assert.deepEqual(request.route, route);
+  assert.equal(request.maxSpendMicrousd, publicationCapMicrousd);
+  assert.equal(request.context.author, authorName);
+  assert.equal(request.context.title, 'A scoped question');
+  assert.equal(request.context.target, 'CH-40');
+  assert.equal(request.context.verifiedAt, '2026-11-19T19:00:00.000Z');
+  assert.match(
+    request.instructions.join(' '),
+    /Return placeholders for REPRODUCE.md, scripts\/install-lean.sh, scripts\/fetch-deps.sh, scripts\/check-package.py, verify.sh and scripts\/audit.py/
+  );
+  assert.match(request.instructions.join(' '), /client inserts the exact source code/);
+  assert.match(
+    request.instructions.join(' '),
+    /client supplies the public title and claim box from the approved verification/i
+  );
+  assert.match(
+    request.instructions.join(' '),
+    /Under “The question and what is proved”.*display math.*client supplies the status table/i
+  );
+  assert.match(request.instructions.join(' '), /Under “Proof overview”.*top-level numbered list/);
+  assert.match(request.instructions.join(' '), /plain Markdown.*without raw HTML.*packaged paths/);
+  assert.match(request.instructions.join(' '), /only keys are cff-version.*no other keys.*Omit all other CFF metadata/);
+  assert.equal(request.context.copyright, 'Copyright 2026 Fixture Researcher.');
+  assert.ok(request.context.checked.some(({ path }) => path === 'Synthetic/Supporting.lean'));
+  assert.ok(
+    request.context.sourceEvidence?.included.some(
+      ({ path, text }) => path === 'Synthetic/Supporting.lean' && text === '-- Exact checked bytes\r\n'
+    )
+  );
+  assert.ok(!request.context.sourceEvidence?.included.some(({ path }) => path === 'Verification.lean'));
+  assert.ok(!request.context.sourceEvidence?.included.some(({ path }) => path.startsWith('evidence/')));
+  const serialized = JSON.stringify(request);
+  assert.doesNotMatch(serialized, /\.github\/|verify\.yml|\bworkflows?\b|GitHub Actions/iu);
+  assert.doesNotMatch(serialized, /Private fixture observation|publisher@example|paper-author@example/);
+  assert.match(serialized, /VERIFICATION_REPORT\.md/);
+  assert.equal(records[0]?.attemptId, 'attempt-a');
+  const record = records[0]!.record;
+  assert.equal(record.repo, repo);
+  assert.equal(record.verifyCheckId, 'verify-a');
+  assert.equal(record.noveltyCheckId, 'novelty-a');
+  assert.equal(record.visibilityAtCreation, 'private');
+  assert.equal(record.provider, 'openai');
+  assert.equal(record.model, 'fixture-frontier');
+  assert.equal(record.spendUsd, 2.25);
+  assert.match(record.email!.body, /addresses only part of the original question/);
+  assert.doesNotMatch(record.email!.body, /Outside the checked scope/);
+  assert.doesNotMatch(drafts[0] ?? '', /Gmail:|Mailto:|Compose links/);
+  assert.match(drafts[0] ?? '', /Subject: Lean-checked result: A scoped question/);
+  assert.deepEqual(await readdir(options.workParent), []);
+});
+
+test('#156 H2-1: a novelty check corrected after the list was read is chosen again, before anything is spent', async (t) => {
+  const { options, events, requests } = await fixture(t);
+  const chosen = publicationAttempt().latestNovelty!;
+  const read = options.readEvidence;
+  options.readEvidence = async (selection, signal) => ({
+    ...(await read(selection, signal)),
+    novelty: { ...chosen, headline: 'A corrected headline.' } as never,
+  });
+  await assert.rejects(runPublication(options), /novelty check was updated since the list was read/);
+  assert.equal(requests.length, 0);
+  assert(!events.includes('model'));
+  // The same text as the list's goes on as before.
+  const same = await fixture(t);
+  const sameRead = same.options.readEvidence;
+  same.options.readEvidence = async (selection, signal) => ({
+    ...(await sameRead(selection, signal)),
+    novelty: publicationAttempt().latestNovelty! as never,
+  });
+  assert.equal(await runPublication(same.options), 0);
+  assert(same.events.includes('model'));
+});
+
+test('outreach-only metadata preserves every byte of the existing paid authoring request', async (t) => {
+  const before = await fixture(t);
+  const after = await fixture(t);
+  const secondary = 'https://doi.org/10.1000/secondary';
+  for (const { input } of [before, after]) {
+    input.recordedCitations = { urls: [secondary], originals: [{ url: secondary, title: 'The original paper' }] };
+  }
+  before.input.outreach.sourceCitations = [secondary];
+  after.input.outreach.sourceCitations = [];
+  after.input.outreach.paperTitle = 'Different byline lookup metadata';
+  before.input.package.citationUrls = [
+    before.input.outreach.question.url,
+    secondary,
+    'https://example.org/resolved-secondary',
+  ];
+  after.input.package.citationUrls = [after.input.outreach.question.url, secondary];
+  after.input.outreach.searchLimits = ['Only abstracts were available.'];
+  const runner = after.options.runner;
+  after.options.runner = {
+    async run(work, entry, signal) {
+      assert.match(
+        await readFile(join(work, 'PRIOR_ART.md'), 'utf8'),
+        /## Recorded search limits\s+Only abstracts were available/
+      );
+      return runner.run(work, entry, signal);
+    },
+  };
+  assert.equal(await runPublication(before.options), 0);
+  assert.equal(await runPublication(after.options), 0);
+  assert.deepEqual(after.requests[0]!.context.originalQuestion, before.requests[0]!.context.originalQuestion);
+  assert.equal(JSON.stringify(after.requests[0]), JSON.stringify(before.requests[0]));
+  assert.doesNotMatch(after.records[0]!.record.email!.body, /Only abstracts were available/);
+});
+
+test('About keeps a complete result with its qualifiers or names the checked topic and points to the statement', () => {
+  const claim = {
+    kind: 'proof',
+    statement: 'True',
+    scope: { kind: 'full', covered: 'Only finite planar graphs.' },
+  } as const;
+  const result = {
+    reviewedResult: 'Every graph admits this coloring.',
+    title: 'Graph coloring',
+    claim,
+    statementReview: 'Every graph admits this coloring. Only finite planar graphs.',
+  };
+  const about = publicationAbout(result, true, []).description;
+  assert.match(about, /Every graph admits this coloring.*Only finite planar graphs/);
+  const long = publicationAbout(
+    { ...result, reviewedResult: 'Only for ' + 'bounded weights and '.repeat(60) + 'finite planar graphs.' },
+    true,
+    []
+  ).description;
+  assert.ok(long.length <= 350);
+  assert.match(long, /Graph coloring.*formal statement.*Native evaluation/);
+  assert.doesNotMatch(long, /bounded weights|Only finite planar graphs/);
+  const condition = 'The graph is planar.';
+  const qualified = {
+    ...result,
+    statementReview: result.reviewedResult + ' ' + condition,
+    claim: {
+      ...claim,
+      scope: { ...claim.scope, covered: 'Every graph admits this coloring.', assumptions: [condition] },
+    },
+  };
+  assert.match(
+    publicationAbout(qualified, false, []).description,
+    /Every graph admits this coloring.*The graph is planar/
+  );
+  const overflow = publicationAbout(
+    { ...qualified, reviewedResult: result.reviewedResult.repeat(14) },
+    true,
+    []
+  ).description;
+  assert.doesNotMatch(overflow, /Every graph|The graph is planar/);
+  assert.match(overflow, /Graph coloring.*formal statement.*Scope: full.*Native evaluation/);
+  const stale = 'Still awaiting verification.';
+  const unconfirmed = publicationAbout(
+    {
+      ...qualified,
+      reviewedResult: stale,
+      claim: { ...claim, scope: { ...claim.scope, covered: stale, assumptions: [stale] } },
+    },
+    false,
+    []
+  ).description;
+  assert.doesNotMatch(unconfirmed, /awaiting verification/);
+});
+
+test('the private repository receives the scoped result and deduplicated subject topics from the selected check', async (t) => {
+  const { options, github } = await fixture(t);
+  const publish = github.publish;
+  let set = 0;
+  github.publish = async (...args) => {
+    assert.deepEqual(args[4]?.about, {
+      description:
+        'Lean-checked. Partial answer. Target: CH-40: A scoped question. See the checked statement for the result and its hypotheses.',
+      topics: ['lean4', 'mathlib', 'formal-proof', 'graph-theory', 'combinatorics', 'algebra-number-theory'],
+    });
+    return publish(...args);
+  };
+  github.confirmTopics = async (pushed, topics) => {
+    assert.equal(pushed.repo, repo);
+    assert.equal(pushed.githubRepositoryId, 100);
+    assert.deepEqual(topics, [
+      'lean4',
+      'mathlib',
+      'formal-proof',
+      'graph-theory',
+      'combinatorics',
+      'algebra-number-theory',
+    ]);
+    set++;
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(set, 1);
+});
+
+test('presents only the eligible latest verification and novelty combinations', async (t) => {
+  const { options, picks, events } = await fixture(t);
+  const attempt = publicationAttempt();
+  const prior = {
+    id: 'novelty-a',
+    verdict: 'prior_partial' as const,
+    checkedAt: date,
+    relatedWork: 'Earlier work.',
+    distinction: 'A distinct claim.',
+  };
+  options.readAttempts = async () => [
+    { ...attempt, id: 'inconclusive' },
+    { ...attempt, id: 'no-prior', latestNovelty: { id: 'novelty-a', checkedAt: date, verdict: 'no_prior_found' } },
+    { ...attempt, id: 'standard', result: 'standard_met', latestNovelty: prior },
+    { ...attempt, id: 'partial', latestNovelty: prior },
+    { ...attempt, id: 'prior-found', latestNovelty: { id: 'novelty-a', checkedAt: date, verdict: 'prior_found' } },
+    { ...attempt, id: 'missing-novelty', latestNovelty: null },
+    { ...attempt, id: 'superseded', latestVerification: { id: 'verify-later', checkedAt: date, passed: false } },
+  ];
+  const choose = options.ui.choose;
+  options.ui.choose = async (message, values, initial, signal) => {
+    await choose(message, values, initial, signal);
+    return null;
+  };
+  assert.equal(await runPublication(options), 2);
+  assert.deepEqual(
+    picks[0]?.map(({ value }) => value),
+    ['inconclusive', 'no-prior', 'standard']
+  );
+  assert.deepEqual(events, ['pick']);
+});
+
+test('no candidate explains both reasons without selection, login, evidence or a provider call', async (t) => {
+  const { options, events, lines } = await fixture(t);
+  const attempt = publicationAttempt();
+  options.readAttempts = async () => [{ ...attempt, latestVerification: null }];
+  assert.equal(await runPublication(options), 0);
+  options.readAttempts = async () => [{ ...attempt, latestNovelty: null }];
+  // #156 B5: the hint names the command this run was invoked by.
+  options.commandName = 'npx coldharvest';
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(events, []);
+  assert.deepEqual(lines, [
+    'Nothing to publish. No attempt has a passed verification. Run ch sync to refresh the local check history.',
+    'Nothing to publish. No passed verification has a qualifying novelty check. Run npx coldharvest sync to refresh the local check history.',
+  ]);
+});
+
+test('an unavailable source or unresolved push is excluded before authoring', async (t) => {
+  const { options, events, lines } = await fixture(t);
+  for (const publicationBlock of [
+    'The checked project adopted external Lean source without recorded redistribution permission.',
+    'A saved private repository for this attempt still has an unconfirmed push.',
+  ]) {
+    options.readAttempts = async () => [{ ...publicationAttempt(), publicationBlock }];
+    assert.equal(await runPublication(options), 0);
+    assert.equal(lines.at(-1), 'Nothing to publish. ' + publicationBlock);
+  }
+  assert.deepEqual(events, []);
+});
+
+test('replay setup requires a usable fresh route or an accepted saved draft before dispatch', async (t) => {
+  const { options, events } = await fixture(t);
+  let hasLocalReceipt = false;
+  options.checkAuthorAccess = (binding) => {
+    if (binding && hasLocalReceipt) return;
+    throw new Error('Missing provider key.');
+  };
+  options.prepareReplay = async () => {
+    events.push('setup');
+  };
+  await assert.rejects(runPublication(options), /Missing provider key/);
+  assert.ok(!events.includes('evidence') && !events.includes('setup') && !events.includes('model'));
+  hasLocalReceipt = true;
+  options.recoverAuthors = async function* () {
+    yield {
+      spendMicrousd: 2_250_000,
+      author: (draft, meter) =>
+        meter.request(2_250_000, async () => {
+          events.push('saved');
+          const output = modelOutput(draft);
+          output.documents['README.md'] = output.documents['README.md'].replace(/^```lean\n[\s\S]*?^```$/m, '');
+          assert.ok(!output.documents['README.md'].includes(statement));
+          return { output, spendMicrousd: 2_250_000 };
+        }),
+    };
+  };
+  options.ui.confirm = async () => false;
+  await assert.rejects(runPublication(options), /Missing provider key/);
+  assert.ok(!events.includes('setup'));
+  options.ui.confirm = async () => true;
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(
+    events.filter((event) => ['setup', 'saved', 'model'].includes(event)),
+    ['setup', 'saved']
+  );
+});
+
+test('the author route check runs only after consent, and its stop precedes proof preparation', async (t) => {
+  const { options, events } = await fixture(t);
+  const certify = options.certifyProof;
+  options.certifyProof = async (root, signal) => {
+    events.push('certify');
+    return certify(root, signal);
+  };
+  options.checkAuthorRoute = async () => {
+    events.push('route-check');
+  };
+  options.ui.confirm = async () => false;
+  assert.equal(await runPublication(options), EXIT.ok);
+  assert.ok(!events.includes('route-check') && !events.includes('certify'));
+  options.ui.confirm = async () => true;
+  options.checkAuthorRoute = async () => {
+    events.push('route-check');
+    throw new PublicationStopError(
+      'Anthropic rejected the subscription for the publication route check: Credit balance is too low.',
+      'Route check: $0.000000 API-equivalent',
+      'Nothing was drafted, reviewed or published.',
+      'Fix the provider account.'
+    );
+  };
+  await assert.rejects(runPublication(options), /Credit balance is too low/);
+  const after = events.slice(events.lastIndexOf('pick'));
+  assert.ok(after.includes('route-check'));
+  assert.ok(!after.includes('certify') && !after.includes('model') && !after.includes('create'));
+});
+
+test('N3: an ineligible publication prints the service message as is before any route, login or paid work', async (t) => {
+  const { options, events, lines, requests } = await fixture(t);
+  const asked: unknown[] = [];
+  const message = publicationIneligibilityText.novelty_verdict;
+  options.checkEligibility = async (selection) => {
+    asked.push(selection);
+    return message;
+  };
+  options.resolveRoute = async () => {
+    throw new Error('The route was read for an ineligible publication.');
+  };
+  options.connectGitHub = async () => {
+    throw new Error('GitHub was connected for an ineligible publication.');
+  };
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.equal(lines.at(-1), message);
+  assert.equal(asked.length, 1);
+  assert.equal(requests.length, 0);
+  assert.ok(!events.includes('model') && !events.includes('create'));
+});
+
+test('N3: eligibility is read again before the paid draft and at the repository boundary; a change stops there', async (t) => {
+  const message = publicationIneligibilityText.owner_correction_prior_found;
+  // A publication that stays eligible: every read it makes.
+  const clean = await fixture(t);
+  let total = 0;
+  clean.options.checkEligibility = async () => (total++, null);
+  assert.equal(await runPublication(clean.options), 0);
+  assert.ok(total >= 3, String(total));
+  // #156 N3R2-1: a correction made during the prompts stops before the paid draft.
+  {
+    const { options, events, lines, requests } = await fixture(t);
+    let reads = 0;
+    options.checkEligibility = async () => (++reads === 1 ? null : message);
+    assert.equal(await runPublication(options), EXIT.setup);
+    assert.equal(reads, 2);
+    assert.equal(requests.length, 0);
+    assert.ok(!events.includes('model') && !events.includes('create'));
+    assert.equal(lines.at(-1), message);
+  }
+  // One made after the draft still creates nothing.
+  {
+    const { options, events, lines } = await fixture(t);
+    let reads = 0;
+    options.checkEligibility = async () => (++reads < total ? null : message);
+    assert.equal(await runPublication(options), EXIT.setup);
+    assert.equal(reads, total);
+    assert.ok(events.includes('model'), 'the eligible publication was drafted');
+    assert.ok(!events.includes('create'));
+    assert.equal(lines.at(-1), message);
+  }
+});
+
+test('a failed independent check stops before the paid author and leaves repository creation untouched', async (t) => {
+  const { options, events, requests } = await fixture(t);
+  options.certifyProof = async (root) => {
+    assert.ok((await readFile(join(root, 'Verification.lean'))).byteLength > 0);
+    throw new Error('Independent proof check failed.');
+  };
+  await assert.rejects(runPublication(options), /Independent proof check failed/);
+  assert.equal(requests.length, 0);
+  assert.ok(!events.includes('create'));
+});
+
+test('declining the newest saved draft offers older paid work before asking for fresh access', async (t) => {
+  const { options, events } = await fixture(t);
+  const prompts: string[] = [];
+  options.recoverAuthors = async function* () {
+    for (const price of [3_000_000, 1_000_000]) {
+      yield {
+        spendMicrousd: price,
+        author: (draft, meter) =>
+          meter.request(price, async () => {
+            events.push('saved ' + price);
+            return { output: modelOutput(draft), spendMicrousd: price };
+          }),
+      };
+    }
+  };
+  options.checkAuthorAccess = (context) => {
+    assert.ok(context, 'must not need a fresh key');
+  };
+  options.ui.confirm = async (prompt) => {
+    prompts.push(prompt);
+    return prompts.length === 2;
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.match(prompts[0]!, /draft 1.*\$3/);
+  assert.match(prompts[1]!, /draft 2.*\$1/);
+  assert.ok(events.includes('saved 1000000') && !events.includes('model'));
+});
+
+test('rejects control characters in the route before requesting paid confirmation', async (t) => {
+  const { options, events } = await fixture(t);
+  options.resolveRoute = async () => ({ ...route, model: 'fixture\nforged confirmation' });
+  await assert.rejects(runPublication(options), /unsafe model identifier/);
+  assert.deepEqual(events, ['pick']);
+});
+
+test('unsupported default route, missing GitHub login, and mismatched evidence stop before model dispatch', async (t) => {
+  const { options, input, events, lines } = await fixture(t);
+  const resolveRoute = options.resolveRoute;
+  options.resolveRoute = async () => publicationRoute(null, [route]);
+  await assert.rejects(runPublication(options), /one publication route/);
+  assert.deepEqual(events, ['pick']);
+  options.resolveRoute = resolveRoute;
+  const connect = options.connectGitHub;
+  options.connectGitHub = async () => {
+    throw new Error('Run gh auth login');
+  };
+  await assert.rejects(runPublication(options), /gh auth login/);
+  assert.deepEqual(events, ['pick', 'pick']);
+  options.connectGitHub = connect;
+  input.selection.verifyCheckId = 'different';
+  await assert.rejects(runPublication(options), /evidence differs/);
+  assert.deepEqual(events, ['pick', 'pick', 'pick', 'login', 'evidence']);
+  assert.ok(lines.every((line) => line === publicationWarning));
+});
+
+for (const consent of [false, true]) {
+  test('authoring spend can stay unmeasured only with explicit review consent: ' + consent, async (t) => {
+    const { options, records, lines } = await fixture(t);
+    const reviewPrompts: string[] = [];
+    let reviews = 0;
+    options.ui.confirm = async (prompt) => {
+      if (!prompt.startsWith('Drafting spend is unmeasured.')) return true;
+      reviewPrompts.push(prompt);
+      assert.match(prompt, /remaining \$12(?:\.00)? API-equivalent allowance/);
+      return consent;
+    };
+    options.reviewReadme = async (_input, remaining) => {
+      reviews++;
+      assert.equal(remaining, 12_000_000);
+      assert.equal(reviewPrompts.length, 1);
+      return { verdict: 'approved', spendMicrousd: 250_000 };
+    };
+    options.author = async (draft, meter) =>
+      meter.request(15_000_000, async () => ({
+        output: modelOutput(draft),
+        spendMicrousd: null,
+        observedEstimateMicrousd: 3_000_000,
+        acceptedSubmission: true,
+      }));
+    assert.equal(await runPublication(options), 0);
+    assert.equal(reviewPrompts.length, 1);
+    assert.equal(reviews, Number(consent));
+    assert.equal(records[0]?.record.spendUsd, null);
+    assert.match(lines.join('\n'), /Publication spend: unmeasured/);
+    assert.equal(
+      lines.some((line) => line.includes('README scope review estimated at')),
+      consent
+    );
+  });
+}
+
+test('unconfirmed author teardown permits the checked record without another paid call', async (t) => {
+  const { options, records, lines } = await fixture(t);
+  options.ui.confirm = async (prompt) => {
+    assert.doesNotMatch(prompt, /Run a new README scope review/);
+    return true;
+  };
+  options.reviewReadme = async () => assert.fail('The author process may still be running.');
+  options.author = async (draft, meter) =>
+    meter.request(15_000_000, async () => ({
+      output: modelOutput(draft),
+      spendMicrousd: null,
+      acceptedSubmission: true,
+      authorSessionMayBeRunning: true,
+    }));
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]?.record.spendUsd, null);
+  assert.match(lines.join('\n'), /did not confirm it stopped/);
+  options.authorStopUnconfirmed = async () => true;
+  options.recoverAuthors = async function* () {
+    // An unsuccessful or over-budget call need not yield a reusable draft.
+  };
+  options.author = async () => assert.fail('An unconfirmed session needs separate confirmation.');
+  options.ui.confirm = async (prompt) => {
+    assert.match(prompt, /Confirm the previous native author sessions have stopped/);
+    return false;
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records.length, 1);
+  assert.match(lines.join('\n'), /A previous native author session did not confirm it stopped/);
+});
+
+test('usage admission bounds every dispatch and counts multiple settled requests', async (t) => {
+  const { options, records } = await fixture(t);
+  options.reviewReadme = async () => assert.fail('scope review cannot spend after this draft');
+  options.author = async (request, meter) => {
+    await meter.request(10_000_000, async () => ({ output: null, spendMicrousd: 9_000_000 }));
+    return meter.request(6_000_000, async () => ({ output: modelOutput(request), spendMicrousd: 6_000_000 }));
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]?.record.spendUsd, 15);
+});
+
+test('an underfunded saved draft is skipped before the proof is certified', async (t) => {
+  const { options, lines } = await fixture(t);
+  options.recoverAuthors = async function* () {
+    yield { spendMicrousd: 14_750_000, author: async () => assert.fail('underfunded draft') };
+  };
+  options.ui.confirm = async (prompt) => {
+    assert.match(prompt, /^Write publication documents/);
+    return false;
+  };
+  options.certifyProof = async () => assert.fail('proof certification ran for an unusable draft');
+  assert.equal(await runPublication(options), 0);
+  assert.match(lines.join('\n'), /insufficient remaining allowance/);
+});
+
+test('a saved review for different prose cannot bypass the exact quote before certification', async (t) => {
+  const { options, lines } = await fixture(t);
+  options.recoverAuthors = async function* () {
+    yield {
+      executionId: 'old',
+      spendMicrousd: 14_000_000,
+      author: (request, meter) =>
+        meter.request(14_000_000, async () => ({
+          output: modelOutput(request),
+          spendMicrousd: 14_000_000,
+        })),
+    };
+  };
+  options.savedReviewSpend = async () => ({ spendMicrousd: 100_000, hasPassingReview: true });
+  options.reviewAdmission = async (input) => {
+    assert.equal((input.candidate as { proposal: unknown }).proposal, null);
+    return { spendMicrousd: 100_000, hasPassingReview: false, canRun: false, availableMicrousd: 900_000 };
+  };
+  options.certifyProof = async () => assert.fail('ineligible draft cannot certify the proof');
+  options.ui.confirm = async (prompt) => {
+    assert.match(prompt, /^Write publication documents/);
+    return false;
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.match(lines.join('\n'), /no matching passing review/);
+});
+
+test('a provisionally matching legacy review still requires the certified fingerprint to match', async (t) => {
+  const { options, events } = await fixture(t);
+  options.recoverAuthors = async function* () {
+    yield {
+      executionId: 'legacy',
+      spendMicrousd: 1000,
+      author: (request, meter) =>
+        meter.request(2000, async () => ({ output: modelOutput(request), spendMicrousd: 1000 })),
+    };
+  };
+  options.reviewAdmission = async (_input, _ceiling, _binding, _id, unknown) => ({
+    spendMicrousd: 100,
+    hasPassingReview: false,
+    canRun: false,
+    needsCertification: unknown === true,
+    availableMicrousd: 0,
+  });
+  options.certifyProof = async () => {
+    events.push('certify');
+    return 'd'.repeat(64);
+  };
+  options.reviewReadme = async () => assert.fail('mismatched review cannot be reused or dispatched');
+  await assert.rejects(runPublication(options), /needs a new README review and cannot run one/);
+  assert.ok(events.includes('certify'));
+  assert.ok(!events.includes('create'));
+});
+
+test('unaffordable review does not prompt or scan discarded README prose', async (t) => {
+  const { options, input, lines, records } = await fixture(t);
+  const excluded = 'Private discarded draft paragraph.';
+  options.author = (draft, meter) =>
+    meter.request(14_000_000, async () => {
+      const output = modelOutput(draft);
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        'The source asks',
+        excluded + ' The source asks'
+      );
+      input.exclusions.privateTexts = [excluded];
+      return { output, spendMicrousd: null, observedEstimateMicrousd: 14_000_000, acceptedSubmission: true };
+    });
+  options.reviewAdmission = async () => ({
+    spendMicrousd: 0,
+    hasPassingReview: false,
+    canRun: false,
+    availableMicrousd: 1_000_000,
+  });
+  options.ui.confirm = async (prompt) => {
+    assert.doesNotMatch(prompt, /Run a new README scope review/);
+    return true;
+  };
+  options.reviewReadme = async () => assert.fail('review cannot be admitted');
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]?.record.spendUsd, null);
+  assert.match(lines.join('\n'), /does not cover the README review input and route reserve/);
+});
+
+test('private companion bytes stop before README review', async (t) => {
+  const { options, input } = await fixture(t);
+  options.author = (draft, meter) =>
+    meter.request(2000, async () => {
+      const output = modelOutput(draft);
+      const proof = output.documents['CITATION.cff'];
+      input.exclusions.privateFileSha256 = [createHash('sha256').update(proof).digest('hex')];
+      return { output, spendMicrousd: 1000 };
+    });
+  options.reviewReadme = async () => assert.fail('private companion reached reviewer');
+  await assert.rejects(runPublication(options), /private material/i);
+});
+
+test('a draft equal to a protected README is refused before scope review', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const output = modelOutput({ context: { author: authorName, copyright: 'Copyright 2026 ' + authorName + '.' } });
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(output.documents['README.md']).digest('hex')];
+  options.author = (_request, meter) => meter.request(2000, async () => ({ output, spendMicrousd: 1000 }));
+  options.reviewReadme = async () => assert.fail('the complete protected document must be found before review');
+  await assert.rejects(runPublication(options), /package contains private material/);
+  assert.ok(!events.includes('create'));
+});
+
+test('a broken link in a retained companion stops before paid scope review', async (t) => {
+  const { options, events } = await fixture(t);
+  options.author = (request, meter) =>
+    meter.request(2000, async () => {
+      const output = modelOutput(request);
+      const documents: Record<string, string | null> = output.documents;
+      documents['PROOF.md'] = 'See [this appendix](missing-companion.md).';
+      return { output, spendMicrousd: 1000 };
+    });
+  options.reviewReadme = async () => assert.fail('a scope review would not repair the companion');
+  await assert.rejects(
+    runPublication(options),
+    /PROOF\.md links to a file outside the staged package or to a missing file/
+  );
+  assert.ok(!events.includes('create'));
+});
+
+for (const measured of [true, false])
+  test(
+    'an authored README failing deterministic checks keeps the checked-record fallback: measured ' + measured,
+    async (t) => {
+      const { options, lines, records, stagedFiles } = await fixture(t);
+      options.author = (request, meter) =>
+        meter.request(2000, async () => {
+          const output = modelOutput(request);
+          output.documents['README.md'] = output.documents['README.md'].replace(
+            'The source asks',
+            'See [missing appendix](missing-appendix.md). The source asks'
+          );
+          return measured
+            ? { output, spendMicrousd: 1000 }
+            : { output, spendMicrousd: null, observedEstimateMicrousd: 1000, acceptedSubmission: true };
+        });
+      // #139: no consent is requested for a review that cannot be sent.
+      options.ui.confirm = async (prompt) => {
+        assert.doesNotMatch(prompt, /Run a new README scope review/);
+        return true;
+      };
+      options.reviewReadme = async () => assert.fail('the authored README cannot be packaged');
+      assert.equal(await runPublication(options), 0);
+      assert.match(lines.join('\n'), /authored README cannot be sent for scope review/);
+      assert.match(lines.join('\n'), /README scope review was unavailable\. Using the checked record/);
+      assert.doesNotMatch(stagedFiles().get('README.md') ?? '', /missing-appendix/);
+      assert.equal(records.length, 1);
+    }
+  );
+
+test('a review-only rendering failure before admission keeps the checked-record fallback', async (t) => {
+  const { options, lines, records } = await fixture(t);
+  let admissions = 0;
+  options.author = (request, meter) =>
+    meter.request(2000, async () => {
+      const output = modelOutput(request);
+      // Raw markup inside a dangling README link is refused while rendering the
+      // review candidate; the fallback never contains the authored introduction.
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        'The source asks',
+        '[x<sup>2</sup>](#removed) The source asks'
+      );
+      return { output, spendMicrousd: null, observedEstimateMicrousd: 1000, acceptedSubmission: true };
+    });
+  options.reviewAdmission = async () => {
+    admissions++;
+    return { spendMicrousd: 0, hasPassingReview: false, canRun: true, availableMicrousd: 1_000_000 };
+  };
+  options.ui.confirm = async (prompt) => {
+    assert.doesNotMatch(prompt, /Run a new README scope review/);
+    return true;
+  };
+  options.reviewReadme = async () => assert.fail('review-only prose cannot be rendered');
+  assert.equal(await runPublication(options), 0);
+  assert.equal(admissions, 0);
+  assert.match(lines.join('\n'), /authored README cannot be sent for scope review/);
+  assert.equal(records.length, 1);
+});
+
+test('declining an unmeasured review uses the fallback; accepting runs checks first', async (t) => {
+  for (const consent of [false, true]) {
+    const { options, records } = await fixture(t);
+    const order: string[] = [];
+    options.author = (request, meter) =>
+      meter.request(2000, async () => ({
+        output: modelOutput(request),
+        spendMicrousd: null,
+        observedEstimateMicrousd: 1000,
+        acceptedSubmission: true,
+      }));
+    options.ui.confirm = async (prompt) => {
+      if (/Run a new README scope review/.test(prompt)) order.push('consent');
+      return /Run a new README scope review/.test(prompt) ? consent : true;
+    };
+    options.reviewReadme = async () => {
+      order.push('review');
+      return { verdict: 'approved', spendMicrousd: 100 };
+    };
+    assert.equal(await runPublication(options), 0);
+    assert.deepEqual(order, consent ? ['consent', 'review'] : ['consent']);
+    assert.equal(records.length, 1);
+  }
+});
+
+test('unusable and over-cap reviews leave older drafts in the picker', async (t) => {
+  const { options, records, lines } = await fixture(t);
+  options.recoverAuthors = async function* () {
+    yield { executionId: 'damaged', spendMicrousd: 500, author: async () => assert.fail('damaged draft') };
+    yield { executionId: 'overrun', spendMicrousd: 500, author: async () => assert.fail('over-cap draft') };
+    yield {
+      executionId: 'usable',
+      spendMicrousd: 1000,
+      author: (request, meter) =>
+        meter.request(2000, async () => ({ output: modelOutput(request), spendMicrousd: 1000 })),
+    };
+  };
+  options.savedReviewSpend = async (_binding, id) => {
+    if (id === 'damaged') throw new Error('synthetic bad settlement');
+    const spendMicrousd = id === 'overrun' ? 15_000_000 : 50;
+    return { spendMicrousd, hasPassingReview: true };
+  };
+  options.reviewReadme = async (_input, _ceiling, _signal, _binding, confirmNewReview) => {
+    assert.equal(typeof confirmNewReview, 'function');
+    return { verdict: 'approved', spendMicrousd: 50 };
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.ok(
+    lines.some((line) => line.includes('Saved draft 1 has a README review receipt that could not be reconciled'))
+  );
+  assert.ok(lines.some((line) => line.includes('Saved draft 2 exceeded its README review allowance')));
+  assert.equal(records[0]?.record.spendUsd, 0.00105);
+});
+
+test('the installed admission path reports unsettled and over-allowance review receipts distinctly', async (t) => {
+  const { options, lines, records } = await fixture(t);
+  options.recoverAuthors = async function* () {
+    for (const executionId of ['unsettled', 'overrun', 'broken'])
+      yield {
+        executionId,
+        spendMicrousd: 500,
+        author: (request, meter) =>
+          meter.request(1000, async () => ({ output: modelOutput(request), spendMicrousd: 500 })),
+      };
+    yield {
+      executionId: 'fresh',
+      spendMicrousd: 1000,
+      author: (request, meter) =>
+        meter.request(2000, async () => ({ output: modelOutput(request), spendMicrousd: 1000 })),
+    };
+  };
+  options.savedReviewSpend = async () => assert.fail('the installed command supplies reviewAdmission');
+  options.reviewAdmission = async (_input, _ceiling, _binding, id) => {
+    if (id === 'unsettled') throw new SavedReadmeReviewError('unsettled', 'synthetic unsettled usage');
+    if (id === 'overrun') throw new SavedReadmeReviewError('over_allowance', 'synthetic over allowance');
+    if (id === 'broken') throw new Error('synthetic manuscript failure');
+    return { spendMicrousd: 0, hasPassingReview: false, canRun: true, availableMicrousd: 10_000_000 };
+  };
+  const prompts: string[] = [];
+  options.ui.confirm = async (prompt) => {
+    prompts.push(prompt);
+    return true;
+  };
+  options.reviewReadme = async () => ({ verdict: 'approved', spendMicrousd: 50 });
+  assert.equal(await runPublication(options), 0);
+  const output = lines.join('\n');
+  assert.match(output, /Saved draft 1 has a README review receipt that could not be reconciled \(missing capture/);
+  assert.match(output, /Saved draft 2 exceeded its README review allowance/);
+  assert.match(output, /Saved draft 3 could not be prepared for README review/);
+  // A draft with no earlier review reports no saved review spend.
+  const reuse = prompts.find((prompt) => prompt.startsWith('Use saved publication documents (draft 4'));
+  assert.ok(reuse);
+  assert.doesNotMatch(reuse, /Saved scope review spend/);
+  assert.equal(records.length, 1);
+});
+
+test('the legacy quote-only fingerprint placeholder is not scanned as draft content', async (t) => {
+  const { options, input, lines } = await fixture(t);
+  delete (input as { verifiedProofExport?: string }).verifiedProofExport;
+  input.exclusions.privateTexts = ['0'.repeat(64)];
+  options.recoverAuthors = async function* () {
+    yield {
+      executionId: 'legacy',
+      spendMicrousd: 1000,
+      author: (request, meter) =>
+        meter.request(2000, async () => ({ output: modelOutput(request), spendMicrousd: 1000 })),
+    };
+  };
+  let quoted: string | undefined;
+  options.reviewAdmission = async (scopeInput, _ceiling, _binding, _id, unknown) => {
+    quoted ??= (scopeInput.approvedRecord as { proofExportSha256: string }).proofExportSha256;
+    return { spendMicrousd: 100, hasPassingReview: !unknown, canRun: true, availableMicrousd: 10_000_000 };
+  };
+  options.certifyProof = async () => 'c'.repeat(64);
+  options.reviewReadme = async () => ({ verdict: 'approved', spendMicrousd: 100 });
+  options.ui.confirm = async () => true;
+  assert.equal(await runPublication(options), 0);
+  assert.equal(quoted, '0'.repeat(64));
+  assert.doesNotMatch(lines.join('\n'), /could not be prepared/);
+});
+
+test('an excluded README field stops even when another README link fails rendering', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const excluded = 'An exact protected introduction.';
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(excluded).digest('hex')];
+  options.author = (draft, meter) =>
+    meter.request(10, async () => {
+      const output = modelOutput(draft);
+      output.documents['README.md'] = output.documents['README.md']
+        .replace(/The source asks[^\n]*/u, excluded)
+        .replace('2. Verify its defining property.', '2. Verify it as in the [missing appendix](missing-appendix.md).');
+      return { output, spendMicrousd: 1 };
+    });
+  options.reviewReadme = async () => assert.fail('no review');
+  await assert.rejects(runPublication(options), /protected|private|excluded/i);
+  assert.ok(!events.includes('create'));
+});
+
+test('an excluded README field stops before a review-only rendering fallback', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const excluded = 'An exact protected introduction.';
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(excluded).digest('hex')];
+  options.author = (draft, meter) =>
+    meter.request(10, async () => {
+      const output = modelOutput(draft);
+      output.documents['README.md'] = output.documents['README.md']
+        .replace(/The source asks[^\n]*/u, excluded)
+        .replace('2. Verify its defining property.', '2. Verify it as [x<sup>2</sup>](#removed).');
+      return { output, spendMicrousd: 1 };
+    });
+  options.reviewReadme = async () => assert.fail('no review');
+  await assert.rejects(runPublication(options), /protected|private|excluded/i);
+  assert.ok(!events.includes('create'));
+});
+
+test('an excluded exact README field never reaches scope review', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const excluded = 'An exact protected capture.';
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(excluded).digest('hex')];
+  options.author = (draft, meter) =>
+    meter.request(10, async () => {
+      const output = modelOutput(draft);
+      output.documents['README.md'] = output.documents['README.md'].replace(/The source asks[^\n]*/u, excluded);
+      return { output, spendMicrousd: 1 };
+    });
+  options.reviewReadme = async () => {
+    events.push('review');
+    return { verdict: 'approved', spendMicrousd: 0 };
+  };
+  await assert.rejects(runPublication(options), /protected|private|excluded/i);
+  assert.ok(!events.includes('review') && !events.includes('create'));
+});
+
+test('an unreadable prior scope-review settlement stops publication', async (t) => {
+  const { options, events } = await fixture(t);
+  options.reviewReadme = async () => {
+    throw new Error('Could not read the saved scope review settlement.');
+  };
+  await assert.rejects(runPublication(options), /Could not read the saved scope review settlement/);
+  assert.ok(!events.includes('create'));
+});
+
+test('an unfinished scope dispatch cannot publish the fallback README with unsettled spend', async (t) => {
+  const { options, events } = await fixture(t);
+  options.reviewReadme = async () => {
+    throw new Error('The saved README review has an unknown outcome. Run ch publish again.');
+  };
+  await assert.rejects(runPublication(options), /unknown outcome.*Run ch publish again/);
+  assert.ok(!events.includes('create'));
+});
+
+test('a measured scope-review overrun stops before GitHub creation', async (t) => {
+  const { options, events } = await fixture(t);
+  options.reviewReadme = async (_input, remaining) => ({
+    verdict: 'approved',
+    spendMicrousd: remaining + 1,
+  });
+  await assert.rejects(runPublication(options), /scope review exceeded the remaining publication allowance/);
+  assert.ok(!events.includes('create'));
+});
+
+test('unknown, out-of-bound or excessive usage never reaches GitHub creation', async (t) => {
+  const { options, events } = await fixture(t);
+  for (const measured of [null, NaN, -1, 5_000_001]) {
+    options.author = async (request, meter) =>
+      meter.request(5_000_000, async () => ({ output: modelOutput(request), spendMicrousd: measured }));
+    await assert.rejects(
+      runPublication(options),
+      measured === 5_000_001
+        ? /\$5\.000001 API-equivalent, exceeding the admitted \$5\.000000/
+        : /usage could not be measured/
+    );
+  }
+  options.author = async (request, meter) => {
+    await meter.request(10_000_000, async () => ({ output: null, spendMicrousd: 9_000_000 }));
+    await assert.rejects(
+      meter.request(6_000_001, async () => assert.fail('inadmissible dispatch')),
+      /cap/
+    );
+    return modelOutput(request);
+  };
+  await assert.rejects(runPublication(options), /settled, admitted/);
+  options.author = async (_request, meter) =>
+    meter.request(15_000_001, async () => assert.fail('inadmissible first dispatch'));
+  await assert.rejects(runPublication(options), /cap/);
+  assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
+test('unmetered output and overlapping dispatches cannot produce publication artifacts', async (t) => {
+  const { options, events } = await fixture(t);
+  options.author = async (request) => modelOutput(request);
+  await assert.rejects(runPublication(options), /settled, admitted/);
+  options.author = async (request, meter) => {
+    const first = meter.request(1_000_000, async () => ({ output: modelOutput(request), spendMicrousd: 1 }));
+    await assert.rejects(
+      meter.request(1_000_000, async () => assert.fail('concurrent dispatch')),
+      /one settled/
+    );
+    return first;
+  };
+  await assert.rejects(runPublication(options), /settled, admitted/);
+  assert.ok(!events.includes('git'));
+});
+
+test('known private model context and malformed documents fence later capabilities', async (t) => {
+  const { options, input, events } = await fixture(t);
+  input.publicEvidence = ['Public excerpt with Private fixture observation'];
+  await assert.rejects(runPublication(options), /private material/i);
+  assert.ok(!events.includes('model'));
+  input.publicEvidence = [];
+  options.author = async (request, meter) =>
+    meter.request(1, async () => ({
+      output: { ...modelOutput(request), documents: { ...modelOutput(request).documents, 'secret.txt': 'Extra' } },
+      spendMicrousd: 1,
+    }));
+  await assert.rejects(runPublication(options), /valid publication documents/);
+  assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
+test('invalid proof bytes, private files, failed replay and invalid outreach all stop before GitHub creation', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const checked = input.package.checked;
+  input.package.checked = [{ ...checked[0]!, sha256: 'b'.repeat(64) }, ...checked.slice(1)];
+  await assert.rejects(runPublication(options), /SHA-256|hash|changed/i);
+  input.package.checked = [
+    ...input.package.checked.filter(({ path }) => path !== 'Synthetic/Supporting.lean'),
+    source('Synthetic/Supporting.lean', 'Private fixture observation'),
+  ];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.package.checked = checked;
+  const runner = options.runner;
+  options.runner = {
+    async run() {
+      return { exitCode: 1, reason: 'Lean could not start a worker thread during the package build.' };
+    },
+  };
+  await assert.rejects(runPublication(options), /verification failed\. Lean could not start a worker thread/);
+  options.runner = runner;
+  input.outreach.question = {
+    ...input.outreach.question,
+    url: 'https://papers.example.test/?access_token=private-credential',
+  };
+  await assert.rejects(runPublication(options), /shareable URL/);
+  assert.ok(!events.includes('git'));
+  assert.ok(!events.includes('create') && !events.includes('draft') && !events.includes('record'));
+  assert.deepEqual(await readdir(options.workParent), []);
+});
+
+test('an interrupted replay or cancelled slug exits before create', async (t) => {
+  const first = await fixture(t);
+  first.options.runner = {
+    async run(_root, _entry, signal) {
+      assert.equal(signal, first.controller.signal);
+      setImmediate(() => first.controller.abort());
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return { exitCode: null };
+    },
+  };
+  await assert.rejects(runPublication(first.options), /abort/i);
+  assert.ok(!first.events.includes('git'));
+  const second = await fixture(t);
+  second.options.promptSlug = async () => null;
+  assert.equal(await runPublication(second.options), 2);
+  assert.ok(!second.events.includes('create'));
+  assert.ok(second.lines.includes('Choose a repository name in an interactive terminal.'));
+  assert.equal(second.lines.at(-1), 'Choose a repository name in an interactive terminal.');
+});
+
+test('terminal draft failure preserves the confirmed push for recovery', async (t) => {
+  const { options, events, github, lines } = await fixture(t);
+  options.handoff = async () => {
+    throw new Error('Synthetic output failure');
+  };
+  let applied = false;
+  github.confirmTopics = async () => {
+    applied = true;
+  };
+  assert.equal(await runPublication(options), 3);
+  assert.ok(
+    lines.some((line) => line.includes('coldharvest publish draft attempt-a') && line.includes(options.recoveryParent))
+  );
+  assert.equal(applied, true);
+  assert.ok(events.includes('record'));
+  assert.ok(!events.includes('acknowledge'));
+});
+
+test('history failure keeps the push receipt available for recovery and does not acknowledge it', async (t) => {
+  const { options, events, drafts, lines } = await fixture(t);
+  options.record = async () => {
+    events.push('failed-record');
+    throw new Error('fixture write failure');
+  };
+  await assert.rejects(runPublication(options), /Could not record the confirmed push.*Recovery files/);
+  assert.ok(events.includes('push') && events.includes('failed-record') && !events.includes('acknowledge'));
+  assert.deepEqual(drafts, []);
+  const [journal] = await readdir(options.recoveryParent);
+  const { attemptId, publication } = JSON.parse(
+    await readFile(join(options.recoveryParent, journal!, 'publication-history.json'), 'utf8')
+  );
+  assert.equal(attemptId, 'attempt-a');
+  assert.equal(publication.repo, repo);
+  assert.equal(publication.verifyCheckId, 'verify-a');
+  assert.equal(publication.noveltyCheckId, 'novelty-a');
+  assert.equal(publication.model, route.model);
+  assert.equal(publication.spendUsd, 2.25);
+  // go-v2.53 (#162): the recovery draft carries the measured time, so a recovered receipt sends the same value.
+  assert.ok(Number.isInteger(publication.elapsedMs) && publication.elapsedMs >= 0);
+  assert.match(publication.email.subject, /A scoped question/);
+  assert.ok(lines.includes('Creating private repository…'));
+  assert.equal(lines.filter((message) => message === publicationWarning).length, 1);
+  assert.deepEqual(await readdir(options.workParent), []);
+});
+
+test('records a confirmed push even if the participant interrupts before history is written', async (t) => {
+  const { options, github, controller, events, records } = await fixture(t);
+  const publish = github.publish;
+  github.publish = async (...args) => {
+    const pushed = await publish(...args);
+    controller.abort();
+    return pushed;
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]?.record.repo, repo);
+  assert.ok(events.indexOf('record') < events.indexOf('acknowledge'));
+});
+
+test('go-v2.53: publish says how long it usually takes for its model, and records its own time', async (t) => {
+  const { options, lines, records } = await fixture(t);
+  const asked: unknown[] = [];
+  options.stageEstimate = async (part, configuration) => {
+    asked.push({ part, configuration });
+    return 'This part takes on average 9 min, and on the slower end, 14 min.';
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(asked, [{ part: 'publish', configuration: { provider: route.provider, model: route.model } }]);
+  assert.equal(lines.filter((line) => line.startsWith('Publishing: This part takes')).length, 1);
+  assert.ok(
+    lines.indexOf('Publishing: This part takes on average 9 min, and on the slower end, 14 min.') <
+      lines.indexOf('Creating private repository…')
+  );
+  assert.ok(Number.isInteger(records[0]?.record.elapsedMs));
+  // Without an estimate nothing is said. Time spent waiting on the participant is not part of the publish's time.
+  const quiet = await fixture(t);
+  quiet.options.stageEstimate = async () => null;
+  const confirm = quiet.options.ui.confirm.bind(quiet.options.ui);
+  let answered = 0;
+  quiet.options.ui.confirm = async (...args: Parameters<typeof confirm>) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    answered++;
+    return confirm(...args);
+  };
+  const before = performance.now();
+  assert.equal(await runPublication(quiet.options), 0);
+  const wall = performance.now() - before;
+  assert.ok(!quiet.lines.some((line) => line.startsWith('Publishing:')));
+  assert.ok(answered >= 1);
+  const measured = quiet.records[0]!.record.elapsedMs!;
+  assert.ok(measured <= wall - answered * 600 + 50, `${measured} vs ${wall} with ${answered} answers`);
+});
+
+test('a cancelled history write after a confirmed push keeps the interrupt and recovery receipt', async (t) => {
+  const { options, controller, events, lines } = await fixture(t);
+  options.record = async () => {
+    controller.abort();
+    options.signal.throwIfAborted();
+  };
+  await assert.rejects(runPublication(options), { name: 'AbortError' });
+  assert.ok(lines.some((line) => line.includes('Recovery files are at ' + options.recoveryParent)));
+  assert.ok(events.includes('push'));
+  assert.ok(!events.includes('acknowledge'));
+});
+
+test('checks excerpt bytes, structured credentials and inventory metadata before any model dispatch', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const checked = input.package.checked;
+  const excluded = 'A synthetic digest-only observation';
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(excluded).digest('hex')];
+  input.publicEvidence = [excluded];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = [];
+  const proof = input.package.proof;
+  input.package.proof = { ...proof, statement: excluded };
+  await assert.rejects(runPublication(options), /private material/i);
+  input.package.proof = proof;
+  const claim = input.outreach.claim;
+  const docker = '{"auths":{"helper.example.test":{},"private.example.test":{"auth":"opaque fixture"}}}';
+  for (const statement of [docker, '<html>Private fixture <b>observation</b></html>']) {
+    input.outreach.claim = { ...claim, statement };
+    await assert.rejects(runPublication(options), /private material/i);
+  }
+  input.outreach.claim = claim;
+  input.publicEvidence = [docker];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = [];
+  input.package.checked = [...checked, source('evidence/auth.json', 'synthetic state')];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.package.checked = [{ ...checked[0]!, sha256: input.exclusions.privateFileSha256[0]! }, ...checked.slice(1)];
+  await assert.rejects(runPublication(options), /private material/i);
+  assert.ok(!events.includes('model') && !events.includes('git'));
+});
+
+test('emits a strict projected wire grammar with a required nullable notice', async (t) => {
+  const { options } = await fixture(t);
+  options.resolveRoute = async () => publicationRoute('openai', [{ ...route, mode: 'api_key' }]);
+  const author = options.author;
+  options.author = async (request, meter, signal, binding) => {
+    assert.equal(request.outputSchema.$schema, undefined);
+    const documents = (request.outputSchema.properties as Record<string, Record<string, unknown>>).documents!;
+    assert.deepEqual(new Set(documents.required as string[]), new Set([...publicationDocuments, 'NOTICE']));
+    assert.equal(documents.additionalProperties, false);
+    const properties = documents.properties as Record<string, Record<string, unknown>>;
+    assert.equal(properties['README.md']?.minLength, undefined);
+    assert.ok((properties.NOTICE?.anyOf as { type: string }[]).some(({ type }) => type === 'null'));
+    return author(request, meter, signal, binding);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('an invalid model suggestion keeps the checked documents and opens an empty slug prompt', async (t) => {
+  const { options, records } = await fixture(t);
+  options.author = async (request, meter) =>
+    meter.request(1, async () => ({
+      output: { ...modelOutput(request), slug: 'x'.repeat(101) },
+      spendMicrousd: 1,
+    }));
+  options.promptSlug = async ({ initialValue }) => {
+    assert.equal(initialValue, '');
+    return 'checked-result';
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]?.record.repo, repo);
+});
+
+test('wrong citation authors and hidden copyright fail before package replay', async (t) => {
+  const { options, events } = await fixture(t);
+  options.author = async (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      const citation = JSON.parse(output.documents['CITATION.cff']);
+      citation.authors[0]['family-names'] = 'Another Account';
+      output.documents['CITATION.cff'] = JSON.stringify(citation);
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(runPublication(options), /CITATION.*credit the authenticated/);
+  options.author = async (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        request.context.copyright,
+        '\x60\x60\x60\n' + request.context.copyright + '\n\x60\x60\x60'
+      );
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(runPublication(options), /README.*copyright/);
+  assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
+test('checks the source inventory and private URLs even without outreach before dispatch', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const { checked } = input.package;
+  input.package.checked = checked.filter(({ path }) => path !== 'Verification.lean');
+  await assert.rejects(runPublication(options), /must supply the Lake project/);
+  input.package.checked = checked;
+  input.outreach.papers = [];
+  input.outreach.question = {
+    ...input.outreach.question,
+    url: 'https://papers.example.test/?access_token=private-credential',
+  };
+  await assert.rejects(runPublication(options), /shareable URL/);
+  assert.ok(!events.includes('model') && !events.includes('replay') && !events.includes('git'));
+});
+
+test('publish hides published attempts and preselects an unpublished result even with --all', async (t) => {
+  const { options, lines } = await fixture(t);
+  const published = { ...publicationAttempt(), id: 'older', earlierRepos: [repo] };
+  const fresh = publicationAttempt();
+  options.readAttempts = async () => [published, fresh];
+  const menus: { values: string[]; initial: string }[] = [];
+  options.ui.choose = async (_message, choices, initial) => {
+    menus.push({ values: choices.map(({ value }) => value), initial: String(initial) });
+    return null;
+  };
+  await runPublication(options);
+  await runPublication({ ...options, showPublished: true });
+  assert.deepEqual(menus, [
+    { values: [fresh.id], initial: fresh.id },
+    { values: [fresh.id, published.id], initial: fresh.id },
+  ]);
+  options.readAttempts = async () => [published];
+  assert.equal(await runPublication(options), EXIT.ok);
+  assert.equal(menus.length, 2);
+  assert.equal(lines.at(-1), 'No unpublished checked results. ch publish --all lists published ones.');
+  // #156 B5: the hint names the command this run was invoked by.
+  options.commandName = 'coldharvest';
+  assert.equal(await runPublication(options), 0);
+  assert.equal(lines.at(-1), 'No unpublished checked results. coldharvest publish --all lists published ones.');
+  options.commandName = 'ch';
+  options.readAttempts = async () => [published, { ...fresh, localEvidenceAvailable: false }];
+  await runPublication(options);
+  assert.match(lines.at(-1)!, /Run ch verify/);
+  options.readAttempts = async () => [published, { ...fresh, publicationBlock: 'Reconcile its saved recovery files.' }];
+  await runPublication(options);
+  assert.match(lines.at(-1)!, /Reconcile its saved recovery files/);
+});
+
+test('distinguishes same-target attempts with otherwise identical picker labels', async (t) => {
+  const { options, picks } = await fixture(t);
+  options.readAttempts = async () => [publicationAttempt(), { ...publicationAttempt(), id: 'attempt-b' }];
+  const choose = options.ui.choose;
+  options.ui.choose = async (...args) => {
+    await choose(...args);
+    return null;
+  };
+  await runPublication(options);
+  assert.match(picks[0]?.[0]?.label ?? '', /attempt-a/);
+  assert.match(picks[0]?.[1]?.label ?? '', /attempt-b/);
+  options.readAttempts = async () => [
+    publicationAttempt(),
+    { ...publicationAttempt(), id: 'attempt-b', localEvidenceAvailable: false },
+  ];
+  await runPublication(options);
+  assert.equal(picks[1]?.length, 1);
+  assert.doesNotMatch(picks[1]![0]!.label, /Attempt attempt-/);
+});
+
+test('a superseding novelty verdict during the slug prompt fences repository creation', async (t) => {
+  const { options, events } = await fixture(t);
+  options.promptSlug = async ({ initialValue }) => {
+    options.readAttempts = async () => [
+      {
+        ...publicationAttempt(),
+        latestNovelty: { id: 'novelty-new', verdict: 'prior_found', checkedAt: date },
+      },
+    ];
+    return initialValue;
+  };
+  await assert.rejects(runPublication(options), /checks changed/);
+  assert.ok(events.includes('replay') && !events.includes('create') && !events.includes('record'));
+});
+
+test('reports the exact confirmed receipt when neither persistence write succeeds', async (t) => {
+  const { options, github, events } = await fixture(t);
+  const publish = github.publish;
+  github.publish = async (...args) => {
+    const receipt = await publish(...args);
+    assert.ok(receipt);
+    return { ...receipt, recoveryWarning: 'Could not save the confirmed push receipt.' };
+  };
+  options.record = async () => {
+    throw new Error('full disk');
+  };
+  await assert.rejects(runPublication(options), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    for (const value of [
+      repo,
+      'a'.repeat(40),
+      '2026-11-20T00:00:00.000Z',
+      'Could not save the confirmed push receipt.',
+      options.recoveryParent,
+    ]) {
+      assert.ok(error.message.includes(value), 'missing ' + value);
+    }
+    return true;
+  });
+  assert.ok(!events.includes('draft') && !events.includes('acknowledge'));
+});
+
+test('presents the partial outcome, pinned theorem definition and main axiom record independently of helper usage', async (t) => {
+  const { options, input } = await fixture(t);
+  const pin = 'https://github.com/leanprover-community/mathlib4/blob/' + 'b'.repeat(40) + '/Mathlib/Example.lean';
+  const declaration = 'Synthetic.«two  spaces»';
+  input.resultFacts = {
+    ...input.resultFacts,
+    mainDeclaration: declaration,
+    importedSource: pin,
+    mainUsesNative: false,
+    nativeAxioms: ['Synthetic.certificate._native.native_decide.ax_1'],
+    axioms: ['propext'],
+  };
+  input.package.proof = { ...input.package.proof, declarations: [declaration], usesNativeDecide: true };
+  input.outreach.question.url =
+    'https://papers.example.test/10.0123/Example(1971)?section=[3]&view=full|text&index=\\(a';
+  input.resultFacts.reviewedResult +=
+    ' See https://oeis.example.test/sequence.\r\n \t\r\nOn statement correspondence: the review covered the named case.';
+  input.package.citationUrls = [input.outreach.question.url, pin];
+  input.outreach.claim = {
+    ...input.outreach.claim,
+    outcome: 'partial',
+    scope: {
+      kind: 'conditional',
+      covered: 'Statement correspondence: only the named hypotheses.',
+      assumptions: ['On statement correspondence: the original hypotheses apply.'],
+    },
+  };
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] = output.documents['README.md']
+        .replace('not used.', 'used.')
+        .replace('Synthetic.result', declaration)
+        .replace('## Proof overview', '    Indented first example.\n\n## Proof overview\n\n    <matrix>\n    a = b');
+      Object.assign(output.documents, { 'PROVENANCE.md': 'An unfinished code example\n\n```lean' });
+      return { output, spendMicrousd: 1 };
+    });
+  const runner = options.runner;
+  options.runner = {
+    async run(work, entry, signal) {
+      const readme = await readFile(join(work, 'README.md'), 'utf8');
+      assert.match(readme, /Partial answer/);
+      assert.match(readme, /Some finite computations were checked by compiled code/);
+      assert.match(readme, /Lean compiler and runtime/);
+      assert.match(readme, /native evaluation axioms are `Synthetic\.certificate\._native\.native_decide\.ax_1`/);
+      const provenance = await readFile(join(work, 'PROVENANCE.md'), 'utf8');
+      assert.match(provenance, /## Historical solve record/);
+      assert.ok(provenance.includes('\n\nStatement correspondence: only the named hypotheses.'));
+      assert.doesNotMatch(readme, /the review covered the named case/);
+      assert.ok(!readme.includes('Statement correspondence: only the named hypotheses.'));
+      for (const prose of ['the review covered', 'the original hypotheses']) {
+        assert.ok(provenance.includes('\n\nOn statement correspondence: ' + prose));
+      }
+      assert.ok(readme.includes('[Main Lean theorem](<' + pin + '>)'));
+      assert.ok(readme.includes('\n    Indented first example.'));
+      assert.ok(readme.includes('## Proof overview\n\n    <matrix>\n    a = b'));
+      const report = await readFile(join(work, 'VERIFICATION_REPORT.md'), 'utf8');
+      assert.ok(report.includes(declaration));
+      assert.match(report, /main theorem has no recorded native evaluation axiom/);
+      assert.match(report, /Axioms recorded for this declaration: `propext`/);
+      assert.match(report, /Local import wrapper/);
+      assert.match(
+        await readFile(join(work, 'PROVENANCE.md'), 'utf8'),
+        /^# Provenance\n\n## README scope review[\s\S]*?## Recorded sources/
+      );
+      return runner.run(work, entry, signal);
+    },
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('publication states the Mac receipt separately from the Linux reproduction host', async (t) => {
+  const { options, input } = await fixture(t);
+  input.package.proof.verifiedPlatform = 'macOS arm64';
+  const runner = options.runner;
+  options.runner = {
+    async run(work, entry, signal) {
+      for (const file of ['README.md', 'VERIFICATION_REPORT.md']) {
+        const text = await readFile(join(work, file), 'utf8');
+        assert.match(text, /Verified on macOS arm64 with Lean `[^\n]+` and Mathlib revision `[^\n]+`\./);
+        assert.match(text, /let readers test reproduction on Linux x86-64/);
+      }
+      const guide = await readFile(join(work, 'REPRODUCE.md'), 'utf8');
+      assert.match(guide, /passing Mac check.*independently test reproduction on Linux x86-64/);
+      const script = await readFile(join(work, 'scripts/install-lean.sh'), 'utf8');
+      assert.match(script, /Linux x86_64/);
+      return runner.run(work, entry, signal);
+    },
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('historical solver paragraphs remain intact in provenance', async (t) => {
+  const { options, input } = await fixture(t);
+  const result = 'The first case holds.\n\nThe second case follows.';
+  input.resultFacts.reviewedResult = result;
+  input.outreach.statementReview = result;
+  const runner = options.runner;
+  options.runner = {
+    async run(work, entry, signal) {
+      const readme = await readFile(join(work, 'README.md'), 'utf8');
+      assert.ok(!readme.includes(result));
+      assert.ok((await readFile(join(work, 'PROVENANCE.md'), 'utf8')).includes(result));
+      return runner.run(work, entry, signal);
+    },
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('publication replaces an authored Lean quotation with the checked source and links the exact expanded type', async (t) => {
+  const { options, input } = await fixture(t);
+  const expanded = Array.from({ length: 766 }, (_, line) => '@OfNat.ofNat.{0} Nat (nat_lit ' + line + ')').join('\n');
+  input.package.proof = { ...input.package.proof, statement: expanded, readableStatement: statement };
+  const runner = options.runner;
+  options.runner = {
+    async run(root, entry, signal) {
+      const readme = await readFile(join(root, 'README.md'), 'utf8');
+      assert.ok(readme.includes(statement));
+      assert.ok(!readme.includes('theorem other'));
+      assert.ok(readme.includes(expanded));
+      assert.equal(await readFile(join(root, 'evidence/checked-type.txt'), 'utf8'), expanded);
+      assert.ok(readme.includes(createHash('sha256').update(expanded).digest('hex')));
+      return runner.run(root, entry, signal);
+    },
+  };
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        'The indexed variables',
+        '```lean\ntheorem other : True := trivial\n```\n\nThe indexed variables'
+      );
+      return { output, spendMicrousd: 1 };
+    });
+  assert.equal(await runPublication(options), 0);
+});
+
+test('a valid recorded result cannot mask a conflicting authored trust field', async (t) => {
+  const { options, input, events } = await fixture(t);
+  input.resultFacts.reviewedResult = 'Statement correspondence: only the finite case is covered.';
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        '## Proof overview',
+        'Native   evaluation (native_decide) : not used.\n\n## Proof overview'
+      );
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(runPublication(options), /disagrees with the checked evidence/);
+  assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
+for (const url of ['https://papers.example.test/v1', 'mailto:reader@example.test']) {
+  test('an unrecorded prior-art citation stops replay and repository creation: ' + url, async (t) => {
+    const { options, input, events } = await fixture(t);
+    input.package.citationUrls = [input.outreach.question.url];
+    options.author = (request, meter) =>
+      meter.request(1, async () => {
+        const output = modelOutput(request);
+        Object.assign(output.documents, { 'PRIOR_ART.md': '[Prior result](' + url + ')' });
+        return { output, spendMicrousd: 1 };
+      });
+    await assert.rejects(runPublication(options), /PRIOR_ART.md contains a citation outside/);
+    assert.ok(!events.includes('replay') && !events.includes('git'));
+  });
+}
+
+test('resource-selecting citation fragments keep their recorded identity', async (t) => {
+  const { options, input } = await fixture(t);
+  input.outreach.question.url = 'https://papers.example.test/#code=verified';
+  input.package.citationUrls = [input.outreach.question.url];
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      Object.assign(output.documents, { 'PRIOR_ART.md': '[Paper](https://papers.example.test/#code=different)' });
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(runPublication(options), /PRIOR_ART.md contains a citation outside/);
+});
+
+test('supplies the same client manifest layout used during clean replay', async (t) => {
+  const { options, requests } = await fixture(t);
+  const runner = options.runner;
+  options.runner = {
+    async run(work, entry, signal) {
+      const citation = JSON.parse(await readFile(join(work, 'CITATION.cff'), 'utf8'));
+      assert.equal(citation.title, 'CH-40: A scoped question');
+      const readme = await readFile(join(work, 'README.md'), 'utf8');
+      assert.ok(readme.startsWith('# CH-40: A scoped question\n'));
+      assert.ok(readme.includes('> [Lean-checked](#coldharvest-what-lean-checks)'));
+      assert.match(readme, /Main Lean theorem\]\(Synthetic\/Supporting.lean\)/);
+      assert.match(readme, /By .*AI assistance/);
+      assert.ok(readme.indexOf('[Readable proof]') < readme.indexOf('```lean'));
+      const report = await readFile(join(work, 'VERIFICATION_REPORT.md'), 'utf8');
+      assert.match(report, /Axioms recorded for this declaration: none/);
+      const provenance = await readFile(join(work, 'PROVENANCE.md'), 'utf8');
+      assert.match(provenance, /https:\/\/papers.example.test\/v2#section-5/);
+      const manifestInstructions = requests[0]!.instructions.find((line) => line.startsWith('SOURCE_SHA256SUMS'));
+      assert.ok(manifestInstructions);
+      assert.match(manifestInstructions, /relative to the repository root/);
+      const lines = (await readFile(join(work, 'SOURCE_SHA256SUMS'), 'utf8')).trimEnd().split('\n');
+      for (const line of lines) {
+        const hash = createHash('sha256')
+          .update(await readFile(join(work, line.slice(66))))
+          .digest('hex');
+        assert.equal(hash, line.slice(0, 64));
+      }
+      assert.ok(!(await readdir(work)).includes('original'));
+      return runner.run(work, entry, signal);
+    },
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('rejects a known oversized source before dispatching the model', async (t) => {
+  const { options, input, github, events } = await fixture(t);
+  const byteLength = 100 * 1024 * 1024 + 1;
+  input.package.checked = [{ ...input.package.checked[0]!, byteLength }, ...input.package.checked.slice(1)];
+  github.checkPrerequisites = async (_parent, files, signal) => {
+    assert.equal(signal, options.signal);
+    assert.ok(files.some((file) => file.path === 'Synthetic/Supporting.lean' && file.byteLength === byteLength));
+    throw new Error('GitHub cannot accept a file larger than 100 MiB.');
+  };
+  await assert.rejects(runPublication(options), /100 MiB/);
+  github.checkPrerequisites = async () => {
+    throw new Error('Install Git 2.32 or later for private publication.');
+  };
+  await assert.rejects(runPublication(options), /Git 2.32/);
+  assert.ok(!events.includes('model') && !events.includes('replay') && !events.includes('git'));
+});
+
+test('refuses signed evidence links before model spend and accepts a shareable reference', async (t) => {
+  const { options, input, github, events } = await fixture(t);
+  for (const url of [
+    'https://papers.example.test/result?X-Amz-Signature=synthetic-signature',
+    'https://papers.example.test/result?X-Goog-Signature=synthetic-signature',
+    'https://papers.example.test/result?sig=synthetic-signature',
+    '//papers.example.test/result?sig=synthetic-signature',
+    '//intranet/result?sig=synthetic-signature',
+  ]) {
+    input.publicEvidence = ['See ' + url];
+    await assert.rejects(runPublication(options), /shareable URL/);
+  }
+  for (const excerpt of [
+    '<a href="https://papers.example.test/result?version=2&amp;X-Amz-Signature=synthetic-signature">Source</a>',
+    '<img src="/preview?sig=synthetic-signature" alt="Preview">',
+    '<img srcset="/plain.svg 1x, /preview,set.svg?sig=synthetic-signature 2x" alt="Preview">',
+    ['```lean url="https://files.example.test/proof?sig=synthetic-signature"', 'example : True := trivial', '```'].join(
+      '\n'
+    ),
+    ['```https://files.example.test/proof?sig=synthetic-signature', 'example : True := trivial', '```'].join('\n'),
+    '[download](/relative?sig=synthetic-signature)',
+    '![download](/relative?sig=synthetic-signature)',
+    '[paper](/paper "https://files.example.test/paper?sig=synthetic-signature")',
+    '[figure][https://files.example.test/paper?sig=synthetic-signature]\n\n[https://files.example.test/paper?sig=synthetic-signature]: /paper',
+    '<video poster="/preview?sig=synthetic-signature"></video>',
+    '<form action="/lookup?sig=synthetic-signature"></form>',
+    '<video poster="/Private%20fixture%20observation"></video>',
+    '<form action="/Private%20fixture%20observation"></form>',
+    '[figure][https://files.example.test/Private%20fixture%20observation]\n\n[https://files.example.test/Private%20fixture%20observation]: /paper',
+    '[contact](mailto:example@example.test?subject=Private%20fixture%20observation)',
+  ]) {
+    input.publicEvidence = [excerpt];
+    await assert.rejects(runPublication(options), /shareable URL/);
+  }
+  input.publicEvidence = [
+    String.raw`{"url":"https:\/\/papers.example.test\/result?label=Private%20fixture%20observation"}`,
+  ];
+  await assert.rejects(runPublication(options), /shareable URL/);
+  assert.ok(!events.includes('model'));
+  input.publicEvidence = [
+    'See https://papers.example.test/result?version=2#lemma-4',
+    '{x : Nat //x%2=0}',
+    '{x : Nat //[x].length = 1}',
+    '[https://arxiv.org]',
+    'See [https://arxiv.org].',
+    '[https://example.test](https://example.test/paper)',
+    '[Source](https://papers.example.test:443)',
+    'See <a href="/papers/public">the notes</a>.',
+    '![Public plot](/figures/public.svg "A public figure")',
+    '<img srcset="/plot,small.svg 1x, /plot,large.svg 2x" alt="Public figure">',
+    '[contact](mailto:example@example.test?subject=Public%20question)',
+    '```json\n' + String.raw`{"title":"Bounds for $\\binom{n}{k}$"}` + '\n```',
+    'The notation `[\\beta]` appears in the result.',
+  ];
+  options.connectGitHub = async () => ({ ...github, account: { ...github.account, name: 'Acme Inc.' } });
+  const author = options.author;
+  options.author = async (request, meter, signal, binding) => {
+    assert.equal(request.context.copyright, 'Copyright 2026 Acme Inc.');
+    return author(request, meter, signal, binding);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('a selection superseded while the picker is open does not dispatch the author', async (t) => {
+  const { options, events } = await fixture(t);
+  options.ui.choose = async (_message, _choices, initial) => {
+    options.readAttempts = async () => [
+      {
+        ...publicationAttempt(),
+        latestVerification: { id: 'new-check', checkedAt: date, passed: false },
+      },
+    ];
+    return initial;
+  };
+  await assert.rejects(runPublication(options), /checks changed/);
+  assert.ok(!events.includes('model') && !events.includes('git'));
+});
+
+test('publication reports an Actions permission warning and retains the successful push', async (t) => {
+  const { options, github, records, lines } = await fixture(t);
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    assert.doesNotMatch(readme, /GitHub Actions|verification workflow|\.github\//iu);
+    const receipt = await publish(...args);
+    assert.ok(receipt);
+    await args[4]?.warn?.('GitHub did not confirm that Actions were disabled.');
+    return receipt;
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.ok(lines.includes('GitHub did not confirm that Actions were disabled.'));
+  assert.equal(records.length, 1);
+});
+
+test('both access modes require explicit route and spend consent before writing documents', async (t) => {
+  for (const mode of ['subscription', 'api_key'] as const) {
+    const { options, events, lines } = await fixture(t);
+    const route = await options.resolveRoute(t.signal);
+    options.resolveRoute = async () => ({ ...route, mode });
+    options.ui.confirm = async (message) => {
+      assert.match(message, /OpenAI \S+ \((subscription|API key)\)/);
+      assert.ok(message.includes(route.model));
+      assert.doesNotMatch(publicationWarning, /\bActions\b|incur charges/iu);
+      assert.ok(publicationWarnings.every((warning) => !/GitHub Actions|incur charges/i.test(warning)));
+      assert.match(message, mode === 'subscription' ? /\(subscription\)/ : /\(API key\)/);
+      assert.match(message, mode === 'subscription' ? /\$15 API-equivalent allowance/ : /\$15 API spend allowance/);
+      if (mode === 'subscription') assert.ok(lines.some((line) => line.includes('Usage can exceed')));
+      return false;
+    };
+    assert.equal(await runPublication(options), 0);
+    assert.ok(lines.includes('Publication skipped.'));
+    assert.ok(!events.includes('model') && !events.includes('git'));
+  }
+});
+
+test('workspace reservation fails before model dispatch', async (t) => {
+  const { options, events } = await fixture(t);
+  const missing = { ...options, workParent: join(options.workParent, 'missing') };
+  await assert.rejects(runPublication(missing), /ENOENT/);
+  assert.ok(!events.includes('model') && !events.includes('git'));
+});
+
+test('cancellation reaches a source reader during staging and cleans up the workspace', async (t) => {
+  const { options, input, controller, events } = await fixture(t);
+  const nextPath = 'Synthetic/zz-next.lean';
+  input.package.checked = [
+    ...input.package.checked.slice(1),
+    {
+      ...input.package.checked[0]!,
+      async *open(signal) {
+        assert.equal(signal, controller.signal);
+        const untilAborted = new Promise<void>((resolve) =>
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        );
+        setImmediate(() => controller.abort());
+        await untilAborted;
+        signal?.throwIfAborted();
+        yield Buffer.from('-- Exact checked bytes\r\n');
+      },
+    },
+    {
+      ...source(nextPath, 'Another public result.'),
+      open: () => assert.fail('staging continued after cancellation'),
+    },
+  ];
+  await assert.rejects(runPublication(options), { name: 'AbortError' });
+  assert.ok(!events.includes('model') && !events.includes('replay') && !events.includes('git'));
+  assert.deepEqual(await readdir(options.workParent), []);
+});
+
+test('rejects duplicated citation keys while allowing repeated fields in separate authors', async (t) => {
+  const { options, events } = await fixture(t);
+  let text: string;
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['CITATION.cff'] = text;
+      return { output, spendMicrousd: 1 };
+    });
+  const prefix = '{"cff-version":"1.2.0","title":"A synthetic proof","message":"Cite this",';
+  const author = '{"family-names":"Fixture Researcher"}';
+  text = prefix + '"authors":[{"family-names":"Wrong account"}],"authors":[' + author + ']}';
+  await assert.rejects(runPublication(options), /valid CITATION/);
+  text =
+    prefix +
+    '"authors":[{"family-names":"Wrong account",' +
+    String.raw`"family-\u006eames"` +
+    ':"Fixture Researcher"}]}';
+  await assert.rejects(runPublication(options), /valid CITATION/);
+  text = prefix + '"authors":[' + author + ',' + author + ']}';
+  await assert.rejects(runPublication(options), /valid CITATION/);
+  assert.ok(!events.includes('git'));
+  text = prefix + '"authors":[' + author + ',{"family-names":"Fixture Researcher","given-names":"Other"}]}';
+  assert.equal(await runPublication(options), 0);
+});
+
+test('refuses fenced private JSON and rendered private HTML evidence before dispatch', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const docker = '{"auths":{"helper.example.test":{},"private.example.test":{"auth":"opaque fixture"}}}';
+  input.publicEvidence = ['# Public notes\n\n```json\n' + docker + '\n```'];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = ['Public notes:\n\n    ' + docker + '\n'];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = ['Public notes: `' + docker + '`'];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = ['```YAML\npassword: syntheticword\n```'];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = ['```dotenv\nCLIENT_SECRET=syntheticword\n```'];
+  await assert.rejects(runPublication(options), /private material/i);
+  const privateCode = 'A protected digest-only code excerpt';
+  input.exclusions.privateFileSha256 = [
+    createHash('sha256')
+      .update(privateCode + '\n')
+      .digest('hex'),
+  ];
+  input.publicEvidence = ['Public notes:\n\n```lean\n' + privateCode + '\n```'];
+  await assert.rejects(runPublication(options), /private material/i);
+  const crlfCode = 'A digest-only excerpt\r\nwith two lines\r\n';
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(crlfCode).digest('hex')];
+  input.publicEvidence = ['Public notes:\r\n\r\n```text\r\n' + crlfCode + '```'];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.publicEvidence = ['    ' + crlfCode.replace('with two', '    with two')];
+  await assert.rejects(runPublication(options), /private material/i);
+
+  input.publicEvidence = ['See <p>Private <b>fixture</b> observation</p>.'];
+  await assert.rejects(runPublication(options), /private material/i);
+  assert.ok(!events.includes('model'));
+});
+
+test('checks missing and edited source bytes before dispatch and uses each captured source only once', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const [captured, ...required] = input.package.checked;
+  assert.ok(captured);
+  input.package.checked = [
+    ...required,
+    {
+      ...captured,
+      async *open() {
+        await readFile(join(options.workParent, 'missing-input'));
+        yield Buffer.alloc(0);
+      },
+    },
+  ];
+  await assert.rejects(runPublication(options), /ENOENT/);
+  input.package.checked = [...required, { ...captured, sha256: 'b'.repeat(64) }];
+  await assert.rejects(runPublication(options), /recorded SHA-256/);
+  assert.ok(!events.includes('model'));
+  let opened = false;
+  input.package.checked = [
+    ...required,
+    {
+      ...captured,
+      open(signal) {
+        assert.equal(opened, false);
+        assert.ok(!events.includes('model'));
+        opened = true;
+        return captured.open(signal);
+      },
+    },
+  ];
+  assert.equal(await runPublication(options), 0);
+  assert.equal(opened, true);
+});
+
+test('an uncertain repository creation leaves its recovery instruction visible', async (t) => {
+  const { options, github, lines } = await fixture(t);
+  github.publish = async () => {
+    throw new Error('Repository creation could not be confirmed. Recovery files are at /synthetic/recovery.');
+  };
+  await assert.rejects(runPublication(options), /Recovery files are at \/synthetic\/recovery/);
+  assert.equal(lines.filter((line) => line === publicationWarning).length, 1);
+  assert.ok(!lines.some((line) => line.startsWith('Pushed ')));
+});
+
+test('refuses known private and unreadable staged source bytes before authoring', async (t) => {
+  const { options, input, events } = await fixture(t);
+  input.package.checked = [
+    ...input.package.checked.filter(({ path }) => path !== 'Synthetic/Supporting.lean'),
+    source('Synthetic/Supporting.lean', 'Private fixture observation'),
+  ];
+  await assert.rejects(runPublication(options), /private material/i);
+  input.package.checked = [
+    ...input.package.checked.filter(({ path }) => path !== 'Synthetic/Supporting.lean'),
+    source('evidence/report.pdf', '%PDF-1.7 unreadable public fixture'),
+  ];
+  await assert.rejects(runPublication(options), /could not be inspected safely/);
+  assert.ok(!events.includes('model') && !events.includes('replay') && !events.includes('git'));
+  assert.deepEqual(await readdir(options.workParent), []);
+});
+
+test('checks the GitHub owner prefix, email and combined Git identity before model dispatch', async (t) => {
+  const { options, github, input, events } = await fixture(t);
+  for (const protectedIdentity of [
+    'https://github.com/' + github.account.login + '/',
+    github.account.email,
+    github.account.name + ' <' + github.account.email + '>',
+  ]) {
+    input.exclusions.privateTexts = [protectedIdentity];
+    await assert.rejects(runPublication(options), {
+      message: 'Publication refused because the package contains private material.',
+    });
+  }
+  assert.ok(!events.includes('model') && !events.includes('replay') && !events.includes('git'));
+});
+
+test('an unsupported managed GitHub login is refused before paid confirmation', async (t) => {
+  const { options, github, events } = await fixture(t);
+  options.connectGitHub = async () => ({ ...github, account: { ...github.account, login: 'researcher_enterprise' } });
+  await assert.rejects(runPublication(options), /GitHub account cannot use the current publication repository format/);
+  assert.deepEqual(events, ['pick', 'evidence']);
+});
+
+test('refuses incomplete proof metadata before model dispatch', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const proof = input.package.proof;
+  for (const malformed of [
+    { ...proof, statement: '  ' },
+    { ...proof, declarations: [] },
+  ]) {
+    input.package.proof = malformed;
+    await assert.rejects(runPublication(options), /checked Lean statement and at least one verified declaration/);
+  }
+  assert.ok(!events.includes('model') && !events.includes('git'));
+});
+
+// #143: provider account errors in the native author session are reported in the provider's words, with the
+// zero spend the stream proves, and nothing reaches GitHub.
+for (const [error, status, text, said] of [
+  [
+    'billing_error',
+    400,
+    'Your credit balance is too low to access the Anthropic API.',
+    /Anthropic rejected the subscription for the publication author: Your credit balance is too low to access the Anthropic API\. Add credit/,
+  ],
+  [
+    'authentication_error',
+    401,
+    'Invalid bearer token',
+    /Anthropic rejected the subscription credentials for the publication author: Invalid bearer token\. Sign in again/,
+  ],
+  [
+    'model_not_found',
+    404,
+    'model: claude-sonnet-5-5 was not found',
+    /Anthropic does not offer claude-sonnet-5-5 to this subscription for the publication author: model: claude-sonnet-5-5 was not found\. Check the model access/,
+  ],
+] as const)
+  test(
+    'an author-session ' + error + ' stops publication with the provider message and proven zero spend',
+    async (t) => {
+      const { options, input, events } = await fixture(t);
+      const root = await mkdtemp(join(tmpdir(), 'publication-account-error-'));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const provider = await providerNatives(root);
+      const profile = profileFixture('solve_preparation');
+      profile.model.provider = 'anthropic';
+      profile.model.effort = 'medium';
+      profile.model.modelId = 'claude-sonnet-5-5';
+      profile.model.capabilities = ['isolated_context', 'structured_output'];
+      profile.limits.searchCalls = 0;
+      profile.limits.fetchCalls = 0;
+      const lane = publicationLaneSchema.parse({
+        role: 'publish',
+        tier: 'frontier',
+        instructions: 'Write the documents.',
+        defaultCapMicrousd: 15_000_000,
+        profile,
+      });
+      const executions = join(root, 'executions-' + 'b'.repeat(64));
+      const executor = () => {
+        const adapter = provider.native(executions);
+        adapter.scenario = { mode: 'account_error', accountError: { error, status, text } };
+        return adapter;
+      };
+      const author = publicationAuthor(lane, executor, await draftPrivacy(input.exclusions));
+      options.author = async (request, meter, signal) => {
+        events.push('model');
+        return author(request, meter, signal);
+      };
+      const stopped = await runPublication(options).then(
+        () => assert.fail('publication must stop'),
+        (error: unknown) => error
+      );
+      assert.ok(stopped instanceof PublicationStopError, String(stopped));
+      assert.match(stopped.message, said);
+      assert.doesNotMatch(stopped.message, /could not be measured/);
+      assert.equal(stopped.spent, 'nothing');
+      assert.match(stopped.kept, /No repository was created/);
+      assert.match(stopped.next, /choose the other publication author/);
+      assert.ok(events.includes('model') && !events.includes('create') && !events.includes('push'));
+      assert.equal((await provider.audits()).filter(({ kind }) => kind === 'dispatch').length, 1);
+      // The saved stream ended with its own final result: no stale stop acknowledgement is asked for.
+      assert.equal(await publicationAuthorStopUnconfirmed(root, t.signal), false);
+    }
+  );
+
+test('refuses missing toolchain pins before model dispatch', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const proof = input.package.proof;
+  for (const missing of ['leanVersion', 'mathlibRevision'] as const) {
+    input.package.proof = { ...proof, [missing]: '  ' };
+    await assert.rejects(runPublication(options), /verified Lean and Mathlib toolchain pins/);
+  }
+  assert.ok(!events.includes('model') && !events.includes('git'));
+});
+
+test('a signed URL in an authored document stops before replay or GitHub creation', async (t) => {
+  const { options, events } = await fixture(t);
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      events.push('model');
+      const output = modelOutput(request);
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        'The source asks',
+        'See https://files.example.test/file?X-Amz-Signature=synthetic-fixture. The source asks'
+      );
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(runPublication(options), /shareable URL/);
+  assert.ok(events.includes('model') && !events.includes('replay') && !events.includes('git'));
+});
+
+test('publication checks the original subject label before normalizing a GitHub topic', async (t) => {
+  const { options, input, events } = await fixture(t);
+  input.subjects = ['Private fixture observation'];
+  await assert.rejects(runPublication(options), /private material/);
+  assert.ok(!events.includes('model') && !events.includes('create') && !events.includes('push'));
+});
+
+for (const mode of ['editorial', 'legacy-long', 'legacy-whitespace', 'legacy-quoted-helper'] as const) {
+  test(
+    'saved publication authoring requires its intact native cost capture and honors legacy estimates: ' + mode,
+    async (t) => {
+      const { options, input, requests } = await fixture(t);
+      if (mode === 'legacy-long') {
+        const full =
+          'module\nimport Main\nprivate def localValue : Nat := 1\n-- ' +
+          'A'.repeat(42 * 1024) +
+          '\ntheorem restated : True := True.intro\n';
+        const expanded = '∀ (n : Nat), ' + 'True ∧ '.repeat(6000) + 'True';
+        input.package.checked = input.package.checked.map((file) =>
+          file.path === 'Verification.lean' ? source(file.path, full) : file
+        );
+        input.package.proof = {
+          ...input.package.proof,
+          statement: expanded,
+          readableStatement: publicationRestatement(Buffer.from(full), 'restated'),
+          restatementDeclaration: 'restated',
+        };
+        input.outreach.claim = { kind: 'proof', statement: expanded, scope: { kind: 'full' } };
+      } else if (mode === 'legacy-whitespace') {
+        const full = 'module\nimport\tMain\nopen  scoped BigOperators\ntheorem restated : True := True.intro\n';
+        const excerpt = publicationRestatement(Buffer.from(full), 'restated');
+        assert.match(excerpt, /theorem restated : True$/u);
+        assert.equal(publicationRestatement(Buffer.from(full), 'restated', true), full.trimEnd());
+        input.package.checked = input.package.checked.map((file) =>
+          file.path === 'Verification.lean' ? source(file.path, full) : file
+        );
+        input.package.proof = {
+          ...input.package.proof,
+          statement: 'True',
+          readableStatement: excerpt,
+          restatementDeclaration: 'restated',
+        };
+        input.outreach.claim = { kind: 'proof', statement: 'True', scope: { kind: 'full' } };
+      } else if (mode === 'legacy-quoted-helper') {
+        const full =
+          'module\nnamespace A\ntheorem restated : True := True.intro\nend A\ntheorem «unrelated.helper» : True := True.intro\n';
+        assert.equal(publicationRestatement(Buffer.from(full), 'A.restated'), full.trimEnd());
+        assert.equal(
+          publicationRestatement(Buffer.from(full), 'A.restated', true),
+          'namespace A\ntheorem restated : True'
+        );
+        input.package.checked = input.package.checked.map((file) =>
+          file.path === 'Verification.lean' ? source(file.path, full) : file
+        );
+        input.package.proof = {
+          ...input.package.proof,
+          statement: 'True',
+          readableStatement: full.trimEnd(),
+          restatementDeclaration: 'A.restated',
+        };
+        input.outreach.claim = { kind: 'proof', statement: 'True', scope: { kind: 'full' } };
+      }
+      assert.equal(await runPublication(options), 0);
+      const draft = requests[0]!;
+      const oldContext =
+        mode === 'legacy-long'
+          ? publicationRecoveryContexts(draft).find((ctx) =>
+              ctx.proof.statement.startsWith('Statement omitted from the author input')
+            )
+          : mode === 'legacy-whitespace'
+            ? publicationRecoveryContexts(draft).find((ctx) => ctx.proof.statement === 'True')
+            : mode === 'legacy-quoted-helper'
+              ? publicationRecoveryContexts(draft).find(
+                  (ctx) => ctx.proof.statement === 'namespace A\ntheorem restated : True'
+                )
+              : draft.context;
+      assert.ok(oldContext);
+      if (mode === 'legacy-long') {
+        assert.match(oldContext.proof.statement, /^Statement omitted from the author input/);
+        assert.match(draft.context.proof.statement, /theorem restated : True/);
+        assert.ok(!oldContext.sourceEvidence?.included.some(({ path }) => path === 'Verification.lean'));
+        assert.deepEqual(oldContext.sourceEvidence, draft.context.sourceEvidence);
+      }
+      if (mode === 'legacy-quoted-helper') {
+        assert.equal(draft.context.proof.statement, 'True');
+        assert.equal(oldContext.proof.statement, 'namespace A\ntheorem restated : True');
+      }
+      if (mode === 'legacy-whitespace') {
+        assert.equal(oldContext.proof.statement, 'True');
+        assert.match(draft.context.proof.statement, /theorem restated : True$/u);
+      }
+      const savedDraft = {
+        ...draft,
+        context: oldContext,
+        instructions:
+          mode === 'editorial'
+            ? draft.instructions.map((line) =>
+                line === publicationReadmeInstructions[0] ? editorialPublicationReadmeOpening : line
+              )
+            : draft.instructions,
+      };
+      if (mode === 'editorial') assert.notDeepEqual(savedDraft.instructions, draft.instructions);
+      const root = await mkdtemp(join(tmpdir(), 'publication-saved-cost-'));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const provider = await providerNatives(root);
+      const profile = profileFixture('solve_preparation');
+      profile.model.provider = 'anthropic';
+      profile.model.effort = 'medium';
+      profile.model.modelId = 'claude-sonnet-5-5';
+      profile.model.capabilities = ['isolated_context', 'structured_output'];
+      profile.limits.searchCalls = 0;
+      profile.limits.fetchCalls = 0;
+      const lane = publicationLaneSchema.parse({
+        role: 'publish',
+        tier: 'frontier',
+        instructions: 'Write the documents.',
+        defaultCapMicrousd: 15_000_000,
+        profile,
+      });
+      const executions = join(root, 'executions-' + 'a'.repeat(64));
+      const executor = () => {
+        const adapter = provider.native(executions);
+        adapter.scenario = { mode: 'no_retrieval', toolCalls: 0, retryNotices: 1, finalCostUsd: 2 };
+        adapter.answer = () => ({ kind: 'publish', ...modelOutput(draft) });
+        return adapter;
+      };
+      const signal = t.signal;
+      const privacy = await draftPrivacy(input.exclusions);
+      await publicationAuthor(lane, executor, privacy)(
+        savedDraft,
+        {
+          request: async (_ceiling, dispatch) => {
+            const charge = await dispatch();
+            assert.equal(charge.spendMicrousd, null);
+            assert.equal(charge.acceptedSubmission, true);
+            return charge.output;
+          },
+        },
+        signal
+      );
+      assert.ok(privacy.authoringExecutionId);
+      const history = {
+        lane,
+        executor,
+        root: executions,
+        signal,
+        draft,
+        privacy: () => draftPrivacy(input.exclusions),
+        attribution: publicationAttribution(draft.context.author, options.now.getUTCFullYear()),
+      };
+      assert.equal((await Array.fromAsync(savedPublicationAuthors({ ...history, draft: undefined }))).length, 1);
+      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, 1);
+      if (mode === 'legacy-long') {
+        const changed = {
+          ...draft,
+          context: {
+            ...draft.context,
+            checked: draft.context.checked.map((item) => ({ ...item, sha256: 'a'.repeat(64) })),
+          },
+        };
+        assert.equal((await Array.fromAsync(savedPublicationAuthors({ ...history, draft: changed }))).length, 0);
+      }
+      const directory = join(executions, privacy.authoringExecutionId);
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), false);
+      const outcome = join(directory, 'outcome.json');
+      const oldBinding = join(root, 'executions-' + 'b'.repeat(64));
+      const missingReview = 'b2560a12-785b-4d0c-a0b9-19f9d8e12345';
+      const marker = join(directory, 'readme-review-' + missingReview + '.json');
+      await writeFile(marker, JSON.stringify(missingReview), { mode: 0o600 });
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), true);
+      const reviewCapture = join(directory, missingReview);
+      await mkdir(reviewCapture);
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), true);
+      await writeFile(join(reviewCapture, 'prepared.json'), '{}', { mode: 0o600 });
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), true);
+      await rename(marker, marker + '.retained');
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), false);
+
+      await rename(executions, oldBinding);
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), true);
+      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, 0);
+      await rename(oldBinding, executions);
+      await rename(outcome, outcome + '.saved');
+      assert.equal(await publicationAuthorStopUnconfirmed(root, signal), true);
+      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, 0);
+      await rename(outcome + '.saved', outcome);
+      await legacyPublicationSpend(directory, 100);
+      const [older] = await Array.fromAsync(savedPublicationAuthors(history));
+      assert.equal(older?.spendMicrousd, 2_000_000);
+      await legacyPublicationSpend(directory, 100, true);
+      const [oldest] = await Array.fromAsync(savedPublicationAuthors(history));
+      assert.equal(oldest?.spendMicrousd, 2_000_000);
+      const stdout = join(directory, 'stdout.ndjson');
+      await rename(stdout, stdout + '.saved');
+      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, 0);
+      await rename(stdout + '.saved', stdout);
+      await appendFile(stdout, '\n');
+      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, 0);
+      assert.equal((await provider.audits()).filter(({ kind }) => kind === 'dispatch').length, 1);
+    }
+  );
+}
+
+test('the original paid package clearance covers normalized topics and outreach', async (t) => {
+  const { options, input, events } = await fixture(t);
+  let original: string | undefined;
+  options.packageScanned = async (inventory) => {
+    if (original && inventory !== original) throw new Error('Original clearance differs.');
+    original = inventory;
+    return true;
+  };
+  assert.equal(await runPublication(options), 0);
+  const subjects = input.subjects;
+  for (const change of ['topics', 'email']) {
+    events.length = 0;
+    if (change === 'topics') input.subjects = ['A new subject'];
+    else {
+      input.subjects = subjects!;
+      input.outreach.papers = [{ text: 'New Recipient', authors: [{ name: { start: 0, end: 13 } }] }];
+    }
+    await assert.rejects(runPublication(options), /Original clearance differs/);
+    assert.ok(!events.includes('create') && !events.includes('push'));
+  }
+});
+
+test('the scanned package survives a private suggested name and failed replay', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const phrase = 'synthetic-private-phrase';
+  input.exclusions.privateTexts = [phrase];
+  let placement: 'document' | 'slug' | 'clear' = 'document';
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      if (placement === 'document')
+        output.documents['README.md'] = output.documents['README.md'].replace(
+          'The source asks',
+          phrase + '. The source asks'
+        );
+      if (placement === 'slug') output.slug = phrase;
+      return { output, spendMicrousd: 1 };
+    });
+  options.packageScanned = async (inventory, suggestion) => {
+    assert.match(inventory, /^[a-f0-9]{64}$/);
+    assert.equal(Boolean(suggestion), placement === 'clear');
+    events.push('cleared');
+    return Boolean(suggestion);
+  };
+  options.promptSlug = async ({ initialValue }) => {
+    assert.equal(initialValue, '');
+    return 'replacement-name';
+  };
+  await assert.rejects(runPublication(options), /private material/i);
+  assert.ok(!events.includes('cleared') && !events.includes('replay'));
+  placement = 'slug';
+  assert.equal(await runPublication(options), 0);
+  assert.ok(events.includes('push'));
+  events.length = 0;
+  options.runner.run = async () => {
+    events.push('replay');
+    return { exitCode: 1 };
+  };
+  placement = 'clear';
+  await assert.rejects(runPublication(options), /verification failed/i);
+  assert.deepEqual(
+    events.filter((event) => ['cleared', 'replay', 'git'].includes(event)),
+    ['cleared', 'replay']
+  );
+});
+
+test('a partial checked record result cites its incumbent and retains its restricted scope', async (t) => {
+  const { options, input, requests, github, drafts } = await fixture(t);
+  const record = {
+    sourceVersion: 'Dataset 1.0',
+    incumbent: 'The incumbent is a lower bound of 10 on the full domain.',
+    comparison: null,
+  };
+  input.outreach.question = { ...input.outreach.question, location: 'Table 2, row 3', record };
+  input.outreach.claim = {
+    kind: 'proof',
+    statement: 'The stronger bound holds for the four specified inputs.',
+    scope: {
+      kind: 'partial',
+      covered: 'The four specified inputs.',
+      remaining: 'The other four inputs fall outside this formalization.',
+    },
+    outcome: 'partial',
+  };
+  input.outreach.searchLimits = ['A cited source could be read only through its abstract.'];
+  const publish = github.publish.bind(github);
+  github.publish = async (parent, checked, suggest, prompt, preflight) => {
+    const readme = await readFile(join(checked.root, 'README.md'), 'utf8');
+    assert.match(readme, /Standing record.*Table 2, row 3, Dataset 1.0/);
+    assert.match(readme, /Partial answer/);
+    assert.match(await readFile(join(checked.root, 'PROVENANCE.md'), 'utf8'), /The other four inputs fall outside/);
+    assert.match(readme, /### Standing record\n\nThe incumbent is a lower bound of 10/);
+    assert.doesNotMatch(readme.split('### What Lean checks')[1]!, /The incumbent is a lower bound/);
+    assert.doesNotMatch(readme, /earlier equivalent or stronger record/);
+    const prior = await readFile(join(checked.root, 'PRIOR_ART.md'), 'utf8');
+    assert.match(prior, /could be read only through its abstract/);
+    return publish(parent, checked, suggest, prompt, preflight);
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(requests[0]!.context.originalQuestion.record, record);
+  assert.match(requests[0]!.instructions.join('\n'), /A partial result supports only its recorded scope/);
+  assert.match(drafts[0]!, /addresses only part of the original question/);
+  assert.doesNotMatch(drafts[0]!, /Table 2|The other four inputs fall outside/);
+});
+
+test('a terminal with cards: the select counts earlier repositories, one card warns, a known failure ends on a stop card', async (t) => {
+  const { options, events, picks } = await fixture(t);
+  options.showPublished = true;
+  options.readAttempts = async () => [
+    { ...publicationAttempt(), earlierRepos: ['https://github.com/synthetic-author/earlier'] },
+  ];
+  const cards: { tone: string; title: string; rows: readonly unknown[] }[] = [];
+  options.ui.card = async (card) => {
+    cards.push(card);
+  };
+  options.unreadBylines = () => ['https://example.org/unread-paper'];
+  options.author = async (request, meter) =>
+    meter.request(5_000_000, async () => ({ output: modelOutput(request), spendMicrousd: null }));
+  assert.equal(await runPublication(options), EXIT.setup);
+  // #92 B6: the select label stays short; the URLs are in the card.
+  assert.match(picks[0]![0]!.label, / · 1 earlier repository$/);
+  assert.doesNotMatch(picks[0]![0]!.label, /https:/);
+  const [intro, stop] = cards;
+  assert.equal(intro?.tone, 'info');
+  const rows = JSON.stringify(intro?.rows);
+  assert.doesNotMatch(rows, /\bActions\b|incur charges/iu);
+  for (const warning of publicationWarnings) assert.ok(rows.includes('• ' + warning), warning);
+  assert.match(rows, /"label":"Earlier repository","value":"https:\/\/github.com\/synthetic-author\/earlier"/);
+  assert.match(rows, /"label":"Byline not read","value":"https:\/\/example.org\/unread-paper/);
+  assert.doesNotMatch(rows, /\(s\)/);
+  assert.equal((rows.match(/\$15 API-equivalent/g) ?? []).length, 1);
+  assert.equal(stop?.tone, 'stop');
+  assert.equal(stop?.title, 'Publication stopped');
+  const stopped = JSON.stringify(stop?.rows);
+  assert.match(stopped, /usage could not be measured/);
+  assert.match(stopped, /"label":"Spent","value":"unmeasured"/);
+  assert.match(stopped, /No repository was created/);
+  assert.ok(!events.includes('create'));
+});
+
+test('a publication stop card reports measured, overrun and unavailable usage, and typed errors keep their handling', async (t) => {
+  const { options } = await fixture(t);
+  const cards: { rows: readonly unknown[] }[] = [];
+  options.ui.card = async (card) => {
+    cards.push(card);
+  };
+  const spent = () => JSON.stringify(cards.at(-1)?.rows).match(/"label":"Spent","value":"([^"]*)"/)?.[1];
+  // A measured request above its admission is spent, not nothing.
+  options.author = async (request, meter) =>
+    meter.request(1_000, async () => ({ output: modelOutput(request), spendMicrousd: 5_000 }));
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.equal(spent(), '$0.005000 API-equivalent');
+  // A dispatch that failed after admission has unavailable usage beside what settled before it.
+  options.author = async (_request, meter) => {
+    await meter.request(10_000, async () => ({ output: null, spendMicrousd: 4_787 }));
+    return meter.request(10_000, async () => {
+      throw new Error('synthetic provider failure');
+    });
+  };
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.equal(spent(), '$0.004787 API-equivalent, with unmeasured usage');
+  // A measured request whose receipt could not be saved is spent, not unavailable.
+  options.author = async (_request, meter) =>
+    meter.request(10_000, async () => {
+      throw new PublicationMeasuredError(
+        'Could not save the publication usage receipt. Drafting used $0.004787.',
+        4_787
+      );
+    });
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.equal(spent(), '$0.004787 API-equivalent');
+  assert.match(JSON.stringify(cards.at(-1)?.rows), /Run publish again/);
+  // A failure before any request reaches the provider repeats: the card does not advise a plain retry.
+  options.author = async () => {
+    throw new Error('The publication prompt does not fit the $15 cap.');
+  };
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.equal(spent(), 'nothing');
+  assert.match(JSON.stringify(cards.at(-1)?.rows), /Nothing was sent to the provider/);
+  // A typed error is not a known stop: it keeps its own handling.
+  const count = cards.length;
+  options.author = async () => {
+    throw new TypeError('synthetic defect');
+  };
+  await assert.rejects(runPublication(options), TypeError);
+  assert.equal(cards.length, count + 1);
+});
+
+test('scoped publication retains the question and solve restrictions alongside the verified conclusion', async (t) => {
+  const { options, input, records } = await fixture(t);
+  input.outreach.question.assumptions = 'The graph is finite.';
+  input.outreach.claim.scope = {
+    kind: 'unknown',
+    verificationKind: 'conditional',
+    covered: 'Directed graphs.',
+    assumptions: ['The graph is nonempty.'],
+    formalDisclosure: [
+      'Checked conclusion: A reduction exists.',
+      'Assuming: Published Theorem 2.',
+      'Outside the Lean statement: The analogous independence assertion is open.',
+    ],
+  };
+  const expected = [
+    'A reduction exists.',
+    'Published Theorem 2',
+    'Directed graphs.',
+    'The graph is nonempty.',
+    'The graph is finite.',
+  ];
+  const runner = options.runner;
+  options.runner = {
+    async run(work, entry, signal) {
+      const readme = await readFile(join(work, 'README.md'), 'utf8');
+      assert.match(readme, /Published Theorem 2/);
+      const omitted = 'The analogous independence assertion is open.';
+      assert.equal(readme.split(omitted).length, 2);
+      assert.ok(readme.includes('### Outside the Lean statement\n\n' + omitted));
+      for (const line of readme.split('\n').filter((line) => line.startsWith('# ') || line.startsWith('> '))) {
+        assert.ok(!line.includes(omitted));
+      }
+      assert.doesNotMatch(readme, /Scope stated by the solver:/);
+      assert.match(readme, /### Original question assumptions/);
+      const report = await readFile(join(work, 'VERIFICATION_REPORT.md'), 'utf8');
+      for (const line of ['A reduction exists.', 'Published Theorem 2']) {
+        for (const document of [readme, report]) assert.ok(document.includes(line));
+      }
+      const provenance = await readFile(join(work, 'PROVENANCE.md'), 'utf8');
+      for (const line of ['Directed graphs.', 'The graph is nonempty.']) {
+        assert.ok(provenance.includes(line) && !readme.includes(line) && !report.includes(line));
+      }
+      assert.ok(provenance.includes(input.resultFacts.reviewedResult));
+      assert.match(provenance, /Directed graphs/);
+      return runner.run(work, entry, signal);
+    },
+  };
+  assert.equal(await runPublication(options), 0);
+  const body = records[0]!.record.email!.body;
+  assert.match(body, /coverage of the original question undetermined/);
+  for (const text of expected) assert.ok(!body.includes(text), text);
+});
+
+function textContent(node: Element | ElementContent): string {
+  return node.type === 'text' ? node.value : node.type === 'element' ? node.children.map(textContent).join('') : '';
+}
+
+for (const format of ['structured', 'legacy disclosure', 'legacy full match'] as const) {
+  test('only the permitted publication sections contain each record marker — ' + format, async (t) => {
+    const { options, input, github } = await fixture(t);
+    const approved =
+      'ApprovedConclusionMarker. ' + 'An approved clause remains visible. '.repeat(30) + 'LastApprovedClause.';
+    const premise = 'ApprovedPremiseMarker.';
+    const omitted = 'OmittedClaimMarker.';
+    const reference = 'https://papers.example.test/conditional';
+    const scoped = format !== 'legacy full match';
+    input.resultFacts.reviewedResult = 'SolverAssertionMarker.';
+    input.outreach.claim = {
+      kind: 'proof',
+      statement,
+      scope: {
+        kind: 'partial',
+        covered: 'SolverCoverageMarker.',
+        assumptions: ['SolverAssumptionMarker.'],
+        remaining: 'SolverRemainingMarker.',
+      },
+    };
+    input.outreach.question.assumptions = 'QuestionAssumptionMarker.';
+    input.outreach.reviewedSummary = { result: 'ReviewerSummaryMarker.', hypotheses: 'ReviewerConditionsMarker.' };
+    input.outreach.statementReview = 'Publication result: RejectedSummaryMarker.\nPublication hypotheses: none';
+    input.outreach.collectionCredit = {
+      collection: 'Example Collection',
+      entry: '4.2',
+      posers: [],
+      editors: ['Recorded Editor'],
+    };
+    input.package.proof.statement = '∀ (ApprovedTypeMarker : Nat), ApprovedTypeMarker = ApprovedTypeMarker';
+    if (scoped) {
+      const scope = {
+        checked: approved,
+        omissions: [{ kind: 'independence' as const, claim: omitted }],
+        hypotheses: [
+          {
+            binders: [1],
+            statement: premise,
+            paper: 'RecordedPaperMarker',
+            theorem: 'Theorem 1',
+            edition: '2020',
+            url: reference,
+          },
+        ],
+      };
+      if (format === 'structured') input.formalScope = scope;
+      input.outreach.claim.scope.verificationKind = 'conditional';
+      input.outreach.claim.scope.formalDisclosure = verificationScopeDetails(scope).map(
+        ({ label, value }) => label + ': ' + value
+      );
+      input.package.citationUrls = [input.outreach.question.url, reference];
+    }
+    options.author = (request, meter) =>
+      meter.request(1, async () => {
+        const output = modelOutput(request);
+        output.documents['README.md'] =
+          output.documents['README.md']
+            .replace(/^# [^\n]+/u, '# ModelHeadingMarker')
+            .replace(/^> [^\n]+/mu, '> ModelHeadlineMarker.')
+            .replace(
+              '## Proof overview',
+              '### [**What Lean checks**][heading-ref]\n\nModelConclusionMarker.\n\n# AdditionalReportHeadingMarker\n\nReportIntroductionMarker.\n\n## Proof overview'
+            )
+            .replace(
+              '## Discovery and novelty-checking summary',
+              '## Discovery and novelty-checking summary\n\nModelVerdictMarker: prior work proves this exact result.'
+            ) + '\n[heading-ref]: PROOF.md\n';
+        return { output, spendMicrousd: 1 };
+      });
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const root = args[1].root;
+      const parse = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+      const sections = new Map<string, string>();
+      for (const file of ['README.md', 'PROVENANCE.md', 'VERIFICATION_REPORT.md']) {
+        const md = await readFile(join(root, file), 'utf8');
+        let section = '';
+        for (const block of parse.runSync(parse.parse(md)).children) {
+          if (block.type !== 'element') continue;
+          if (/^h[1-6]$/u.test(block.tagName)) section = textContent(block);
+          const key = file + '/' + section;
+          sections.set(key, (sections.get(key) ?? '') + '\n' + textContent(block));
+        }
+      }
+      const locations = (marker: string, file?: string) =>
+        [...sections]
+          .filter(([key, value]) => (!file || key.startsWith(file + '/')) && value.includes(marker))
+          .map(([key]) => key);
+      for (const marker of [
+        'SolverAssertionMarker',
+        'SolverCoverageMarker',
+        'SolverAssumptionMarker',
+        'SolverRemainingMarker',
+      ]) {
+        assert.deepEqual(locations(marker), ['PROVENANCE.md/Historical solve record'], marker);
+      }
+      for (const marker of [
+        'ReviewerSummaryMarker',
+        'ReviewerConditionsMarker',
+        'RejectedSummaryMarker',
+        'ModelHeadingMarker',
+        'ModelHeadlineMarker',
+        'ModelConclusionMarker',
+        'ModelVerdictMarker',
+      ]) {
+        assert.deepEqual(locations(marker), [], marker);
+      }
+      const readme = 'README.md';
+      assert.deepEqual(locations('QuestionAssumptionMarker', readme), ['README.md/Original question assumptions']);
+      if (scoped) {
+        assert.deepEqual(locations(approved, readme), ['README.md/What Lean checks']);
+        assert.deepEqual(locations(premise, readme), ['README.md/Cited published theorems']);
+        assert.deepEqual(locations(omitted, readme), ['README.md/Outside the Lean statement']);
+      } else assert.ok(locations('ApprovedTypeMarker', readme).includes('README.md/What Lean checks'));
+      const markdown = await readFile(join(root, readme), 'utf8');
+      assert.equal(markdown.split('\n')[0], '# Example Collection 4.2: A scoped question');
+      assert.equal(
+        markdown.split('\n').find((line) => line.startsWith('> ')),
+        '> [' + (scoped ? 'Lean-checked under a cited hypothesis' : 'Lean-checked') + '](#coldharvest-what-lean-checks)'
+      );
+      assert.deepEqual(
+        locations("Couldn't find any record of someone else doing this proof/solution on the internet.", readme),
+        ['README.md/Discovery and novelty-checking summary']
+      );
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+  });
+}
+
+for (const kind of ['conditional', 'core', 'unconditional'] as const) {
+  test('the approved README sections survive conflicting author prose (' + kind + ')', async (t) => {
+    const conclusion = 'Every graph G has the stated finite cover.';
+    const scope = 'Graphs and alphabets are sets.';
+    const condition = 'Fix a group G. It is finite. Fix a field K. It is finite.';
+    const premise = 'Every graph embeds into an abelian group.';
+    const reference = 'https://papers.example.test/embedding';
+    const omitted = 'The corresponding assertion over classes follows informally.';
+    const parts: string[][] = [];
+    for (const adversarial of [false, true]) {
+      const { options, input, github } = await fixture(t);
+      input.resultFacts.reviewedResult = conclusion;
+      input.outreach.statementReview = [conclusion, scope, condition].join(' ');
+      input.outreach.claim = {
+        kind: 'proof',
+        statement,
+        scope: {
+          kind: 'full',
+          covered: scope,
+          assumptions: [condition],
+          ...(kind === 'unconditional' ? {} : { verificationKind: kind }),
+        },
+      };
+      if (kind !== 'unconditional') {
+        input.formalScope = {
+          checked: conclusion,
+          omissions: kind === 'core' ? [{ kind: 'provability', claim: omitted }] : [],
+          hypotheses:
+            kind === 'conditional'
+              ? [
+                  {
+                    binders: [1],
+                    statement: premise,
+                    paper: 'A. Researcher, Graphs',
+                    theorem: 'Theorem 2',
+                    edition: '2014',
+                    url: reference,
+                  },
+                ]
+              : [],
+        };
+        input.package.citationUrls = [input.outreach.question.url, reference];
+        input.outreach.claim.scope.formalDisclosure = verificationScopeDetails(input.formalScope).map(
+          ({ label, value }) => label + ': ' + value
+        );
+      }
+      options.author = (request, meter) =>
+        meter.request(1, async () => {
+          const output = modelOutput(request);
+          const manuscript = output.documents['README.md'];
+          if (adversarial) {
+            output.documents['README.md'] =
+              manuscript
+                .replace(
+                  '> There is a graph with no single-vertex reduction satisfying the bounds.',
+                  '> A model claims this for every class.'
+                )
+                .replace(
+                  '## Proof overview',
+                  [
+                    '### [**WHAT Lean—checks?!**][review-note]',
+                    'A conflicting model conclusion.',
+                    '### Scope and assumptions',
+                    'A model removed the finiteness restriction.',
+                    '## [TrUsT—model!](VERIFICATION_REPORT.md)',
+                    'A conflicting model trust claim.',
+                    '### Cited published theorems',
+                    'A fictional theorem.',
+                    '### What is argued informally',
+                    'A false informal claim.',
+                    '### [**Outside the Lean statement**][review-note]',
+                    'A false model omission.',
+                    '## Proof overview',
+                  ].join('\n\n')
+                )
+                .replace(
+                  '## The checked Lean statement',
+                  '## The checked Lean statement\n\nConflicting model quote.\n\n## Encoding notes'
+                ) + '\n[review-note]: VERIFICATION_REPORT.md\n';
+          } else {
+            output.documents['README.md'] = manuscript
+              .replace(/^> There is a graph[^\n]+\n\n/mu, '')
+              .replace('## The checked Lean statement', '## Encoding notes');
+          }
+          return { output, spendMicrousd: 1 };
+        });
+      const publish = github.publish.bind(github);
+      github.publish = async (...args) => {
+        const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+        const parser = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+        const nodes = parser.runSync(parser.parse(readme)).children;
+        const blocks = nodes.filter((node) => node.type === 'element');
+        const section = (name: string) => {
+          const pos = blocks.findIndex((n) => /^h[23]$/u.test(n.tagName) && textContent(n) === name);
+          assert.ok(pos >= 0, name);
+          const lines: string[] = [];
+          for (const block of blocks.slice(pos + 1)) {
+            if (/^h[23]$/u.test(block.tagName)) break;
+            lines.push(textContent(block));
+          }
+          return lines.join('\n');
+        };
+        assert.equal(blocks.filter((n) => textContent(n) === 'What Lean checks').length, 1);
+        const box = textContent(blocks.find((n) => n.tagName === 'blockquote')!).trim();
+        assert.ok(!box.includes(conclusion));
+        assert.ok(section('What Lean checks').includes(kind === 'unconditional' ? statement : conclusion));
+        for (const line of [scope, condition]) assert.ok(!readme.includes(line), line);
+        if (kind === 'conditional') {
+          assert.ok(section('Cited published theorems').includes(premise));
+          assert.equal(box, 'Lean-checked under a cited hypothesis');
+          assert.ok(readme.includes(reference));
+        } else if (kind === 'core') {
+          assert.equal(section('Outside the Lean statement'), omitted);
+          assert.ok(!box.includes(omitted));
+          assert.ok(!textContent(blocks[0]!).includes(omitted));
+          assert.equal(readme.split(omitted).length, 2);
+        }
+        assert.doesNotMatch(
+          readme,
+          /conflicting model|model removed|model claims|fictional theorem|false informal claim|false model omission/iu
+        );
+        parts.push([
+          box,
+          section('What Lean checks'),
+          textContent(blocks[0]!),
+          section('Trust model'),
+          section('The checked Lean statement'),
+        ]);
+        return publish(...args);
+      };
+      assert.equal(await runPublication(options), 0);
+    }
+    assert.deepEqual(parts[0], parts[1]);
+  });
+}
+
+test('the README omits missing approved prose and never substitutes a reviewer summary', async (t) => {
+  for (const scoped of [false, true]) {
+    const { options, input, github } = await fixture(t);
+    const restriction = 'Both sequences are finite.';
+    const approved = 'Two finite sequences with the given coordinates agree.';
+    const rejected = 'All sequences agree.';
+    input.resultFacts.reviewedResult = approved;
+    input.outreach.claim = { kind: 'proof', statement, scope: { kind: 'full', assumptions: [restriction] } };
+    input.outreach.reviewedSummary = { result: rejected, hypotheses: 'none' };
+    input.outreach.statementReview = 'Publication result: ' + rejected + '\nPublication hypotheses: none';
+    if (scoped) {
+      input.formalScope = {
+        checked: approved,
+        hypotheses: [],
+        omissions: [{ kind: 'provability', claim: 'The corresponding provability assertion follows informally.' }],
+      };
+      input.outreach.claim.scope.verificationKind = 'core';
+    }
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+      assert.ok(!readme.includes(rejected));
+      assert.ok(!readme.includes('Publication result:') && !readme.includes('Publication hypotheses:'));
+      assert.ok(readme.includes('### What Lean checks'));
+      assert.equal(readme.includes(approved), scoped);
+      assert.ok(!readme.includes(restriction));
+      assert.ok(readme.includes(statement));
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+  }
+});
+async function checkCh74Scope(t: TestContext, mode: 'approved' | 'rejected') {
+  const { options, input, github, records } = await fixture(t);
+  const file = (name: string) => readFile(new URL('./fixtures/publication/ch74/' + name, import.meta.url), 'utf8');
+  const record = JSON.parse(await file('records.json'));
+  const original = record.target.documentedStatus.sources[0];
+  const entry = publicationCollectionEntry(record.target.title, original.title, original.locator)!;
+  const credit = printedCollectionCredit(
+    entry,
+    'Editors: E. I. Khukhro and V. D. Mazurov',
+    await file('entry.txt'),
+    false,
+    'Kourovka Notebook'
+  )!;
+  assert.ok(credit.editors.includes('E. I. Khukhro'));
+  const lean = await file('Verification.lean');
+  const archivedProof = await file('PROOF.md');
+  const [main, restatement, witness] = record.declarations.map((d: { declaration: string }) => d.declaration);
+  input.package.checked = input.package.checked.map((item) =>
+    item.path === 'Verification.lean' ? source(item.path, lean) : item
+  );
+  input.package.proof = {
+    ...input.package.proof,
+    readableStatement: publicationRestatement(Buffer.from(lean), restatement),
+    restatementDeclaration: restatement,
+    declarations: [main, restatement, witness],
+  };
+  input.resultFacts = {
+    ...input.resultFacts,
+    reviewedResult: record.solve.claim,
+    mainDeclaration: main,
+    axioms: record.declarations[0].axioms,
+    witnesses: [witness],
+    nonvacuity: 'conditional_witness',
+  };
+  input.formalScope = record.scope;
+  input.outreach.collectionCredit = credit;
+  input.outreach.question = {
+    url: original.url,
+    location: original.locator,
+    assumptions: record.target.typeDetails.assumptionsMarkdown,
+  };
+  input.outreach.statementReview = record.verification.review.note;
+  input.outreach.claim = {
+    kind: 'proof',
+    statement,
+    outcome: record.outcome,
+    scope: {
+      kind: record.solve.scope.coverage,
+      verificationKind: 'conditional',
+      covered: record.solve.scope.description,
+      assumptions: record.solve.scope.assumptions,
+      formalDisclosure: verificationScopeDetails(record.scope).map(({ label, value }) => label + ': ' + value),
+    },
+  };
+  assert.equal(record.novelty.length, 2);
+  for (const report of record.novelty) assert.equal(report.resultRevisionId, record.verification.resultRevisionId);
+  const current = record.novelty.toSorted((a: { checkedAt: string }, b: { checkedAt: string }) =>
+    b.checkedAt.localeCompare(a.checkedAt)
+  )[0];
+  const novelty = publicationNovelty({
+    ...current,
+    input: { problem: { sources: [], standingRecord: null } },
+    providers: current.reports.map((output: object) => ({
+      // The archived record keeps only the reports' public fields; coverage and Lean leads were not recorded.
+      delivery: { provider: 'openai', output: { coverage: [], ...output, lean: [] } },
+    })),
+  });
+  assert.equal(novelty?.verdict, 'prior_partial');
+  assert.equal(novelty.id, 'd9d21519-5a46-4e82-b81c-74135e05e592');
+  input.selection = {
+    attemptId: record.attemptId,
+    verifyCheckId: record.verification.id,
+    noveltyCheckId: novelty.id,
+  };
+  options.readAttempts = async () => [
+    {
+      id: record.attemptId,
+      target: 'CH-' + record.target.targetNo,
+      title: record.target.title,
+      result: record.outcome,
+      earlierRepos: [],
+      latestNovelty: novelty,
+      latestVerification: {
+        id: record.verification.id,
+        passed: record.verification.status === 'passed',
+        checkedAt: record.verification.checkedAt,
+      },
+    },
+  ];
+
+  const sources = current.reports.flatMap((report: { sources: { url: string }[] }) => report.sources);
+  input.literature = sources;
+  input.package.citationUrls = [
+    original.url,
+    ...record.scope.hypotheses.map((ref: { url: string }) => ref.url),
+    ...sources.map((source: { url: string }) => source.url),
+  ];
+  input.recordedCitations = { urls: input.package.citationUrls, originals: [original] };
+  input.informalCitations = reviewedProofCitations(
+    [
+      {
+        relativePath: 'PROOF.md',
+        source: archivedProof,
+        artifact: {
+          id: '20000000-0000-4000-8000-000000000001',
+          sha256: createHash('sha256').update(archivedProof).digest('hex'),
+          byteLength: Buffer.byteLength(archivedProof),
+        },
+      },
+    ],
+    publicationScanner({ privateTexts: [], privateFileSha256: [] })
+  );
+  assert.deepEqual(
+    input.informalCitations.map((citation) => citation.locator),
+    ['Theorem 1.4', 'Theorems 2.1 and 2.3', 'Theorem 3.14', 'Theorem 1.6', 'Proposition 1.1']
+  );
+
+  input.package.citationUrls = [
+    ...new Set([...input.package.citationUrls, ...input.informalCitations.map((item) => item.url)]),
+  ];
+  input.publicEvidence = [
+    JSON.stringify({ review: record.verification.review }),
+    JSON.stringify({ novelty: current.reports }),
+  ];
+  const excludedClaim = record.scope.omissions.at(-1).claim;
+  const paraphrase =
+    'The existence of the requested class is independent of GB + AC, relative to the consistency of a supercompact cardinal.';
+  const originalManuscript = await file('manuscript.md');
+  const manuscript =
+    mode === 'approved'
+      ? originalManuscript
+      : originalManuscript
+          .replace('The answer depends on the set-theoretic universe.', excludedClaim)
+          .replace('## Proof overview', '## Proof overview\n\n' + paraphrase);
+  options.reviewReadme = async (review) => {
+    assert.deepEqual((review.approvedRecord as { collectionCredit: unknown }).collectionCredit, credit);
+    if (mode === 'rejected') {
+      const { readme } = review.candidate as { readme: string };
+      assert.ok(readme.split('## The question and what is proved')[0]!.includes(excludedClaim));
+      assert.ok(readme.includes(paraphrase));
+    }
+    return { verdict: mode, spendMicrousd: 0 };
+  };
+  options.author = (request, meter) =>
+    meter.request(10, async () => {
+      assert.equal(request.context.novelty.verdict, 'prior_partial');
+      assert.deepEqual(request.context.citationUrls, input.recordedCitations?.urls);
+      assert.ok(!request.context.citationUrls.includes('https://doi.org/10.1070/SM1987v057n01ABEH003062'));
+      const output = modelOutput(request);
+      // The author cites these same papers through URLs in the selected verification and novelty records.
+      Object.assign(output.documents, {
+        'PROOF.md': archivedProof
+          .replaceAll(
+            'https://doi.org/10.1070/SM1987v057n01ABEH003062',
+            sources.find((s: { title: string }) => s.title === 'Mixed identities and mixed varieties of groups').url
+          )
+          .replaceAll('https://arxiv.org/pdf/1104.5689)', 'https://arxiv.org/pdf/1104.5689v2)'),
+      });
+      output.documents['README.md'] = manuscript + '\n' + request.context.copyright + '\n';
+      return { output, spendMicrousd: 1 };
+    });
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    const parser = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+    const blocks = parser.runSync(parser.parse(readme)).children.filter((node) => node.type === 'element');
+    const title = textContent(blocks[0]!);
+    const box = textContent(blocks.find((b) => b.tagName === 'blockquote')!).trim();
+    const outside = blocks.findIndex((b) => b.tagName === 'h3' && textContent(b) === 'Outside the Lean statement');
+    assert.ok(outside > 0);
+    assert.equal(title, record.target.title);
+    assert.equal(box, 'Lean-checked under a cited hypothesis');
+    assert.equal(blocks.filter((b) => b.tagName === 'h1').length, 1);
+    assert.ok(blocks.some((b) => textContent(b) === record.scope.checked));
+    for (const [i, item] of record.scope.omissions.entries()) {
+      assert.equal(textContent(blocks[outside + 1 + i]!), item.claim);
+      assert.ok(!title.includes(item.claim) && !box.includes(item.claim));
+      assert.deepEqual(
+        blocks.filter((b) => textContent(b).includes(item.claim)),
+        [blocks[outside + 1 + i]]
+      );
+    }
+    assert.doesNotMatch(readme, /Informal proof only|What is argued informally/iu);
+    assert.match(readme, /### What Lean checks/);
+    const bibliography = readme.split('### Cited published theorems')[1]!.split('## Proof overview')[0]!;
+    assert.ok(bibliography.includes('Przeździecki'));
+    const reviewed = bibliography.split('### References cited in the reviewed informal proof')[1]!;
+    for (const locator of ['Theorem 1.4', 'Proposition 1.1', 'Theorem 1.6', 'Theorems 2.1 and 2.3'])
+      assert.ok(reviewed.includes(locator), locator);
+    assert.match(reviewed, /not additional checked Lean hypotheses/);
+    const provenance = await readFile(join(args[1].root, 'PROVENANCE.md'), 'utf8');
+    assert.ok(provenance.includes('[' + input.outreach.question.location + '](<' + input.outreach.question.url + '>)'));
+    assert.match(provenance, /### Reviewed informal proof citations/);
+
+    const literature = readme.split('### Publications discussed in the prior-art review')[1]!;
+    for (const name of ['Wilson', 'Anashin']) assert.ok(literature.includes(name));
+    assert.doesNotMatch(readme, /### Scope and assumptions/);
+    const overview = readme.split('## Proof overview')[1]!.split('## Trust model')[0]!;
+    const companion = await readFile(join(args[1].root, 'PROOF.md'), 'utf8');
+    const outline = [...companion.matchAll(/^ *## (\d+)\. (.+)$/gmu)].map((m) => m[2]!);
+    assert.equal(outline.length, 5);
+    if (mode === 'approved') {
+      for (const [i, step] of outline.entries()) assert.ok(overview.includes(i + 1 + '. ' + step + '. '));
+    } else {
+      assert.ok(!readme.includes(paraphrase));
+      assert.match(overview, /See the \[proof and its mathematical outline\]/);
+    }
+    assert.ok(readme.includes('The work was directed by ' + authorName));
+    assert.ok(readme.includes('[Kourovka Notebook 10.2]'));
+    assert.match(readme, /The search found earlier work that overlaps/);
+    assert.doesNotMatch(
+      readme,
+      /Checked conclusion:|Outside the Lean statement:|Assumption stated by the solver:|21tkt\.tex|`https?:/iu
+    );
+    assert.equal(readme.split('```lean\n')[1]?.split('\n```')[0], lean.trimEnd());
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]?.record.noveltyCheckId, novelty.id);
+  const email = records[0]!.record.email!;
+  assert.equal(email.subject, 'Lean-checked result: Kourovka Notebook 10.2');
+  assert.match(email.body, /Lean-checked under a cited hypothesis/);
+  assert.match(
+    email.body,
+    /The result depends on the stated hypotheses and is Lean-checked only for the formalized part/
+  );
+  assert.doesNotMatch(email.body, /21tkt\.tex|Scope stated by the solver/);
+}
+
+for (const mode of ['approved', 'rejected'] as const)
+  test('CH-74 keeps out-of-Lean assertions in their recorded section after ' + mode + ' scope review', (t) =>
+    checkCh74Scope(t, mode)
+  );
+
+test('README lists a repeated informal citation once and ships the companion the reviewer saw', async (t) => {
+  const { options, input, stagedFiles } = await fixture(t);
+  const citation = { label: 'Theorem 1.4', locator: 'Theorem 1.4', url: 'https://example.test/paper' };
+  input.informalCitations = [
+    { ...citation, path: 'PROOF.md' },
+    { ...citation, path: 'appendix.md' },
+    { ...citation, label: 'Smith, Theorem 1.4', path: 'notes.md' },
+  ];
+  let reviewed: string | undefined;
+  options.reviewReadme = async (scopeInput) => {
+    reviewed = (scopeInput.referenceMaterial as { proposedCompanionProof: string }).proposedCompanionProof;
+    return { verdict: 'approved', spendMicrousd: 0 };
+  };
+  assert.equal(await runPublication(options), 0);
+  const readme = stagedFiles().get('README.md')!;
+  assert.equal(readme.split('- [Theorem 1.4](<https://example.test/paper>)').length, 2);
+  const provenance = stagedFiles().get('PROVENANCE.md')!;
+  assert.match(provenance, /PROOF\.md.*Theorem 1\.4/u);
+  assert.match(provenance, /appendix\.md.*Theorem 1\.4/u);
+  assert.doesNotMatch(readme, /Smith, Theorem 1\.4/u);
+  assert.ok(reviewed);
+  assert.equal(stagedFiles().get('PROOF.md'), reviewed);
+});
+
+test('reviewed proof citations keep lettered and Roman locators and read .markdown witnesses', () => {
+  const file = (relativePath: string, source: string) => ({
+    relativePath,
+    source,
+    artifact: {
+      id: '20000000-0000-4000-8000-000000000003',
+      sha256: createHash('sha256').update(source).digest('hex'),
+      byteLength: Buffer.byteLength(source),
+    },
+  });
+  const refs = reviewedProofCitations(
+    [
+      file(
+        'witness.markdown',
+        '[Theorem A](https://example.test/a), [Proposition IV](https://example.test/iv), ' +
+          '[the theorem I proved](https://example.test/word), [Theorem I used](https://example.test/used), ' +
+          '[Smith, Theorem B](https://example.test/b) and [Theorem Ab](https://example.test/ab).'
+      ),
+    ],
+    publicationScanner({ privateTexts: [], privateFileSha256: [] })
+  );
+  assert.deepEqual(
+    refs.map(({ path, locator, url }) => [path, locator, url]),
+    [
+      ['witness.markdown', 'Theorem A', 'https://example.test/a'],
+      ['witness.markdown', 'Proposition IV', 'https://example.test/iv'],
+      ['witness.markdown', 'Theorem B', 'https://example.test/b'],
+    ]
+  );
+});
+
+test('reviewed proof citations resolve explicit reference links and preserve the full locator and source path', () => {
+  const file = (relativePath: string, source: string) => ({
+    relativePath,
+    source,
+    artifact: {
+      id: '20000000-0000-4000-8000-000000000002',
+      sha256: createHash('sha256').update(source).digest('hex'),
+      byteLength: Buffer.byteLength(source),
+    },
+  });
+  const docs = [
+    file(
+      'solution.txt',
+      '[theorem A.1][paper] and [Proposition 2.1(b)](https://example.test/b).\n\n[paper]: https://example.test/a\n'
+    ),
+    file('PrivateArchive/PROOF.md', '[Theorem 9](https://example.test/p)'),
+    file('PROOF.md', 'Theorem 99 without a link. [Theorem 98](../missing).'),
+  ];
+  const refs = reviewedProofCitations(
+    docs,
+    publicationScanner({ privateTexts: ['PrivateArchive'], privateFileSha256: [] })
+  );
+  assert.deepEqual(
+    refs.map((ref) => [ref.path, ref.locator, ref.url]),
+    [
+      ['solution.txt', 'theorem A.1', 'https://example.test/a'],
+      ['solution.txt', 'Proposition 2.1(b)', 'https://example.test/b'],
+    ]
+  );
+});
+
+test('reviewed proof citations exclude whole protected files and never truncate ambiguous locators', () => {
+  const file = (relativePath: string, source: string) => ({
+    relativePath,
+    source,
+    artifact: {
+      id: '20000000-0000-4000-8000-000000000003',
+      sha256: createHash('sha256').update(source).digest('hex'),
+      byteLength: Buffer.byteLength(source),
+    },
+  });
+  const protectedFile = file('hidden.md', '[Theorem 12](https://example.test/hidden)');
+  const labels = [
+    'Theorems 2.1–2.3',
+    'Theorem 2.1 (iii)',
+    'Theorems 1.2, 1.3, and 1.4',
+    'Theorem 3.1′',
+    'Theorem 3.1-2',
+    'Theorem 3.1/3.2',
+    'Theorem 4 and Proposition 7',
+  ];
+  const refs = reviewedProofCitations(
+    [
+      protectedFile,
+      file('private-inputs/PROOF.md', '[Theorem 14](https://example.test/protected-path)'),
+      file('nul.md', '[Theorem 12](https://example.test/hidden)\0'),
+      file('comment.md', '[paper <!-- Theorem 42 -->](https://example.test/invisible)'),
+      file('unused.md', 'Proof.\n\n[^old]: [Theorem 13](https://example.test/unused)'),
+      file('footnote.md', 'Proof[^ok].\n\n[^ok]: [Theorem ~~10~~12](https://example.test/corrected)'),
+      file(
+        'breaks.md',
+        '[Theorem  \n2.1](https://example.test/break) [Theorem 1<br>2](https://example.test/html-break)'
+      ),
+      file('private.md', 'Private fixture observation [Theorem 13](https://example.test/private)'),
+      file('rendered-private.md', 'Private *fixture* observation [Theorem 14](https://example.test/private-rendered)'),
+      file('math.md', '$$\n[Theorem 15](https://example.test/math-literal)\n$$'),
+      file('deleted-html.md', '[Theorem <del>10</del>12](https://example.test/deleted-digits)'),
+      file('deleted-link.md', '<del>[Theorem 16](https://example.test/deleted-link)</del>'),
+      file(
+        'image-label.md',
+        '[Theorem 2![(b)](part-b.svg)](https://example.test/image) [Theorem 3![](part.svg)](https://example.test/unlabelled)'
+      ),
+      file('proof.md', labels.map((label, ix) => '[' + label + '](https://example.test/' + ix + ')').join('\n')),
+    ],
+    publicationScanner({
+      privateFileSha256: [protectedFile.artifact.sha256],
+      privateTexts: ['Private fixture observation'],
+    })
+  );
+  assert.deepEqual(
+    refs.map(({ locator }) => locator),
+    ['Theorem 12', 'Theorem 2.1', 'Theorem 1 2', 'Theorem 2(b)', ...labels]
+  );
+});
+
+test('the human README source label and exact provenance locator point to the same recorded URL', async (t) => {
+  const { options, input, github } = await fixture(t);
+  input.outreach.paperTitle = 'Problems in finite groups';
+  input.outreach.question.location = 'chapter.tex:45';
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    const provenance = await readFile(join(args[1].root, 'PROVENANCE.md'), 'utf8');
+    const url = input.outreach.question.url;
+    assert.ok(readme.includes('[Problems in finite groups](<' + url + '>)'));
+    assert.doesNotMatch(readme, /chapter\.tex:45/u);
+    assert.ok(provenance.includes('[chapter.tex:45](<' + url + '>)'));
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+// Checked source and announcement reference: cozuya/ch127-non-tight-bruhat-cover-in-A-n-2 at 48581a0.
+test("CH-127 announces Ghebleh's all-n counterexample and displays the checked source restatement", async (t) => {
+  const { options, input, github } = await fixture(t);
+  const file = await readFile(new URL('./fixtures/publication/ch127/Verification.lean', import.meta.url));
+  const main = 'CH127.cyclic_non_tight_cover';
+  const restatement = 'Verification.cyclic_non_tight_cover';
+  const witness = restatement + '_joint_witness';
+  const readable = file.toString();
+  const expanded = '@OfNat.ofNat.{0} Nat (nat_lit 4)';
+  const doi = 'https://doi.org/10.1016/j.laa.2014.01.002';
+  const arxiv = 'https://arxiv.org/abs/2401.15431';
+  input.package.checked = input.package.checked.map((item) =>
+    item.path === 'Verification.lean' ? source(item.path, file.toString()) : item
+  );
+  input.package.proof = {
+    ...input.package.proof,
+    statement: expanded,
+    readableStatement: readable,
+    restatementDeclaration: restatement,
+    declarations: [main, restatement, witness],
+  };
+  input.resultFacts = {
+    ...input.resultFacts,
+    mainDeclaration: main,
+    axioms: ['propext', 'Classical.choice', 'Quot.sound'],
+    witnesses: [witness],
+    nonvacuity: 'witnessed',
+  };
+  input.outreach.question = { url: doi, location: 'Question 11' };
+  input.outreach.paperTitle = 'On maximum chains in the Bruhat order of A(n,2)';
+  input.outreach.claim = { kind: 'proof', statement: expanded, scope: { kind: 'full' } };
+  input.outreach.sourceCitations = [doi, arxiv];
+  input.recordedCitations = {
+    urls: [doi, arxiv],
+    originals: [doi, arxiv].map((url) => ({ url, title: input.outreach.paperTitle! })),
+  };
+  input.package.citationUrls = [doi, arxiv];
+  const title = 'Non-Tight Bruhat Covers in A(n,2): A Negative Answer to Ghebleh’s Question 11';
+  const claim =
+    'For every n ≥ 4 there are two binary matrices of line sum two joined by a Bruhat cover with an inversion jump of three.';
+  input.resultFacts.reviewedResult = claim;
+  input.outreach.statementReview = claim;
+  options.author = (request, meter) =>
+    meter.request(10, async () => {
+      assert.deepEqual(request.context.originalQuestion.sources, input.recordedCitations!.originals);
+      const output = modelOutput(request);
+      output.documents['README.md'] = publicationManuscript(title, claim, main, request.context.copyright, date)
+        .replace(
+          'The source asks whether the proposed property always holds. The checked construction answers that question in the stated case.',
+          'Ghebleh asks in Linear Algebra and its Applications 446 (2014) whether a tight chain connects every comparable pair. Swapping two rows of a cycle matrix gives a counterexample.'
+        )
+        .replace('Does the property hold in every case?', 'Does every comparable pair admit a tight chain?')
+        .replace('x=x', 'ν(A_n)=2n−3,  ν(C_n)=2n')
+        .replace('The checked statement', 'The all-n construction')
+        .replace('Other cases', 'Classification of all tight pairs')
+        .replace(
+          '1. Construct the example.',
+          '1. Construct the cycle matrix and swap the first two rows. For n = 4 the inversion numbers are 5 and 8.'
+        );
+      return { output, spendMicrousd: 1 };
+    });
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    assert.deepEqual(
+      readme.split('\n').filter((line) => line.startsWith('## ')),
+      [
+        '## The question and what is proved',
+        '## Proof overview',
+        '## Trust model',
+        '## Reproduce the verification',
+        '## Provenance',
+        '## Discovery and novelty-checking summary',
+        '## License',
+        '## The checked Lean statement',
+      ]
+    );
+    assert.ok(readme.startsWith('# CH-40: A scoped question\n\n**By ' + authorName));
+    assert.ok(readme.includes('> [Lean-checked](#coldharvest-what-lean-checks)'));
+    assert.ok(readme.includes('```lean\n' + readable.trimEnd() + '\n```'));
+    for (const text of [
+      doi,
+      arxiv,
+      'For n = 4',
+      witness,
+      '`propext`, `Classical.choice`, `Quot.sound`',
+      createHash('sha256').update(expanded).digest('hex'),
+      '[Full expanded Lean type](evidence/checked-type.txt)',
+    ])
+      assert.ok(readme.includes(text), text);
+    assert.doesNotMatch(readme, /recorded coverage|negative control|success standard|result revision/i);
+    assert.match(args[4]?.about?.description ?? '', /CH-40: A scoped question/);
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('an unidentified numbered collection falls back to the target number', () => {
+  const input = evidence();
+  const outreach = {
+    ...input.outreach,
+    title: 'Bounds for finite groups',
+    novelty: { verdict: 'inconclusive' as const, checkedAt: date },
+    collectionCredit: {
+      collection: 'the cited collection',
+      entry: '10.2',
+      editors: [],
+      posers: [],
+    },
+  };
+  assert.equal(publicationHeadline(input, outreach, 'CH-74').title, 'CH-74: Bounds for finite groups');
+});
+
+test('a current-format introduction cannot supply an opening claim box', () => {
+  const copyright = 'Copyright 2026 Fixture.';
+  const manuscript = publicationManuscript(
+    'Working title',
+    'All cases are proved.',
+    'Synthetic.result',
+    copyright,
+    date
+  );
+  assert.ok(!announcementDraft(manuscript, copyright).intro.includes('All cases are proved.'));
+  const current = manuscript.replace('## The checked Lean statement', '## Encoding notes');
+  assert.throws(() => announcementDraft(current, copyright), /client supplies the opening claim box/);
+  assert.ok(
+    announcementDraft(current.replace('> All cases are proved.', ''), copyright).body[0]!.includes(
+      '> Does the property'
+    )
+  );
+});
+
+test('formatted, overlong and reserved-title proposals leave the rest of the manuscript available', () => {
+  const copyright = 'Copyright 2026 Fixture.';
+  const original = publicationManuscript('Working title', 'Author claim.', 'Synthetic.result', copyright, date).replace(
+    '## The checked Lean statement',
+    '## Encoding notes'
+  );
+  for (const claim of [
+    '**Every** finite example.',
+    '$n$ is finite.',
+    'The value is 2<sup>n</sup>.',
+    'Checked conclusion: The finite bound holds.',
+    'Line one.\n> Line two.',
+    'Every object qualifies.\n>\n> <div>Only a finite subset qualifies.</div>',
+    'Every object qualifies.\n>\n> ```lean\n> theorem only_finite : True := trivial\n> ```',
+    'A'.repeat(231),
+  ]) {
+    const draft = announcementDraft(original.replace('> Author claim.', '> Proposed claim: ' + claim), copyright);
+    assert.equal(draft.proposal, undefined);
+    assert.match(draft.intro, /The source asks/);
+  }
+  const reserved = original
+    .replace('# Working title', '# What Lean checks')
+    .replace('> Author claim.', '> Proposed claim: Every finite object has the property.');
+  assert.equal(announcementDraft(reserved, copyright).proposal, undefined);
+});
+
+test('a discarded manuscript section preserves surviving list nesting and a cited footnote', () => {
+  const copyright = 'Copyright 2026 Fixture.';
+  const source = publicationManuscript('Working title', 'Author claim.', 'Synthetic.result', copyright, date)
+    .replace(
+      '1. Construct',
+      '  - ## What Lean checks\n\n    Removed assertion.\n\n    ## Example\n\n    Retained explanation.\n\n1. Construct'
+    )
+    .replace('> Author claim.', '> Author claim.\n>\n> [first]: https://example.test/first')
+    .replace('The source asks', 'A [source][first] and citation[^edition]. The source asks')
+    .replace(
+      '## Proof overview',
+      '### What Lean checks\n\n> [^edition]: Edition of the cited paper.\n\n## Proof overview'
+    );
+  const parsed = announcementDraft(source, copyright);
+  assert.ok(!parsed.body.join('\n').includes('Removed assertion.'));
+  assert.ok(parsed.definitions.includes('[^edition]: Edition of the cited paper.'));
+  assert.ok(parsed.definitions.includes('[first]: https://example.test/first'));
+  const blocks = unified().use(remarkParse).parse(parsed.body[1]!).children;
+  assert.equal(blocks[0]?.type, 'list');
+  assert.ok(blocks[0]?.type === 'list' && blocks[0].children[0]?.children.some((n) => n.type === 'heading'));
+  assert.ok(parsed.body[1]!.includes('Retained explanation.'));
+});
+
+test('dangling README fragments preserve Unicode footnotes, inert labels and inbound heading links', () => {
+  const original = [
+    '# Example',
+    '',
+    '### [Heading label](#removed)',
+    '',
+    '### [Nested heading[^nested]](#removed)',
+    '',
+    '[Nested inbound](#nested-heading).',
+    '',
+    '### [~~Struck heading[^nested]~~](#removed)',
+    '',
+    '[Struck inbound](#struck-heading).',
+    '',
+    '[    Indented](#missing) and [second valid](#heading-label).',
+    '',
+    '[Inbound](#heading-label) and [valid](folder/../README.md#heading-label).',
+    'A citation[^erdős]. [https://example.test](#missing) [reader@example.test](#missing).',
+    '$20 [price](./folder/../README.md#missing) $30',
+    '',
+    '[^erdős]: A recorded footnote.',
+    '[^nested]: A nested footnote.',
+  ].join('\n');
+  const cleaned = withoutDanglingReadmeLinks(original);
+  assert.doesNotMatch(cleaned, /\]\([^)]*#(?:missing|removed)\)/u);
+  assert.match(cleaned, /\$20 price \$30/u);
+  assert.match(cleaned, /\[Inbound\]\(#heading-label\)/u);
+  const parser = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+  const links: string[] = [];
+  const text: string[] = [];
+  function inspect(node: Root | RootContent | ElementContent) {
+    if (node.type === 'element' && node.tagName === 'a') links.push(String(node.properties.href ?? ''));
+    if (node.type === 'text') text.push(node.value);
+    if ('children' in node) node.children.forEach(inspect);
+  }
+  inspect(parser.runSync(parser.parse(cleaned)));
+  assert.ok(links.some((link) => decodeURIComponent(link).includes('erdős')));
+  assert.ok(links.includes('#heading-label'));
+  assert.ok(links.includes('#nested-heading'));
+  assert.ok(links.some((link) => link.includes('fn-nested')));
+  assert.match(cleaned, /Nested heading\[\^nested\]/u);
+  assert.match(cleaned, /~~Struck heading\[\^nested\]~~/u);
+  assert.ok(links.includes('#struck-heading'));
+  assert.match(cleaned, /\[second valid\]\(#heading-label\)/u);
+  assert.ok(!links.some((link) => /^https?:|^mailto:/u.test(link)));
+  assert.ok(text.join('').includes('https://example.test'));
+  assert.ok(text.join('').includes('reader@example.test'));
+  const companion = withoutDanglingReadmeLinks(
+    '[valid](./x/../README.md#heading-label) [dead](/README.md#gone) [local](#not-readme)',
+    publicationReadmeAnchors(cleaned)
+  );
+  assert.equal(companion, '[valid](./x/../README.md#heading-label) dead [local](#not-readme)');
+  for (const label of ['x<sup>2</sup>', 'Steps 1<br>2'])
+    assert.throws(
+      () =>
+        withoutDanglingReadmeLinks('[' + label + '](README.md#gone)', publicationReadmeAnchors(cleaned), 'PROOF.md'),
+      /raw HTML/
+    );
+  assert.equal(
+    withoutDanglingReadmeLinks('[Steps 1  \n2](README.md#gone)', publicationReadmeAnchors(cleaned), 'PROOF.md')
+      .replace(/&#10;/gu, ' ')
+      .replace(/\s+/gu, ' '),
+    'Steps 1 2'
+  );
+});
+
+test('removing a dangling link never forms or retargets an adjacent autolink', () => {
+  const anchors = publicationReadmeAnchors('# Intro\n');
+  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+  type Node = { tagName?: string; properties?: { href?: unknown }; children?: Node[] };
+  const hrefs = (node: Node): string[] =>
+    (node.tagName === 'a' ? [String(node.properties?.href)] : []).concat(...(node.children ?? []).map(hrefs));
+  const links = (source: string) => hrefs(processor.runSync(processor.parse(source)) as Node);
+  for (const [source, expected] of [
+    ['[site](README.md#gone)@example.org', []],
+    ['[x](README.md#gone)bar@example.org', ['mailto:bar@example.org']],
+    ['user@[example](README.md#gone).org', []],
+    ['[www](README.md#gone).example.com', []],
+    ['[http:](README.md#gone)//x.org', []],
+    ['See [the intro](README.md#intro) and [gone](README.md#gone).', ['README.md#intro']],
+  ] as const) {
+    const cleaned = withoutDanglingReadmeLinks(source, anchors, 'PROOF.md');
+    assert.deepEqual(links(cleaned), expected, source + ' => ' + cleaned);
+  }
+  // A lost autolink cannot authorize a new one elsewhere with the same target.
+  assert.throws(
+    () =>
+      withoutDanglingReadmeLinks(
+        '[x](README.md#gone)www&#46;example.org\n\n[www](README.md#gone)&#46;example.org',
+        anchors,
+        'PROOF.md'
+      ),
+    /cannot remove a link to a missing section/
+  );
+  // A long plain label is handled in linear time.
+  const long = 'a'.repeat(200_000);
+  assert.equal(withoutDanglingReadmeLinks('[' + long + '](README.md#gone)', anchors, 'PROOF.md'), long);
+  // An ordinary sentence end needs no emphasis.
+  assert.equal(withoutDanglingReadmeLinks('[gone](README.md#gone).', anchors, 'PROOF.md'), 'gone.');
+  // An adjacent literal URL keeps its own automatic link and gains no other.
+  assert.deepEqual(links(withoutDanglingReadmeLinks('x[.](README.md#gone)www.example.com', anchors, 'PROOF.md')), [
+    'http://www.example.com',
+  ]);
+});
+
+test('plain-view README line fragments are never resolved as rendered headings', () => {
+  const anchors = publicationReadmeAnchors('# L3\n\n## Intro\n');
+  assert.ok(anchors.has('#l3') && anchors.has('#intro'));
+  assert.equal(
+    withoutDanglingReadmeLinks(
+      '[line](README.md?plain=1#L3) [heading](README.md?plain=1#intro) [rendered](README.md#intro)',
+      anchors,
+      'PROOF.md'
+    ),
+    'line heading [rendered](README.md#intro)'
+  );
+  assert.equal(
+    withoutDanglingReadmeLinks('# Intro\n\n[self](?plain=1#intro) [rendered](#intro)\n'),
+    '# Intro\n\nself [rendered](#intro)\n'
+  );
+});
+
+test('the generated package resolves companion links to the final README', async (t) => {
+  const { options, github } = await fixture(t);
+  options.author = (draft, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(draft);
+      Object.assign(output.documents, {
+        'PROOF.md':
+          '# Proof\n\n[Good](other/../README.md#proof-overview) [Dead](./README.md#removed-section). Corrected: [~~10~~12](README.md#old).',
+        'REPRODUCE.md': '$$ unclosed discarded placeholder',
+      });
+      return { output, spendMicrousd: 1 };
+    });
+  let reviewedProof: string | undefined;
+  options.reviewReadme = async (input) => {
+    reviewedProof = (input.referenceMaterial as { proposedCompanionProof: string } | undefined)?.proposedCompanionProof;
+    assert.match(reviewedProof!, /Corrected: ~~10~~12\./u);
+    assert.doesNotMatch(reviewedProof!, /#old|removed-section/u);
+    return { verdict: 'approved', spendMicrousd: 0 };
+  };
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const proof = await readFile(join(args[1].root, 'PROOF.md'), 'utf8');
+    assert.equal(proof, reviewedProof);
+    const parser = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+    const rendered = parser.runSync(parser.parse(proof));
+    assert.ok(JSON.stringify(rendered).includes('"tagName":"del"'));
+    assert.match(proof, /\[Good\]\(other\/\.\.\/README\.md#proof-overview\) Dead\./u);
+    assert.doesNotMatch(proof, /removed-section/u);
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('the status anchor survives model anchors and only resolved README fragments remain linked', async (t) => {
+  const { options, github } = await fixture(t);
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] =
+        output.documents['README.md']
+          .replace(
+            'The source asks',
+            [
+              '<a NAME="coldharvest-what-lean-checks"></a>',
+              '',
+              '<a id="other-id">An introductory note.</a> [Limits][scope-ref], [steps](#proof-overview),',
+              '[missing](./README.md#obsolete), [example](#example-1). The source asks',
+            ].join('\n')
+          )
+          .replace(
+            '## Proof overview',
+            [
+              '### Example',
+              '',
+              'One example.',
+              '',
+              '### Example',
+              '',
+              'Another example.',
+              '',
+              '### [Coldharvest  what Lean checks™](#unresolved-collision)',
+              '',
+              'GitHubSlugCollisionMarker.',
+              '',
+              '### What Lean ~~checks~~',
+              '',
+              'WrongDestinationMarker.',
+              '',
+              '### Scope and assumptions',
+              '',
+              'RemovedScopeMarker.',
+              '',
+              '## Proof overview',
+            ].join('\n')
+          ) + '\n[scope-ref]: #scope-and-assumptions\n';
+      return { output, spendMicrousd: 1 };
+    });
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    assert.match(readme, /> \[Lean-checked\]\(#coldharvest-what-lean-checks\)/u);
+    assert.equal(readme.match(/<a\b/giu)?.length, 1);
+    assert.match(readme, /<a name="coldharvest-what-lean-checks"><\/a>\n\n### What Lean checks/u);
+    assert.doesNotMatch(readme, /WrongDestinationMarker|RemovedScopeMarker|GitHubSlugCollisionMarker|other-id/u);
+    assert.match(
+      readme,
+      /An introductory note\. Limits, \[steps\]\(#proof-overview\),\nmissing, \[example\]\(#example-1\)/u
+    );
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('announcement links retain query parameters, footnotes and reference definitions around replaced blocks', async (t) => {
+  const { options, input, github } = await fixture(t);
+  const paper = 'https://papers.example.test/article?volume=9&issue=4';
+  input.outreach.sourceCitations = [paper];
+  input.package.citationUrls = [paper, input.outreach.question.url];
+  options.author = (request, meter) =>
+    meter.request(10, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] =
+        output.documents['README.md']
+          .replace('\n\n>', '\n\n[q]: ' + input.outreach.question.url + '\n\n>')
+          .replace('The source asks', 'The [paper][p] presents the [question][q].[^note] The source asks') +
+        '\n\n[^note]: A note about the source edition.\n';
+      output.documents['README.md'] = output.documents['README.md'].replace(
+        '## Proof overview',
+        '### What Lean checks\n\n> [p]: ' + paper + '\n\n## Proof overview'
+      );
+      return { output, spendMicrousd: 1 };
+    });
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    const parser = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+    const paragraph = parser
+      .runSync(parser.parse(readme))
+      .children.find(
+        (b) => b.type === 'element' && b.tagName === 'p' && textContent(b).startsWith('The paper presents')
+      );
+    assert.ok(
+      paragraph?.type === 'element' &&
+        paragraph.children.some(
+          (a) => a.type === 'element' && a.tagName === 'a' && textContent(a) === 'paper' && a.properties.href === paper
+        )
+    );
+    assert.ok(readme.includes('[q]: ' + input.outreach.question.url));
+    assert.ok(readme.includes('[^note]: A note about the source edition.'));
+    assert.ok(readme.includes('(<https://papers.example.test/article?volume=9&amp;issue=4>)'));
+    assert.ok(readme.includes("Couldn't find any record of someone else doing this proof/solution on the internet."));
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+test('the longest target and combined scope disclosures fit the actual standalone About field', () => {
+  const input = evidence();
+  input.package.proof = { ...input.package.proof, usesNativeDecide: true };
+  input.outreach.claim = {
+    kind: 'proof',
+    statement: 'P',
+    outcome: 'partial',
+    scope: { kind: 'unknown', verificationKind: 'core' },
+  };
+  const description = publicationHeadline(
+    input,
+    { ...input.outreach, title: 'A'.repeat(1000), novelty: { verdict: 'inconclusive', checkedAt: date } },
+    'CH-40'
+  ).description;
+  assert.match(description, /Lean-checked \(core claim\).*Partial answer.*unknown.*native Lean.*Target: CH-40/u);
+  assert.ok(description.length <= 350);
+});
+
+for (const [kind, disclosure] of [
+  ['unknown', 'The scope of this result is unknown.'],
+  ['conditional', 'The result is conditional.'],
+] as const) {
+  test(
+    'the claim box and repository description disclose ' + kind + ' coverage without a reviewed summary',
+    async (t) => {
+      const { options, input, github } = await fixture(t);
+      input.outreach.claim.scope = { kind };
+      const publish = github.publish.bind(github);
+      github.publish = async (...args) => {
+        const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+        assert.ok(readme.includes('> [Lean-checked](#coldharvest-what-lean-checks)'));
+        assert.ok(readme.includes(disclosure));
+        assert.ok(args[4]?.about?.description.includes(disclosure));
+        return publish(...args);
+      };
+      assert.equal(await runPublication(options), 0);
+    }
+  );
+}
+
+for (const useExcerpt of [true, false]) {
+  test('publication keeps the checked source out of authoring with excerpt mode ' + useExcerpt, async (t) => {
+    const { options, input, requests, github } = await fixture(t);
+    const full =
+      [
+        'namespace Verification',
+        'theorem restated : True := ' + (useExcerpt ? 'trivial' : 'by trivial'),
+        'theorem witness : True := by',
+        '  -- WitnessOnlyMarker',
+        '  trivial',
+        'end Verification',
+      ].join('\n') + '\n';
+    const expanded = 'True';
+    const readableStatement = publicationRestatement(Buffer.from(full), 'Verification.restated');
+    const authorText = useExcerpt ? 'namespace Verification\ntheorem restated : True' : expanded;
+    input.package.proof = {
+      ...input.package.proof,
+      statement: expanded,
+      readableStatement,
+      restatementDeclaration: 'Verification.restated',
+    };
+    input.outreach.claim = { kind: 'proof', statement: expanded, scope: { kind: 'full' } };
+    input.package.checked = input.package.checked.map((item) =>
+      item.path === 'Verification.lean' ? source(item.path, full) : item
+    );
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+      assert.ok(readme.includes(full));
+      assert.equal(await readFile(join(args[1].root, 'Verification.lean'), 'utf8'), full);
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+    assert.equal(requests[0]?.context.claim.statement, authorText);
+    assert.equal(requests[0]?.context.proof.statement, authorText);
+    assert.doesNotMatch(JSON.stringify(requests[0]), /WitnessOnlyMarker/);
+  });
+}
+
+test('a short checked declaration survives a file-sized author excerpt limit', async (t) => {
+  const { options, input, requests, github } = await fixture(t);
+  const sourceText =
+    'module\nimport Main\nprivate def localValue : Nat := 1\n-- ' +
+    'A'.repeat(42 * 1024) +
+    '\ntheorem restated : True := True.intro\n';
+  const excerpt = publicationRestatement(Buffer.from(sourceText), 'restated');
+  assert.match(excerpt, /preceding file context omitted\.\ntheorem restated : True$/u);
+  assert.equal(publicationRestatement(Buffer.from(sourceText), 'restated', true), sourceText.trimEnd());
+  input.package.proof = {
+    ...input.package.proof,
+    statement: 'True',
+    readableStatement: excerpt,
+    restatementDeclaration: 'restated',
+  };
+  input.outreach.claim = { kind: 'proof', statement: 'True', scope: { kind: 'full' } };
+  input.package.checked = input.package.checked.map((file) =>
+    file.path === 'Verification.lean' ? source(file.path, sourceText) : file
+  );
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    assert.ok((await readFile(join(args[1].root, 'README.md'), 'utf8')).includes(sourceText));
+    assert.equal(await readFile(join(args[1].root, 'Verification.lean'), 'utf8'), sourceText);
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(requests[0]?.context.proof.statement, excerpt);
+  assert.ok(Buffer.byteLength(requests[0]!.context.proof.statement) < 1024);
+});
+
+test('a large file quotes a declaration after a comment closer from the command token', async (t) => {
+  const big = '-- ' + 'A'.repeat(42 * 1024) + '\n';
+  const closer = '/- context\n  note -/ public theorem restated : True := True.intro\n';
+  // Simple module context quotes the declaration alone.
+  const simple = 'module\nimport Main\n' + big + closer;
+  assert.equal(publicationRestatement(Buffer.from(simple), 'restated'), 'public theorem restated : True');
+  assert.equal(
+    publicationRestatement(Buffer.from(simple), 'restated', false, true),
+    '  note -/ public theorem restated : True'
+  );
+  // A local definition makes the short author-only excerpt with its header.
+  const sourceText = 'module\nimport Main\nprivate def localValue : Nat := 1\n' + big + closer;
+  const excerpt = publicationRestatement(Buffer.from(sourceText), 'restated');
+  assert.equal(
+    excerpt,
+    '-- Checked source excerpt for restated; preceding file context omitted.\npublic theorem restated : True'
+  );
+  // The #72 excerpt began at the masked line start and is kept only for saved-draft recovery.
+  const earlier = publicationRestatement(Buffer.from(sourceText), 'restated', false, true);
+  assert.equal(
+    earlier,
+    '-- Checked source excerpt for restated; preceding file context omitted.\n  note -/ public theorem restated : True'
+  );
+  // Ordinary indentation still quotes the same bytes as before.
+  const indented = 'module\nimport Main\n' + big + '  public theorem restated : True := True.intro\n';
+  assert.equal(
+    publicationRestatement(Buffer.from(indented), 'restated'),
+    publicationRestatement(Buffer.from(indented), 'restated', false, true)
+  );
+  // A private declaration name cannot be identified from the file; quote it whole.
+  const hidden = 'module\nimport Main\n' + big + '-/ private theorem restated : True := True.intro\n';
+  assert.equal(publicationRestatement(Buffer.from(hidden), 'Main.restated'), hidden.trimEnd());
+
+  const { options, input, requests } = await fixture(t);
+  input.package.proof = {
+    ...input.package.proof,
+    statement: 'True',
+    readableStatement: excerpt,
+    restatementDeclaration: 'restated',
+  };
+  input.outreach.claim = { kind: 'proof', statement: 'True', scope: { kind: 'full' } };
+  input.package.checked = input.package.checked.map((file) =>
+    file.path === 'Verification.lean' ? source(file.path, sourceText) : file
+  );
+  const statements: string[] = [];
+  options.recoverAuthors = async function* (request) {
+    for (const context of publicationRecoveryContexts(request)) statements.push(context.proof.statement);
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.equal(requests[0]?.context.proof.statement, excerpt);
+  assert.ok(statements.includes(earlier), 'the #72 excerpt remains a recovery input');
+});
+
+test('a draft whose earlier excerpt was the whole file recovers its signature selection', async (t) => {
+  const line = '/- ' + 'A'.repeat(40 * 1024) + ' -/ public theorem restated : True := True.intro\n';
+  const sourceText = 'module\nimport Main\nprivate def localValue : Nat := 1\n' + line;
+  const excerpt = publicationRestatement(Buffer.from(sourceText), 'restated');
+  assert.match(excerpt, /omitted\.\npublic theorem restated : True$/u);
+  assert.equal(publicationRestatement(Buffer.from(sourceText), 'restated', false, true), sourceText.trimEnd());
+  const { options, input, requests } = await fixture(t);
+  input.package.proof = {
+    ...input.package.proof,
+    statement: 'True',
+    readableStatement: excerpt,
+    restatementDeclaration: 'restated',
+    restatementSignature: 'theorem restated : True',
+    restatementSignatureNameChecked: true,
+  };
+  input.outreach.claim = { kind: 'proof', statement: 'True', scope: { kind: 'full' } };
+  const signature = 'theorem restated : True';
+  const log = Buffer.concat([
+    Buffer.from('Checked build.\n\nDeclaration types and transitive axioms:\n'),
+    verificationCommandLog({
+      args: ['lean', '/audit.lean'],
+      outcome: 'exited',
+      exitCode: 0,
+      stderr: '',
+      outputLimited: false,
+      stdout: JSON.stringify({
+        separateRestatementSignature: true,
+        nativeSites: [],
+        modules: ['Verification'],
+        hasRestatement: true,
+        witnessRequired: false,
+        witnessed: false,
+        declarations: [
+          {
+            declaration: 'restated',
+            role: 'restatement',
+            elaboratedType: 'True',
+            typeRepresentation: null,
+            axioms: [],
+          },
+        ],
+      }),
+    }),
+    Buffer.from(
+      '\nOptional restatement signature receipt:\n' +
+        JSON.stringify({ output: { declaration: 'restated', signature }, outcome: 'exited', exitCode: 0 }) +
+        '\n'
+    ),
+  ]);
+  input.package.checked = [
+    ...input.package.checked.filter(({ path }) => path !== 'Verification.lean' && path !== 'evidence/build.log'),
+    source('Verification.lean', sourceText),
+    source('evidence/build.log', log.toString('utf8')),
+  ];
+  const statements: string[] = [];
+  options.recoverAuthors = async function* (request) {
+    for (const context of publicationRecoveryContexts(request)) statements.push(context.proof.statement);
+  };
+  assert.equal(await runPublication(options), 0);
+  // The current author request uses the short excerpt; the earlier whole-file excerpt
+  // was over the limit, so the earlier request used the checked signature.
+  assert.equal(requests[0]?.context.proof.statement, excerpt);
+  assert.ok(statements.includes(signature), 'the earlier signature selection is a recovery input');
+});
+
+test('an unknown large local definition falls back with bounded lexical work', () => {
+  const full =
+    'module\nimport Main\ndef localValue /- ' +
+    'a'.repeat(200_000) +
+    ' -/ : Nat := 1 + 1\ntheorem restated : True := True.intro\n';
+  assert.equal(publicationRestatement(Buffer.from(full), 'restated'), full.trimEnd());
+});
+
+test('guillemets in comments and strings do not make a simple declaration identity ambiguous', () => {
+  const statement = 'theorem restated : "«x»" = "«x»"';
+  const full = '-- see «Lemma 1»\n' + statement + ' := rfl\n';
+  assert.equal(publicationRestatement(Buffer.from(full), 'restated'), statement);
+});
+
+for (const [declaration, certifiedType] of [
+  ['«A.B».t', 'False → False'],
+  ['A.B.t', 'True'],
+] as const) {
+  test('quoted namespace identity falls back to the certified type: ' + declaration, async (t) => {
+    const { options, input, requests, github } = await fixture(t);
+    const full = [
+      'namespace «A.B»',
+      'theorem t : False → False := id',
+      'end «A.B»',
+      'namespace A.B',
+      'theorem t : True := True.intro',
+      'end A.B',
+      '',
+    ].join('\n');
+    const readableStatement = publicationRestatement(Buffer.from(full), declaration);
+    assert.equal(readableStatement, full.trimEnd());
+    assert.equal(publicationRestatement(Buffer.from(full), declaration, true), full.trimEnd());
+    input.package.proof = {
+      ...input.package.proof,
+      statement: certifiedType,
+      readableStatement,
+      restatementDeclaration: declaration,
+    };
+    input.outreach.claim = { kind: 'proof', statement: certifiedType, scope: { kind: 'full' } };
+    input.package.checked = input.package.checked.map((item) =>
+      item.path === 'Verification.lean' ? source(item.path, full) : item
+    );
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      assert.equal(await readFile(join(args[1].root, 'Verification.lean'), 'utf8'), full);
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+    assert.equal(requests[0]?.context.claim.statement, certifiedType);
+    assert.equal(requests[0]?.context.proof.statement, certifiedType);
+  });
+}
+
+for (const nameChecked of [false, true]) {
+  test(
+    'publication quotes the bound Lean signature, keeps the complete source and puts trust links above the quote' +
+      ' (name checked: ' +
+      nameChecked +
+      ')',
+    async (t) => {
+      const { options, input, requests, github } = await fixture(t);
+      const declaration = 'Verification.restated';
+      const signature = 'theorem Verification.restated (n : Nat) : n = n';
+      const full = 'module\nimport Main\n' + signature + ' := rfl\n-- WitnessOnlyMarker\n';
+      const checked = source('Verification.lean', full);
+      const log = Buffer.concat([
+        Buffer.from('Checked build.\n\nDeclaration types and transitive axioms:\n'),
+        verificationCommandLog({
+          args: ['lean', '/audit.lean'],
+          outcome: 'exited',
+          exitCode: 0,
+          stderr: 'diagnostic\nstderr:\ncontinued diagnostic',
+          outputLimited: false,
+          stdout: JSON.stringify({
+            ...(nameChecked ? { separateRestatementSignature: true } : { restatementSignature: signature }),
+            nativeSites: [],
+            modules: ['Verification'],
+            hasRestatement: true,
+            witnessRequired: false,
+            witnessed: false,
+            declarations: [
+              {
+                declaration,
+                role: 'restatement',
+                elaboratedType: '∀ (n : Nat), n = n',
+                typeRepresentation: null,
+                axioms: [],
+              },
+            ],
+          }),
+        }),
+        ...(nameChecked
+          ? [
+              Buffer.from(
+                '\nOptional restatement signature receipt:\n' +
+                  JSON.stringify({ output: { declaration, signature }, outcome: 'exited', exitCode: 0 }) +
+                  '\n'
+              ),
+            ]
+          : []),
+      ]);
+      const recorded = source('evidence/build.log', log.toString('utf8'));
+      input.package.checked = [
+        ...input.package.checked.filter(({ path }) => path !== checked.path && path !== recorded.path),
+        checked,
+        recorded,
+      ];
+      input.package.proof = {
+        ...input.package.proof,
+        restatementDeclaration: declaration,
+        restatementSignature: signature,
+        restatementSignatureNameChecked: nameChecked,
+      };
+      const publish = github.publish.bind(github);
+      github.publish = async (...args) => {
+        const root = args[1].root;
+        const readme = await readFile(join(root, 'README.md'), 'utf8');
+        if (nameChecked) {
+          assert.ok(readme.includes('```lean\n' + signature + '\n```'));
+          assert.doesNotMatch(readme, /WitnessOnlyMarker/);
+        } else {
+          assert.ok(readme.includes(full));
+          assert.doesNotMatch(readme, /Lean reported this signature/);
+        }
+        assert.equal(await readFile(join(root, 'Verification.lean'), 'utf8'), full);
+        const statement = readme.indexOf('## The checked Lean statement');
+        const leanBlock = readme.indexOf('```lean\n' + (nameChecked ? signature : 'module'));
+        const expanded = readme.indexOf('evidence/checked-type.txt');
+        assert.ok(expanded > statement && expanded < leanBlock);
+        for (const early of ['## Trust model', '## Reproduce the verification']) {
+          const offset = readme.indexOf(early);
+          assert.ok(offset >= 0 && offset < statement, early);
+        }
+        return publish(...args);
+      };
+      assert.equal(await runPublication(options), 0);
+      assert.equal(requests[0]?.context.proof.statement, nameChecked ? signature : input.package.proof.statement);
+      assert.doesNotMatch(JSON.stringify(requests[0]), /WitnessOnlyMarker/);
+    }
+  );
+}
+
+test('publication preserves the legacy author request for a long type with no safe source excerpt', async (t) => {
+  const { options, input, requests } = await fixture(t);
+  const full = 'module\nimport Main\ntheorem restated : True := by\n  -- WitnessOnlyMarker\n  trivial\n';
+  const expanded = '∀ (n : Nat), ' + 'True ∧ '.repeat(4700) + 'True';
+  input.package.checked = input.package.checked.map((file) =>
+    file.path === 'Verification.lean' ? source(file.path, full) : file
+  );
+  input.package.proof = {
+    ...input.package.proof,
+    statement: expanded,
+    readableStatement: full.trimEnd(),
+    restatementDeclaration: 'restated',
+  };
+  input.outreach.claim = { kind: 'proof', statement: expanded, scope: { kind: 'full' } };
+  assert.equal(await runPublication(options), 0);
+  const context = requests[0]!.context;
+  assert.equal(
+    context.proof.statement,
+    'Statement omitted from the author input because of its size. The client inserts the complete checked source into the README.'
+  );
+  assert.equal(context.claim.statement, context.proof.statement);
+  assert.doesNotMatch(JSON.stringify(context), /WitnessOnlyMarker/);
+});
+
+for (const mode of ['skip', 'typed', 'recorded', 'no-terminal', 'no-byline', 'unreadable-byline'] as const) {
+  test('publication uses target-version poser credit independently of the source byline: ' + mode, async (t) => {
+    const { options, input, github, records, events } = await fixture(t);
+    const editors = ['recorded', 'no-byline', 'unreadable-byline'].includes(mode)
+      ? []
+      : ['E. I. Khukhro', 'V. D. Mazurov'];
+    const recordedNames = ['Anashin, V. S.', 'ジョン・スミス\u0000'];
+    const names = mode === 'recorded' ? ['Anashin, V. S.', 'ジョン・スミス\\u{0}'] : ['علی\u200Cرضا'];
+    const versionId = '00000000-0000-4000-8000-000000000042';
+    input.poserAttribution = publicationPoserAttribution({
+      versionId,
+      workType: 'open_problem',
+      typeDetails: { attributedProblemAuthors: mode === 'recorded' ? recordedNames : ['\u200b'] },
+    })!;
+    if (editors.length)
+      input.outreach.collectionCredit = { collection: 'Kourovka Notebook', entry: '11.3', posers: [], editors };
+    input.outreach.papers = editors.map((editor) => ({
+      text: editor,
+      authors: [{ name: { start: 0, end: editor.length } }],
+    }));
+    const creditPoser = mode === 'typed' || mode === 'recorded';
+    input.outreach.question.location = 'Problem 11.3';
+    if (mode === 'typed' || mode === 'unreadable-byline')
+      input.outreach.papers = [{ text: 'An unusable byline\u200F', authors: [{ name: { start: 0, end: 19 } }] }];
+    options.ui.card = async ({ rows }) => {
+      if (mode === 'typed') assert.match(JSON.stringify(rows), /A name you enter will appear in the repository/);
+      if (mode === 'no-byline') assert.match(JSON.stringify(rows), /If you skip, no email draft will be written/);
+      if (mode === 'typed' || mode === 'unreadable-byline')
+        assert.match(JSON.stringify(rows), /The source byline could not be used/);
+      events.push('disclosure');
+    };
+    let prompts = 0;
+    options.ui.inputText = async (prompt, initial, validate) => {
+      prompts++;
+      assert.equal(prompt, 'Who posed this problem? (Enter to skip)');
+      assert.equal(initial, '');
+      assert.ok(events.includes('disclosure'));
+      assert.ok(!events.includes('model'));
+      assert.equal(validate(names[0]!), undefined);
+      assert.equal(validate(''), undefined);
+      assert.match(validate('\u200b') ?? '', /visible name/);
+      assert.equal(validate('  Jo\u0301se O’Connor・李  '), undefined);
+      for (const character of [
+        '\t',
+        '\u0000',
+        '\u007f',
+        '\u0085',
+        '\u061c',
+        '\u200e',
+        '\u200f',
+        '\u202a',
+        '\u202e',
+        '\u2066',
+        '\u2069',
+      ])
+        assert.match(validate(character + names[0]) ?? '', /control characters/);
+      assert.equal(validate('𠀀'.repeat(publicationPoserMaxLength / 2)), undefined);
+      assert.match(validate('𠀀'.repeat(publicationPoserMaxLength / 2 + 1)) ?? '', /shorter name/);
+      return mode === 'typed' ? ' ' + names[0] + ' ' : '';
+    };
+    options.ui = publicationWorkflowUi(options.ui, {
+      env: {},
+      stdin: Object.assign(new PassThrough(), { isTTY: mode !== 'no-terminal' }),
+      stdout: { isTTY: true, write() {} },
+    });
+    options.author = async (request, meter) =>
+      meter.request(1, async () => {
+        events.push('model');
+        const output = modelOutput(request);
+        const citation = JSON.parse(output.documents['CITATION.cff']);
+        citation.message = 'The problem was posed by Wrong Poser.';
+        output.documents['CITATION.cff'] = JSON.stringify(citation);
+        return { output, spendMicrousd: 1 };
+      });
+    const reviewReadme = options.reviewReadme;
+    options.reviewReadme = async (...args) => {
+      assert.deepEqual((args[0].approvedRecord as { poserNames: string[] }).poserNames, creditPoser ? names : []);
+      return reviewReadme(...args);
+    };
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+      const citation = JSON.parse(await readFile(join(args[1].root, 'CITATION.cff'), 'utf8'));
+      assert.ok(!readme.includes('\u0000'));
+      for (const text of [readme.replaceAll('\\\\', '\\'), citation.message]) {
+        if (creditPoser) assert.doesNotMatch(text, /11\.3/);
+        for (const name of names) assert.equal(text.includes(name), creditPoser);
+        assert.equal(text.includes('Collection editors: E. I. Khukhro and V. D. Mazurov'), editors.length > 0);
+      }
+      assert.doesNotMatch(JSON.stringify(citation.authors), /Anashin|Khukhro|Mazurov|علی/);
+      assert.doesNotMatch(citation.message, /Wrong Poser/);
+      const provenance = await readFile(join(args[1].root, 'PROVENANCE.md'), 'utf8');
+      assert.match(provenance.split('## Recorded sources')[1]!, /Problem 11\.3/);
+      return publish(...args);
+    };
+    if (mode === 'unreadable-byline') {
+      await assert.rejects(runPublication(options), /Publication outreach requires readable text/);
+      assert.equal(prompts, 1);
+      assert.ok(!events.includes('model') && !events.includes('git'));
+      return;
+    }
+    assert.equal(await runPublication(options), 0);
+    assert.equal(prompts, mode === 'recorded' || mode === 'no-terminal' ? 0 : 1);
+    const { record } = records[0]!;
+    assert.deepEqual(
+      record.ownerProvidedPoser,
+      mode === 'typed' ? { name: names[0], targetVersionId: versionId } : undefined
+    );
+    assert.doesNotMatch(record.email?.body ?? '', /in your paper/);
+    const recipients = creditPoser ? names : editors;
+    assert.deepEqual(
+      record.email?.to,
+      recipients.length ? recipients.map((name) => ({ name, email: null })) : undefined
+    );
+  });
+}
+
+test('private or uninspectable recorded poser credit stops before paid drafting', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const raw = ' Ada\nBrown ';
+  const record = (...names: string[]) =>
+    publicationPoserAttribution({
+      versionId: '00000000-0000-4000-8000-000000000042',
+      workType: 'open_problem',
+      typeDetails: { attributedProblemAuthors: names },
+    })!;
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(raw).digest('hex')];
+  input.poserAttribution = record(raw);
+  await assert.rejects(runPublication(options), /private material/i);
+  input.exclusions.privateFileSha256 = [];
+  input.exclusions.privateTexts = ['Ada Brown'];
+  input.poserAttribution = record('Ada *Brown*');
+  await assert.rejects(runPublication(options), /private material/i);
+  input.exclusions.privateTexts = ['Ada Brown and Ben Jones'];
+  input.poserAttribution = record('Ada Brown', 'Ben Jones');
+  await assert.rejects(runPublication(options), /private material/i);
+  assert.ok(!events.includes('model') && !events.includes('git'));
+});
+
+test('publishing without a readable name records the push and writes no outreach draft', async (t) => {
+  const { options, input, drafts, lines, records } = await fixture(t);
+  input.outreach.papers = [];
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records.length, 1);
+  assert.equal(records[0]!.record.email, null);
+  assert.deepEqual(drafts, []);
+  assert.match(lines.join('\n'), /No author or poser could be read from the source; no email draft was written/);
+});
+
+test('Gyires keeps the 4×4 bound, open general case and native certificate trust visible', async (t) => {
+  const { options, input, github } = await fixture(t);
+  const main = 'Gyires.gyires_4x4';
+  input.package.proof = { ...input.package.proof, declarations: [main], usesNativeDecide: true };
+  input.resultFacts = { ...input.resultFacts, mainDeclaration: main, mainUsesNative: true };
+  input.outreach.claim = {
+    kind: 'proof',
+    statement,
+    scope: { kind: 'partial', remaining: 'The conjecture for general n remains open.' },
+  };
+  input.resultFacts.reviewedResult =
+    'For 4×4 doubly stochastic matrices the permanent inequality holds, with equality exactly at the matrix whose entries are all ¼.';
+  input.outreach.statementReview = input.resultFacts.reviewedResult;
+  options.author = (request, meter) =>
+    meter.request(10, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] = publicationManuscript(
+        'Gyires’ permanent inequality for 4×4 doubly stochastic matrices',
+        'For 4×4 doubly stochastic matrices the permanent inequality holds, with equality exactly at the matrix whose entries are all ¼.',
+        main,
+        request.context.copyright,
+        date
+      )
+        .replace(
+          'Does the property hold in every case?',
+          'For 4×4 doubly stochastic matrices, does the permanent satisfy this bound? The general-n conjecture remains open.'
+        )
+        .replace(
+          'x=x',
+          String.raw`128\,\mathrm{per}(A)^2 \ge 3[\mathrm{per}(AA^T)+\mathrm{per}(A^TA)+2\mathrm{per}(A^2)]`
+        );
+      return { output, spendMicrousd: 1 };
+    });
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    assert.ok(readme.includes('> [Lean-checked](#coldharvest-what-lean-checks)'));
+    const math = readme.split('## The question and what is proved')[1]!.split('## Proof overview')[0]!;
+    assert.match(math, /4×4 doubly stochastic matrices/);
+    assert.match(math, /general-n conjecture remains open/);
+    assert.match(
+      await readFile(join(args[1].root, 'PROVENANCE.md'), 'utf8'),
+      /The conjecture for general n remains open/
+    );
+    assert.match(readme, /Lean compiler and runtime/);
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+});
+
+for (const [outsideKind, checked, premise, omission, falseClaim] of [
+  [
+    'independence',
+    'The object-level equivalence holds.',
+    'ZFC with a supercompact cardinal is consistent.',
+    'The equivalence is independent of Gödel–Bernays set theory with choice.',
+    'Lean proves independence over Gödel–Bernays set theory with choice.',
+  ],
+  [
+    'relative_consistency',
+    'The positive extension is consistent.',
+    'PA is consistent.',
+    'If PA is consistent, then PA + X is consistent.',
+    'If PA is consistent, X is independent of PA.',
+  ],
+] as const) {
+  test('publication never promotes an editorial proposal outside the checked conclusion: ' + outsideKind, async (t) => {
+    const { options, input, github } = await fixture(t);
+    const reference = 'https://papers.example.test/conditional';
+    input.formalScope = {
+      checked,
+      omissions: [{ kind: outsideKind, claim: omission }],
+      hypotheses: [
+        {
+          binders: [1],
+          statement: premise,
+          paper: 'Recorded paper',
+          theorem: 'Theorem 1',
+          edition: '2020',
+          url: reference,
+        },
+      ],
+    };
+    input.outreach.claim.scope = { kind: 'full', verificationKind: 'conditional', covered: checked };
+    input.package.citationUrls = [input.outreach.question.url, reference];
+    options.author = (request, meter) =>
+      meter.request(1, async () => {
+        const output = modelOutput(request);
+        output.documents['README.md'] = output.documents['README.md']
+          .replace(/^# [^\n]+/u, '# ' + falseClaim)
+          .replace(/^> [^\n]+/mu, '> Proposed claim: ' + falseClaim)
+          .replace(
+            '## The question and what is proved',
+            '## The question and what is proved\n\n| Property | Proved in Lean? |\n| --- | --- |\n| ' +
+              omission +
+              ' | Yes |\n\n| Claim | Lean verification status |\n| --- | --- |\n| ' +
+              omission +
+              ' | Lean-checked |\n'
+          );
+        return { output, spendMicrousd: 1 };
+      });
+    options.reviewReadme = async () => ({ verdict: 'approved', spendMicrousd: 0 });
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+      const opening = readme.split('## The question and what is proved')[0]!;
+      assert.ok(!opening.includes(falseClaim));
+      assert.match(opening, /Lean-checked under a cited hypothesis/);
+      const parser = unified().use(remarkParse).use(remarkGfm).use(remarkRehype);
+      const rendered = parser.runSync(parser.parse(readme));
+      const blocks = rendered.children.filter((node): node is Element => node.type === 'element');
+      assert.ok(blocks.some((block) => textContent(block) === checked));
+      assert.ok(blocks.some((block) => textContent(block).includes(premise)));
+      assert.ok(blocks.some((block) => textContent(block) === omission));
+      assert.ok(
+        !blocks.filter((block) => block.tagName === 'table').some((block) => textContent(block).includes(omission))
+      );
+      const description = args[4]?.about?.description ?? '';
+      assert.ok(!description.includes(falseClaim));
+      assert.ok(description.includes(checked));
+      assert.ok(description.includes(premise));
+      assert.ok(description.length <= 350);
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+  });
+}
+
+test('an explanatory encoding table is not a competing verification inventory', () => {
+  const copyright = 'Copyright 2026 Fixture.';
+  const manuscript = publicationManuscript('Working title', 'A claim.', 'Synthetic.result', copyright, date).replace(
+    '## Proof overview',
+    '### Encoding example\n\n| Notation | Meaning |\n| --- | --- |\n| n | Formalized as Fin n |\n\n## Proof overview'
+  );
+  const draft = announcementDraft(manuscript, copyright);
+  assert.match(draft.body[0]!, /Formalized as Fin n/);
+});
+
+test('About includes the complete recorded domain and premise when they fit', () => {
+  const input = evidence();
+  input.formalScope = {
+    checked: 'The sequences agree.',
+    omissions: [],
+    hypotheses: [
+      { binders: [1], statement: 'A', paper: 'P', theorem: 'T', edition: '2020', url: 'https://example.test/p' },
+    ],
+  };
+  input.outreach.claim.scope = { kind: 'full', verificationKind: 'conditional', covered: 'Finite sequences only.' };
+  const result = publicationHeadline(
+    input,
+    { ...input.outreach, novelty: { verdict: 'inconclusive', checkedAt: date } },
+    'CH-40'
+  );
+  assert.ok(result.description.includes('The sequences agree.'));
+  assert.match(result.description, /Lean hypotheses: A/);
+  assert.match(result.description, /Reviewed result scope: Finite sequences only\./);
+  input.outreach.claim.scope.covered = 'Restricted domain ' + 'A'.repeat(400);
+  const fallback = publicationHeadline(
+    input,
+    { ...input.outreach, novelty: { verdict: 'inconclusive', checkedAt: date } },
+    'CH-40'
+  );
+  assert.ok(!fallback.description.includes('The sequences agree.'));
+  assert.match(fallback.description, /See the checked statement/);
+  assert.ok(fallback.description.includes('CH-40') && fallback.description.length <= 350);
+});
+
+for (const kind of ['partial', 'unknown'] as const) {
+  test('About keeps the reviewed ' + kind + ' answer separate from a conditional checked core', async (t) => {
+    const { options, input, github } = await fixture(t);
+    input.resultFacts.reviewedResult = 'A wider informal consequence.';
+    input.formalScope = {
+      checked: 'The finite sequences\n\nagree.',
+      omissions: [{ kind: 'provability', claim: 'The wider informal consequence.' }],
+      hypotheses: [
+        {
+          binders: [1],
+          statement: 'Existence of A.',
+          paper: 'P',
+          theorem: 'Theorem 1',
+          edition: '2020',
+          url: 'https://papers.example.test/p',
+        },
+      ],
+    };
+    input.package.citationUrls = [input.outreach.question.url, 'https://papers.example.test/p'];
+    input.outreach.claim.scope =
+      kind === 'partial'
+        ? {
+            kind,
+            remaining: 'Other cases.',
+            covered: 'Finite sequences.',
+            assumptions: ['Reviewed condition B.'],
+            verificationKind: 'conditional',
+          }
+        : {
+            kind,
+            covered: 'Finite sequences.',
+            assumptions: ['Reviewed condition B.'],
+            verificationKind: 'conditional',
+          };
+    input.outreach.question.assumptions = 'Original domain C.';
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const about = args[4]?.about?.description ?? '';
+      assert.ok(about.length <= 350 && !/\r|\n/u.test(about));
+      assert.match(about, /Lean-checked under a cited hypothesis/);
+      assert.match(about, kind === 'partial' ? /Partial answer/ : /scope of this result is unknown/);
+      assert.match(about, /Checked conclusion: The finite sequences agree\./);
+      assert.match(about, /Lean hypotheses: Existence of A\./);
+      assert.match(about, /Reviewed result scope: Finite sequences\./);
+      assert.match(about, /Reviewed result assumptions: Reviewed condition B\./);
+      assert.match(about, /Original question assumptions: Original domain C\./);
+      assert.doesNotMatch(about, /wider informal consequence/iu);
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+  });
+}
+
+test('About does not substitute original-question assumptions for a missing result premise', () => {
+  const input = evidence();
+  input.formalScope = { checked: 'P holds.', omissions: [], hypotheses: [] };
+  input.outreach.question.assumptions = 'None.';
+  input.outreach.claim.scope = { kind: 'conditional', covered: 'P holds.' };
+  const description = publicationHeadline(
+    input,
+    { ...input.outreach, novelty: { verdict: 'inconclusive', checkedAt: date } },
+    'CH-40'
+  ).description;
+  assert.doesNotMatch(description, /Checked conclusion:/);
+  assert.match(description, /See the checked statement/);
+  input.outreach.claim.scope.covered = 'P holds';
+  const changedPunctuation = publicationHeadline(
+    input,
+    { ...input.outreach, novelty: { verdict: 'inconclusive', checkedAt: date } },
+    'CH-40'
+  ).description;
+  assert.doesNotMatch(changedPunctuation, /Checked conclusion:/);
+  assert.match(changedPunctuation, /See the checked statement/);
+});
+
+test('About fallback identifies a target assertion without calling it the checked conclusion', () => {
+  const input = evidence();
+  const outreach = {
+    ...input.outreach,
+    title: 'Every graph has the reduction property. ' + 'X'.repeat(500),
+    novelty: { verdict: 'inconclusive' as const, checkedAt: date },
+  };
+  const short = publicationHeadline(input, outreach, 'CH-40');
+  assert.match(short.description, /Target: CH-40\./);
+  assert.match(short.description, /See the checked statement/);
+  assert.ok(short.description.length <= 350);
+  const huge = publicationHeadline(input, outreach, 'CH-40' + 'x'.repeat(500));
+  assert.ok(huge.description.length <= 350 && huge.description.includes('CH-40'));
+  input.formalScope = { checked: 'There is a finite counterexample.', hypotheses: [], omissions: [] };
+  input.outreach.claim.scope = { kind: 'full', covered: 'Full coverage.' };
+  assert.match(
+    publicationHeadline(input, { ...outreach, claim: input.outreach.claim }, 'CH-40').description,
+    /Checked conclusion: There is a finite counterexample/
+  );
+});
+
+for (const verdict of ['approved', 'rejected', 'unavailable'] as const) {
+  test('publication applies the full README scope review: ' + verdict, async (t) => {
+    const { options, input, github, events, records } = await fixture(t);
+    input.formalScope = {
+      checked: 'ApprovedConclusion: the bound holds for finite graphs.',
+      omissions: [{ kind: 'provability', claim: 'OutsideMarker: all classes satisfy the bound.' }],
+      hypotheses: [],
+    };
+    const scopeMarkers = ['IntroMarker', 'TableMarker', 'QuoteMarker', 'HeadingMarker', 'ProvenanceMarker'];
+    options.author = (request, meter) =>
+      meter.request(2000, async () => {
+        const output = modelOutput(request);
+        output.documents['README.md'] = output.documents['README.md']
+          .replace(/^# [^\n]+/mu, '# Short reviewed result')
+          .replace(/^> [^\n]+/mu, '> Proposed claim: The bound holds for finite graphs.')
+          .replace('The source asks', '[~~ResolvedLabelMarker~~](#missing-section). IntroMarker. The source asks')
+          .replace(
+            '## The question and what is proved',
+            [
+              '## The question and what is proved',
+              '| Case | Observation |\n| --- | --- |\n| The verified core | TableMarker |',
+              '> QuoteMarker',
+              '### HeadingMarker',
+              'See [the proof](PROOF.md).',
+              '### What Lean checks[^h]',
+              'FootnotedCollisionMarker',
+              '[^h]: NoteEditionMarker.',
+              '### Background',
+              'This note cites the edition.[^h]',
+            ].join('\n\n')
+          )
+          .replace('## Provenance', '## Provenance\n\nProvenanceMarker.');
+        return { output, spendMicrousd: 1000 };
+      });
+    options.reviewReadme = async (review, ceiling) => {
+      assert.ok(!events.includes('create'));
+      assert.equal(ceiling, 15_000_000 - 1000);
+      const modelInput = JSON.stringify(review.candidate);
+      for (const marker of scopeMarkers) assert.ok(modelInput.includes(marker), marker);
+      assert.doesNotMatch(modelInput, /Short reviewed result|Proposed claim:/);
+      assert.doesNotMatch(modelInput, /FootnotedCollisionMarker|#missing-section/);
+      assert.match(modelInput, /~~ResolvedLabelMarker~~/);
+      assert.match(modelInput, /ResolvedLabelMarker/);
+      assert.match(modelInput, /The checked Lean source is included in the repository/);
+      assert.match(JSON.stringify(review.approvedRecord), /ApprovedConclusion.*OutsideMarker/);
+      return { verdict, spendMicrousd: 50 };
+    };
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+      assert.match(readme, /ApprovedConclusion: the bound holds for finite graphs/);
+      assert.match(readme, /### Outside the Lean statement\n\n.*OutsideMarker/);
+      assert.doesNotMatch(readme, /FootnotedCollisionMarker/);
+      assert.equal(readme.includes('NoteEditionMarker'), verdict === 'approved');
+      for (const marker of scopeMarkers) {
+        assert.equal(readme.includes(marker), verdict === 'approved', marker);
+      }
+      assert.ok(readme.startsWith('# CH-40: A scoped question\n'));
+      assert.doesNotMatch(
+        readme.split('## The question and what is proved')[0]!,
+        /Short reviewed result|The bound holds for finite graphs\./
+      );
+      const provenance = await readFile(join(args[1].root, 'PROVENANCE.md'), 'utf8');
+      assert.match(provenance, /## README scope review/);
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+    assert.equal(records[0]?.record.spendUsd, 0.00105);
+    const email = records[0]!.record.email!;
+    assert.equal(email.subject, 'Lean-checked result: A scoped question');
+    assert.ok(!email.body.includes('The bound holds for finite graphs.'));
+    assert.ok(email.body.includes('a Lean-checked result for A scoped question.'));
+    assert.match(email.body, /^Dear /u);
+    assert.ok(email.body.endsWith('Best regards,\n' + authorName));
+  });
+}

@@ -1,0 +1,69 @@
+{
+  "kind": "novelty_check",
+  "verdict": "prior_partial",
+  "summary": "I found a published 2012 paper that formulates the pair-shunning-circuits case as a special conjecture, and gives a counterexample to β ≤ β* + 1 for unrestricted 2-polymatroids. That counterexample is not shown to satisfy the target’s circuit restriction. The searches did not find a published proof or disproof of the exact target, including the reported 30-element example; the latter remains an unverified lookup claim, not proof evidence.",
+  "sources": [
+    {
+      "url": "https://www.sciencedirect.com/science/article/pii/S0012365X11001464",
+      "title": "The edge covering number of the intersection of two matroids",
+      "authors": [
+        "Ron Aharoni",
+        "Eli Berger",
+        "Ran Ziv"
+      ],
+      "year": 2012,
+      "relation": "weaker",
+      "evidenceKind": "statement",
+      "evidence": "The accessible article summary and search extract describe a general 2-polymatroid counterexample to β ≤ β* + 1, then introduce pair-shunning-circuits representations and say the inequality may hold for that special class. They do not establish the reported 30-element counterexample under the circuit restriction.",
+      "access": "snippet"
+    },
+    {
+      "url": "https://lemon.cs.elte.hu/egres/open/Edge-covering_number_of_2-polymatroids",
+      "title": "Edge-covering number of 2-polymatroids",
+      "authors": null,
+      "year": null,
+      "relation": "related",
+      "evidenceKind": "context",
+      "evidence": "The Egres Open category page lists this as an open problem. Its problem page could not be fetched, so this does not establish its status after the 2012 paper or the precise target claim.",
+      "access": "unavailable"
+    }
+  ],
+  "searches": [
+    {
+      "service": "Web search",
+      "query": "\"Edge-covering number of 2-polymatroids\"; \"pair-shunning\" polymatroid beta; \"beta(f)\" \"beta^*(f)\" 2-polymatroid",
+      "outcome": "Found the 2012 Aharoni–Berger–Ziv paper and an unrelated/general counterexample; no matching exact counterexample."
+    },
+    {
+      "service": "Web search",
+      "query": "\"pair-shunning\" matroid circuits; \"Edge-covering number\" \"pair-shunning\" 2-polymatroids; \"β ≤ β∗ + 1\"",
+      "outcome": "Found the paper’s definitions and its statement that the restricted case may hold; no publication of the reported restricted counterexample found."
+    },
+    {
+      "service": "Web search",
+      "query": "\"Aharoni\" \"Berger\" \"Ziv\" \"pair-shunning circuits representation\" conjecture; \"For every natural number k\" \"pair-shunning\" 2-polymatroid",
+      "outcome": "Found the paper’s general-case construction, which is not identified as satisfying the pair-shunning-circuits condition."
+    }
+  ],
+  "coverage": [
+    {
+      "url": "https://www.sciencedirect.com/science/article/pii/S0012365X11001464",
+      "kind": "snippet_only",
+      "material": true,
+      "detail": "The publisher page returned a 403 when opened. Search excerpts exposed the abstract and portions of the paper, not complete article text; later sections or cited works could affect whether the restricted question was subsequently resolved."
+    },
+    {
+      "url": "https://lemon.cs.elte.hu/egres/open/Edge-covering_number_of_2-polymatroids",
+      "kind": "unavailable",
+      "material": true,
+      "detail": "The Egres problem-page fetch timed out. The category page lists the problem, but its current status and references could not be checked."
+    },
+    {
+      "url": null,
+      "kind": "incomplete_search",
+      "material": true,
+      "detail": "Searches found no publication of the supplied 30-element example, but this is not an exhaustive literature search. The supplied lookup results report that example without an accessible proof or publication citation."
+    }
+  ],
+  "lean": []
+}

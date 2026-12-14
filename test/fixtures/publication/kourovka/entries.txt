@@ -1,0 +1,7 @@
+The Kourovka Notebook
+Edited by E. I. Khukhro and V. D. Mazurov
+
+10.1. A neighboring problem. (Other Proposer)
+10.2. Construct an example of a class of groups with the specified closure properties.
+(V. S. Anashin)
+10.20. A different problem. (Another Proposer)

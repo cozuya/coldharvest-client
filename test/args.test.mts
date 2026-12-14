@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseArguments, type Command } from '../src/args.ts';
+
+function command(argv: string[]): Command {
+  const result = parseArguments(argv);
+  assert.equal(result.ok, true, result.ok ? '' : result.message);
+  return (result as { command: Command }).command;
+}
+
+function usageError(argv: string[]): string {
+  const result = parseArguments(argv);
+  assert.equal(result.ok, false, `expected a usage error for ${JSON.stringify(argv)}`);
+  return (result as { message: string }).message;
+}
+
+test('bare invocation, help, and version need no command handler', () => {
+  assert.deepEqual(command([]), { kind: 'welcome' });
+  for (const flag of ['--help', '-h', 'help']) assert.deepEqual(command([flag]), { kind: 'help' });
+  assert.deepEqual(command(['help', 'go']), { kind: 'help' });
+  for (const flag of ['--version', '-v']) assert.deepEqual(command([flag]), { kind: 'version' });
+  for (const name of ['login', 'go', 'alias', 'verify']) assert.deepEqual(command([name, '--help']), { kind: 'help' });
+});
+
+test('go accepts zero or one results path exactly as supplied', () => {
+  assert.deepEqual(command(['go']), { kind: 'go', path: null });
+  for (const path of ['./results/example', '../research/example', '.', 'math', 'with space/dir', '-']) {
+    assert.deepEqual(command(['go', path]), { kind: 'go', path });
+  }
+  assert.deepEqual(command(['go', '--', '-dash-dir']), { kind: 'go', path: '-dash-dir' });
+  assert.match(usageError(['go', 'a', 'b']), /at most one results path/);
+  assert.match(usageError(['go', '']), /non-empty results path/);
+  assert.match(usageError(['go', '--path', 'x']), /Unknown option for `go`/);
+});
+
+test('go takes a one-off selection of work types and fields, each option repeatable', () => {
+  assert.deepEqual(command(['go', '--field', 'graph-theory', '--work-type=open_problem', 'out', '--field=physics']), {
+    kind: 'go',
+    path: 'out',
+    workTypes: ['open_problem'],
+    fields: ['graph-theory', 'physics'],
+  });
+  // Only what was given is present; a key named twice is one key; a key is taken exactly as given.
+  assert.deepEqual(command(['go', '--field', 'a', '--field', 'a', '--field', ' A ']), {
+    kind: 'go',
+    path: null,
+    fields: ['a', ' A '],
+  });
+  assert.deepEqual(command(['go', '--field', '--work-type']), { kind: 'go', path: null, fields: ['--work-type'] });
+  assert.deepEqual(command(['go', '--', '--field']), { kind: 'go', path: '--field' });
+  assert.match(usageError(['go', '--field']), /`go --field` needs a key/);
+  assert.match(usageError(['go', '--work-type=']), /`go --work-type` needs a key/);
+  assert.match(usageError(['go', `--field=${'k'.repeat(201)}`]), /at most 200 characters/);
+  assert.match(usageError(['go', '--fields', 'a']), /Unknown option for `go`/);
+  const many = (count: number) => Array.from({ length: count }, (_, i) => ['--field', `f${i}`]).flat();
+  assert.equal((command(['go', ...many(100)]) as unknown as { fields: string[] }).fields.length, 100);
+  assert.match(usageError(['go', ...many(101)]), /accepts --field at most 100 times/);
+  // No other command takes the selection.
+  for (const name of ['run', 'target', 'resume', 'seed', 'setup'])
+    assert.match(usageError([name, '--field', 'a']), /Unknown option/);
+  assert.match(usageError(['go', '--discipline=math']), /Unknown option/);
+});
+
+test('login is a single command with no arguments', () => {
+  assert.deepEqual(command(['login']), { kind: 'login' });
+  assert.match(usageError(['login', 'extra']), /takes no arguments/);
+});
+
+test('alias requires exactly one known action', () => {
+  for (const action of ['install', 'remove', 'status'] as const) {
+    assert.deepEqual(command(['alias', action]), { kind: 'alias', action });
+  }
+  for (const argv of [['alias'], ['alias', 'install', 'extra'], ['alias', 'force']]) {
+    assert.match(usageError(argv), /install, status, or remove/);
+  }
+});
+
+test('novelty accepts one explicit subscription provider before or after the selector', () => {
+  for (const flags of [
+    ['--formalizer', 'anthropic', 'CH-40'],
+    ['CH-40', '--formalizer=anthropic'],
+  ])
+    assert.deepEqual(command(['novelty', ...flags, '--yes']), {
+      kind: 'novelty',
+      selector: 'CH-40',
+      yes: true,
+      formalizer: 'anthropic',
+    });
+  for (const bad of [['--formalizer'], ['--formalizer', 'other'], ['--formalizer=openai', '--formalizer=anthropic']])
+    assert.match(usageError(['novelty', ...bad]), /--formalizer/);
+});
+
+test('novelty and publish draft accept the short selectors printed in hints', () => {
+  assert.deepEqual(command(['novelty', '9ef0e008', '--yes']), { kind: 'novelty', selector: '9ef0e008', yes: true });
+  assert.deepEqual(command(['publish', 'draft', '9ef0e008']), { kind: 'publish', draftAttemptId: '9ef0e008' });
+  assert.deepEqual(command(['publish', 'draft', 'ch-133']), { kind: 'publish', draftAttemptId: 'CH-133' });
+  assert.match(usageError(['novelty', '9ef0e00']), /Usage: novelty/);
+});
+test('verify takes an optional exact catalog label or attempt ID and --yes', () => {
+  const attemptId = '00000000-0000-4000-8000-0000000000ab';
+  assert.deepEqual(command(['verify']), { kind: 'verify', selector: null, yes: false });
+  assert.deepEqual(command(['verify', 'ch-40', '--yes']), { kind: 'verify', selector: 'CH-40', yes: true });
+  assert.deepEqual(command(['verify', attemptId]), { kind: 'verify', selector: attemptId, yes: false });
+  // #67 H03: `sync` writes or rebuilds the latest attempt's results folder.
+  assert.deepEqual(command(['sync']), { kind: 'sync', path: null });
+  assert.deepEqual(command(['sync', '--path', 'here']), { kind: 'sync', path: 'here' });
+  assert.match(usageError(['sync', 'extra']), /takes no positional arguments/);
+  // #106: relocation names the Linux folder that becomes the attempt's own.
+  assert.deepEqual(command(['sync', '--path', 'here', '--relocate']), { kind: 'sync', path: 'here', relocate: true });
+  assert.match(usageError(['sync', '--relocate']), /sync --path <directory> --relocate/);
+  assert.match(usageError(['sync', '--path', 'a', '--relocate', '--relocate']), /--relocate only once/);
+  assert.match(usageError(['go', '--relocate']), /Unknown option/);
+  // #157 D: --choose asks which ranked candidate to start; only go takes it.
+  assert.deepEqual(command(['go', '--choose', 'out']), { kind: 'go', path: 'out', choose: true });
+  assert.deepEqual(command(['go', 'out']), { kind: 'go', path: 'out' });
+  assert.match(usageError(['go', '--choose', '--choose']), /--choose only once/);
+  assert.match(usageError(['run', 'CH-1', '--choose']), /Unknown option/);
+  for (const name of ['setup', 'logout']) assert.deepEqual(command([name]), { kind: name });
+  assert.match(usageError(['verify', '1', '2']), /Usage: verify/);
+  // HW-C2: a public run number selects another participant's result; novelty takes no run number.
+  assert.deepEqual(command(['verify', '123']), { kind: 'verify', selector: '123', yes: false });
+  assert.match(usageError(['novelty', '123']), /Usage: novelty/);
+  assert.match(usageError(['verify', '0123']), /Usage: verify/);
+  assert.match(usageError(['verify', '--yes']), /Usage: verify/);
+  assert.match(usageError(['verify', 'CH-40', '--yes', '--yes']), /only once/);
+  assert.match(usageError(['verify', '--path=']), /Unknown option/);
+
+  assert.match(usageError(['setup', '--path', 'x']), /Unknown option/);
+});
+
+test('run takes exactly one catalog number or canonical problem ID, validated before any service call', () => {
+  assert.deepEqual(command(['run', '7']), { kind: 'run', problem: { kind: 'number', problemNo: 7 }, fresh: false });
+  // RC1: --yes answers "Run anyway?", once.
+  assert.deepEqual(command(['run', 'CH-7', '--yes']), {
+    kind: 'run',
+    problem: { kind: 'number', problemNo: 7 },
+    fresh: false,
+    yes: true,
+  });
+  assert.match(usageError(['run', '7', '--yes', '--yes']), /only once/);
+  const id = '00000000-0000-4000-8000-0000000000ab';
+  assert.deepEqual(command(['run', id]), { kind: 'run', problem: { kind: 'id', problemId: id }, fresh: false });
+  assert.deepEqual(command(['run', '--', '12']), {
+    kind: 'run',
+    problem: { kind: 'number', problemNo: 12 },
+    fresh: false,
+  });
+  // The preview's own `CH-<n>` label names the same problem.
+  assert.deepEqual(command(['run', 'CH-7']), { kind: 'run', problem: { kind: 'number', problemNo: 7 }, fresh: false });
+  for (const argv of [
+    ['run'],
+    ['run', 'CH-07'],
+    ['run', 'CH-'],
+    ['run', '0'],
+    ['run', '07'],
+    ['run', id.toUpperCase()],
+    ['run', '99999999999999999'],
+    ['run', '7', '8'],
+    ['run', ''],
+  ])
+    assert.match(usageError(argv), /exactly one problem: its catalog number/, argv.join(' '));
+  // `--fresh` asks for an attempt without the earlier findings; it is accepted anywhere, once, and only by run.
+  for (const argv of [
+    ['run', '7', '--fresh'],
+    ['run', '--fresh', 'CH-7'],
+  ])
+    assert.deepEqual(command(argv), { kind: 'run', problem: { kind: 'number', problemNo: 7 }, fresh: true });
+  assert.match(usageError(['run', '7', '--fresh', '--fresh']), /accepts --fresh only once/);
+  assert.match(usageError(['run', '--fresh']), /exactly one problem: its catalog number/);
+  assert.match(usageError(['run', '7', '--', '--fresh']), /exactly one problem: its catalog number/);
+  assert.match(usageError(['go', '--fresh']), /Unknown option/);
+  assert.match(usageError(['target', '--fresh']), /Unknown option/);
+  assert.match(usageError(['run', '7', '--continue']), /Unknown option/);
+  assert.match(usageError(['run', '-1']), /Unknown option/);
+});
+
+test('--help does not hide surplus or invalid arguments', () => {
+  for (const argv of [
+    ['login', '--help', 'extra'],
+    ['login', 'extra', '--help'],
+    ['go', 'a', 'b', '--help'],
+    ['go', '', '--help'],
+    ['alias', 'bogus', '--help'],
+    ['alias', 'install', 'extra', '-h'],
+    ['run', '1', '2', '--help'],
+    ['verify', '--path=', '--help'],
+    ['setup', '--help', '--bogus'],
+  ]) {
+    usageError(argv);
+  }
+  for (const argv of [
+    ['run', '--help'],
+    ['alias', '-h'],
+    ['go', './x', '--help'],
+    ['verify', 'CH-1', '--help'],
+  ]) {
+    assert.deepEqual(command(argv), { kind: 'help' }, argv.join(' '));
+  }
+});
+
+test('unknown commands, options, and surplus arguments are usage errors', () => {
+  assert.match(usageError(['not-a-command']), /Unknown command: "not-a-command"/);
+  assert.match(usageError(['--bogus']), /Unknown option: "--bogus"/);
+  assert.match(usageError(['--version', 'extra']), /Unexpected arguments/);
+  assert.match(usageError(['help', 'nonsense']), /Unexpected arguments/);
+});
+
+test('usage errors never echo terminal control sequences', () => {
+  const message = usageError(['\u001b[31mred\u001b[0m']);
+  assert.equal(message.includes('\u001b'), false);
+  assert.match(message, /\[31mred\[0m/);
+});
+
+test('resume is latest-only and takes neither an ID nor a path', () => {
+  assert.deepEqual(command(['resume']), { kind: 'resume' });
+  // U1c: --now resumes a usage pause before the stated reset.
+  assert.deepEqual(command(['resume', '--now']), { kind: 'resume', now: true });
+  for (const args of [['x'], ['--path', '.'], ['--path=.'], ['x', '--help'], ['--now', '--now'], ['--now', 'x']]) {
+    usageError(['resume', ...args]);
+  }
+});
+
+test('close takes no selector or automatic confirmation', () => {
+  assert.deepEqual(command(['close']), { kind: 'close' });
+  for (const args of [['CH-1'], ['--yes'], ['--path', '.']]) usageError(['close', ...args]);
+});
+
+test('hidden admin seed accepts only a bounded positive integer count', () => {
+  for (const count of [1, 5, 100]) assert.deepEqual(command(['seed', String(count)]), { kind: 'seed', count });
+  for (const args of [[], ['0'], ['-1'], ['01'], ['1.5'], ['1e2'], ['101'], ['9007199254740993'], ['5', 'x']]) {
+    usageError(['seed', ...args]);
+  }
+  assert.deepEqual(command(['seed', '--help']), { kind: 'help' });
+});
+
+test('R2: hidden admin recritique takes exactly one result revision ID and no options', () => {
+  const id = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  assert.deepEqual(command(['admin', 'recritique', id]), { kind: 'recritique', resultRevisionId: id });
+  for (const args of [
+    [],
+    ['recritique'],
+    ['recritique', 'not-an-id'],
+    ['recritique', id, 'extra'],
+    ['critique', id],
+    ['recritique', id, '--yes'],
+    ['recritique', id, '--fresh'],
+  ])
+    assert.match(usageError(['admin', ...args]), /admin recritique <result revision ID>|Unknown option/);
+});
+
+test('go-v2.46: run takes one --hint and one --hint-file; no other command takes either', () => {
+  const problem = { kind: 'number', problemNo: 7 };
+  assert.deepEqual(command(['run', '7', '--hint', 'Try induction on n.']), {
+    kind: 'run',
+    problem,
+    fresh: false,
+    hint: { text: 'Try induction on n.', file: null },
+  });
+  assert.deepEqual(command(['run', '--hint-file=notes.md', 'CH-7', '--hint=See the notes.', '--fresh']), {
+    kind: 'run',
+    problem,
+    fresh: true,
+    hint: { text: 'See the notes.', file: 'notes.md' },
+  });
+  assert.match(usageError(['run', '7', '--hint', 'a', '--hint', 'b']), /accepts --hint only once/);
+  assert.match(usageError(['run', '7', '--hint-file', 'a', '--hint-file=b']), /accepts --hint-file only once/);
+  assert.match(usageError(['run', '7', '--hint', '  ']), /needs the hint text/);
+  assert.match(usageError(['run', '7', '--hint-file']), /needs a file path/);
+  assert.match(usageError(['run', '7', '--hint', '--fresh']), /needs the hint text/);
+  assert.match(usageError(['run', '7', '--hint-file', '--help']), /needs a file path/);
+  assert.match(usageError(['run', '7', '--hint', '-h']), /needs the hint text/);
+  assert.deepEqual(command(['run', '7', '--hint=--fresh is not wanted']), {
+    kind: 'run',
+    problem,
+    fresh: false,
+    hint: { text: '--fresh is not wanted', file: null },
+  });
+  for (const first of ['go', 'target', 'resume']) assert.match(usageError([first, '--hint', 'x']), /Unknown option/);
+});

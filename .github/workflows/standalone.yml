@@ -1,0 +1,117 @@
+name: Standalone archives
+
+# #169: the standalone `coldharvest` (no Node.js needed) for each target, built and checked on that target's own
+# GitHub-hosted runner, then attached with SHA256SUMS to the GitHub Release for the pushed tag: a new draft, or the
+# draft already made for that tag (docs/release.md step 7); a published release is never changed. The owner reviews and
+# publishes it. A manual run builds and checks the archives without a release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: standalone-${{ matrix.target }}
+    if: github.repository == 'cozuya/coldharvest-client'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: darwin-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The archive carries the Node that builds it: the pinned official build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.12.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      # The archive built for an unreachable https origin, extracted and run through a `ch` link with no Node on PATH.
+      - run: node --import ./test/helpers/real-tmpdir.mjs --test test/standalone/archive.test.mts
+      - run: pnpm pack:binary
+      - name: Check the archive's target
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls release-pack/coldharvest-*-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ matrix.target }}
+          path: release-pack/coldharvest-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          # A rerun of the tag's run replaces its own artifact.
+          overwrite: true
+
+  release:
+    name: draft-release
+    needs: build
+    # Only a pushed tag: a manual run, even one started on a tag, never touches a release.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: standalone-*
+          merge-multiple: true
+          path: archives
+      - name: Attach the archives and checksums to the tag's release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd archives
+          # The tag still names the commit these archives were built from, or nothing is attached.
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "$TAG now names $tagged, not the built $GITHUB_SHA: nothing is attached."
+            exit 1
+          fi
+          # The tag names the version the archives carry, or nothing is attached.
+          for target in linux-x64 linux-arm64 darwin-arm64; do
+            test -f "coldharvest-${TAG#v}-$target.tar.gz" || { echo "No coldharvest-${TAG#v}-$target.tar.gz: the tag does not match the packed version."; exit 1; }
+          done
+          sha256sum coldharvest-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          # A draft's assets may be replaced by a rerun; a published release's never are.
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "The $TAG release is published: its archives and SHA256SUMS are not replaced."
+              exit 1
+            fi
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber coldharvest-*.tar.gz SHA256SUMS
+          else
+            # The README's "What you need", less Node.js, which the archives carry.
+            cat > ../release-notes.md <<'NOTES'
+          Standalone archives (no Node.js needed): see the README's install section.
+
+          What you need:
+
+          - Claude Code or Codex, or both, which ColdHarvest works through (`coldharvest setup` offers a guided install);
+          - Linux or WSL2 with Bubblewrap and `prlimit` (Debian and Ubuntu: `sudo apt install bubblewrap util-linux`), or
+            Apple silicon macOS with the developer tools (`xcode-select --install`);
+          - for `verify` only, the Lean toolchain, which `coldharvest verify` installs itself after asking (about a 5 GB
+            download, 11 GiB on disk; a fresh macOS install needs 21 GiB free), on Linux x86_64 (including WSL2) or Apple
+            silicon macOS.
+
+          Model use is paid through a subscription signed in to that tool or an API key.
+          NOTES
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "coldharvest ${TAG#v}" --notes-file ../release-notes.md \
+              coldharvest-*.tar.gz SHA256SUMS
+          fi

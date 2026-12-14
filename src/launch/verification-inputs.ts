@@ -1,0 +1,384 @@
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  transportPathKey,
+  verificationContextSchema,
+  verifyLeanSourcePathSchema,
+  verifyStatementEvidenceSchema,
+  type VerificationLane,
+  type verifyManifestSchema,
+} from '@coldharvest/contracts/go-v2';
+import type { z } from 'zod';
+import { publishImmutable } from '../persistence/atomic-file.ts';
+import { readArtifactBytes, type ContentRef } from './artifacts.ts';
+import { readPublicLookup, type LookupReader } from './novelty-http.ts';
+import type { NoveltyIndexEntry } from './novelty-index.ts';
+import { localNoveltyArtifact } from './novelty-pending.ts';
+import type { LaunchService } from './service.ts';
+import {
+  verificationLeanPin,
+  verificationMathlibPin,
+  verificationPinFiles,
+  verificationToolchainFile,
+  verificationMacLeanPin,
+  type VerificationLeanPin,
+} from './verification-pins.ts';
+import {
+  assertVerificationSourceInventory,
+  captureVerificationSources,
+  verificationSha256,
+  VerificationSourceTreeError,
+  verificationModuleName,
+  verificationSourcePathsCollide,
+  type VerificationSource,
+} from './verification-snapshot.ts';
+import type { VerificationToolchain } from './verification-toolchain.ts';
+
+export type VerificationContext = z.infer<typeof verificationContextSchema>;
+export type StatementOrigin = z.infer<typeof verifyStatementEvidenceSchema>['origin'];
+type Existing = Extract<StatementOrigin, { kind: 'existing' }>;
+type LeanLead = VerificationContext['lean'][number];
+type SourceFile = { relativePath: string; bytes: Buffer };
+export type StatementProposal = SourceFile & {
+  declaration: string;
+  libraryModule?: string;
+  scope?: z.infer<typeof verifyStatementEvidenceSchema>['scope'];
+};
+const leadLimit = 256 * 1024;
+// Keep the read-only estimate brief even when the run already has a large Lean workspace.
+const estimateSourceBytes = 24 * 1024;
+
+export function selectExistingVerificationOrigin(context: VerificationContext): Existing | null {
+  const { noveltyCheckId, lean } = context;
+  // An exact match to the original assertion does not identify a checked statement about its disproof.
+  // A matching prior result also leaves the strict comparison to the pinned incumbent open.
+  if (!noveltyCheckId || context.attempt.problem.refutation || context.attempt.problem.standingRecord) return null;
+  const exact = lean.flatMap<Existing>((lead) =>
+    lead.matchesTarget === 'exact' && lead.declaration
+      ? [{ kind: 'existing', noveltyCheckId, lead: { ...lead, matchesTarget: 'exact', declaration: lead.declaration } }]
+      : []
+  );
+  return exact.find(({ lead }) => archivedSource(context, lead) || pinnedSource(lead)) ?? exact[0] ?? null;
+}
+
+function archivedSource(context: VerificationContext, lead: LeanLead) {
+  if (!lead.url.startsWith(localNoveltyArtifact)) return undefined;
+  const id = lead.url.slice(localNoveltyArtifact.length);
+  return context.priorLean.find(({ artifact, relativePath }) => artifact.id === id && relativePath === lead.file);
+}
+
+function pinnedSource(lead: LeanLead): URL | null {
+  const url = URL.parse(lead.url);
+  if (!url || url.protocol !== 'https:' || url.port || url.username || url.password || url.search || !lead.file)
+    return null;
+  const parts = url.pathname.split('/');
+  const [, owner, project] = parts;
+  if (
+    !owner ||
+    !project ||
+    !/^[A-Za-z0-9_.-]+$/.test(owner) ||
+    !/^[A-Za-z0-9_.-]+$/.test(project) ||
+    (url.hostname !== 'github.com' && url.hostname !== 'raw.githubusercontent.com')
+  )
+    return null;
+  const blob = url.hostname === 'github.com';
+  if (blob && parts[3] !== 'blob') return null;
+  const revisionIndex = blob ? 4 : 3;
+  const revision = parts[revisionIndex];
+  const sourcePath = lead.file.split('/').map(encodeURIComponent).join('/');
+  if (
+    !revision ||
+    !/^[a-f0-9]{40}$/.test(revision) ||
+    (lead.commit !== null && lead.commit !== revision) ||
+    (lead.repository !== null && lead.repository.replace(/\/$/, '') !== `https://github.com/${owner}/${project}`) ||
+    parts.slice(revisionIndex + 1).join('/') !== sourcePath
+  )
+    return null;
+  return new URL(`https://raw.githubusercontent.com/${owner}/${project}/${revision}/${sourcePath}`);
+}
+
+function pinnedMathlibModule(source: URL, relativePath: string) {
+  return source.pathname.startsWith('/leanprover-community/mathlib4/') &&
+    /^Mathlib(?:\/[\p{L}_][\p{L}\p{M}\p{N}_]*)+\.lean$/u.test(relativePath)
+    ? relativePath.slice(0, -5).replaceAll('/', '.')
+    : null;
+}
+
+const pinnedImportBytes = (module: string) => Buffer.from('module\npublic import ' + module + '\n');
+
+export function importsPinnedVerificationModule(origin: Existing, path: string, sha256: string | undefined) {
+  const source = pinnedSource(origin.lead);
+  const module = source && pinnedMathlibModule(source, origin.lead.file ?? '');
+  return (
+    module !== null &&
+    /^ColdHarvestStatement(?:[1-9][0-9]*)?\.lean$/u.test(path) &&
+    sha256 === verificationSha256(pinnedImportBytes(module))
+  );
+}
+
+export async function readExistingVerificationSource(
+  context: VerificationContext,
+  origin: Existing,
+  service: Pick<LaunchService, 'getContent'>,
+  receipt: string,
+  signal: AbortSignal,
+  lookup: LookupReader = readPublicLookup
+) {
+  const { lead } = origin;
+  if (!lead.file) throw new Error('The exact Lean lead does not name a source file.');
+  if (lead.url.startsWith(localNoveltyArtifact)) {
+    verifyLeanSourcePathSchema.parse(lead.file);
+    const known = archivedSource(context, lead);
+    if (!known) throw new Error('The exact Lean lead does not bind an archived artifact and file path.');
+    return {
+      relativePath: lead.file,
+      bytes: await readArtifactBytes(service, receipt, known.artifact, leadLimit, signal),
+      libraryModule: null,
+    };
+  }
+  const source = pinnedSource(lead);
+  if (!source) throw new Error('The exact Lean lead needs a commit-pinned GitHub file or an archived CH artifact.');
+  const relativePath = verifyLeanSourcePathSchema.parse(lead.file);
+  const libraryModule = pinnedMathlibModule(source, relativePath);
+  const { body, url } = await lookup(source, {
+    signal,
+    maxBytes: leadLimit,
+    accept: 'text/plain, application/octet-stream',
+    beforeRequest(destination) {
+      if (destination.href !== source.href) throw new Error('The exact Lean source URL redirected.');
+    },
+  });
+  if (source.href !== url.href || body.byteLength > leadLimit)
+    throw new Error('The exact Lean lead did not return the pinned source within its size limit.');
+  return { relativePath, bytes: body, libraryModule };
+}
+
+export async function existingStatementProposal(
+  original: SourceFile & { libraryModule: string | null },
+  declaration: string,
+  toolchain: VerificationToolchain
+): Promise<StatementProposal> {
+  const { relativePath, libraryModule, bytes } = original;
+  if (!libraryModule) return { declaration, relativePath, bytes };
+  const pinnedFile = path.join(toolchain.packages, 'mathlib', relativePath);
+  const pinnedBytes = await fs.readFile(pinnedFile).catch(() => null);
+  if (!pinnedBytes?.equals(bytes))
+    throw new VerificationSourceTreeError('The exact Mathlib source differs from the installed pinned file.');
+  // Declaring the same name would shadow the pinned theorem. The audit reads that
+  // theorem directly from its trusted module through this exact project import.
+  return {
+    declaration,
+    relativePath: 'ColdHarvestStatement.lean',
+    bytes: pinnedImportBytes(libraryModule),
+    libraryModule,
+  };
+}
+
+function isProjectModule(relativePath: string): boolean {
+  try {
+    verificationModuleName(relativePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function stageVerificationStatement(
+  directory: string,
+  previous: readonly VerificationSource[],
+  proposal: StatementProposal
+) {
+  assertVerificationSourceInventory(
+    previous.map(({ relativePath, bytes }) => ({ relativePath, byteLength: bytes.length }))
+  );
+  const staging = await fs.mkdtemp(path.join(directory, 'statement-project-'));
+  for (const { relativePath, bytes } of previous) await writeVerificationSource(staging, relativePath, bytes);
+  const occupied = previous.find(({ relativePath }) => relativePath === proposal.relativePath);
+  const occupiedPaths = previous.map(({ relativePath }) => relativePath);
+  let relativePath = proposal.relativePath;
+  if (
+    !isProjectModule(relativePath) ||
+    transportPathKey(relativePath) === transportPathKey('Verification.lean') ||
+    (occupied
+      ? !occupied.bytes.equals(proposal.bytes)
+      : verificationSourcePathsCollide([...occupiedPaths, relativePath]))
+  ) {
+    // Keep any pre-existing module. Use a new top-level module so the certified
+    // source can later be published at the same path at which it was elaborated.
+    let suffix = 0;
+    do {
+      relativePath = 'ColdHarvestStatement' + ++suffix + '.lean';
+    } while (verificationSourcePathsCollide([...occupiedPaths, relativePath]));
+  }
+  await writeVerificationSource(staging, relativePath, proposal.bytes);
+  return { staging, relativePath, sources: await captureVerificationSources(staging) };
+}
+
+export async function estimateVerificationSources(
+  context: VerificationContext,
+  local: readonly VerificationSource[],
+  source: { relativePath: string; bytes: Buffer } | null,
+  service: Pick<LaunchService, 'getContent'>,
+  receipt: string,
+  signal: AbortSignal
+) {
+  const files: { relativePath: string; origin: string; source: string | null }[] = [];
+  let remaining = estimateSourceBytes;
+  const add = (relativePath: string, origin: string, bytes: Buffer | null) => {
+    let text: string | null = null;
+    if (bytes && bytes.byteLength <= remaining) {
+      text = bytes.toString('utf8');
+      remaining -= bytes.byteLength;
+    }
+    files.push({ relativePath, origin, source: text });
+  };
+  if (source) add(source.relativePath, 'exact novelty lead', source.bytes);
+  for (const file of local) add(file.relativePath, 'local workspace', file.bytes);
+  for (const { relativePath, artifact } of context.priorLean) {
+    const bytes =
+      artifact.byteLength <= remaining
+        ? await readArtifactBytes(service, receipt, artifact, remaining, signal).catch(() => {
+            signal.throwIfAborted();
+            return null;
+          })
+        : null;
+    add(relativePath, 'archived Lean', bytes);
+  }
+  return files;
+}
+
+const expectedManifest = verificationSha256(verificationPinFiles['lake-manifest.json']);
+const expectedLean = verificationSha256(verificationPinFiles['lean-toolchain']);
+
+// The checked project adds its module list to lakefile.toml. Rebuild the writer's
+// receipt with that exact package digest; compare all the compiler and dependency pins.
+export function verifiedPlatformPin(manifest: z.infer<typeof verifyManifestSchema>, toolchainSha256: string) {
+  const hashes = new Map(manifest.files.map(({ relativePath, artifact }) => [relativePath, artifact.sha256]));
+  const lakefile = hashes.get('lakefile.toml');
+  if (
+    !lakefile ||
+    hashes.get('lean-toolchain') !== expectedLean ||
+    hashes.get('lake-manifest.json') !== expectedManifest ||
+    hashes.get('TOOLCHAIN.json') !== toolchainSha256
+  )
+    return undefined;
+  return [verificationLeanPin, verificationMacLeanPin].find(
+    (pin) => verificationSha256(verificationToolchainFile(lakefile, pin)) === toolchainSha256
+  );
+}
+
+export function matchesVerificationPins(
+  manifest: z.infer<typeof verifyManifestSchema>,
+  toolchainSha256: string,
+  pin?: VerificationLeanPin
+) {
+  const recorded = verifiedPlatformPin(manifest, toolchainSha256);
+  return !!recorded && (!pin || pin === recorded);
+}
+
+export async function verificationObservations(
+  entries: readonly NoveltyIndexEntry[],
+  context: VerificationContext,
+  model: Pick<VerificationLane['profile']['model'], 'provider' | 'mode' | 'modelId' | 'effort'>,
+  planning?: {
+    reviewer: Pick<VerificationLane['profile']['model'], 'provider' | 'mode' | 'modelId' | 'effort'>;
+    origin: StatementOrigin['kind'];
+    pin?: VerificationLeanPin;
+    readManifest: (ref: ContentRef) => Promise<z.infer<typeof verifyManifestSchema> | null>;
+  }
+) {
+  const history = entries.flatMap((entry) =>
+    (entry.verified ?? []).filter(
+      (check) =>
+        check.formalizer.provider === model.provider &&
+        check.formalizer.mode === model.mode &&
+        check.formalizer.modelId === model.modelId &&
+        check.formalizer.effort === model.effort &&
+        entry.solves.some(
+          (solve) => solve.resultRevisionId === check.resultRevisionId && solve.outcome === context.claim.outcome
+        )
+    )
+  );
+  const comparable = history.filter(
+    (check) =>
+      check.toolchain?.lean === 'v' + verificationLeanPin.version &&
+      check.toolchain.mathlib === verificationMathlibPin.revision &&
+      (!planning ||
+        (check.toolchain.manifestSha256 === expectedManifest &&
+          check.statement?.origin.kind === planning.origin &&
+          check.review?.route.provider === planning.reviewer.provider &&
+          check.review.route.mode === planning.reviewer.mode &&
+          check.review.route.modelId === planning.reviewer.modelId &&
+          check.review.route.effort === planning.reviewer.effort))
+  );
+  const completed = comparable
+    // go-v2.28: a check whose spend is only a minimum is not an observed cost.
+    .filter(
+      (check) =>
+        check.status === 'passed' &&
+        check.spendMicrousd !== null &&
+        !check.spendMinimum &&
+        !check.reusedApprovalFrom &&
+        // go-v2.42: a re-review's spend is its review only.
+        !check.rereviewedFrom
+    )
+    .sort(
+      (a, b) =>
+        Number(b.targetId === context.attempt.problem.targetId) -
+          Number(a.targetId === context.attempt.problem.targetId) || b.checkedAt.localeCompare(a.checkedAt)
+    );
+  const candidates = completed.slice(0, 12);
+  const samples = [];
+  let unavailablePins = 0;
+  for (const check of candidates) {
+    const sameTarget = check.targetId === context.attempt.problem.targetId;
+    // Old requests retain their original paid forecast input, including wall time.
+    if (!planning) {
+      samples.push({ sameTarget, elapsedMs: check.elapsedMs, spendMicrousd: check.spendMicrousd! });
+      continue;
+    }
+    const manifest = check.manifest && (await planning.readManifest(check.manifest));
+    if (!manifest) {
+      unavailablePins++;
+      continue;
+    }
+    if (!matchesVerificationPins(manifest, check.toolchain!.toolchainSha256, planning.pin)) continue;
+    const phases = [
+      check.statementExecution,
+      check.review,
+      ...(check.retriedExecutions ?? []).map(({ receipt }) => receipt),
+      ...check.proofExecutions,
+    ].filter((phase) => phase !== null);
+    const elapsedMs = phases.every((phase) => phase.elapsedMs != null)
+      ? phases.reduce((sum, phase) => sum + phase.elapsedMs!, 0)
+      : null;
+    samples.push({ sameTarget, elapsedMs, spendMicrousd: check.spendMicrousd! - (check.estimate?.spendMicrousd ?? 0) });
+  }
+  return {
+    samples,
+    examined: candidates.length,
+    unavailablePins,
+    failed: history.filter((check) => check.status === 'failed').length,
+    incomplete: history.filter((check) => check.status === 'incomplete').length,
+    unknownSpend: history.filter((check) => check.spendMicrousd === null).length,
+    unknownToolchain: history.filter((check) => !check.toolchain).length,
+  };
+}
+
+export async function writeVerificationSource(leanPath: string, relativePath: string, bytes: Buffer) {
+  verificationModuleName(relativePath);
+  const components = relativePath.split('/');
+  const name = components.pop()!;
+  let directory = leanPath;
+  for (const part of ['', ...components]) {
+    directory = path.join(directory, part);
+    if (part) {
+      await fs.mkdir(directory, { mode: 0o700 }).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      });
+    }
+    if ((await fs.realpath(directory)) !== directory || !(await fs.lstat(directory)).isDirectory())
+      throw new Error('The Lean source path is outside the verification workspace.');
+  }
+  await publishImmutable(directory, name, bytes);
+}

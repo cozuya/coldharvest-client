@@ -1,0 +1,895 @@
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  canonicalTransportJson,
+  eligibleNoveltySolve,
+  eligibleVerificationSolve,
+  idSchema,
+  leanFoundSchema,
+  noveltyHeadline as contractNoveltyHeadline,
+  noveltyAttemptSchema,
+  noveltyCheckSchema,
+  targetCardSchema,
+  verificationCheckApproves,
+  verificationCheckSchema,
+  type NoveltyAttempt,
+  type NoveltyCheck,
+  type NoveltyHeadline,
+  type VerificationCheck,
+} from '@coldharvest/contracts/go-v2';
+import { z } from 'zod';
+import { syncDirectory } from '../persistence/atomic-file.ts';
+import { providerName } from '../ui/names.ts';
+import { isOriginalNoveltySource, noveltyDeliverySourceKeys } from './novelty-source.ts';
+import { acquirePathLock, PathLockBusy } from '../persistence/path-lock.ts';
+import {
+  missingRunIndexPath,
+  openRunIndexData,
+  publishRunIndexLink,
+  requireRunIndexRoot,
+  runIndexData,
+  runIndexName,
+  runIndexReadPath,
+  runIndexRoot,
+  UnsafeRunIndexPath,
+} from '../persistence/run-index-file.ts';
+import { readArtifactJson } from './artifacts.ts';
+import { LaunchServiceError, type LaunchResponse, type LaunchService } from './service.ts';
+import { TransportError } from '../http.ts';
+import {
+  PublicationHandoffError,
+  publicationOrder,
+  publicationRecordSchema,
+  retainPublication,
+  retainedPublications,
+  type PublicationRecord,
+} from './publish/record.ts';
+
+export function checksRecordImprovement({ problem, claim }: Pick<NoveltyCheck['input'], 'problem' | 'claim'>) {
+  return Boolean(
+    problem.standingRecord &&
+      claim.standingRecordResult &&
+      claim.outcome === 'standard_met' &&
+      claim.scope.coverage === 'full'
+  );
+}
+
+/**
+ * N2b (go-v2.29): a check's one public answer, from the contract (`noveltyHeadline`): derived from the cited sources,
+ * never from a verdict label. The target's own source is never a record of earlier work, so it is left out here.
+ */
+export function checkNoveltyHeadline(check: Pick<NoveltyCheck, 'input' | 'providers'>): NoveltyHeadline {
+  const originals = noveltyDeliverySourceKeys(check.input.problem);
+  const independent = (url: string) => !isOriginalNoveltySource(url, originals);
+  // The contract's `admit` applies to sources only: a Lean lead at the target's own source is dropped here too, so it
+  // never reads as a proof that "may cover this result". Whether the headline is found depends on sources alone.
+  return contractNoveltyHeadline(
+    check.providers.map(({ delivery }) => ({
+      provider: providerName(delivery.provider),
+      output: delivery.output && {
+        ...delivery.output,
+        lean: delivery.output.lean.filter(({ url }) => independent(url)),
+      },
+    })),
+    independent
+  );
+}
+/**
+ * N2b: whether the server refuses to publish this check (its requireEligiblePublication): a prior_found label, or a
+ * found headline over the reports as stored, which does not leave out the target's own source. The client's displayed
+ * headline leaves that source out, so both are checked.
+ */
+export function noveltyBlocksPublication(check: Pick<NoveltyCheck, 'verdict' | 'input' | 'providers'>): boolean {
+  return (
+    check.verdict === 'prior_found' ||
+    checkNoveltyHeadline(check).found ||
+    contractNoveltyHeadline(
+      check.providers.map(({ delivery }) => ({ provider: delivery.provider, output: delivery.output }))
+    ).found
+  );
+}
+/** The headline as one line: its words without the colon that introduces the found sources. */
+export const noveltyHeadlineTitle = (headline: NoveltyHeadline) => headline.text.replace(/:$/, '');
+
+const indexCheck = noveltyCheckSchema.safeExtend({
+  headline: z.string(),
+  lean: z.array(leanFoundSchema),
+});
+const verificationIndexCheck = verificationCheckSchema.safeExtend({
+  leanPath: z.string().refine(path.isAbsolute).nullable(),
+});
+const entrySchema = noveltyAttemptSchema
+  .extend({
+    version: z.literal(1),
+    participantId: idSchema,
+    resultsPath: z.string().refine(path.isAbsolute).nullable(),
+    noveltyCheck: z.array(indexCheck),
+    verified: z.array(verificationIndexCheck).nullable(),
+    published: z.array(publicationRecordSchema).optional(),
+    // #156: the service names an attempt's target by its catalog number now (`problem.target`); `formerTargets` are the
+    // numbers it had before in this index (the 2026-12-09 renumbering). `numberedAt`: when that number was read from the
+    // service; `unlistedAt`: when the service said the target is no longer public, so its number may be another's now.
+    // A row kept from before the renumbering has neither until its target is read once.
+    formerTargets: z
+      .array(z.string().regex(/^CH-[1-9][0-9]*$/u))
+      .max(16)
+      .optional(),
+    numberedAt: z.iso.datetime().optional(),
+    unlistedAt: z.iso.datetime().optional(),
+  })
+  .refine(
+    (entry) =>
+      (entry.eligibleResultId === null ||
+        entry.solves.some(
+          (solve) => solve.resultRevisionId === entry.eligibleResultId && eligibleNoveltySolve(solve)
+        )) &&
+      entry.noveltyCheck.every(
+        (check) => check.attemptId === entry.attemptId && check.targetId === entry.problem.targetId
+      ) &&
+      new Set(entry.noveltyCheck.map((check) => check.id)).size === entry.noveltyCheck.length &&
+      (!entry.verified ||
+        entry.verified.every(
+          (check, at) =>
+            check.attemptId === entry.attemptId &&
+            check.targetId === entry.problem.targetId &&
+            check.targetVersionId === entry.problem.targetVersionId &&
+            check.contributorId === entry.participantId &&
+            check.leanPath === (entry.resultsPath ? path.join(entry.resultsPath, 'lean') : null) &&
+            (!at || byDate(entry.verified![at - 1]!, check) < 0)
+        )) &&
+      new Set(entry.verified?.map((check) => check.id)).size === (entry.verified?.length ?? 0) &&
+      new Set(entry.published?.map((record) => record.githubRepositoryId)).size === (entry.published?.length ?? 0) &&
+      (!entry.published ||
+        entry.published.every((record, at) => at === 0 || publicationOrder(entry.published![at - 1]!, record) < 0))
+  );
+export type NoveltyIndexEntry = z.infer<typeof entrySchema>;
+
+export { attemptsForTarget, targetSelectorLine } from './verification-selector.ts';
+
+/** #156: `entry` as the service names its target now (`number`), keeping the number it had as a former one. */
+function renumbered(
+  entry: NoveltyIndexEntry,
+  number: string,
+  at: string,
+  former?: readonly string[]
+): NoveltyIndexEntry {
+  const formerTargets = [
+    // Oldest first: the numbers the row kept, then the one it had until now.
+    ...new Set([...(entry.formerTargets ?? []), ...(former ?? []), entry.problem.target]),
+  ]
+    .filter((value) => value !== number)
+    .slice(-16);
+  const { formerTargets: _kept, numberedAt, unlistedAt: _unlisted, ...rest } = entry;
+  const moved = entry.problem.target !== number || !!former?.some((value) => value !== number);
+  return {
+    ...rest,
+    problem: { ...entry.problem, target: number },
+    ...(formerTargets.length ? { formerTargets } : {}),
+    // A row whose number is unchanged keeps the time it was first read, so a rebuild writes the same bytes.
+    numberedAt: !moved && numberedAt ? numberedAt : at,
+  };
+}
+
+function checkEntry(check: NoveltyCheck): NoveltyIndexEntry['noveltyCheck'][number] {
+  // Preserve every lane's report. The combined Lean list also includes direct discoveries
+  // the providers did not repeat or could not assess.
+  const leads = [...check.input.lean, ...check.providers.flatMap(({ delivery }) => delivery.output?.lean ?? [])];
+  const lean = [...new Map(leads.map((lead) => [canonicalTransportJson(lead), lead])).values()];
+  return { ...check, headline: noveltyHeadlineTitle(checkNoveltyHeadline(check)), lean };
+}
+
+const byDate = (a: { checkedAt: string; id: string }, b: { checkedAt: string; id: string }) =>
+  Date.parse(a.checkedAt) - Date.parse(b.checkedAt) || a.id.localeCompare(b.id);
+
+/** Historical native checks lack the exact axiom list necessary for publication. */
+export function needsNativeVerificationInventory(checker: VerificationCheck['checker']) {
+  return checker?.usesNativeDecide === true && checker.nativeDecideAxioms === undefined;
+}
+
+/**
+ * go-v2.42/go-v2.43 (VF, VF2): a published passing check whose approval predates the fidelity review and the blind
+ * back-translation. Its statement can be re-reviewed and its proof kept (see verification-rereview.ts). An unpublished
+ * pass is published first: a re-reviewed check has no local approval to publish from.
+ */
+export function needsFidelityRereview(
+  check: Pick<
+    VerificationCheck,
+    'id' | 'status' | 'statement' | 'review' | 'manifest' | 'checker' | 'proofExecutions' | 'backTranslation'
+  >,
+  published: NoveltyIndexEntry['published']
+): boolean {
+  return (
+    check.status === 'passed' &&
+    !!check.manifest &&
+    !!check.review &&
+    check.proofExecutions.length > 0 &&
+    !check.backTranslation &&
+    verificationCheckApproves(check.statement, check.review, check.backTranslation) &&
+    !!published?.some((record) => record.verifyCheckId === check.id) &&
+    // A pass that still needs its native-decide inventory needs a new proof, not an inherited one.
+    !needsNativeVerificationInventory(check.checker)
+  );
+}
+
+export function verificationCandidates(entries: readonly NoveltyIndexEntry[], exactRecheckId?: string) {
+  return entries.flatMap((attempt) => {
+    const resultRevisionId = attempt.eligibleResultId;
+    if (
+      !resultRevisionId ||
+      !attempt.verified ||
+      !attempt.solves.some((solve) => solve.resultRevisionId === resultRevisionId && eligibleVerificationSolve(solve))
+    )
+      return [];
+    const lastCheck = attempt.verified.findLast((check) => check.resultRevisionId === resultRevisionId) ?? null;
+    if (
+      lastCheck?.status === 'passed' &&
+      attempt.verified.at(-1)?.id === lastCheck.id &&
+      lastCheck.id !== exactRecheckId &&
+      !needsNativeVerificationInventory(lastCheck.checker) &&
+      !needsFidelityRereview(lastCheck, attempt.published)
+    )
+      return [];
+    return [{ attempt, resultRevisionId, lastCheck }];
+  });
+}
+
+export class NoveltyIndexError extends Error {
+  readonly reason: 'unsafe' | 'corrupt' | 'busy';
+  constructor(reason: NoveltyIndexError['reason']) {
+    super(
+      {
+        unsafe: 'The run index or its lock path is not a private local file or directory.',
+        corrupt: 'The run index cannot be read. Run sync to rebuild it from the server.',
+        busy: 'Another command is updating the run index.',
+      }[reason]
+    );
+    this.reason = reason;
+  }
+}
+
+/** The run file is shared by commands in the same home, independently of their XDG configuration. */
+export function noveltyIndexFile(env: Readonly<NodeJS.ProcessEnv>): string {
+  const home = env.HOME && path.isAbsolute(env.HOME) ? env.HOME : homedir();
+  return path.join(home, runIndexName);
+}
+
+type NoveltyReadService = Pick<LaunchService, 'call' | 'getContent'>;
+
+/** Authoritative account attempts without writing or requiring a local run index. */
+export async function* readNoveltyAttempts(service: NoveltyReadService, receipt: string, signal: AbortSignal) {
+  let after: string | null = null;
+  const seen = new Set<string>();
+  do {
+    const page: LaunchResponse<'listNoveltyAttempts'> = await service.call(
+      'listNoveltyAttempts',
+      {},
+      undefined,
+      receipt,
+      signal,
+      after ? { after } : {}
+    );
+    if (after && page.next && page.next <= after)
+      throw new LaunchServiceError('INVALID_RESPONSE', null, 'listNoveltyAttempts');
+    after = page.next;
+    for (const ref of page.attempts) {
+      const attempt = await readArtifactJson(service, receipt, ref, noveltyAttemptSchema, signal);
+      if (seen.has(attempt.attemptId)) throw new LaunchServiceError('INVALID_RESPONSE', null, 'listNoveltyAttempts');
+      seen.add(attempt.attemptId);
+      yield attempt;
+    }
+  } while (after !== null);
+}
+
+export class NoveltyIndex {
+  readonly file: string;
+  private readonly lockRoot: string;
+  private readonly participantId: string;
+  private readonly service: NoveltyReadService;
+  private readonly receipt: string;
+  private readonly claimedGuests: ReadonlySet<string>;
+  private claimIndexPending: boolean;
+  private readonly onClaimIndexReady: (() => Promise<void>) | undefined;
+  constructor(
+    env: Readonly<NodeJS.ProcessEnv>,
+    participantId: string,
+    service: NoveltyReadService,
+    receipt: string,
+    indexHome?: string,
+    claimedGuests: readonly string[] = [],
+    claimIndexPending = false,
+    onClaimIndexReady?: () => Promise<void>
+  ) {
+    if (indexHome !== undefined && !path.isAbsolute(indexHome)) throw new NoveltyIndexError('unsafe');
+    this.file = noveltyIndexFile(indexHome === undefined ? env : { HOME: indexHome });
+    this.lockRoot = runIndexRoot(this.file);
+    this.participantId = participantId;
+    this.service = service;
+    this.receipt = receipt;
+    this.claimedGuests = new Set(claimedGuests);
+    this.claimIndexPending = claimIndexPending;
+    this.onClaimIndexReady = onClaimIndexReady;
+  }
+
+  private rebind(entries: NoveltyIndexEntry[]) {
+    return entries.map((entry) => {
+      if (!this.claimedGuests.has(entry.participantId)) return entry;
+      // Guests cannot create post-solve verification or publication records.
+      // Never rewrite a verification contributor or a publication receipt.
+      if (entry.verified?.length || entry.published?.length) throw new NoveltyIndexError('corrupt');
+      return { ...entry, participantId: this.participantId };
+    });
+  }
+  /** Confirmed aliases are durable first. Fetch authoritative recipient history before
+   * a newly rebound guest row can make a partial index look complete. */
+  async rebindClaimed(paths: ReadonlyMap<string, string>, signal: AbortSignal) {
+    if (this.claimIndexPending) await this.rebuild(paths, signal, undefined, false);
+  }
+  private async claimIndexReady() {
+    if (!this.claimIndexPending) return;
+    await this.onClaimIndexReady?.();
+    this.claimIndexPending = false;
+  }
+
+  /** An empty shared file carries no participant identity. Backfill when this account has no rows. */
+  async read(recoverDetached = false): Promise<NoveltyIndexEntry[] | null> {
+    if (this.claimIndexPending) return null;
+    const all = await this.readAll(recoverDetached);
+    if (this.claimIndexPending) return null;
+    const entries = all?.filter((entry) => entry.participantId === this.participantId);
+    return entries?.length ? entries : null;
+  }
+
+  /** `read`, after the targets of rows kept from before the renumbering are named by their numbers now (#156). */
+  async readNumbered(signal: AbortSignal, recoverDetached = false): Promise<NoveltyIndexEntry[] | null> {
+    await this.numberTargets(signal, recoverDetached);
+    return this.read(recoverDetached);
+  }
+
+  /**
+   * #156: a row written before the 2026-12-09 renumbering names its target by the number it had then; the service names
+   * it by its number now. Each such target is read once by its id (`getTarget`), outside the index lock, and the rows
+   * are renumbered under it. A target that is no longer public is marked so (`unlistedAt`); a target whose card cannot
+   * be read is tried next time, and a service that cannot be reached ends the reads. `recoverDetached`: read the index
+   * as the caller then does.
+   */
+  async numberTargets(signal: AbortSignal, recoverDetached = false): Promise<void> {
+    if (this.claimIndexPending) return;
+    const unread = (await this.readAll(recoverDetached).catch(() => null))?.filter(
+      (entry) => entry.participantId === this.participantId && !entry.numberedAt && !entry.unlistedAt
+    );
+    // Rows a claimed guest index still holds wait for the authoritative backfill, which numbers them as it writes.
+    if (!unread?.length || this.claimIndexPending) return;
+    const numbers = new Map<string, string | null>();
+    for (const targetId of new Set(unread.map((entry) => entry.problem.targetId))) {
+      signal.throwIfAborted();
+      try {
+        const { target: ref } = await this.service.call(
+          'getTarget',
+          { targetRef: targetId },
+          undefined,
+          this.receipt,
+          signal
+        );
+        const card = await readArtifactJson(this.service, this.receipt, ref, targetCardSchema, signal);
+        if (card.targetId !== targetId) throw new LaunchServiceError('INVALID_RESPONSE', null, 'getTarget');
+        numbers.set(targetId, 'CH-' + card.targetNo);
+      } catch (error) {
+        signal.throwIfAborted();
+        // Only the catalog's own answer says the target is no longer public; a failed content read is tried again.
+        if (error instanceof LaunchServiceError && error.code === 'NOT_FOUND' && error.operation === 'getTarget')
+          numbers.set(targetId, null);
+        // One target's unusable card or missing content leaves only that target unread; any other failure (the service
+        // unreachable, refusing or busy) ends the reads.
+        else if (
+          error instanceof LaunchServiceError &&
+          (error.code === 'INVALID_RESPONSE' || error.code === 'NOT_FOUND')
+        )
+          continue;
+        else if (error instanceof LaunchServiceError || error instanceof TransportError) break;
+        else throw error;
+      }
+    }
+    if (!numbers.size) return;
+    const at = new Date().toISOString();
+    // Numbering only names targets: an index another command holds is numbered next time rather than failing this one.
+    await this.locked(signal, async () => {
+      const all = await this.readAll(recoverDetached);
+      if (!all || this.claimIndexPending) return;
+      let changed = false;
+      const next = all.map((entry) => {
+        if (
+          entry.participantId !== this.participantId ||
+          entry.numberedAt ||
+          entry.unlistedAt ||
+          !numbers.has(entry.problem.targetId)
+        )
+          return entry;
+        changed = true;
+        const number = numbers.get(entry.problem.targetId);
+        return number ? renumbered(entry, number, at) : { ...entry, unlistedAt: at };
+      });
+      if (changed) await this.write(next, signal);
+    }).catch((error: unknown) => {
+      if (!(error instanceof NoveltyIndexError && error.reason === 'busy')) throw error;
+    });
+  }
+
+  /** Backfill older rows once under the same lock used by sync and result writes. */
+  async readForVerification(paths: ReadonlyMap<string, string>, signal: AbortSignal): Promise<NoveltyIndexEntry[]> {
+    await this.numberTargets(signal, true);
+    return this.locked(signal, async () => {
+      const previous = (await this.readAll(true)) ?? [];
+      const current = previous.filter((entry) => entry.participantId === this.participantId);
+      if (!this.claimIndexPending && current.length && current.every((entry) => entry.verified !== null))
+        return current;
+      const entries = await this.backfill(previous, paths, signal);
+      await this.write([...previous.filter((entry) => entry.participantId !== this.participantId), ...entries], signal);
+      await this.claimIndexReady();
+      return entries;
+    });
+  }
+
+  /**
+   * `explicit`: the participant asked for this rebuild (`sync`), which may replace a damaged shared index. An
+   * automatic attachment backfill is not authorization to discard one, which may hold another account's only
+   * receipt.
+   */
+  async rebuild(
+    paths: ReadonlyMap<string, string>,
+    signal: AbortSignal,
+    reportPublicationProblems?: (count: number) => void,
+    explicit = true,
+    /** #156: taking in adopted attempts never replaces a damaged index, which only an explicit `sync` repairs. */
+    preserveDamaged = false
+  ): Promise<NoveltyIndexEntry[]> {
+    return this.locked(signal, async () => {
+      const previous = await this.readAll(true).catch((error) => {
+        if (
+          error instanceof NoveltyIndexError &&
+          error.reason === 'corrupt' &&
+          !preserveDamaged &&
+          (explicit || (!this.claimIndexPending && !this.claimedGuests.size))
+        )
+          return null;
+        throw error;
+      });
+      const entries = await this.backfill(previous ?? [], paths, signal, reportPublicationProblems);
+      const other = previous?.filter((entry) => entry.participantId !== this.participantId) ?? [];
+      await this.write([...other, ...entries], signal);
+      await this.claimIndexReady();
+      return entries;
+    });
+  }
+
+  /** Resolve compact publication IDs against all retained identities, not only current rows. */
+  async publicationAttemptIds(signal: AbortSignal) {
+    return this.locked(signal, async () => {
+      const entries = await this.readAll(true);
+      if (!entries)
+        throw new PublicationHandoffError(
+          'The run index is missing. Use a full attempt ID or restore the index before resolving a prefix.'
+        );
+      const own = entries.filter((entry) => entry.participantId === this.participantId);
+      if (!own.length)
+        throw new PublicationHandoffError(
+          'The run index has no rows for this account. Use a full attempt ID or restore the index before resolving a prefix.'
+        );
+      const { receipts, unreadable } = await retainedPublications(this.lockRoot, this.participantId, signal);
+      if (unreadable.has(null))
+        throw new PublicationHandoffError(
+          'A saved publication receipt has an unknown attempt ID. Reconcile the private receipt before opening a draft.'
+        );
+      return [
+        ...new Set([
+          ...own.map((entry) => entry.attemptId),
+          ...receipts.keys(),
+          ...[...unreadable].filter((id): id is string => id !== null),
+        ]),
+      ];
+    });
+  }
+
+  async readPublicationHandoff(
+    attemptId: string | null,
+    signal: AbortSignal,
+    journals: readonly PublicationRecord[] = [],
+    repositoryId?: number
+  ) {
+    return this.locked(signal, async () => {
+      const entries = await this.readAll(true).catch((error) => {
+        if (!(error instanceof NoveltyIndexError) || error.reason !== 'corrupt') throw error;
+        // A sidecar can prove a specific push. It cannot order that push against older
+        // clients' index-only entries whose repository IDs are now unreadable.
+        if (repositoryId === undefined)
+          throw new PublicationHandoffError(
+            'The latest publication cannot be determined from the damaged run index. Restore a readable copy of the index before opening the latest draft.'
+          );
+        return null;
+      });
+      const { receipts, unreadable } = await retainedPublications(
+        this.lockRoot,
+        this.participantId,
+        signal,
+        attemptId === null ? repositoryId : undefined
+      );
+      let owner = attemptId;
+      if (attemptId === null) {
+        if (repositoryId === undefined)
+          throw new PublicationHandoffError('A repository identity is required to reconcile an orphaned receipt.');
+        const owners = new Set<string>();
+        for (const row of entries ?? [])
+          if (
+            row.participantId === this.participantId &&
+            row.published?.some((p) => p.githubRepositoryId === repositoryId)
+          )
+            owners.add(row.attemptId);
+        for (const [id, rows] of receipts) if (rows.some((p) => p.githubRepositoryId === repositoryId)) owners.add(id);
+        if (owners.size > 1 || unreadable.size)
+          throw new PublicationHandoffError(
+            'Reconcile the account receipts for this repository before opening the draft.'
+          );
+        owner = [...owners][0] ?? null;
+      }
+      const entry = entries?.find((row) => row.participantId === this.participantId && row.attemptId === owner);
+      if (unreadable.has(null) || unreadable.has(owner))
+        throw new PublicationHandoffError(
+          'A saved publication receipt is unreadable. Reconcile the private receipt before opening the draft.'
+        );
+      // Older clients could keep history only in the index. A confirmed push can also
+      // have a durable receipt before its index write finishes.
+      const saved = new Map(entry?.published?.map((publication) => [publication.githubRepositoryId, publication]));
+      for (const publication of [...(owner ? (receipts.get(owner) ?? []) : []), ...journals]) {
+        const indexed = saved.get(publication.githubRepositoryId);
+        if (indexed && JSON.stringify(indexed) !== JSON.stringify(publication))
+          throw new PublicationHandoffError(
+            'The saved publication and its local index disagree. Run coldharvest sync to restore the index.'
+          );
+        saved.set(publication.githubRepositoryId, publication);
+      }
+      return {
+        entry,
+        publication:
+          repositoryId === undefined ? [...saved.values()].sort(publicationOrder).at(-1) : saved.get(repositoryId),
+      };
+    });
+  }
+
+  async unreadablePublicationReceipts(signal: AbortSignal) {
+    return this.locked(
+      signal,
+      async () => (await retainedPublications(this.lockRoot, this.participantId, signal)).unreadable
+    );
+  }
+
+  private async backfill(
+    previous: NoveltyIndexEntry[],
+    paths: ReadonlyMap<string, string>,
+    signal: AbortSignal,
+    reportPublicationProblems?: (count: number) => void
+  ): Promise<NoveltyIndexEntry[]> {
+    const previousEntries = new Map(
+      previous.filter((entry) => entry.participantId === this.participantId).map((entry) => [entry.attemptId, entry])
+    );
+    const { receipts, unreadable } = await retainedPublications(this.lockRoot, this.participantId, signal);
+    if (unreadable.size) reportPublicationProblems?.(unreadable.size);
+    const attempts: NoveltyIndexEntry[] = [];
+    for await (const attempt of readNoveltyAttempts(this.service, this.receipt, signal)) {
+      const old = previousEntries.get(attempt.attemptId);
+      const entry = await this.withChecks(
+        attempt,
+        paths.get(attempt.attemptId) ?? old?.resultsPath ?? null,
+        signal,
+        old
+      );
+      const history = receipts.get(attempt.attemptId);
+      if (history?.length) {
+        const records = new Map(entry.published?.map((record) => [record.githubRepositoryId, record]));
+        for (const record of history) records.set(record.githubRepositoryId, record);
+        entry.published = [...records.values()].sort(publicationOrder);
+      }
+      attempts.push(entry);
+      previousEntries.delete(attempt.attemptId);
+    }
+    // A hidden or unavailable server attempt no longer offers a candidate. Its
+    // private GitHub receipts still belong in the participant's local history.
+    for (const old of previousEntries.values())
+      if (old.published?.length) attempts.push({ ...old, eligibleResultId: null });
+    return attempts;
+  }
+
+  /** Refresh the projection and complete server history before replacing a single terminal attempt. */
+  async upsert(
+    attemptId: string,
+    resultsPath: string | null,
+    signal: AbortSignal,
+    localPaths?: () => Promise<ReadonlyMap<string, string>>
+  ): Promise<NoveltyIndexEntry> {
+    return this.locked(signal, async () => {
+      const { attempt: ref } = await this.service.call(
+        'readNoveltyAttempt',
+        { attemptId },
+        undefined,
+        this.receipt,
+        signal
+      );
+      const attempt = await readArtifactJson(this.service, this.receipt, ref, noveltyAttemptSchema, signal);
+      if (attempt.attemptId !== attemptId) throw new LaunchServiceError('INVALID_RESPONSE', null, 'readNoveltyAttempt');
+      const previous = (await this.readAll(true)) ?? [];
+      // If this creates the participant's index, retrieve their earlier attempts
+      // before a later command can mistake the new file for a completed backfill.
+      const entries =
+        !this.claimIndexPending && previous.some((row) => row.participantId === this.participantId)
+          ? previous
+          : [
+              ...previous.filter((row) => row.participantId !== this.participantId),
+              ...(await this.backfill(previous, (await localPaths?.()) ?? new Map(), signal)),
+            ];
+      const old = entries.find((entry) => entry.attemptId === attemptId);
+      if (old && old.participantId !== this.participantId) throw new NoveltyIndexError('corrupt');
+      const entry = await this.withChecks(attempt, resultsPath ?? old?.resultsPath ?? null, signal, old);
+      // #156: the service names the target by its number now, so every row on the same target follows it.
+      const at = new Date().toISOString();
+      const others = entries
+        .filter((row) => row.attemptId !== attemptId)
+        .map((row) =>
+          row.participantId === this.participantId && row.problem.targetId === entry.problem.targetId
+            ? renumbered(row, entry.problem.target, at)
+            : row
+        );
+      await this.write([...others, entry], signal);
+      await this.claimIndexReady();
+      return entry;
+    });
+  }
+
+  async recordPublication(
+    attemptId: string,
+    value: PublicationRecord,
+    signal: AbortSignal,
+    mode: 'ordinary' | 'recovery' = 'ordinary'
+  ): Promise<void> {
+    const publication = publicationRecordSchema.parse(value);
+    await this.locked(signal, async () => {
+      const entries =
+        (await this.readAll(true).catch((error: unknown) => {
+          if (mode === 'recovery' && error instanceof NoveltyIndexError && error.reason === 'corrupt') return null;
+          throw error;
+        })) ?? [];
+      const entry = entries.find((row) => row.attemptId === attemptId);
+      if ((entry && entry.participantId !== this.participantId) || (!entry && mode === 'ordinary'))
+        throw new Error('The publication attempt is missing from the local account index.');
+      const earlier = entry?.published ?? [];
+      const same = earlier.find(({ githubRepositoryId }) => githubRepositoryId === publication.githubRepositoryId);
+      if (same) {
+        if (JSON.stringify(same) !== JSON.stringify(publication))
+          throw new Error('The published repository has a different local receipt.');
+      }
+      await retainPublication(this.lockRoot, this.participantId, attemptId, publication);
+      // A confirmed push owns an independent private receipt even when its index projection is unavailable. An
+      // index that still holds a claimed guest's own rows is left as it is until the authoritative rebuild:
+      // writing rebound rows here would hide that the attachment backfill has not run.
+      if (same || !entry || this.claimIndexPending) return;
+      entry.published = [...earlier, publication].sort(publicationOrder);
+      await this.write(entries, signal);
+    });
+  }
+
+  private async withChecks(
+    attempt: NoveltyAttempt,
+    resultsPath: string | null,
+    signal: AbortSignal,
+    retained?: NoveltyIndexEntry
+  ) {
+    const checks = new Map<string, NoveltyCheck>();
+    let after: string | null = null;
+    do {
+      const page: LaunchResponse<'listAttemptNoveltyChecks'> = await this.service.call(
+        'listAttemptNoveltyChecks',
+        { attemptId: attempt.attemptId },
+        undefined,
+        this.receipt,
+        signal,
+        after ? { after } : {}
+      );
+      if (after && page.next && page.next <= after)
+        throw new LaunchServiceError('INVALID_RESPONSE', null, 'listAttemptNoveltyChecks');
+      after = page.next;
+      for (const summary of page.checks) {
+        const { check: ref } = await this.service.call(
+          'readNoveltyCheck',
+          { checkId: summary.id },
+          undefined,
+          this.receipt,
+          signal
+        );
+        const check = await readArtifactJson(this.service, this.receipt, ref, noveltyCheckSchema, signal);
+        if (
+          check.id !== summary.id ||
+          check.checkedAt !== summary.checkedAt ||
+          check.verdict !== summary.verdict ||
+          check.attemptId !== attempt.attemptId ||
+          check.targetId !== attempt.problem.targetId ||
+          checks.has(check.id)
+        )
+          throw new LaunchServiceError('INVALID_RESPONSE', null, 'readNoveltyCheck');
+        checks.set(check.id, check);
+      }
+    } while (after !== null);
+    return entrySchema
+      .parseAsync({
+        ...attempt,
+        version: 1,
+        participantId: this.participantId,
+        resultsPath,
+        noveltyCheck: [...checks.values()].sort(byDate).map(checkEntry),
+        verified: await this.verificationHistory(attempt, resultsPath, signal, retained?.verified),
+        ...(retained?.published ? { published: retained.published } : {}),
+        // #156: the service named the target by its number now; a number the retained row had before still selects it.
+        ...(retained?.formerTargets ? { formerTargets: retained.formerTargets } : {}),
+        ...(retained?.numberedAt ? { numberedAt: retained.numberedAt } : {}),
+      })
+      .then((entry) =>
+        renumbered(entry, attempt.problem.target, new Date().toISOString(), retained && [retained.problem.target])
+      );
+  }
+
+  private async verificationHistory(
+    attempt: NoveltyAttempt,
+    resultsPath: string | null,
+    signal: AbortSignal,
+    retained?: NoveltyIndexEntry['verified']
+  ) {
+    const cached = new Map(retained?.map(({ leanPath: _path, ...check }) => [check.id, check]));
+    const checks: VerificationCheck[] = [];
+    const ids = new Set<string>();
+    let after: string | null = null;
+    do {
+      const page: LaunchResponse<'listAttemptVerificationChecks'> = await this.service.call(
+        'listAttemptVerificationChecks',
+        { attemptId: attempt.attemptId },
+        undefined,
+        this.receipt,
+        signal,
+        after ? { after } : {}
+      );
+      if (page.next !== null && (page.next !== page.checks.at(-1)?.id || page.next === after))
+        throw new LaunchServiceError('INVALID_RESPONSE', null, 'listAttemptVerificationChecks');
+      for (const summary of page.checks) {
+        const previous = checks.at(-1);
+        if (ids.has(summary.id) || (previous && byDate(previous, summary) >= 0))
+          throw new LaunchServiceError('INVALID_RESPONSE', null, 'listAttemptVerificationChecks');
+        ids.add(summary.id);
+        let check = cached.get(summary.id);
+        if (!check) {
+          const { check: ref } = await this.service.call(
+            'readVerificationCheck',
+            { checkId: summary.id },
+            undefined,
+            this.receipt,
+            signal
+          );
+          const decoded = await readArtifactJson(this.service, this.receipt, ref, z.unknown(), signal);
+          const parsed = await verificationCheckSchema.safeParseAsync(decoded);
+          if (!parsed.success) throw new LaunchServiceError('INVALID_RESPONSE', null, 'readVerificationCheck');
+          check = parsed.data;
+        }
+        if (
+          check.id !== summary.id ||
+          check.checkedAt !== summary.checkedAt ||
+          check.status !== summary.status ||
+          check.resultRevisionId !== summary.resultRevisionId ||
+          check.attemptId !== attempt.attemptId ||
+          check.targetId !== attempt.problem.targetId ||
+          check.targetVersionId !== attempt.problem.targetVersionId
+        )
+          throw new LaunchServiceError('INVALID_RESPONSE', null, 'readVerificationCheck');
+        checks.push(check);
+      }
+      after = page.next;
+    } while (after !== null);
+    // HW-C2 (go-v2.40): another participant may verify this attempt; the run index, its candidates, statement reuse and
+    // publication keep this participant's own checks (another's Lean is credited on the run page).
+    return checks
+      .filter((check) => check.contributorId === this.participantId)
+      .map((check) => ({ ...check, leanPath: resultsPath ? path.join(resultsPath, 'lean') : null }));
+  }
+
+  private async readAll(recoverDetached = false): Promise<NoveltyIndexEntry[] | null> {
+    try {
+      const current = await runIndexReadPath(this.file, recoverDetached);
+      if (!current) return null;
+      const file = await openRunIndexData(current).catch(async (error) => {
+        // A legacy plain file can become the protected link after reading its directory entry.
+        if (current !== this.file || (error as NodeJS.ErrnoException).code !== 'ELOOP') throw error;
+        const next = await runIndexReadPath(this.file, recoverDetached);
+        if (!next || next === current) throw error;
+        return openRunIndexData(next);
+      });
+      try {
+        const raw = new TextDecoder('utf-8', { fatal: true }).decode(await file.readFile());
+        const lines = raw.split('\n');
+        if (lines.at(-1) === '') lines.pop();
+        const entries = [];
+        for (const line of lines) entries.push(await entrySchema.parseAsync(JSON.parse(line)));
+        if (new Set(entries.map((entry) => entry.attemptId)).size !== entries.length)
+          throw new NoveltyIndexError('corrupt');
+        // A restored or alternate index may still hold the original guest
+        // rows even if a different copy was already rebuilt.
+        if (entries.some((entry) => this.claimedGuests.has(entry.participantId))) this.claimIndexPending = true;
+        return this.rebind(entries);
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      if (missingRunIndexPath(error)) return null;
+      if (error instanceof UnsafeRunIndexPath || (error as NodeJS.ErrnoException).code === 'ELOOP')
+        throw new NoveltyIndexError('unsafe');
+      if (error instanceof SyntaxError || error instanceof TypeError || error instanceof z.ZodError)
+        throw new NoveltyIndexError('corrupt');
+      throw error;
+    }
+  }
+
+  private async write(entries: NoveltyIndexEntry[], signal: AbortSignal) {
+    // Publish within the stable private directory so running sandboxes cannot see replacements.
+    const temporary = path.join(this.lockRoot, `${randomUUID()}.tmp`);
+    const ids = new Set<string>();
+    const staged = await fs.open(temporary, 'wx', 0o600);
+    try {
+      try {
+        for (const entry of entries) {
+          signal.throwIfAborted();
+          if (ids.has(entry.attemptId)) throw new NoveltyIndexError('corrupt');
+          ids.add(entry.attemptId);
+          // go-v2.56's `leanDiscipline` is a display hint read fresh with each attempt; it is not kept here, so a
+          // go-v2.55 client sharing this file (its strict schema refuses the key) can still read every row.
+          const { leanDiscipline: _hint, ...kept } = entry;
+          await staged.writeFile(`${JSON.stringify(await entrySchema.parseAsync(kept))}\n`);
+        }
+        await staged.sync();
+      } finally {
+        await staged.close();
+      }
+      signal.throwIfAborted();
+      await fs.rename(temporary, runIndexData(this.file));
+      await syncDirectory(this.lockRoot);
+      await publishRunIndexLink(this.file);
+    } finally {
+      await fs.unlink(temporary).catch((error) => {
+        if (!missingRunIndexPath(error)) throw error;
+      });
+    }
+  }
+
+  private async locked<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const lockRoot = this.lockRoot;
+    try {
+      await requireRunIndexRoot(this.file, true);
+    } catch (error) {
+      if (error instanceof UnsafeRunIndexPath) throw new NoveltyIndexError('unsafe');
+      throw error;
+    }
+    const until = performance.now() + 2000;
+    for (;;) {
+      signal.throwIfAborted();
+      let release: () => Promise<void>;
+      try {
+        release = await acquirePathLock(lockRoot, this.file);
+      } catch (error) {
+        if (!(error instanceof PathLockBusy)) throw error;
+        if (performance.now() >= until) throw new NoveltyIndexError('busy');
+        await delay(25, undefined, { signal });
+        continue;
+      }
+      try {
+        return await operation();
+      } finally {
+        await release();
+      }
+    }
+  }
+}

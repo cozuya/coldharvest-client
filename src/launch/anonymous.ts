@@ -1,0 +1,15 @@
+// #157: what a signed-out first run says before it starts as a guest.
+
+/** The launch contribution policy, recorded as accepted under `LAUNCH_CONTRIBUTION_VERSION`. */
+export const LAUNCH_CONTRIBUTION_NOTICE =
+  'Research uses your selected subscription or API access. Everything a run uses and produces is archived and public by default: its exact prompts and model inputs, any hint or target description you type, findings, ratings, and partial or failed results with their files (the website does not show the prompts ColdHarvest supplies). Your provider credentials stay on this machine, and no credential is ever uploaded as research.';
+
+/**
+ * #157: the one screen a signed-out first run shows before it starts as a guest. It folds in the whole contribution
+ * policy, so continuing accepts it. It names both ways to sign in, the same however this CLI was launched;
+ * `coldharvest login` works after a global install whether or not the optional `ch` shortcut was made.
+ */
+export const ANONYMOUS_NOTICE = `Your runs are public. Until you sign in they are shown as "anonymous": create an account at coldharvest.io, then run \`npx coldharvest login\` (or \`coldharvest login\` after \`npm install -g coldharvest\`). ${LAUNCH_CONTRIBUTION_NOTICE}
+By continuing, you accept the Terms of Use at coldharvest.io/terms and the Privacy Policy at coldharvest.io/privacy.`;
+
+// The Terms version continuing past the notice accepts is the build's: `termsVersion` in src/profile.ts.

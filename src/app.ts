@@ -1,0 +1,107 @@
+// Parse first, then dispatch. The go-v2 controller (src/launch/commands.ts) gates research entry locally and
+// drives every research command.
+import { parseArguments, type Command } from './args.ts';
+import type { CliContext } from './context.ts';
+import { EXIT } from './exit-codes.ts';
+import path from 'node:path';
+import { resolveResultsPath } from './paths.ts';
+import { isWslWindowsPath, wslWindowsDriveMessage } from './windows.ts';
+import { presentHelp, presentUsageError, presentWelcome, usesClack } from './presenter.ts';
+
+import { launchCommand, type LaunchOptions } from './launch/commands.ts';
+import { LocalUi, PromptCancelled } from './ui/local.ts';
+export type RunOptions = LaunchOptions;
+
+async function aliasCommand(action: string): Promise<number> {
+  // The JS helper is intentionally dependency-free and also used by postinstall.
+  const moduleUrl = new URL('../scripts/shortcut.mjs', import.meta.url).href;
+  const { shortcutCommand } = (await import(moduleUrl)) as {
+    shortcutCommand: (action: string | undefined) => Promise<number>;
+  };
+  return shortcutCommand(action);
+}
+
+async function dispatch(command: Command, context: CliContext, options: RunOptions): Promise<number> {
+  switch (command.kind) {
+    case 'version':
+      context.stdout.write(`${context.version}\n`);
+      return EXIT.ok;
+    case 'welcome':
+      await presentWelcome(context);
+      return EXIT.ok;
+    case 'help':
+      presentHelp(context);
+      return EXIT.ok;
+    case 'alias':
+      return aliasCommand(command.action);
+    case 'login':
+    case 'setup':
+    case 'logout':
+    case 'go':
+    case 'target':
+    case 'close':
+    case 'resume':
+    case 'helpers':
+    case 'check':
+    case 'novelty':
+    case 'verify':
+    case 'publish':
+    case 'seed':
+    case 'recritique':
+    case 'sync':
+      return launchCommand(command, context, options);
+    case 'run':
+      return launchCommand(
+        {
+          kind: 'run',
+          target: command.problem.kind === 'number' ? command.problem.problemNo : command.problem.problemId,
+          fresh: command.fresh,
+          ...(command.yes && { yes: true as const }),
+          ...(command.hint && { hint: command.hint }),
+        },
+        context,
+        options
+      );
+  }
+}
+
+export async function run(argv: readonly string[], context: CliContext, options: RunOptions = {}): Promise<number> {
+  const parsed = parseArguments(argv);
+  if (!parsed.ok) {
+    presentUsageError(context, parsed.message);
+    return EXIT.usage;
+  }
+  const { command } = parsed;
+  const cwd = context.invocationCwd;
+  const supplied = command.kind === 'go' || command.kind === 'sync' ? command.path : null;
+  const result =
+    supplied === null || (!cwd && !path.isAbsolute(supplied))
+      ? null
+      : resolveResultsPath(cwd ?? path.parse(supplied).root, supplied);
+  // #114: an explicit results folder is also refused when a Windows drive is mounted below it.
+  if ((await isWslWindowsPath(cwd, context.env)) || (await isWslWindowsPath(result, context.env, { within: true }))) {
+    context.stderr.write(wslWindowsDriveMessage + '\n');
+    const readOnly =
+      command.kind === 'welcome' ||
+      command.kind === 'version' ||
+      command.kind === 'help' ||
+      (command.kind === 'alias' && command.action === 'status');
+    if (!readOnly) {
+      context.stderr.write('Change to a Linux directory and choose a Linux results path before retrying.\n');
+      return EXIT.setup;
+    }
+    if (usesClack(context) && context.stdin?.isTTY) {
+      try {
+        const proceed = await new LocalUi(context).confirm(
+          'Continue with this read-only command?',
+          new AbortController().signal
+        );
+        if (proceed !== true) return EXIT.ok;
+      } catch (error) {
+        if (error instanceof PromptCancelled) return EXIT.interrupted;
+        throw error;
+      }
+    }
+  }
+  return dispatch(command, context, options);
+}

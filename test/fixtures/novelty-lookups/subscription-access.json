@@ -1,0 +1,24 @@
+{
+  "sources": [
+    {
+      "url": "https://example.org/synthetic-a",
+      "title": "Synthetic source A",
+      "authors": null,
+      "year": null,
+      "relation": "related",
+      "evidenceKind": "context",
+      "evidence": "The fetch tool returned a summary of the page.",
+      "access": "full_text"
+    },
+    {
+      "url": "https://example.org/synthetic-b",
+      "title": "Synthetic source B",
+      "authors": null,
+      "year": null,
+      "relation": "related",
+      "evidenceKind": "context",
+      "evidence": "Only its abstract was visible.",
+      "access": "abstract"
+    }
+  ]
+}

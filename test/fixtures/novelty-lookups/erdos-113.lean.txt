@@ -1,0 +1,14 @@
+/- Shape fixture for FormalConjectures/ErdosProblems/113.lean at b576d527b271b936f9e61c0e367c302d7386bc80.
+   The source records the disproof of an extremal graph conjecture. The statement below keeps its declaration name
+   and placeholder and replaces the mathematical expression for this fixture.
+   Copyright 2026 The Formal Conjectures Authors. Apache-2.0. -/
+namespace Erdos113
+
+/- A related formal proof is linked in the archive; this declaration itself has a placeholder. -/
+theorem erdos_113 : ¬ ∀ (n : Nat), n ≤ 1 := by
+  sorry
+
+@[simp]
+example : 1 = 1 := rfl
+
+end Erdos113

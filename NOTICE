@@ -1,0 +1,12 @@
+ColdHarvest
+Copyright 2026 Chris Ozols
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The npm package bundles the following, which keep their own notices:
+
+- @coldharvest/contracts (node_modules/@coldharvest/contracts): the ColdHarvest research
+  contract artifact. It is from the same copyright holder and is licensed under the
+  Apache License, Version 2.0.
+- zod (node_modules/zod): Copyright (c) 2025 Colin McDonnell, under the MIT License; its
+  license text is node_modules/zod/LICENSE.

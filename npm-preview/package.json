@@ -1,0 +1,29 @@
+{
+  "name": "coldharvest",
+  "version": "0.1.0-alpha.0",
+  "description": "Offline inspection and SHA-256 validation of ColdHarvest run-data exports (prerelease)",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Chris Ozols",
+  "type": "module",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "bin": {
+    "coldharvest": "dist/cli.js"
+  },
+  "files": [
+    "dist/cli.js",
+    "dist/inspect.js",
+    "dist/ui.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@clack/prompts": "1.8.1"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public",
+    "tag": "next"
+  }
+}

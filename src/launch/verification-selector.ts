@@ -1,0 +1,88 @@
+/** Prefixes omit the UUID's separators so every extra character narrows the selection. */
+export const isVerificationPrefix = (value: string) => /^[a-f0-9]{8,32}$/iu.test(value);
+
+const compactId = (id: string) => id.replaceAll('-', '').toLowerCase();
+
+export function verificationPrefixMatches<T extends { attemptId: string }>(entries: readonly T[], prefix: string): T[] {
+  const normalized = prefix.toLowerCase();
+  return entries.filter(({ attemptId }) => compactId(attemptId).startsWith(normalized));
+}
+
+type Numbered = {
+  problem: { target: string; targetId: string };
+  formerTargets?: readonly string[] | undefined;
+  numberedAt?: string | undefined;
+  unlistedAt?: string | undefined;
+};
+/**
+ * The attempts a `CH-N` selector names: those whose target is CH-N now (#156). A target no longer public keeps the
+ * number it had, which may be another target's now, so its attempts are named only by their IDs. Rows that give CH-N
+ * to two targets (one not read since the 2026-12-09 renumbering, or both read before a later one) select nothing
+ * (`uncertain`).
+ * A number a target had before selects nothing: `renumbered` is the number it has now, for the caller to name.
+ */
+export function attemptsForTarget<T extends Numbered>(
+  entries: readonly T[],
+  target: string
+): { entries: T[]; renumbered: string | null; uncertain: boolean } {
+  const named = entries.filter((entry) => !entry.unlistedAt && entry.problem.target === target);
+  if (new Set(named.map((entry) => entry.problem.targetId)).size > 1)
+    return { entries: [], renumbered: null, uncertain: true };
+  if (named.length) return { entries: named, renumbered: null, uncertain: false };
+  const now = [
+    ...new Set(
+      entries
+        .filter((entry) => !entry.unlistedAt && entry.formerTargets?.includes(target))
+        .map((entry) => entry.problem.target)
+    ),
+  ];
+  return { entries: [], renumbered: now.length === 1 ? now[0]! : null, uncertain: false };
+}
+
+/**
+ * #156: the last line when a `CH-N` selector names nothing because the number moved (`ch verify CH-40` → run it as
+ * CH-220193) or cannot be trusted yet. Null when the selector simply names nothing.
+ */
+export function targetSelectorLine(
+  selector: string,
+  numbered: ReturnType<typeof attemptsForTarget>,
+  command: string
+): string | null {
+  if (numbered.entries.length) return null;
+  if (numbered.uncertain)
+    return (
+      selector +
+      ' may now be another problem’s number: not every target’s number could be read from the service. Use the attempt ID, or try again.'
+    );
+  return numbered.renumbered
+    ? selector + ' is now ' + numbered.renumbered + '. Run ' + command + ' ' + numbered.renumbered + '.'
+    : null;
+}
+
+type Attempt = Numbered & { attemptId: string };
+export function verificationHintSelector(
+  attempt: Attempt,
+  entries: readonly (Attempt & { verified: readonly unknown[] | null })[]
+): string {
+  if (
+    entries.some(({ verified }) => verified === null) ||
+    !entries.some(({ attemptId }) => attemptId === attempt.attemptId)
+  )
+    return attempt.attemptId;
+  // #156: CH-N only when it names this attempt alone, by the rule the commands select with.
+  const named = attemptsForTarget(entries, attempt.problem.target).entries;
+  if (named.length === 1 && named[0]!.attemptId === attempt.attemptId) return attempt.problem.target;
+  const compact = compactId(attempt.attemptId);
+  for (let length = 8; length <= compact.length; length++) {
+    const prefix = compact.slice(0, length);
+    if (verificationPrefixMatches(entries, prefix).length === 1) return prefix;
+  }
+  return attempt.attemptId;
+}
+
+/** Publication's compact-ID inventory also includes private receipts and journals.
+ * Without reading that inventory, print the full ID instead of a compact hint. */
+export function publicationDraftHintSelector(...args: Parameters<typeof verificationHintSelector>) {
+  const hint = verificationHintSelector(...args);
+  return isVerificationPrefix(hint) ? args[0].attemptId : hint;
+}

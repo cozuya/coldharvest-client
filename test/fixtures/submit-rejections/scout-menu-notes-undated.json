@@ -1,0 +1,141 @@
+{
+  "about": "Shape-only: a menu scout inventory_picks submission refused only as (root): scout_menu_notes in the owner dogfood (client-go C). Two heavily_attempted menu notes cite sources with no date. All text is synthetic filler; part IDs and URLs are synthetic.",
+  "context": {
+    "inventoryPartIds": [
+      "synthetic-source:problems/1#main#a",
+      "synthetic-source:problems/2#main#a",
+      "synthetic-source:problems/3#main#a",
+      "synthetic-source:problems/4#main#a",
+      "synthetic-source:problems/5#main#a",
+      "synthetic-source:problems/6#main#a"
+    ],
+    "requireInventoryTriage": true
+  },
+  "output": {
+    "kind": "scout",
+    "outcome": {
+      "kind": "inventory_picks",
+      "menuNotes": [
+        {
+          "partId": "synthetic-source:problems/4#main#a",
+          "disposition": "heavily_attempted",
+          "sources": [
+            {
+              "url": "https://example.org/synthetic/survey-a",
+              "date": null
+            },
+            {
+              "url": "https://example.org/synthetic/survey-b",
+              "date": null
+            }
+          ],
+          "note": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/6#main#a",
+          "disposition": "heavily_attempted",
+          "sources": [
+            {
+              "url": "https://example.org/synthetic/survey-c",
+              "date": null
+            }
+          ],
+          "note": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      ],
+      "verdicts": [
+        {
+          "partId": "synthetic-source:problems/1#main#a",
+          "significanceAdjustment": 0,
+          "tractabilityAdjustment": 0,
+          "crowding": "unknown",
+          "source": null,
+          "leanSuitability": "unknown",
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/2#main#a",
+          "significanceAdjustment": 0,
+          "tractabilityAdjustment": 0,
+          "crowding": "unknown",
+          "source": null,
+          "leanSuitability": "unknown",
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/3#main#a",
+          "significanceAdjustment": 0,
+          "tractabilityAdjustment": 0,
+          "crowding": "unknown",
+          "source": null,
+          "leanSuitability": "unknown",
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/4#main#a",
+          "significanceAdjustment": 0,
+          "tractabilityAdjustment": 0,
+          "crowding": "unknown",
+          "source": null,
+          "leanSuitability": "unknown",
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/5#main#a",
+          "significanceAdjustment": 0,
+          "tractabilityAdjustment": 0,
+          "crowding": "unknown",
+          "source": null,
+          "leanSuitability": "unknown",
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/6#main#a",
+          "significanceAdjustment": 0,
+          "tractabilityAdjustment": 0,
+          "crowding": "unknown",
+          "source": null,
+          "leanSuitability": "unknown",
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      ],
+      "rankingSummary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "picks": [
+        {
+          "partId": "synthetic-source:problems/1#main#a",
+          "selectionRating": {
+            "stars": 3,
+            "rationale": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          },
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "partId": "synthetic-source:problems/3#main#a",
+          "selectionRating": {
+            "stars": 3,
+            "rationale": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          },
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      ]
+    },
+    "retrieval": {
+      "checkedAt": "2026-01-01T00:00:00.000Z",
+      "checkScope": "Synthetic exact target.",
+      "sources": [
+        {
+          "url": "https://example.com/synthetic",
+          "title": "Synthetic source",
+          "locator": "Question S",
+          "role": "original",
+          "sourceId": null,
+          "retrievedAt": "2026-01-01T00:00:00.000Z",
+          "finding": "Synthetic evidence.",
+          "matchesExactStatement": true
+        }
+      ],
+      "materialLeads": [],
+      "unresolvedLeads": []
+    }
+  }
+}

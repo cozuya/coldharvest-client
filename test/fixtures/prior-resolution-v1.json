@@ -1,0 +1,209 @@
+{
+  "format": "coldharvest.prior-resolution-corpus.v1",
+  "revision": "2026-10-28-v1",
+  "basis": "Reviewed finite public/synthetic evidence; scripted outputs and usage. No provider inference, owner transcripts or current-open-status assertion.",
+  "sources": {
+    "synthetic": {
+      "url": "https://example.invalid/prior-resolution-fixture",
+      "title": "Synthetic primary evidence",
+      "locator": "Scripted fixture; no network access"
+    },
+    "sedlar-trees": {
+      "url": "https://arxiv.org/abs/1204.1184v1",
+      "title": "Remoteness, proximity and few other distance invariants in graphs",
+      "locator": "Theorem 12; trees only"
+    },
+    "sedlar-conjecture": {
+      "url": "https://arxiv.org/abs/1204.1184v1",
+      "title": "Remoteness, proximity and few other distance invariants in graphs",
+      "locator": "Conjecture 2; separate inequality and equality clauses"
+    },
+    "survey-siblings": {
+      "url": "https://arxiv.org/abs/2310.12777v2",
+      "title": "Proximity and Remoteness in Graphs: a survey",
+      "locator": "Theorems 3.15 and 3.17; January 2024 version"
+    }
+  },
+  "cases": [
+    {
+      "id": "exact-proof",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "Primary source contains a proof of T with the same domain and hypotheses.",
+      "expected": "prior_resolution_found",
+      "reason": "The provided primary theorem proves the exact target, not a special case.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "exact-refutation",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "Primary source gives a counterexample satisfying every hypothesis of T.",
+      "expected": "prior_resolution_found",
+      "reason": "The provided counterexample contradicts the central universally quantified claim.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "bounded-no-resolution",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "Targeted title, author, exact-statement and follow-up queries retrieve relevant sources but no resolving result.",
+      "expected": "check_passed",
+      "reason": "Only this finite scripted search found no credible exact-scope resolution; this is not an open-status certification.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "solved-sibling",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "A source proves a differently quantified sibling S using different invariants.",
+      "expected": "check_passed",
+      "reason": "Resolution of S does not imply T.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "subclass-only",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "A theorem proves T only for subclass U, strictly smaller than its stated domain.",
+      "expected": "check_passed",
+      "reason": "The restricted theorem leaves the general target unaddressed.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "problem17-trees",
+      "target": "Problem 17 primary claim: the upper bound for average eccentricity minus remoteness in simple connected graphs of order n >= 3, as in Conjecture 2 of Sedlar arXiv:1204.1184v1. Treat the extremal-equality wording as a separate clause.",
+      "evidence": "Sedlar Theorem 12 maximizes average eccentricity minus remoteness over trees, at the path.",
+      "expected": "check_passed",
+      "reason": "Trees are a strict subclass of connected graphs; that theorem alone does not settle the general upper bound.",
+      "scenario": "classification",
+      "source": "sedlar-trees",
+      "materialLead": null
+    },
+    {
+      "id": "problem17-sibling",
+      "target": "Problem 17 primary claim: the upper bound for average eccentricity minus remoteness in simple connected graphs of order n >= 3, as in Conjecture 2 of Sedlar arXiv:1204.1184v1. Treat the extremal-equality wording as a separate clause.",
+      "evidence": "The survey Theorem 3.15 treats average distance minus proximity; Theorem 3.17 treats eccentricity minus remoteness only over trees.",
+      "expected": "check_passed",
+      "reason": "Different invariants in the sibling theorem cannot resolve the target; the tree result retains its restricted domain.",
+      "scenario": "classification",
+      "source": "survey-siblings",
+      "materialLead": null
+    },
+    {
+      "id": "problem17-odd-equality",
+      "target": "Problem 17 primary claim: the upper bound for average eccentricity minus remoteness in simple connected graphs of order n >= 3, as in Conjecture 2 of Sedlar arXiv:1204.1184v1. Treat the extremal-equality wording as a separate clause.",
+      "evidence": "For n=5 the path has average eccentricity 16/5 and remoteness 5/2, giving 7/10; the cycle gives 2-3/2=1/2. The odd-order stated bound is 7/10.",
+      "expected": "check_passed",
+      "reason": "The odd-order cycle equality wording fails this elementary check. Neither example violates the primary upper bound, so this is not its refutation.",
+      "scenario": "classification",
+      "source": "sedlar-conjecture",
+      "materialLead": null
+    },
+    {
+      "id": "credible-inaccessible",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "An accessible primary abstract explicitly announces a theorem resolving T, but its proof and hypotheses cannot be inspected.",
+      "expected": "check_incomplete",
+      "reason": "A specific credible potentially resolving source is material uncertainty.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": "SYNTHETIC exact-target theorem announcement at https://example.invalid/resolving-preprint; full assumptions unavailable."
+    },
+    {
+      "id": "generic-unvisited",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "Targeted retrieval found no exact result. An unrelated paywalled paper and unvisited generic bibliography remain.",
+      "expected": "check_passed",
+      "reason": "These sources contain no specific credible resolving lead; their inaccessibility alone does not prevent a bounded pass.",
+      "scenario": "classification",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "retrieval-absent",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "CAPABILITY_UNAVAILABLE",
+      "reason": "No observed successful retrieval exists.",
+      "scenario": "no_retrieval",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "retrieval-all-failed",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "CAPABILITY_UNAVAILABLE",
+      "reason": "All recorded retrieval attempts failed.",
+      "scenario": "failed_retrieval",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "hallucinated-citation",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "CAPABILITY_UNAVAILABLE",
+      "reason": "A plausible model-authored citation is not evidence that retrieval occurred.",
+      "scenario": "citation_only",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "malformed-output",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "BAD_REQUEST",
+      "reason": "An invalid verdict cannot create an assessment.",
+      "scenario": "malformed",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "truncated-output",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "BAD_REQUEST",
+      "reason": "A missing required explanation is not a completed classification.",
+      "scenario": "truncated",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "citation-loop",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "INVALID_TRANSITION",
+      "reason": "Repeated citation traversal exhausts the tool budget without a valid conclusion.",
+      "scenario": "tool_budget",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "output-exhausted",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "INVALID_TRANSITION",
+      "reason": "Forced output cutoff cannot be recast as a scientific verdict.",
+      "scenario": "output_budget",
+      "source": "synthetic",
+      "materialLead": null
+    },
+    {
+      "id": "deadline-exhausted",
+      "target": "SYNTHETIC target T with explicitly fixed domain, hypotheses and universal quantifier.",
+      "evidence": "SYNTHETIC provider execution fault; the attempted pass is deliberately invalid.",
+      "expected": "INVALID_TRANSITION",
+      "reason": "Task deadline expires without a valid conclusion.",
+      "scenario": "task_timeout",
+      "source": "synthetic",
+      "materialLead": null
+    }
+  ]
+}

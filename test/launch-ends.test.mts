@@ -1,0 +1,206 @@
+// #67 H02: an attempt that ends without a research result says why, and proposal dates read at their precision.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { endedWithoutResearch, endLine, endReason, nothingLeftToRank, publicPageRows } from '../src/launch/ends.ts';
+import { LOCAL_DEVELOPMENT, releaseProfile } from '../src/profile.ts';
+import { instantLine, launchProposalLines } from '../src/launch/proposal.ts';
+import { catalogResolution, launchOutput } from './helpers/launch-native.mts';
+
+const end = (
+  status: 'completed' | 'closed',
+  closeReason: string | null,
+  command: 'go' | 'run' | 'seed' | 'recritique' = 'run'
+) => ({ command, status, closeReason }) as const;
+
+test('a research result or a finished collection is complete; every other end says why', () => {
+  assert.equal(endLine(end('completed', 'research_complete')), 'Attempt complete.');
+  assert.equal(endLine(end('completed', 'collection_complete', 'seed')), 'Collection complete.');
+  assert.equal(endLine(end('completed', 'research_complete', 'recritique')), 'Re-critique complete.');
+  assert.equal(
+    endLine(end('completed', 'not_solve_ready')),
+    'Attempt ended without a research result: this target version is not ready for a solve: its catalog entry lacks a frozen exact statement, assumptions, resolution criteria, success standard or source locator.'
+  );
+  assert.match(endLine(end('completed', 'prior_resolution_found')), /already resolved\.$/);
+  assert.match(endLine(end('completed', 'check_incomplete')), /check is incomplete .+no solve was started\.$/);
+  // A screen that failed definitely ends with the failed task's settlement cause, in words.
+  assert.equal(
+    endLine(end('completed', 'provider_refusal')),
+    "Attempt ended without a research result: its prior-resolution screen failed: the provider's safeguards refused it."
+  );
+  assert.equal(
+    endLine(end('closed', 'attempt_closed')),
+    'Attempt closed: you closed it; its evidence is kept and nothing was repeated.'
+  );
+  // An end this client does not know is said by its key, made safe for the terminal.
+  assert.equal(endReason('future_reason'), 'it ended for the reason "future_reason"');
+  assert.doesNotMatch(endReason('bad\u001b[31mreason'), /\u001b/);
+  for (const [status, reason, ended] of [
+    ['completed', 'research_complete', false],
+    ['completed', 'collection_complete', false],
+    ['completed', 'not_solve_ready', true],
+    ['closed', 'attempt_closed', true],
+  ] as const)
+    assert.equal(endedWithoutResearch({ status, closeReason: reason }), ended, reason);
+  assert.equal(endedWithoutResearch({ status: 'active', closeReason: null } as never), false);
+});
+
+test('#157: a GO with nothing left in the seed inventory says so plainly, with the step that helps', () => {
+  assert.equal(
+    endLine(end('completed', 'inventory_exhausted', 'go'), 'npx coldharvest'),
+    'Nothing left to research: no eligible open problem in your fields is left in the seed inventory for this attempt. Widen your fields with `npx coldharvest setup`, then run `npx coldharvest go` again.'
+  );
+  // A work type without inventory is not helped by other fields: it names the work type to choose.
+  assert.match(
+    endLine(end('completed', 'inventory_work_types', 'go'), 'ch'),
+    /selected work type has no seed inventory\. Choose open problems with `ch setup` \(or `ch go --work-type open_problem`\)/
+  );
+  // An unreadable inventory is a failure to read, not an empty one.
+  assert.match(
+    endLine(end('completed', 'inventory_unreadable', 'go')),
+    /^Attempt ended without a research result: .+could not be read\./
+  );
+  assert.ok(nothingLeftToRank(end('completed', 'inventory_exhausted', 'go')));
+  assert.ok(nothingLeftToRank(end('completed', 'inventory_work_types', 'go')));
+  assert.ok(!nothingLeftToRank(end('completed', 'inventory_unreadable', 'go')));
+  assert.ok(!nothingLeftToRank(end('completed', 'research_complete', 'go')));
+  assert.ok(!nothingLeftToRank(end('closed', 'inventory_exhausted', 'go')));
+});
+
+test('C3: an empty menu after the scout failed says the scout failed, not that the fields are used up', () => {
+  type Header = { role: 'scout' | 'quick_screen'; state: 'returned' | 'failed' | 'unknown' | 'closed' | 'dispatched' };
+  const after = (...tasks: Header[]) => ({ ...end('completed', 'inventory_exhausted', 'go'), tasks });
+  // The rehearsal: two cycles whose scouts both stopped at the output contract, then an empty menu.
+  const failed = after({ role: 'scout', state: 'failed' }, { role: 'scout', state: 'failed' });
+  assert.equal(
+    endLine(failed, 'ch'),
+    'Attempt ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run `ch go` again to start a new attempt.'
+  );
+  assert.doesNotMatch(endLine(failed, 'ch'), /Widen your fields/);
+  // A failure, so the end card warns instead of informing.
+  assert.ok(!nothingLeftToRank(failed));
+  for (const state of ['unknown', 'closed'] as const)
+    assert.match(endLine(after({ role: 'scout', state: 'returned' }, { role: 'scout', state })), /scout failed/);
+  // The last scout decides: one that answered after an earlier failure leaves the inventory end as it is.
+  for (const workflow of [
+    after(
+      { role: 'scout', state: 'failed' },
+      { role: 'scout', state: 'returned' },
+      { role: 'quick_screen', state: 'failed' }
+    ),
+    after(),
+    end('completed', 'inventory_exhausted', 'go'),
+  ]) {
+    assert.match(endLine(workflow, 'ch'), /^Nothing left to research: .+Widen your fields with `ch setup`/);
+    assert.ok(nothingLeftToRank(workflow));
+  }
+  // Only the inventory end is reread: another end after a failed scout keeps its own words.
+  assert.match(
+    endLine({ ...end('completed', 'inventory_work_types', 'go'), tasks: [{ role: 'scout', state: 'failed' }] }, 'ch'),
+    /selected work type has no seed inventory/
+  );
+});
+
+test('C4: a release end card links the target’s public page and says when the run appears there', () => {
+  assert.deepEqual(publicPageRows(releaseProfile('https://coldharvest.example'), 137), [
+    { label: 'Public page', value: 'https://coldharvest.example/catalog/137', exact: true },
+    'A run that reaches its solve appears there once it has ended, and no sooner than 30 minutes after it started.',
+  ]);
+  // A development build has no website origin; an attempt without a target has no page.
+  assert.deepEqual(publicPageRows(LOCAL_DEVELOPMENT, 137), []);
+  assert.deepEqual(publicPageRows(releaseProfile('https://coldharvest.example'), null), []);
+});
+
+test('proposal dates read at the precision recorded, and a stated date is not repeated', () => {
+  const output = launchOutput('target_resolution');
+  output.candidate.documentedStatus.status = 'Open: no closed form found as of 2026-11-17';
+  output.candidate.documentedStatus.asOf = { precision: 'day', value: '2026-11-17' };
+  output.candidate.firstPosed = { precision: 'year', value: '2016' };
+  output.retrieval.checkedAt = '2026-11-17T12:00:00.000Z';
+  output.retrieval.sources[0].retrievedAt = '2026-11-17T08:15:30.250Z';
+  const text = launchProposalLines(output as Parameters<typeof launchProposalLines>[0])
+    .map((line) => line.text)
+    .join('\n');
+  assert.match(text, /^Documented status: Open: no closed form found as of 2026-11-17$/m);
+  assert.doesNotMatch(text, /\(day\)|\(year\)/);
+  assert.match(text, /First posed: 2016\./);
+  assert.match(
+    text,
+    /^Resolver's search, checked 2026-11-17 \(recorded as 12:00 UTC, a placeholder, not a time of day\)$/m
+  );
+  assert.match(text, /^Retrieved 2026-11-17T08:15:30\.250Z; matches the exact statement: yes$/m);
+  // A status that does not state its date gets it once.
+  output.candidate.documentedStatus.status = 'Open';
+  assert.match(
+    launchProposalLines(output as Parameters<typeof launchProposalLines>[0])
+      .map((line) => line.text)
+      .join('\n'),
+    /^Documented status: Open, as of 2026-11-17$/m
+  );
+  assert.equal(
+    instantLine('2026-11-17T00:00:00.000Z'),
+    '2026-11-17 (recorded as 00:00 UTC, a placeholder, not a time of day)'
+  );
+  assert.equal(instantLine('2026-11-17T12:00:00.001Z'), '2026-11-17T12:00:00.001Z');
+  // Only an exact "as of" statement of the same value stands for the field: a year inside a number, a date of
+  // something else, or a finer date that starts with the value keeps the as-of date shown.
+  const shown = (status: string, asOf: { precision: 'day' | 'month' | 'year'; value: string }) => {
+    output.candidate.documentedStatus.status = status;
+    output.candidate.documentedStatus.asOf = asOf;
+    return launchProposalLines(output as Parameters<typeof launchProposalLines>[0])
+      .map((line) => line.text)
+      .find((line) => line.startsWith('Documented status:'));
+  };
+  const year = { precision: 'year', value: '2016' } as const;
+  assert.equal(shown('Open (OEIS A201634)', year), 'Documented status: Open (OEIS A201634), as of 2016');
+  assert.equal(shown('Open since 2016', year), 'Documented status: Open since 2016, as of 2016');
+  assert.equal(shown('Open as of 2016-05', year), 'Documented status: Open as of 2016-05, as of 2016');
+  assert.equal(shown('Open, AS OF 2016.', year), 'Documented status: Open, AS OF 2016.');
+  assert.equal(
+    shown('Open; not as of 2026-11-170', { precision: 'day', value: '2026-11-17' }),
+    'Documented status: Open; not as of 2026-11-170, as of 2026-11-17'
+  );
+});
+
+test('a proposal that completes a catalog entry not ready for a solve says confirming adds its next version (#67 H08)', () => {
+  const { card, output } = catalogResolution();
+  const first = (cards: readonly (typeof card)[]) =>
+    launchProposalLines(output as Parameters<typeof launchProposalLines>[0], cards)[1]!.text;
+  assert.match(first([card]), /^Proposed existing catalog target: /);
+  // The candidate's own title is shown beside the entry's, since Yes binds it.
+  const retitled = { ...output, candidate: { ...output.candidate, title: 'A completed synthetic title' } };
+  assert.match(
+    launchProposalLines(retitled as Parameters<typeof launchProposalLines>[0], [{ ...card, solveReady: false }])[1]!
+      .text,
+    /^Proposed completion of catalog target CH-11 \(catalog title: .+\): A completed synthetic title\. Confirming adds what follows as its next version, ready for a solve\./
+  );
+  // Without the offered catalog (it could not be read), the choice is shown as before.
+  assert.match(first([]), /^Proposed existing catalog target: /);
+});
+
+test('a proposal shows each stated source identifier and each related target before Yes binds them (#67 H05)', () => {
+  const output = launchOutput('target_resolution');
+  output.candidate.sources[0].sourceId = '10.2478/puma-2015-0016';
+  output.retrieval.sources[0].sourceId = 'arXiv:2401.10027';
+  output.candidate.relatedTargets = [
+    { targetNo: 24, relation: 'possible_duplicate', distinction: null },
+    { targetNo: 25, relation: 'distinct', distinction: 'Synthetic: another temperature range.' },
+  ];
+  const text = launchProposalLines(output as Parameters<typeof launchProposalLines>[0])
+    .map((line) => line.text)
+    .join('\n');
+  assert.match(text, /^Source \(original\): .*; identifier 10\.2478\/puma-2015-0016$/m);
+  assert.match(text, /^Retrieved source \(original\): .*; identifier arXiv:2401\.10027$/m);
+  assert.match(text, /^Possible duplicate of catalog target CH-24$/m);
+  assert.match(text, /Distinct from catalog target CH-25[\s\S]*Synthetic: another temperature range\./);
+});
+
+test('a related target distinction is shown as written, line breaks included (#67 H06)', () => {
+  const output = launchOutput('target_resolution');
+  output.candidate.relatedTargets = [
+    { targetNo: 25, relation: 'distinct', distinction: 'Synthetic distinction:\n  first line\n  second line' },
+  ];
+  const lines = launchProposalLines(output as Parameters<typeof launchProposalLines>[0]).map((line) => line.text);
+  const at = lines.findIndex((line) => line.startsWith('Distinct from catalog target CH-25'));
+  assert.ok(at >= 0, lines.join('\n'));
+  assert.ok(lines.slice(at).join('\n').includes('  first line\n  second line'), lines.slice(at, at + 4).join('\n'));
+});

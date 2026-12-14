@@ -1,0 +1,69 @@
+{
+  "openAlexSource": {
+    "id": "https://openalex.org/W1203",
+    "doi": "https://doi.org/10.1234/synthetic",
+    "title": "Synthetic extremal sequences",
+    "primary_location": { "landing_page_url": "https://www.example.org/article/synthetic" },
+    "publication_year": 2013
+  },
+  "openAlexWorks": {
+    "meta": { "count": 12 },
+    "results": [
+      {
+        "id": "https://openalex.org/W1405",
+        "doi": null,
+        "title": "An earlier paper on extremal sequences",
+        "primary_location": { "landing_page_url": "https://arxiv.org/abs/2001.01234" }
+      }
+    ]
+  },
+  "semanticSearch": {
+    "total": 2,
+    "offset": 0,
+    "data": [
+      {
+        "paperId": "0707070707",
+        "url": "https://www.semanticscholar.org/paper/0707070707",
+        "title": "A result about bipartite graphs and sequences"
+      }
+    ]
+  },
+  "semanticTitle": {
+    "total": 2,
+    "data": [
+      { "paperId": "010002", "title": "A different work" },
+      { "paperId": "113113", "title": "Erdős Problem 113" }
+    ]
+  },
+  "semanticCitations": {
+    "offset": 0,
+    "next": 1,
+    "data": [
+      {
+        "citingPaper": {
+          "paperId": "0101010101",
+          "url": "https://www.semanticscholar.org/paper/0101010101",
+          "title": "Synthetic citing work"
+        }
+      }
+    ]
+  },
+  "zbmath": {
+    "status": { "nr_total_results": 2061 },
+    "result": [{ "id": 305230, "title": { "title": "Monograph on extremal sequences" } }]
+  },
+  "zbmathEmpty": {
+    "result": null,
+    "status": { "internal_code": "successful access. No results found.", "nr_total_results": null, "status_code": 404 }
+  },
+  "stackThrottle": { "error_id": 502, "error_name": "throttle_violation" },
+  "oeis": [
+    { "number": 45, "name": "Fibonacci numbers.", "data": "0,1,1,2,3,5,8,13" }
+  ],
+  "mathOverflow": {
+    "items": [{ "title": "A question on A &amp; B&#39;s sequence with n &lt; 4", "link": "https://mathoverflow.net/questions/113/" }],
+    "has_more": false,
+    "quota_remaining": 299,
+    "backoff": 8
+  }
+}

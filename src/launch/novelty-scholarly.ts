@@ -1,0 +1,642 @@
+import { exactSourceLookup, noveltyLookupIdentity } from './novelty-source.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DOMParser, type Element } from '@xmldom/xmldom';
+import { sourceIdentity, type noveltyContextSchema, type noveltyLookupSchema } from '@coldharvest/contracts/go-v2';
+import { parseFragment } from 'parse5';
+import type { z } from 'zod';
+import { LookupUnavailable, publicReference, type LookupReader } from './novelty-http.ts';
+import { checksRecordImprovement } from './novelty-index.ts';
+
+export type LookupContext = z.infer<typeof noveltyContextSchema>;
+export type LookupRecord = z.infer<typeof noveltyLookupSchema>;
+type Hit = LookupRecord['results'][number];
+type Source = LookupContext['attempt']['problem']['sources'][number];
+const pageSize = 5;
+const metadataLimit = 768 * 1024;
+
+export function lookupText(value: unknown, max: number): string | null {
+  return typeof value === 'string'
+    ? value
+        .toWellFormed()
+        .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, max)
+        .toWellFormed() || null
+    : null;
+}
+const items = (value: unknown): unknown[] => {
+  if (!Array.isArray(value)) throw new LookupUnavailable('Unrecognized response format.');
+  return value;
+};
+const object = (value: unknown): Readonly<Record<string, unknown>> =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+const hit = (title: unknown, url: unknown, detail: unknown = null): Hit[] => {
+  const name = lookupText(title, 260),
+    address = publicReference(url)?.href;
+  return name && address ? [{ title: name, url: address, detail: lookupText(detail, 260) }] : [];
+};
+const total = (count: unknown, fallback: number) =>
+  typeof count === 'number' && Number.isSafeInteger(count) && count >= fallback ? count : fallback;
+
+const stopWords = new Set(
+  'about also among and of the are been best both can could does each from have into just only since some such than that their them then there these they this those through under upon using was were what when where which while will with would prove proof show let theorem conjecture lemma for the thus has not its our yes number element problem result'.split(
+    ' '
+  )
+);
+export function searchWords(text: string): string[] {
+  return [
+    ...new Set(
+      text
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/https?:\/\/\S+|\\[a-z]{2,}/g, ' ')
+        .match(/[\p{L}\p{N}]{2,32}/gu)
+        ?.filter((word) => word.length > 2 && /\p{L}/u.test(word) && !stopWords.has(word)) ?? []
+    ),
+  ];
+}
+// A numbered catalog entry identifies the source but need not appear in later work.
+function catalogLabel(title: string) {
+  return /^(?:[\p{L}\p{M}’' -]{0,70}\b(?:notebook|catalog(?:ue)?|problems?|questions?|conjectures?)\s*(?:no\.?\s*)?[#№]?\s*|[＃#]?)[0-9]+(?:[.:-][0-9]+)*(?:\s*\([a-z]\))?\s*[.)]?$/iu.test(
+    title.trim()
+  );
+}
+const questionWords = new Set(
+  'given true false over every each exactly similar following answer such there exists suppose whether possible'.split(
+    ' '
+  )
+);
+function statementTerms(text: string) {
+  return searchWords(text.replace(/\bnon[-\s]central\b/gi, 'noncentral')).filter((word) => !questionWords.has(word));
+}
+
+export function topicalWords(context: LookupContext) {
+  const title = searchWords(context.attempt.problem.title);
+  const claim = new Set(searchWords(context.claim.statement));
+  const shared = searchWords(context.attempt.problem.statement).filter(
+    (word) => claim.has(word) && !title.includes(word)
+  );
+  return { title, shared: shared.slice(0, 4) };
+}
+function searchTerms(context: LookupContext) {
+  const { title, standingRecord } = context.attempt.problem;
+  const improvement = context.claim.standingRecordResult;
+  if (
+    standingRecord &&
+    improvement &&
+    checksRecordImprovement({ problem: context.attempt.problem, claim: context.claim })
+  ) {
+    const { family, parameters, metric } = standingRecord.problem;
+    const familyName = lookupText(family, 65) ?? lookupText(title, 65) ?? 'standing record';
+    const parametersText = parameters.map(({ name, value }) => name + ' ' + value).join(' ');
+    const value = improvement.value;
+    const exact = value.denominator === '1' ? value.numerator : value.numerator + '/' + value.denominator;
+    const direction = metric.direction === 'minimize' ? 'at most' : 'at least';
+    const bound = metric.kind.replaceAll('_', ' ');
+    return [
+      ...new Set([
+        lookupText([familyName, parametersText].join(' '), 160)!,
+        lookupText([familyName, direction, exact, metric.unit, bound, parametersText].join(' '), 160)!,
+      ]),
+    ];
+  }
+  // A title with no words to search (only symbols, say) falls back to the statement's own words, never to a discipline:
+  // targets come from every field, so a fixed subject such as mathematics would send a biology result's lookups elsewhere.
+  const subject =
+    (/[\p{L}\p{N}]/u.test(title) ? lookupText(title, 160) : null) ??
+    lookupText(statementTerms(context.attempt.problem.statement).slice(0, 5).join(' '), 160);
+  if (catalogLabel(title)) {
+    const content = [context.attempt.problem.statement, context.claim.statement, context.claim.scope.description].join(
+      ' '
+    );
+    const words = statementTerms(context.attempt.problem.statement);
+    const claim = new Set(statementTerms(context.claim.statement));
+    const shared = [...words.filter((word) => claim.has(word)), ...words.filter((word) => !claim.has(word))];
+    if (!shared.length) shared.push(...claim);
+    // Formula-only targets can still name objects with a TeX command or a single letter.
+    if (!shared.length) {
+      const tokens = context.attempt.problem.statement.match(/[\p{L}\p{N}]+/gu) ?? [];
+      shared.push(...tokens.filter((word) => !/^(?:is|are|if|then)$/i.test(word)));
+    }
+    const topical = lookupText(shared.slice(0, 5).join(' '), 160);
+    const queries = topical ? [topical] : [];
+    // Products of elements similar to a fixed matrix are products of a conjugacy class.
+    // Authors also describe the length needed to cover the group by its diameter or covering number.
+    if (
+      /\bproduct(?:s)?\b/i.test(content) &&
+      (/\bconjugacy\s+class|\bconjugates?\b.*\bgroup\b|\bgroup\b.*\bconjugates?\b/i.test(content) ||
+        (/\bmatri(?:x|ces)\b/i.test(content) && /\bsimilar(?:ity)?\b/i.test(content)))
+    ) {
+      queries.push('conjugacy class products');
+      if (/\b(?:GL|SL)(?=[_({\s])|\b(?:general|special) linear\b/i.test(content))
+        queries.push('conjugation diameters linear', 'covering numbers linear');
+    }
+    return queries.length ? queries : subject ? [subject] : [];
+  }
+  const terms = topicalWords(context);
+  const focused = [...terms.title.slice(0, 4), ...terms.shared].join(' ');
+  return [
+    ...new Set([...(subject ? [subject] : []), ...(focused && terms.shared.length ? [lookupText(focused, 160)!] : [])]),
+  ];
+}
+// Catalog reads supply the URL, role, title and locator. Use the same URL
+// identity for citation requests and the distinct-work cap.
+function citationFields(source: Source) {
+  const id = noveltyLookupIdentity(source);
+  return {
+    doi: id?.startsWith('doi:') ? id.slice(4) : null,
+    arxiv: id?.startsWith('arxiv:') ? id.slice(6) : null,
+    title: /^https?:\/\//i.test(source.title?.trim() ?? '') ? null : lookupText(source.title, Infinity),
+  };
+}
+
+// Bound service query strings independently of the equality used to bind a work.
+const titleKey = (title: unknown) => lookupText(title, Infinity)?.normalize('NFKC').toLowerCase();
+
+const apiUrl = (base: string, params: Record<string, string | number>) => {
+  const url = new URL(base);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
+  return url;
+};
+
+interface Found {
+  results: Hit[];
+  hits?: number;
+  limitation?: string;
+  workId?: string | undefined;
+  missingId?: true;
+  backoff?: string;
+}
+type LookupTiming = { signal: AbortSignal; limit: AbortSignal };
+function searches(service: LookupRecord['service'], read: LookupReader, timing: LookupTiming, spacingMs = 0) {
+  const { signal, limit } = timing;
+  const records: LookupRecord[] = [];
+  let lastStarted = -Infinity,
+    blocked: string | null = null;
+  const load = async (url: URL, accept: string) =>
+    (await read(url, { accept, maxBytes: metadataLimit, signal })).body.toString('utf8');
+  const jsonReply = async (url: URL, acceptStatus?: readonly number[]) => {
+    const response = await read(url, {
+      accept: 'application/json',
+      maxBytes: metadataLimit,
+      signal,
+      ...(acceptStatus ? { acceptStatus } : {}),
+    });
+    const parsed: unknown = JSON.parse(response.body.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      throw new LookupUnavailable('Unrecognized response format.');
+    return { status: response.status, payload: object(parsed), headers: response.headers };
+  };
+  const data = async (url: URL) => (await jsonReply(url)).payload;
+  const query = async (label: string, work: () => Promise<Found>) => {
+    const row: LookupRecord = { service, query: lookupText(label, 500)!, hits: 0, results: [], limitation: blocked };
+    if (!blocked)
+      try {
+        const wait = spacingMs - (performance.now() - lastStarted);
+        if (wait > 0) await delay(wait, undefined, { signal: limit });
+        limit.throwIfAborted();
+        lastStarted = performance.now();
+        const value = await work();
+        row.hits = value.hits ?? value.results.length;
+        row.results = [...new Map(value.results.map((lead) => [lead.url, lead])).values()].slice(0, pageSize);
+        row.limitation =
+          [
+            value.limitation,
+            row.hits > row.results.length ? 'The retained results cover only part of the reported matches.' : null,
+          ]
+            .filter(Boolean)
+            .join(' ') || null;
+        if (value.backoff) {
+          blocked = value.backoff;
+          row.limitation = [row.limitation, value.backoff].filter(Boolean).join(' ');
+        }
+        records.push(row);
+        return value;
+      } catch (error) {
+        signal.throwIfAborted();
+        row.limitation = limit.aborted
+          ? 'The direct lookup time limit elapsed.'
+          : error instanceof LookupUnavailable
+            ? error.message
+            : 'Response could not be read.';
+        if (service === 'arXiv' && error instanceof LookupUnavailable && error.status === 403) {
+          const retry = lookupText(error.retryAfter, 100);
+          blocked =
+            'arXiv refused access (HTTP 403). Remaining arXiv API requests were omitted.' +
+            (retry ? ' Retry-After: ' + retry + '.' : '');
+          row.limitation = blocked;
+        } else if (error instanceof LookupUnavailable && (error.status === 429 || error.retryAfter !== null)) {
+          const retry = lookupText(error.retryAfter, 100);
+          blocked = retry ? `Rate limited. The service asked to retry after ${retry}.` : 'Rate limited by the service.';
+          row.limitation = blocked;
+        }
+      }
+    records.push(row);
+    return null;
+  };
+  const omit = (query: string, reason: string) =>
+    records.push({ service, query, hits: 0, results: [], limitation: blocked ?? reason });
+  return { records, query, data, load, jsonReply, omit };
+}
+
+async function openAlex(terms: string[], sources: Source[], read: LookupReader, timing: LookupTiming) {
+  const s = searches('OpenAlex', read, timing, 150);
+  const base = 'https://api.openalex.org/works';
+  const select = 'id,doi,title,publication_year,primary_location';
+  const result = (raw: unknown) => {
+    const work = object(raw);
+    return hit(work.title, work.doi ?? object(work.primary_location).landing_page_url ?? work.id);
+  };
+  const search = async (params: Record<string, string | number>) => {
+    const payload = await s.data(apiUrl(base, { ...params, 'per-page': pageSize, select }));
+    const rows = items(payload.results);
+    return { hits: total(object(payload.meta).count, rows.length), results: rows.flatMap(result), rows };
+  };
+  for (const source of sources) {
+    const { doi, arxiv, title } = citationFields(source);
+    const id = doi ?? (arxiv ? `10.48550/arXiv.${arxiv}` : null);
+    if (!id && !title) {
+      await s.query(`Source ${source.url}`, async () => ({
+        results: [],
+        limitation: 'No DOI, arXiv ID or source title for citation lookup.',
+      }));
+      continue;
+    }
+    const workId = (input: unknown) => /^https:\/\/openalex\.org\/(W\d+)$/i.exec(String(object(input).id))?.[1];
+    let identity = id
+      ? await s.query(`Source DOI ${id}`, async () => {
+          const row = await s.data(
+            apiUrl(`${base}/https://doi.org/${id.split('/').map(encodeURIComponent).join('/')}`, { select })
+          );
+          const resolved = workId(row);
+          const aliases = new Set([row.doi, object(row.primary_location).landing_page_url, row.id]);
+          return {
+            workId: resolved,
+            results: resolved ? [...aliases].flatMap((url) => hit(row.title, url, exactSourceLookup)) : result(row),
+            hits: 1,
+          };
+        })
+      : null;
+    if (!identity?.workId && title)
+      identity = await s.query(`Source title ${title}`, async () => {
+        const found = await search({ search: lookupText(title, 160)! });
+        const match = found.rows.find((row) => titleKey(object(row).title) === titleKey(title));
+        return {
+          ...found,
+          workId: workId(match),
+          ...(match ? {} : { limitation: 'No exact source title was identified for citation lookup.' }),
+        };
+      });
+    if (identity?.workId)
+      await s.query(`Works citing ${identity.workId} (${id ?? title})`, () =>
+        search({ filter: `cites:${identity.workId}` })
+      );
+  }
+  for (const term of terms) await s.query(term, () => search({ search: term }));
+  return s.records;
+}
+
+async function semanticScholar(terms: string[], sources: Source[], read: LookupReader, timing: LookupTiming) {
+  const s = searches('Semantic Scholar', read, timing, 1050);
+  const base = 'https://api.semanticscholar.org/graph/v1/paper';
+  const fields = 'title,url,externalIds';
+  const result = (input: unknown) => {
+    const paper = object(input);
+    return hit(
+      paper.title,
+      paper.url ?? (paper.paperId ? `https://www.semanticscholar.org/paper/${paper.paperId}` : null)
+    );
+  };
+  const citations = (workId: string) =>
+    s.query(`Works citing ${workId}`, async () => {
+      const payload = await s
+        .data(apiUrl(`${base}/${encodeURIComponent(workId)}/citations`, { fields, limit: pageSize }))
+        .catch((error) => {
+          if (error instanceof LookupUnavailable && error.status === 404 && error.retryAfter === null) return null;
+          throw error;
+        });
+      if (!payload)
+        return { results: [], missingId: true, limitation: 'Citation lookup for this identifier returned HTTP 404.' };
+      const rows = items(payload.data);
+      return {
+        hits: rows.length,
+        results: rows.flatMap((row) => result(object(row).citingPaper)),
+        ...(payload.next !== undefined && payload.next !== null
+          ? { limitation: 'First page of citing works only.' }
+          : {}),
+      };
+    });
+  for (const source of sources) {
+    const { doi, arxiv, title } = citationFields(source);
+    const workId = doi ? `DOI:${doi}` : arxiv ? `ARXIV:${arxiv}` : null;
+    if (!workId && !title) {
+      await s.query(`Source ${source.url}`, async () => ({
+        results: [],
+        limitation: 'No DOI, arXiv ID or source title for citation lookup.',
+      }));
+      continue;
+    }
+    const direct = workId ? await citations(workId) : null;
+    if ((!workId || direct?.missingId) && title) {
+      const match = await s.query(`Source title ${title}`, async () => {
+        // The same Graph API results envelope as the ordinary works search.
+        const payload = await s.data(
+          apiUrl(`${base}/search`, { query: lookupText(title.replace(/[-‐‑]/gu, ' '), 160)!, fields, limit: pageSize })
+        );
+        const rows = items(payload.data).map(object);
+        const exact = rows.find((row) => titleKey(row.title) === titleKey(title));
+        return {
+          workId: typeof exact?.paperId === 'string' ? exact.paperId : undefined,
+          hits: total(payload.total, rows.length),
+          results: rows.flatMap(result),
+          ...(exact ? {} : { limitation: 'No exact source title was identified for citation lookup.' }),
+        };
+      });
+      if (match?.workId) await citations(match.workId);
+    }
+  }
+  for (const term of new Set(terms.map((term) => term.replace(/[-‐‑]/gu, ' '))))
+    await s.query(term, async () => {
+      const payload = await s.data(apiUrl(`${base}/search`, { query: term, fields, limit: pageSize }));
+      const rows = items(payload.data);
+      return { hits: total(payload.total, rows.length), results: rows.flatMap(result) };
+    });
+  return s.records;
+}
+
+const atom = 'http://www.w3.org/2005/Atom';
+const atomText = (node: Element, local: string) => node.getElementsByTagNameNS(atom, local).item(0)?.textContent;
+function atomEntries(xml: string) {
+  if (/<!DOCTYPE/i.test(xml)) throw new LookupUnavailable('Unexpected document type in an Atom feed.');
+  const feed = new DOMParser({
+    onError(level) {
+      if (level !== 'warning') throw new Error('Invalid Atom feed.');
+    },
+  }).parseFromString(xml, 'application/xml').documentElement;
+  if (feed?.localName !== 'feed' || feed.namespaceURI !== atom)
+    throw new LookupUnavailable('Unrecognized Atom response.');
+  const entries = Array.from(feed.getElementsByTagNameNS(atom, 'entry'));
+  if (entries.some((entry) => /^https?:\/\/arxiv\.org\/api\/errors(?:#|$)/i.test(atomText(entry, 'id') ?? '')))
+    throw new LookupUnavailable('arXiv returned an API error instead of search results.');
+  const count = feed.getElementsByTagNameNS('http://a9.com/-/spec/opensearch/1.1/', 'totalResults').item(0);
+  return { entries, hits: total(Number(count?.textContent), entries.length) };
+}
+
+async function arxiv(terms: string[], sourceIds: string[], read: LookupReader, timing: LookupTiming, now: Date) {
+  const s = searches('arXiv', read, timing, 3000);
+  const load = async (params: Record<string, string | number>) =>
+    atomEntries(
+      await s.load(apiUrl('https://export.arxiv.org/api/query', params), 'application/atom+xml, application/xml')
+    );
+  const find = async (query: string, recent = false) => {
+    const { entries, hits } = await load({
+      search_query: query,
+      start: 0,
+      max_results: pageSize,
+      ...(recent && { sortBy: 'submittedDate', sortOrder: 'descending' }),
+    });
+    return {
+      hits,
+      results: entries.flatMap((entry) =>
+        hit(atomText(entry, 'title'), atomText(entry, 'id'), atomText(entry, 'summary'))
+      ),
+      limitation: 'Abstracts and metadata only.',
+    };
+  };
+  const combined = terms
+    .map(
+      (term) =>
+        '(' +
+        term
+          .split(' ')
+          .slice(0, 5)
+          .map((word) => 'all:"' + word + '"')
+          .join(' AND ') +
+        ')'
+    )
+    .join(' OR ');
+  if (combined) await s.query(combined, () => find(combined));
+  else s.omit('Target statement', 'No searchable mathematical terms.');
+
+  const categories = new Set<string>();
+  if (sourceIds.length)
+    await s.query('Subject categories for ' + sourceIds.join(', '), async () => {
+      const { entries } = await load({ id_list: sourceIds.join(','), max_results: sourceIds.length });
+      const matches = new Map<string, Hit>();
+      for (const entry of entries) {
+        const url = publicReference(atomText(entry, 'id'));
+        if (!url) continue;
+        const identity = sourceIdentity({ url: url.href });
+        const id = sourceIds.find((id) => identity === 'arxiv:' + id);
+        if (!id) continue;
+        const subjects = new Set<string>();
+        for (const tag of Array.from(entry.getElementsByTagNameNS(atom, 'category'))) {
+          const term = tag.getAttribute('term');
+          if (term && /^[a-z][a-z0-9-]{0,16}(?:\.[a-zA-Z][a-zA-Z0-9-]{0,16})?$/.test(term)) {
+            subjects.add(term);
+            categories.add(term);
+          }
+        }
+        matches.set(id, {
+          title: lookupText(atomText(entry, 'title'), 260) ?? 'arXiv:' + id,
+          url: url.href,
+          detail: lookupText([...subjects].join(', '), 260),
+        });
+      }
+      return {
+        results: [...matches.values()],
+        ...(!categories.size && { limitation: 'No arXiv subject categories identified for the catalog sources.' }),
+        ...(categories.size > 12 && { limitation: 'Recent search limited to the first 12 identified categories.' }),
+      };
+    });
+  const day = (date: Date) => date.toISOString().slice(0, 10).replaceAll('-', '');
+  const start = new Date(now);
+  start.setUTCDate(start.getUTCDate() - 89);
+  if (categories.size && combined) {
+    const category = [...categories]
+      .slice(0, 12)
+      .map((term) => 'cat:' + term)
+      .join(' OR ');
+    const query =
+      '(' + category + ') AND submittedDate:[' + day(start) + '0000 TO ' + day(now) + '2359] AND (' + combined + ')';
+    await s.query('Newest submissions: ' + query, () => find(query, true));
+  } else {
+    s.omit(
+      'Newest submissions in the source categories (last 90 days)',
+      combined
+        ? 'Recent search omitted because the source categories are unavailable.'
+        : 'No searchable mathematical terms.'
+    );
+  }
+  return s.records;
+}
+
+async function zbmath(terms: string[], read: LookupReader, timing: LookupTiming) {
+  const s = searches('zbMATH Open', read, timing, 250);
+  for (const term of terms)
+    await s.query(term, async () => {
+      const { payload, status } = await s.jsonReply(
+        apiUrl('https://api.zbmath.org/v1/document/_search', {
+          search_string: term,
+          results_per_page: pageSize,
+          page: 0,
+        }),
+        [404]
+      );
+      const access = object(payload.status);
+      if (status === 404) {
+        if (
+          payload.result === null &&
+          access.status_code === 404 &&
+          /no results found/i.test(String(access.internal_code))
+        )
+          return { hits: 0, results: [] };
+        throw new LookupUnavailable('HTTP 404.', 404);
+      }
+      const rows = items(payload.result ?? payload.results);
+      return {
+        hits: total(access.nr_total_results ?? object(payload.meta).total ?? access.number_of_results, rows.length),
+        results: rows.flatMap((value) => {
+          const row = object(value),
+            id = row.id ?? row.document_id;
+          const url =
+            typeof id === 'number' || (typeof id === 'string' && /^\d+$/.test(id))
+              ? `https://zbmath.org/${id}`
+              : row.url;
+          return hit(object(row.title).title ?? row.title, url);
+        }),
+        limitation: 'Bibliographic records only.',
+      };
+    });
+  return s.records;
+}
+
+async function oeis(context: LookupContext, terms: string[], read: LookupReader, timing: LookupTiming) {
+  const s = searches('OEIS', read, timing, 1000);
+  const text = context.claim.statement;
+  if (!/\b(?:sequences?|recurrences?|integer terms)\b|\bA\d{6}\b|(?:\b-?\d+\s*,\s*){2}-?\d+\b/i.test(text))
+    return s.records;
+  const sequence = /(?:-?\d{1,18}\s*,\s*){3,7}-?\d{1,18}/.exec(text)?.[0]?.replace(/\s+/g, '');
+  const search = /\bA\d{6}\b/iu.exec(text)?.[0].toUpperCase() ?? sequence ?? terms.at(-1);
+  if (!search) return s.records;
+  await s.query(search, async () => {
+    const raw: unknown = JSON.parse(
+      await s.load(apiUrl('https://oeis.org/search', { q: search, fmt: 'json' }), 'application/json')
+    );
+    const found = Array.isArray(raw) ? raw : object(raw).results;
+    const rows = raw === null || found === null ? [] : items(found);
+    return {
+      hits: total(object(raw).count, rows.length),
+      results: rows.flatMap((value) => {
+        const row = object(value);
+        return hit(
+          row.name,
+          Number.isSafeInteger(row.number) ? `https://oeis.org/A${String(row.number).padStart(6, '0')}` : null,
+          row.data
+        );
+      }),
+      limitation: 'Sequence matches provide leads.',
+    };
+  });
+  return s.records;
+}
+
+async function mathOverflow(terms: string[], read: LookupReader, timing: LookupTiming) {
+  const s = searches('MathOverflow', read, timing, 250);
+  for (const term of terms)
+    await s.query(term, async () => {
+      const { payload, status, headers } = await s.jsonReply(
+        apiUrl('https://api.stackexchange.com/2.3/search/advanced', {
+          site: 'mathoverflow.net',
+          q: term,
+          pagesize: pageSize,
+          sort: 'relevance',
+        }),
+        [400]
+      );
+      if (status === 400) {
+        if (payload.error_id === 502 || payload.error_name === 'throttle_violation')
+          throw new LookupUnavailable('Rate limited by the service.', 429, headers['retry-after'] ?? null);
+        throw new LookupUnavailable('HTTP 400.', 400);
+      }
+      const rows = items(payload.items);
+      return {
+        hits: rows.length,
+        results: rows.flatMap((value) => {
+          const { title, link } = object(value);
+          if (typeof title !== 'string') return [];
+          // The API provides entity-escaped titles. Treat them as text when decoding.
+          const decoded = parseFragment(title.replaceAll('<', '&lt;'))
+            .childNodes.map((node) => ('value' in node ? node.value : ''))
+            .join('');
+          return hit(decoded, link);
+        }),
+        ...(payload.has_more === true ? { limitation: 'First page of public posts only.' } : {}),
+        ...(typeof payload.backoff === 'number' && payload.backoff > 0
+          ? { backoff: `The service requested a ${payload.backoff}s backoff. Remaining calls were omitted.` }
+          : {}),
+      };
+    });
+  return s.records;
+}
+
+export async function scholarlyLookups(
+  context: LookupContext,
+  read: LookupReader,
+  signal: AbortSignal,
+  clock: AbortSignal,
+  now = new Date()
+) {
+  const timing = { signal, limit: AbortSignal.any([signal, clock]) };
+  const terms = searchTerms(context);
+  // Keep broad assertion and witness searches on every service. Relevance-ranked searches get one extra variant.
+  const rankedTerms =
+    context.attempt.problem.refutation && terms.length
+      ? [...terms, lookupText(`refutation counterexample ${terms[0]}`, 160)!]
+      : terms;
+  const available = context.attempt.problem.sources;
+  const distinct = new Map<string, Source>();
+  for (const source of [
+    ...available.filter((source) => source.role === 'original'),
+    ...available.filter((source) => source.role !== 'original'),
+  ]) {
+    const key = noveltyLookupIdentity(source);
+    if (!distinct.has(key)) distinct.set(key, source);
+  }
+  const sources = [...distinct.values()].slice(0, 3);
+  // Limit outstanding services while all requests to an individual service remain sequential.
+  // These endpoints parse operators in query text. Search words literally and keep numerical parameters.
+  const literalTerms = terms.flatMap((term) => {
+    const words = term.normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? [];
+    const topical = words.filter((word) => !stopWords.has(word.toLowerCase()));
+    return words.length ? [(topical.length ? topical : words).join(' ')] : [];
+  });
+  const primary = await Promise.all([
+    openAlex(rankedTerms, sources, read, timing),
+    semanticScholar(rankedTerms, sources, read, timing),
+    arxiv(
+      literalTerms,
+      [...distinct.values()].flatMap((source) => citationFields(source).arxiv ?? []).slice(0, 3),
+      read,
+      timing,
+      now
+    ),
+  ]);
+  const secondary = await Promise.all([
+    zbmath(literalTerms, read, timing),
+    oeis(context, literalTerms, read, timing),
+    mathOverflow(terms, read, timing),
+  ]);
+  const records = [...primary.flat(), ...secondary.flat()];
+  for (const service of ['OpenAlex', 'Semantic Scholar'] as const)
+    if (distinct.size > sources.length)
+      records.push({
+        service,
+        query: 'Citation lookup for further catalog sources',
+        hits: 0,
+        results: [],
+        limitation: 'Citation lookup was limited to three source works.',
+      });
+  return records;
+}

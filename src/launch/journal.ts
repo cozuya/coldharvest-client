@@ -1,0 +1,971 @@
+// The go-v2 account journal. It exists before a target, run or workspace and holds identities and delivery
+// state only: provider credentials live elsewhere and research bytes live in the private evidence store.
+// Every record is written before the request it describes, so an uncertain reply is replayed exactly and a
+// provider process is never started twice for one dispatch.
+import { LOCAL_DEVELOPMENT, releaseStateFolder, type BuildProfile } from '../profile.ts';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { constants, type Stats } from 'node:fs';
+import * as fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
+import {
+  artifactAuthoritySchema,
+  canonicalTransportJson,
+  clientSchema,
+  collectionRequestSchema,
+  contentRefSchema,
+  executionReceiptSchema,
+  goRequestSchema,
+  idSchema,
+  instantSchema,
+  recritiqueRequestSchema,
+  researchOperations,
+  safeRelativePathSchema,
+  sha256Schema,
+  startRunRequestSchema,
+  startTargetRequestSchema,
+  storedContractRevisionSchema,
+  researchContractRevision,
+  transportLimits,
+  workflowSchema,
+} from '@coldharvest/contracts/go-v2';
+import { protectJournalWrite } from '../interrupt.ts';
+import { acquirePathLock, PathLockBusy, processIdentity } from '../persistence/path-lock.ts';
+import { resolveResultsPath } from '../paths.ts';
+
+const MAX_JOURNAL_BYTES = 64 * 1024 * 1024;
+const absolutePath = z
+  .string()
+  .min(1)
+  .max(32768)
+  .refine((s) => !s.includes('\0') && path.isAbsolute(s));
+const byteLength = z.number().int().nonnegative().max(transportLimits.artifactBytes);
+const startOperations = [
+  'devLogin',
+  'guestLogin',
+  'accountAuthorization',
+  'accountLogin',
+  'guestClaim',
+  'startGo',
+  'startRun',
+  'startTarget',
+  'startCollection',
+  'startRecritique',
+];
+/** Every JSON mutation except account authorization and the four starts, which are journaled as the invocation's first request. */
+export const launchMutationNames = Object.keys(researchOperations).filter(
+  (name) =>
+    researchOperations[name as keyof typeof researchOperations].method === 'POST' && !startOperations.includes(name)
+) as [keyof typeof researchOperations, ...(keyof typeof researchOperations)[]];
+/**
+ * A receipt as journaled. Most receipts carry the whole workflow projection (up to 700 task headers), and
+ * the account journal is reread, validated and rewritten on every update. A journaled receipt therefore
+ * keeps a reference to the workflow, and the invocation keeps the one latest projection.
+ */
+const workflowReferenceSchema = z.strictObject({ id: idSchema, revision: z.number().int().min(1) });
+export function compactReceipt<T>(response: T): T {
+  const workflow = (response as { workflow?: { id: string; revision: number } | null })?.workflow;
+  if (!workflow) return response;
+  return { ...response, workflow: { id: workflow.id, revision: workflow.revision } };
+}
+/** The receipt with the invocation's latest projection in place of its reference. */
+export function restoreReceipt<T>(response: T, workflow: z.infer<typeof workflowSchema> | null): T {
+  const reference = workflowReferenceSchema.safeParse((response as { workflow?: unknown })?.workflow);
+  if (!reference.success) return response;
+  if (!workflow || workflow.id !== reference.data.id || workflow.revision < reference.data.revision)
+    throw new LaunchJournalError('conflict');
+  return { ...response, workflow };
+}
+/**
+ * go-v2.2 (#67 H05): a request this journal recorded under go-v2.1 keeps its bytes and stays readable. It is checked
+ * as the accepted contract reads it, with only its client revision taken as the current one; it is never rewritten.
+ */
+const asCurrentRevision = (body: unknown): unknown => {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  const client = (body as { client?: unknown }).client;
+  if (!client || typeof client !== 'object' || Array.isArray(client)) return body;
+  const revision = (client as { contractRevision?: unknown }).contractRevision;
+  return storedContractRevisionSchema.safeParse(revision).success
+    ? { ...body, client: { ...client, contractRevision: researchContractRevision } }
+    : body;
+};
+const storedClientSchema = clientSchema.extend({ contractRevision: storedContractRevisionSchema });
+export const pendingOperationSchema = z
+  .strictObject({
+    key: idSchema,
+    label: z.string().min(1).max(500),
+    operation: z.enum(launchMutationNames),
+    params: z.record(z.string(), z.unknown()),
+    body: z.unknown(),
+    state: z.enum(['pending', 'acknowledged', 'rejected']),
+    response: z.unknown().nullable(),
+  })
+  .superRefine((entry, ctx) => {
+    const operation = researchOperations[entry.operation];
+    const body = operation.body.safeParse(asCurrentRevision(entry.body));
+    if (
+      !operation.params.safeParse(entry.params).success ||
+      !body.success ||
+      (body.data as { idempotencyKey?: string })?.idempotencyKey !== entry.key ||
+      // An acknowledged receipt is checked with the invocation, where its workflow reference resolves.
+      (entry.state === 'acknowledged'
+        ? entry.response === null || typeof entry.response !== 'object'
+        : entry.response !== null)
+    )
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Durable operations must use the accepted contract and original operation key.',
+      });
+  });
+/**
+ * One physical provider request of an execution. Its input is retained and journaled before the server
+ * acknowledges it (`inputId`), and `started` is written before the provider sees it.
+ */
+export const requestRecordSchema = z
+  .strictObject({
+    index: z.number().int().min(1),
+    kind: z.enum(['ordinary', 'final_answer', 'repair']),
+    file: safeRelativePathSchema,
+    sha256: sha256Schema,
+    byteLength,
+    inputId: idSchema.nullable(),
+    started: z.boolean(),
+    /**
+     * #59: this journal registered the request and decided not to start it (too late, interrupted, or its scope
+     * closed). Without it, a registered request that never started may have been started by another copy.
+     */
+    declined: z.literal(true).optional(),
+  })
+  .refine((r) => !r.started || r.inputId !== null, 'A provider start requires the acknowledged request input.')
+  .refine(
+    (r) => !r.declined || (r.inputId !== null && !r.started),
+    'Only a registered, unstarted request is declined.'
+  );
+export const executionStates = [
+  'intent',
+  'authorized',
+  'started',
+  'returned',
+  'rejected_before_execution',
+  'unknown',
+  'stopped',
+  'interrupted',
+] as const;
+export const launchExecutionSchema = z
+  .strictObject({
+    taskId: idSchema,
+    clientExecutionId: idSchema,
+    /** Instructions used for an undispatched preparation. Absent in older journals. */
+    instructionsSha256: sha256Schema.optional(),
+    provider: z.string().min(1).max(100),
+    mode: z.enum(['subscription', 'api_key']),
+    dispatch: executionReceiptSchema.nullable(),
+    state: z.enum(executionStates),
+    providerSessionId: z.string().max(200).nullable(),
+    /**
+     * The receipt file holding the retained, validated role output, relative to the private directory of
+     * the session that produced it: the execution's own, or, when a repair turn produced it (R1c), the
+     * directory of the last started request (`repairExecutionId`).
+     */
+    outputFile: safeRelativePathSchema.nullable(),
+    requests: z.array(requestRecordSchema),
+    /** The delivery the server acknowledged for this dispatch, once it has one. */
+    delivered: z.enum(['complete', 'failure']).nullable(),
+    harness: z
+      .strictObject({
+        harness: z.enum(['codex', 'claude']),
+        version: z.string().min(1).max(200),
+      })
+      .nullable(),
+    /**
+     * U1c (go-v2.32): this dispatch stopped at the provider's usage limit, and when the provider said the window
+     * resets (null: it did not say). Private account telemetry; `ch resume` waits for it. Older journals omit it.
+     */
+    usageStop: z.strictObject({ resetsAt: instantSchema.nullable() }).optional(),
+  })
+  .superRefine((execution, ctx) => {
+    const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+    if (execution.dispatch && execution.dispatch.clientExecutionId !== execution.clientExecutionId)
+      fail('Dispatch and local execution identities disagree.');
+    if (execution.state !== 'intent' && !execution.dispatch) fail('Execution state requires the dispatch receipt.');
+    if (execution.state === 'returned' && execution.outputFile === null)
+      fail('Returned work must identify its retained output.');
+    if (execution.requests.some((request, index) => request.index !== index + 1))
+      fail('Requests are consecutive within the original execution.');
+    if (execution.delivered && !execution.dispatch) fail('Only a dispatched execution is delivered.');
+  });
+export const launchUploadSchema = z
+  .strictObject({
+    id: idSchema,
+    taskId: idSchema.nullable(),
+    label: z.string().min(1).max(500),
+    purpose: z.enum(['input', 'research_output', 'computation_log', 'provider_evidence']),
+    authority: artifactAuthoritySchema,
+    mediaType: z.string().min(1).max(200),
+    relativePath: safeRelativePathSchema.nullable(),
+    /** The retained bytes, relative to the invocation's private evidence directory. */
+    file: safeRelativePathSchema,
+    sha256: sha256Schema,
+    byteLength,
+    artifact: contentRefSchema.nullable(),
+    acknowledgedBytes: z.number().int().nonnegative(),
+    finalized: z.boolean(),
+  })
+  .superRefine((upload, ctx) => {
+    if (
+      upload.acknowledgedBytes > upload.byteLength ||
+      (upload.finalized && (!upload.artifact || upload.acknowledgedBytes !== upload.byteLength)) ||
+      (!upload.artifact && upload.acknowledgedBytes !== 0) ||
+      (upload.artifact &&
+        (upload.artifact.sha256 !== upload.sha256 || upload.artifact.byteLength !== upload.byteLength))
+    )
+      ctx.addIssue({ code: 'custom', message: 'Only acknowledged complete content is finalized.' });
+  });
+const workspaceSchema = z.strictObject({
+  path: absolutePath,
+  state: z.enum(['planned', 'created']),
+  creationId: idSchema.optional(),
+});
+const startRequestSchema = z.union([
+  goRequestSchema.extend({ client: storedClientSchema }),
+  collectionRequestSchema.extend({ client: storedClientSchema }),
+  startRunRequestSchema.extend({ client: storedClientSchema }),
+  startTargetRequestSchema.extend({ client: storedClientSchema }),
+  recritiqueRequestSchema.extend({ client: storedClientSchema }),
+]);
+/** Commands that make no results folder: an admin collection and an admin re-critique (R2) have no run of their own. */
+const folderless = (command: string) => command === 'seed' || command === 'recritique';
+export const launchInvocationSchema = z
+  .strictObject({
+    invocationId: idSchema,
+    startKey: idSchema,
+    workerId: idSchema,
+    createdAt: instantSchema,
+    command: z.enum(['go', 'seed', 'run', 'target', 'recritique']),
+    count: z.number().int().min(1).max(transportLimits.adminCycles).nullable(),
+    cwd: absolutePath.nullable(),
+    destination: absolutePath.nullable(),
+    // A target's first request holds the participant's exact private text; this journal is private local storage.
+    startRequest: startRequestSchema.nullable(),
+    startRejected: z.boolean(),
+    workflow: workflowSchema.nullable(),
+    workspace: workspaceSchema.nullable(),
+    // #106: the Linux results folder `sync --path <dir> --relocate` made the attempt's own. The created workspace stays
+    // recorded as where the folder was first written; this location takes its place from then on.
+    relocated: absolutePath.optional(),
+    // #156 (B4): the ranked candidate a GO is closed for, saved before the close is sent: a lost close reply still
+    // leaves `resume` the `run CH-k` that starts it.
+    switchTo: z.number().int().positive().optional(),
+    // #156 (B4): this GO asks before it starts its next candidate (`go --choose`), so a `resume` asks too.
+    asksNext: z.literal(true).optional(),
+    executions: z.array(launchExecutionSchema),
+    uploads: z.array(launchUploadSchema),
+    operations: z.array(pendingOperationSchema),
+    // An attempt this machine solved under the local-development profile, copied into this profile so it can be
+    // verified and published here (#156). It is never this profile's latest invocation, so nothing resumes it.
+    adoptedFrom: z.literal('local-development').optional(),
+  })
+  .superRefine((entry, ctx) => {
+    const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+    if (entry.startRejected && (!entry.startRequest || entry.workflow)) fail('A rejected start grants no workflow.');
+    const start = entry.startRequest;
+    if (
+      start &&
+      (start.invocationId !== entry.invocationId ||
+        start.idempotencyKey !== entry.startKey ||
+        (entry.workflow === null && start.workerId !== entry.workerId) ||
+        (entry.command === 'seed' ? !('count' in start) || start.count !== entry.count : 'count' in start) ||
+        (entry.command === 'run') !== 'target' in start ||
+        (entry.command === 'target') !== 'text' in start ||
+        (entry.command === 'recritique') !== 'resultRevisionId' in start)
+    )
+      fail('The saved first request must bind this invocation exactly.');
+    // #156 N3R2-3: a re-critique's workflow is of the result revision it was started for.
+    const reviewed = entry.workflow?.results[0]?.id;
+    if (start && 'resultRevisionId' in start && reviewed !== undefined && reviewed !== start.resultRevisionId)
+      fail('A re-critique workflow must be of the result revision it was started for.');
+    if ((entry.command === 'seed') !== (entry.count !== null)) fail('Only seed has a cycle count.');
+    if ((entry.switchTo !== undefined || entry.asksNext !== undefined) && entry.command !== 'go')
+      fail('Only a GO chooses its next candidate.');
+    if (!folderless(entry.command) && entry.cwd === null && entry.destination === null)
+      fail('An unavailable invocation directory requires an explicit absolute destination.');
+    if (folderless(entry.command) && (entry.destination !== null || entry.workspace !== null))
+      fail('A collection or re-critique does not create a solve workspace.');
+    if (entry.relocated !== undefined && (folderless(entry.command) || !entry.workflow?.runId))
+      fail('Only an attempt with a run has a results folder to relocate.');
+    if (
+      entry.workflow &&
+      (entry.workflow.invocationId !== entry.invocationId || entry.workflow.command !== entry.command)
+    )
+      fail('The workflow must belong to this invocation.');
+    if (entry.workspace && !entry.workflow?.runId) fail('Workspace planning follows an admitted run.');
+    if (entry.adoptedFrom && entry.workflow?.phase !== 'finished') fail('Only a finished attempt is adopted.');
+    for (const operation of entry.operations) {
+      if (operation.state !== 'acknowledged') continue;
+      let restored: unknown;
+      try {
+        restored = restoreReceipt(operation.response, entry.workflow);
+      } catch {
+        restored = null;
+      }
+      if (!researchOperations[operation.operation].response.safeParse(restored).success)
+        fail('An acknowledged operation holds the accepted contract receipt.');
+    }
+    for (const keys of [
+      entry.executions.map((v) => v.clientExecutionId),
+      entry.uploads.map((v) => v.id),
+      entry.operations.map((v) => v.key),
+    ])
+      if (new Set(keys).size !== keys.length) fail('Journal identities must be unique.');
+  });
+const accountSchema = z
+  .strictObject({
+    version: z.literal(2),
+    accountId: idSchema,
+    latest: idSchema.nullable(),
+    invocations: z.array(launchInvocationSchema),
+  })
+  .superRefine((account, ctx) => {
+    const ids = account.invocations.map((entry) => entry.invocationId);
+    // An adopted attempt is never the latest: only this profile's own invocations are.
+    const own = ownInvocations(account).map((entry) => entry.invocationId);
+    if (
+      new Set(ids).size !== ids.length ||
+      (account.latest === null ? own.length !== 0 : !own.includes(account.latest))
+    )
+      ctx.addIssue({ code: 'custom', message: 'Latest must name an existing unique invocation.' });
+  });
+/** This profile's own invocations, without the attempts adopted from the local-development profile. */
+export function ownInvocations<T extends Pick<LaunchInvocation, 'adoptedFrom'>>(account: { invocations: T[] }): T[] {
+  return account.invocations.filter((entry) => !entry.adoptedFrom);
+}
+export type LaunchInvocation = z.infer<typeof launchInvocationSchema>;
+export type LaunchExecution = z.infer<typeof launchExecutionSchema>;
+/** A refreshed solve needs a new private directory and upload identities.
+ * Accepted inputs and actual dispatch receipts retain their original identity. */
+export function preparationIntent(
+  executions: LaunchExecution[],
+  taskId: string,
+  awaitingInput: boolean,
+  digest: string,
+  acceptedLabel?: string
+) {
+  if (acceptedLabel) {
+    const accepted = executions.find(
+      (value) =>
+        value.taskId === taskId && value.state === 'intent' && 'input:' + value.clientExecutionId === acceptedLabel
+    );
+    if (accepted) return accepted;
+  }
+  const intent = executions.findLast((value) => value.taskId === taskId && value.state === 'intent');
+  if (awaitingInput && intent?.instructionsSha256 !== undefined && intent.instructionsSha256 !== digest)
+    return undefined;
+  return intent;
+}
+
+export type LaunchUpload = z.infer<typeof launchUploadSchema>;
+export type LaunchAccountJournal = z.infer<typeof accountSchema>;
+export class LaunchJournalError extends Error {
+  readonly reason: 'corrupt' | 'unsafe' | 'busy' | 'conflict' | 'storage';
+  /** The journal that failed, when it is not the active account's own (a claimed guest's retained journal). */
+  accountId?: string;
+  constructor(reason: LaunchJournalError['reason']) {
+    super(`Local journal ${reason}. Existing records were preserved; reconcile this account before starting work.`);
+    this.reason = reason;
+  }
+}
+/**
+ * go-v2 journals are a separate directory: go-v1 journals stay readable and are never rewritten. A release build keeps
+ * its own state beside the development build's, one folder per origin, never mixed: its receipts and attempts belong
+ * to another service.
+ */
+export function launchJournalRoot(
+  env: Readonly<NodeJS.ProcessEnv>,
+  profile: Pick<BuildProfile, 'kind' | 'backendOrigin'> = LOCAL_DEVELOPMENT
+): string {
+  const state = env.XDG_STATE_HOME;
+  const base = state && path.isAbsolute(state) ? state : path.join(os.homedir(), '.local', 'state');
+  return profile.kind === 'release'
+    ? path.join(base, 'coldharvest', releaseStateFolder(profile), 'launch-journals')
+    : path.join(base, 'coldharvest', 'local-development', 'launch-journals');
+}
+export function newLaunchInvocation(
+  command:
+    | { kind: 'go'; path: string | null }
+    | { kind: 'seed'; count: number }
+    | { kind: 'run' }
+    | { kind: 'target' }
+    | { kind: 'recritique' },
+  cwd: string | null,
+  /** #157: a results folder already settled for this command (a GO closed for another candidate hands its own on). */
+  settled: string | null = null
+): LaunchInvocation {
+  return launchInvocationSchema.parse({
+    invocationId: randomUUID(),
+    startKey: randomUUID(),
+    workerId: randomUUID(),
+    createdAt: new Date().toISOString(),
+    command: command.kind,
+    count: command.kind === 'seed' ? command.count : null,
+    cwd,
+    destination:
+      settled ??
+      (command.kind === 'go' && command.path !== null
+        ? path.isAbsolute(command.path)
+          ? path.resolve(command.path)
+          : cwd !== null
+            ? resolveResultsPath(cwd, command.path)
+            : null
+        : null),
+    startRequest: null,
+    startRejected: false,
+    workflow: null,
+    workspace: null,
+    executions: [],
+    uploads: [],
+    operations: [],
+  });
+}
+const same = (left: unknown, right: unknown) => canonicalTransportJson(left) === canonicalTransportJson(right);
+/** A genuinely safe retry gets a new clientExecutionId; one execution only moves forward. */
+function allowedExecutionTransition(from: LaunchExecution['state'], to: LaunchExecution['state']): boolean {
+  if (from === to) return true;
+  const transitions: Record<LaunchExecution['state'], readonly LaunchExecution['state'][]> = {
+    intent: ['authorized'],
+    authorized: ['started', 'stopped', 'rejected_before_execution'],
+    started: ['returned', 'rejected_before_execution', 'unknown', 'stopped', 'interrupted'],
+    unknown: ['returned', 'stopped', 'interrupted'],
+    interrupted: ['returned'],
+    returned: [],
+    rejected_before_execution: [],
+    stopped: ['returned'],
+  };
+  return transitions[from].includes(to);
+}
+/** What one update may never do: rewrite identities, lose a record, or move any record backwards. */
+function checkTransition(before: LaunchInvocation, entry: LaunchInvocation): boolean {
+  if (before.startRejected && !entry.startRejected) return false;
+  if (before.adoptedFrom !== entry.adoptedFrom) return false;
+  for (const key of ['invocationId', 'startKey', 'createdAt', 'command', 'count', 'cwd', 'destination'] as const)
+    if (before[key] !== entry[key]) return false;
+  if (before.startRequest && !same(before.startRequest, entry.startRequest)) return false;
+  if (
+    before.workflow &&
+    (entry.workflow?.id !== before.workflow.id ||
+      entry.workflow.revision < before.workflow.revision ||
+      !same(entry.workflow.plan, before.workflow.plan) ||
+      entry.workflow.cycles.consumed < before.workflow.cycles.consumed ||
+      (before.workflow.runId !== null && entry.workflow.runId !== before.workflow.runId))
+  )
+    return false;
+  if (
+    before.workspace &&
+    (!entry.workspace ||
+      entry.workspace.path !== before.workspace.path ||
+      (before.workspace.creationId !== undefined && entry.workspace.creationId !== before.workspace.creationId) ||
+      (before.workspace.state === 'created' && entry.workspace.state !== 'created'))
+  )
+    return false;
+  // #106: a relocation may move again, but is never forgotten.
+  if (before.relocated !== undefined && entry.relocated === undefined) return false;
+  for (const old of before.executions) {
+    const next = entry.executions.find((v) => v.clientExecutionId === old.clientExecutionId);
+    if (
+      !next ||
+      next.taskId !== old.taskId ||
+      next.instructionsSha256 !== old.instructionsSha256 ||
+      next.provider !== old.provider ||
+      next.mode !== old.mode ||
+      (old.dispatch && !same(next.dispatch, old.dispatch)) ||
+      (old.providerSessionId !== null && next.providerSessionId !== old.providerSessionId) ||
+      !allowedExecutionTransition(old.state, next.state) ||
+      (old.outputFile && next.outputFile !== old.outputFile) ||
+      // An acknowledged failure with an unknown outcome may be followed by the recovered completion; a
+      // completion is final.
+      (old.delivered &&
+        next.delivered !== old.delivered &&
+        !(old.delivered === 'failure' && next.delivered === 'complete')) ||
+      (old.harness && !same(next.harness, old.harness))
+    )
+      return false;
+    for (const request of old.requests) {
+      const saved = next.requests[request.index - 1];
+      if (
+        !saved ||
+        saved.kind !== request.kind ||
+        saved.file !== request.file ||
+        saved.sha256 !== request.sha256 ||
+        saved.byteLength !== request.byteLength ||
+        (request.inputId !== null && saved.inputId !== request.inputId) ||
+        (request.started && !saved.started) ||
+        // #59: a decision not to start a registered request is never taken back.
+        (request.declined && !saved.declined)
+      )
+        return false;
+    }
+  }
+  // Looked up by key and id (the first record of each, as a scan would find it): a capture of thousands of
+  // files is thousands of records, and every journal write checks all of them.
+  const first = <T, K>(values: readonly T[], key: (value: T) => K) => {
+    const found = new Map<K, T>();
+    for (const value of values) if (!found.has(key(value))) found.set(key(value), value);
+    return found;
+  };
+  const operations = first(entry.operations, (value) => value.key);
+  for (const old of before.operations) {
+    const saved = operations.get(old.key);
+    if (
+      !saved ||
+      saved.label !== old.label ||
+      saved.operation !== old.operation ||
+      !same(saved.params, old.params) ||
+      !same(saved.body, old.body) ||
+      (old.state !== 'pending' && !same(saved, old))
+    )
+      return false;
+  }
+  const uploads = first(entry.uploads, (value) => value.id);
+  for (const old of before.uploads) {
+    const next = uploads.get(old.id);
+    if (
+      !next ||
+      !same(
+        { ...next, artifact: null, acknowledgedBytes: 0, finalized: false },
+        { ...old, artifact: null, acknowledgedBytes: 0, finalized: false }
+      ) ||
+      (old.artifact && !same(next.artifact, old.artifact)) ||
+      next.acknowledgedBytes < old.acknowledgedBytes ||
+      (old.finalized && !next.finalized)
+    )
+      return false;
+  }
+  return true;
+}
+
+function errno(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException).code;
+}
+function privateFile(stat: Stats): boolean {
+  return (
+    stat.isFile() &&
+    // An opened old inode has zero links after an atomic replacement. Its complete bytes remain a valid
+    // snapshot; several links still indicate unsafe shared mutable storage.
+    stat.nlink <= 1 &&
+    (process.platform === 'win32' || ((stat.mode & 0o077) === 0 && stat.uid === process.getuid?.()))
+  );
+}
+async function privateDirectory(directory: string): Promise<void> {
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  // Ancestors may be legitimate aliases (for example /var on macOS). The journal directory itself must be
+  // a private owned directory, never a symlink.
+  const info = await fs.lstat(directory);
+  if (
+    !info.isDirectory() ||
+    info.isSymbolicLink() ||
+    (process.platform !== 'win32' && ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.()))
+  )
+    throw new LaunchJournalError('unsafe');
+}
+/** Injectable filesystem primitives permit real disk and rename failure tests without touching user data. */
+export interface LaunchJournalIO {
+  rename: typeof fs.rename;
+  open: typeof fs.open;
+  unlink: typeof fs.unlink;
+}
+const lockOwner = z.object({
+  pid: z.number().int().positive().max(2147483647),
+  acquiredAt: z.iso.datetime(),
+  identity: z.string().nullable().optional(),
+  scope: z.string().nullable(),
+  stage: z.uuid(),
+});
+// A PID (even one with a different start time) proves nothing on a shared home mounted by
+// another host or container. Reclaim only writers in this boot's process namespace.
+async function localProcessScope() {
+  try {
+    if (process.platform === 'linux') {
+      const [boot, namespace] = await Promise.all([
+        fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+        fs.readlink('/proc/self/ns/pid'),
+      ]);
+      if (z.uuid().safeParse(boot.trim()).success && /^pid:\[\d+\]$/.test(namespace))
+        return boot.trim() + ':' + namespace;
+    }
+    if (process.platform === 'darwin') {
+      const { stdout } = await promisify(execFile)('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        timeout: 1500,
+      });
+      if (z.uuid().safeParse(stdout.trim()).success) return stdout.trim();
+    }
+  } catch {
+    // Other hosts and unverifiable historical owners retain the manual recovery path.
+  }
+  return null;
+}
+let localScope: Promise<string | null> | undefined;
+const writerScope = () => (localScope ??= localProcessScope());
+let ownIdentity: Promise<string | null> | undefined;
+const writerIdentity = (pid: number) =>
+  pid === process.pid ? (ownIdentity ??= processIdentity(pid)) : processIdentity(pid);
+
+function validateRecoveredAccount(current: LaunchAccountJournal, value: unknown) {
+  const parsed = accountSchema.safeParse(value);
+  if (!parsed.success || parsed.data.accountId !== current.accountId) throw new LaunchJournalError('corrupt');
+  const next = parsed.data;
+  const added = next.invocations.length === current.invocations.length + 1;
+  if (added) {
+    // An adopted attempt is appended without becoming the latest.
+    const appended = next.invocations.at(-1)!;
+    if (next.latest !== (appended.adoptedFrom ? current.latest : appended.invocationId))
+      throw new LaunchJournalError('conflict');
+  } else if (next.invocations.length !== current.invocations.length || next.latest !== current.latest) {
+    throw new LaunchJournalError('conflict');
+  }
+  // Each journal transaction appends one invocation or advances at most one existing record.
+  // In particular a staged snapshot must never roll back a dispatch or forget retained work.
+  let changed = false;
+  for (const [index, previous] of current.invocations.entries()) {
+    const entry = next.invocations[index]!;
+    if (same(previous, entry)) continue;
+    if (added || changed || !checkTransition(previous, entry)) throw new LaunchJournalError('conflict');
+    changed = true;
+  }
+}
+
+export class LaunchJournal {
+  readonly root: string;
+  private readonly io: LaunchJournalIO;
+  private readonly pending = new Map<string, Promise<void>>();
+  constructor(root: string, io: Partial<LaunchJournalIO> = {}) {
+    this.root = root;
+    this.io = { rename: fs.rename, open: fs.open, unlink: fs.unlink, ...io };
+  }
+  private file(accountId: string): string {
+    if (!idSchema.safeParse(accountId).success) throw new LaunchJournalError('unsafe');
+    return path.join(this.root, `${accountId}.json`);
+  }
+  async load(accountId: string): Promise<LaunchAccountJournal> {
+    const file = this.file(accountId);
+    try {
+      await privateDirectory(this.root);
+      await this.recoverDeadWriter(accountId);
+      return await this.readAccount(file, accountId);
+    } catch (error) {
+      if (error instanceof LaunchJournalError) throw error;
+      throw new LaunchJournalError('storage');
+    }
+  }
+
+  private async readAccount(file: string, accountId: string): Promise<LaunchAccountJournal> {
+    try {
+      const handle = await this.io.open(
+        file,
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+      );
+      try {
+        const info = await handle.stat();
+        if (!privateFile(info)) throw new LaunchJournalError('unsafe');
+        if (info.size > MAX_JOURNAL_BYTES) throw new LaunchJournalError('corrupt');
+        const bytes = await handle.readFile();
+        if (bytes.length > MAX_JOURNAL_BYTES) throw new LaunchJournalError('corrupt');
+        const parsed = accountSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
+        if (!parsed.success || parsed.data.accountId !== accountId) throw new LaunchJournalError('corrupt');
+        return parsed.data;
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (errno(error) === 'ENOENT') return { version: 2, accountId, latest: null, invocations: [] };
+      if (error instanceof LaunchJournalError) throw error;
+      throw new LaunchJournalError(error instanceof SyntaxError || error instanceof TypeError ? 'corrupt' : 'storage');
+    }
+  }
+  async latest(accountId: string): Promise<LaunchInvocation | null> {
+    const account = await this.load(accountId);
+    return account.invocations.find((entry) => entry.invocationId === account.latest) ?? null;
+  }
+  /** A missing or malformed owner record never supplies authority to break a live lock. */
+  private async deadWriter(lock: string) {
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(lock, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    } catch (error) {
+      if (errno(error) === 'ENOENT') return null;
+      throw new LaunchJournalError('unsafe');
+    }
+    try {
+      const stat = await handle.stat();
+      if (!privateFile(stat) || stat.size > 4096) throw new LaunchJournalError('unsafe');
+      const text = await handle.readFile('utf8');
+      let owner;
+      try {
+        owner = lockOwner.safeParse(JSON.parse(text));
+      } catch {
+        return null;
+      }
+      if (!owner.success || !owner.data.scope || owner.data.scope !== (await writerScope())) return null;
+      try {
+        process.kill(owner.data.pid, 0);
+        if (!owner.data.identity) return null;
+        const current = await writerIdentity(owner.data.pid);
+        if (!current || owner.data.identity === current) return null;
+      } catch (error) {
+        if (errno(error) !== 'ESRCH') return null;
+      }
+      return owner.data;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async recoverDeadWriter(accountId: string) {
+    const file = this.file(accountId);
+    const lock = file + '.lock';
+    if (!(await this.deadWriter(lock))) return;
+    await protectJournalWrite(async () => {
+      // Serialize reclaimers across processes. The dead writer's original sentinel stays in place
+      // throughout recovery, so even an older client cannot start a new transaction here.
+      const until = performance.now() + 2000;
+      let release;
+      for (;;) {
+        try {
+          // The filename identifies this account within this lock root, even across different
+          // mount paths for the same state directory.
+          release = await acquirePathLock(this.root, path.resolve(path.parse(process.execPath).root, accountId));
+          break;
+        } catch (error) {
+          if (!(error instanceof PathLockBusy)) throw error;
+          if (performance.now() >= until) throw new LaunchJournalError('busy');
+          await delay(25);
+        }
+      }
+      try {
+        const owner = await this.deadWriter(lock);
+        if (!owner) return;
+        const staged = (await fs.readdir(this.root)).filter(
+          (name) => name.startsWith(accountId + '.json.') && name.endsWith('.tmp')
+        );
+        if (staged.length > 1) throw new LaunchJournalError('conflict');
+        const name = staged[0];
+        if (name) {
+          const id = name.slice((accountId + '.json.').length, -4);
+          if (owner.stage !== id) throw new LaunchJournalError('conflict');
+          const temporary = path.join(this.root, name);
+          const current = await this.readAccount(file, accountId);
+          const handle = await fs.open(
+            temporary,
+            constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+          );
+          let complete = false;
+          try {
+            const stat = await handle.stat();
+            if (!privateFile(stat) || stat.size > MAX_JOURNAL_BYTES) throw new LaunchJournalError('unsafe');
+            const bytes = await handle.readFile();
+            let value: unknown;
+            try {
+              value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+              complete = true;
+            } catch (error) {
+              if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+            }
+            if (complete) {
+              validateRecoveredAccount(current, value);
+              await handle.sync();
+            }
+          } finally {
+            await handle.close();
+          }
+          // Keep interrupted bytes privately for diagnosis. Only a complete account can be installed.
+          await this.io.rename(temporary, complete ? file : temporary + '.' + randomUUID() + '.partial');
+        }
+        await this.syncDirectory();
+        await this.io.unlink(lock);
+      } finally {
+        await release();
+      }
+    });
+  }
+
+  private async syncDirectory() {
+    if (process.platform === 'win32') return;
+    const directory = await fs.open(this.root, constants.O_RDONLY);
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  }
+
+  private async transaction(accountId: string, change: (account: LaunchAccountJournal) => void): Promise<void> {
+    // Independent provider callbacks share one journal instance. Its writes are queued; other instances
+    // wait briefly for the exclusive lock before any transaction starts.
+    const prior = this.pending.get(accountId) ?? Promise.resolve();
+    const work = protectJournalWrite(() => prior.then(() => this.commit(accountId, change)));
+    const settled = work.catch(() => {});
+    this.pending.set(accountId, settled);
+    try {
+      await work;
+    } catch (error) {
+      if (error instanceof LaunchJournalError) throw error;
+      // A storage error is deliberately not evidence that no commit occurred: recovery rereads before any
+      // dispatch decision.
+      throw new LaunchJournalError('storage');
+    } finally {
+      if (this.pending.get(accountId) === settled) this.pending.delete(accountId);
+    }
+  }
+  private async commit(accountId: string, change: (account: LaunchAccountJournal) => void): Promise<void> {
+    const file = this.file(accountId);
+    await privateDirectory(this.root);
+    const lock = `${file}.lock`;
+    let held: fs.FileHandle;
+    const until = performance.now() + 2000;
+    for (;;) {
+      try {
+        held = await fs.open(lock, 'wx', 0o600);
+        break;
+      } catch (error) {
+        if (errno(error) !== 'EEXIST') throw new LaunchJournalError('storage');
+        await this.recoverDeadWriter(accountId);
+        const remaining = until - performance.now();
+        if (remaining <= 0) throw new LaunchJournalError('busy');
+        // Only acquisition is retried. Once acquired, the callback, rename and flush run exactly once.
+        await delay(Math.min(25, remaining));
+      }
+    }
+    const stage = randomUUID();
+    const temporary = `${file}.${stage}.tmp`;
+    try {
+      await held.writeFile(
+        JSON.stringify({
+          pid: process.pid,
+          acquiredAt: new Date().toISOString(),
+          identity: await writerIdentity(process.pid),
+          scope: await writerScope(),
+          stage,
+        })
+      );
+      await held.sync();
+      const pending = await fs.readdir(this.root);
+      if (pending.some((name) => name.startsWith(`${accountId}.json.`) && name.endsWith('.tmp')))
+        throw new LaunchJournalError('storage'); // A failed commit is retained for explicit reconciliation.
+      const account = await this.readAccount(file, accountId);
+      change(account);
+      const validated = accountSchema.safeParse(account);
+      if (!validated.success) throw new LaunchJournalError('conflict');
+      const bytes = Buffer.from(JSON.stringify(validated.data));
+      if (bytes.length > MAX_JOURNAL_BYTES) throw new LaunchJournalError('storage');
+      const staged = await fs.open(temporary, 'wx', 0o600);
+      try {
+        await staged.writeFile(bytes);
+        await staged.sync();
+      } finally {
+        await staged.close();
+      }
+      // The whole account is replaced atomically. On a directory-sync failure the rename may already have
+      // succeeded: callers reread, and never infer that an exception permits repeating a dispatch.
+      await this.io.rename(temporary, file);
+      await this.syncDirectory();
+    } catch (error) {
+      if (error instanceof LaunchJournalError) throw error;
+      throw new LaunchJournalError('storage');
+    } finally {
+      // A failed staged write can hold otherwise unrecorded returned work. It is preserved; later
+      // mutations fail closed until recovery reconciles it.
+      await held.close();
+      await this.io.unlink(lock);
+    }
+  }
+  /**
+   * The account's journal as stored, read without taking its lock or recovering a dead writer: another profile's
+   * journal is only read, never changed. An unfinished write there is refused.
+   */
+  async readOnly(accountId: string): Promise<LaunchAccountJournal> {
+    const file = this.file(accountId);
+    try {
+      // A held lock or a staged write may still be finished; a recovered write's kept `.partial` bytes are history.
+      const pending = await fs.readdir(this.root);
+      if (
+        pending.some(
+          (name) =>
+            name === `${accountId}.json.lock` || (name.startsWith(`${accountId}.json.`) && name.endsWith('.tmp'))
+        )
+      )
+        throw new LaunchJournalError('busy');
+      return await this.readAccount(file, accountId);
+    } catch (error) {
+      if (error instanceof LaunchJournalError) throw error;
+      if (errno(error) === 'ENOENT') return { version: 2, accountId, latest: null, invocations: [] };
+      throw new LaunchJournalError('storage');
+    }
+  }
+  /**
+   * #156: appends a finished attempt solved under the local-development profile. It never becomes the latest, and
+   * one this journal already holds (adopted or its own) is left as it is: a second adoption changes nothing.
+   */
+  async adopt(accountId: string, entry: LaunchInvocation): Promise<boolean> {
+    const parsed = launchInvocationSchema.safeParse(entry);
+    if (!parsed.success || !parsed.data.adoptedFrom) throw new LaunchJournalError('conflict');
+    let added = false;
+    await this.transaction(accountId, (account) => {
+      if (account.invocations.some((item) => item.invocationId === entry.invocationId)) return;
+      account.invocations.push(parsed.data);
+      added = true;
+    });
+    return added;
+  }
+  async create(accountId: string, entry: LaunchInvocation): Promise<void> {
+    const parsed = launchInvocationSchema.safeParse(entry);
+    if (!parsed.success || parsed.data.adoptedFrom) throw new LaunchJournalError('conflict');
+    await this.transaction(accountId, (account) => {
+      const prior = account.invocations.find((item) => item.invocationId === entry.invocationId);
+      if (prior) {
+        if (!same(prior, parsed.data)) throw new LaunchJournalError('conflict');
+        return; // An idempotent old start never steals `latest` from a newer invocation.
+      }
+      account.invocations.push(parsed.data);
+      account.latest = entry.invocationId;
+    });
+  }
+  async update(accountId: string, invocationId: string, change: (entry: LaunchInvocation) => void): Promise<void> {
+    await this.transaction(accountId, (account) => {
+      const entry = account.invocations.find((item) => item.invocationId === invocationId);
+      if (!entry) throw new LaunchJournalError('conflict');
+      const before = structuredClone(entry);
+      change(entry);
+      if (!checkTransition(before, entry)) throw new LaunchJournalError('conflict');
+    });
+  }
+}
+
+/** Guest journals remain in their original private namespace after a server-confirmed claim.
+ * Only entries with a server workflow are associated as historical research; never replay
+ * an unacknowledged request from a retired guest.
+ */
+export type LocalLaunchInvocation = LaunchInvocation & { localAccountId: string };
+export async function localLaunchHistory(
+  journal: LaunchJournal,
+  accountId: string,
+  claimedGuests: readonly string[] = []
+) {
+  const entries: LocalLaunchInvocation[] = [];
+  for (const localAccountId of [accountId, ...claimedGuests]) {
+    const { invocations } = await journal.load(localAccountId).catch((error: unknown) => {
+      if (error instanceof LaunchJournalError) error.accountId ??= localAccountId;
+      throw error;
+    });
+    entries.push(
+      ...invocations
+        .filter((entry) => localAccountId === accountId || entry.workflow !== null)
+        .map((entry) => ({ ...entry, localAccountId }))
+    );
+  }
+  // Claimed guests' and adopted attempts are ordered with this machine's own by when they were started.
+  return claimedGuests.length || entries.some((entry) => entry.adoptedFrom)
+    ? entries.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+    : entries;
+}

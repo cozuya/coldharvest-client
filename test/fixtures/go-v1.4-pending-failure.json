@@ -1,0 +1,1030 @@
+{
+  "sourceRevision": "go-v1.4",
+  "sourceCommit": "bbc7a11130f68fa4ed5f5c59f5f9c250b5cbfd4c",
+  "artifactSha256": "fbc87e6edec5e7b982312c75aa0bd8a43a93b23801c8a5f067b01c7f52441e7d",
+  "synthetic": true,
+  "profile": {
+    "format": "execution-profile-v2",
+    "revision": "synthetic-solve-v2",
+    "role": "solve",
+    "modelPolicy": {
+      "id": "00000000-0000-4000-8000-00000000000b",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "promptPolicy": {
+      "id": "00000000-0000-4000-8000-00000000000b",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "model": {
+      "provider": "openai",
+      "mode": "subscription",
+      "modelId": "synthetic-model-only",
+      "effort": "high",
+      "capabilities": [
+        "retrieval",
+        "isolated_context",
+        "structured_output",
+        "files"
+      ]
+    },
+    "thinking": "provider_default",
+    "limits": {
+      "deadlineMs": 5400000,
+      "maxToolCalls": 100,
+      "maxSearchCalls": null,
+      "maxFetchCalls": null,
+      "maxOutputTokens": null,
+      "maxReasoningTokens": null,
+      "tokenEnforcement": "none"
+    },
+    "computation": {
+      "kind": "sandboxed_execution",
+      "mode": "native_sandbox",
+      "network": "denied",
+      "limits": {
+        "maxCommands": 200,
+        "commandWallMs": 600000,
+        "scratchBytes": 2147483648,
+        "commandOutputBytes": 262144,
+        "totalOutputBytes": 16777216,
+        "maxFiles": 128,
+        "maxFileBytes": 4194304
+      }
+    }
+  },
+  "request": {
+    "protocol": "go-v1",
+    "idempotencyKey": "00000000-0000-4000-8000-0000000007d0",
+    "executionId": "00000000-0000-4000-8000-000000000007",
+    "dispatchId": "00000000-0000-4000-8000-000000000008",
+    "taskRevision": 3,
+    "reason": "provider_failure",
+    "executionStatus": "interrupted",
+    "observation": {
+      "observedModelId": "synthetic-model-only",
+      "adapter": "synthetic-emulator",
+      "adapterVersion": "1",
+      "providerRequestId": null,
+      "providerSessionId": null,
+      "observedTools": [
+        "shell"
+      ],
+      "usage": {
+        "inputTokens": 2000,
+        "outputTokens": 900,
+        "cachedTokens": null,
+        "costMicrousd": null
+      },
+      "profile": {
+        "profileSha256": "395bd66a2be31d3f1668c66ea85b2e0f51be9f3966128ce68b7222ca34ae2c96",
+        "role": "solve",
+        "provider": "openai",
+        "mode": "subscription",
+        "requested": {
+          "modelId": "synthetic-model-only",
+          "effort": "high",
+          "thinking": "provider_default"
+        },
+        "effective": {
+          "effort": "high",
+          "thinking": "provider_default"
+        },
+        "elapsedMs": 60000,
+        "toolCalls": 0,
+        "retrieval": {
+          "searchCalls": 0,
+          "fetchCalls": 0,
+          "failedSearchCalls": 0,
+          "failedFetchCalls": 0
+        },
+        "reasoningTokens": null,
+        "outputAccounting": "unavailable",
+        "termination": "computation_budget",
+        "estimate": null,
+        "providerSubmission": "submitted",
+        "computation": {
+          "mode": "native_sandbox",
+          "sandbox": {
+            "harness": "codex",
+            "harnessVersion": "synthetic-0.0.0",
+            "engine": "synthetic-sandbox",
+            "networkDenied": true,
+            "readConfinement": "deny_list",
+            "profileSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "enforcement": {
+            "commands": "observed",
+            "commandWallTime": "observed",
+            "scratchBytes": "observed",
+            "outputBytes": "observed",
+            "files": "observed"
+          },
+          "commands": 2,
+          "failedCommands": 0,
+          "commandWallMs": 1200,
+          "maxCommandWallMs": 1200,
+          "outputBytes": 81,
+          "truncatedOutputs": 1,
+          "scratchBytes": 4096,
+          "producedFiles": 129,
+          "budget": "files"
+        }
+      }
+    },
+    "partialOutput": null,
+    "computation": {
+      "log": {
+        "id": "00000000-0000-4000-8000-0000000007d1",
+        "sha256": "943d8c14c9cba9d96c42b8081cb1ef1dd260e978afcda401b5e4ed133e153cdd",
+        "byteLength": 19971
+      }
+    }
+  },
+  "log": {
+    "format": "computation-log-v1",
+    "mode": "native_sandbox",
+    "commands": [
+      {
+        "sequence": 1,
+        "command": "python3 check.py",
+        "commandTruncated": false,
+        "commandBytes": 16,
+        "commandSha256": "fb8c8aef0c6e7ef474d88fdad30b85a2bacce56dba17216e767e8dee9981f356",
+        "cwd": "<scratch>",
+        "exitCode": 0,
+        "durationMs": 1200,
+        "output": {
+          "stdout": {
+            "id": "00000000-0000-4000-8000-00000000000a",
+            "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+            "byteLength": 27
+          },
+          "stderr": {
+            "id": "00000000-0000-4000-8000-00000000000a",
+            "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+            "byteLength": 27
+          }
+        },
+        "truncated": false
+      },
+      {
+        "sequence": 2,
+        "command": "search --bounded 11",
+        "commandTruncated": false,
+        "commandBytes": 19,
+        "commandSha256": "2746aa7352940473fb9a06d30046fe990db8402d0dc8ffd209b5c08c760736f8",
+        "cwd": "<scratch>/work",
+        "exitCode": null,
+        "durationMs": null,
+        "output": {
+          "combined": {
+            "id": "00000000-0000-4000-8000-00000000000a",
+            "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+            "byteLength": 27
+          }
+        },
+        "truncated": true
+      }
+    ],
+    "omittedCommands": 0,
+    "files": [
+      {
+        "path": "runtime/cache/file-0",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003e8",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-1",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003e9",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-2",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003ea",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-3",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003eb",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-4",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003ec",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-5",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003ed",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-6",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003ee",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-7",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003ef",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-8",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f0",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-9",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f1",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-10",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f2",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-11",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f3",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-12",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f4",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-13",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f5",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-14",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f6",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-15",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f7",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-16",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f8",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-17",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003f9",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-18",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003fa",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-19",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003fb",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-20",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003fc",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-21",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003fd",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-22",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003fe",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-23",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-0000000003ff",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-24",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000400",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-25",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000401",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-26",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000402",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-27",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000403",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-28",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000404",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-29",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000405",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-30",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000406",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-31",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000407",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-32",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000408",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-33",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000409",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-34",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000040a",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-35",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000040b",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-36",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000040c",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-37",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000040d",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-38",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000040e",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-39",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000040f",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-40",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000410",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-41",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000411",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-42",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000412",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-43",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000413",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-44",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000414",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-45",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000415",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-46",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000416",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-47",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000417",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-48",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000418",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-49",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000419",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-50",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000041a",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-51",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000041b",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-52",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000041c",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-53",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000041d",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-54",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000041e",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-55",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000041f",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-56",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000420",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-57",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000421",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-58",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000422",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-59",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000423",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-60",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000424",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-61",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000425",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-62",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000426",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-63",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000427",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-64",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000428",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-65",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000429",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-66",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000042a",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-67",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000042b",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-68",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000042c",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-69",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000042d",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-70",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000042e",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-71",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000042f",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-72",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000430",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-73",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000431",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "runtime/cache/file-74",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000432",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-75",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000433",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-76",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000434",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-77",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000435",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-78",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000436",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-79",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000437",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-80",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000438",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-81",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000439",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-82",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000043a",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-83",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000043b",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-84",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000043c",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-85",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000043d",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-86",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000043e",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-87",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000043f",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-88",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000440",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-89",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000441",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-90",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000442",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-91",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000443",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-92",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000444",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-93",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000445",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-94",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000446",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-95",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000447",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-96",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000448",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-97",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-000000000449",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-98",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000044a",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-99",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000044b",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-100",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000044c",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-101",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000044d",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-102",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000044e",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      },
+      {
+        "path": "scratch/research-103",
+        "artifact": {
+          "id": "00000000-0000-4000-8000-00000000044f",
+          "sha256": "808cee8518a49d98d713a23b9cc6b3460dc6436af4992bf16c4644e7a8e859d1",
+          "byteLength": 27
+        }
+      }
+    ],
+    "omittedFiles": {
+      "unsafePath": 0,
+      "fileLimit": 0,
+      "sizeLimit": 0
+    }
+  }
+}

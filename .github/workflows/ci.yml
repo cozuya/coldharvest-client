@@ -1,0 +1,141 @@
+name: Client checks
+
+# GitHub-hosted runners only. This repository is public: a pull request, a fork's included, can change this file, so
+# no job may ever run anywhere but GitHub's hosted pool. Pull requests get a read-only token and no secrets.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a branch or pull request supersedes its queued or running check. A rerun (attempt 2 or later) has a
+# group of its own: rerunning an older push never cancels the current tip's check.
+concurrency:
+  group: client-checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}${{ github.run_attempt != '1' && format('-rerun-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: client-checks-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        # A pull request runs Linux only; macOS runs for pushes to main and manual runs (and the release archives
+        # build on macOS for a tag, in standalone.yml). An exclusion only removes a combination.
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}
+    runs-on: ${{ matrix.os }}
+    # Two lanes of about ten minutes each on a fast host; a hosted runner has fewer cores. The limit stops a hung job.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create private run directory
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A short private path also keeps Unix-socket fixtures below pathname limits.
+          root=$(mktemp -d /tmp/ch-client.XXXXXX)
+          chmod 700 "$root"
+          echo "Owned CI directory: $root"
+          for lane in minimum current; do
+            mkdir "$root/setup-$lane"
+            touch "$root/setup-$lane/npmrc" "$root/setup-$lane/global-npmrc"
+          done
+          printf '%s:%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$root/.client-ci-owned"
+          printf 'CH_CI_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          # The lanes' Git: the first on PATH with --no-lazy-fetch (a hosted macOS image's system Git predates it).
+          # None found: the lanes fail on their own Git check.
+          while IFS= read -r git; do
+            if "$git" --no-lazy-fetch version >/dev/null 2>&1; then
+              echo "Lane Git: $git ($("$git" --version))"
+              printf 'CH_CI_GIT=%s\n' "$git" >> "$GITHUB_ENV"
+              break
+            fi
+          done < <(type -ap git)
+      - uses: actions/setup-node@v4
+        id: node_minimum
+        with:
+          node-version: '24.12.0'
+      - uses: pnpm/action-setup@v4
+        id: pnpm_minimum
+        env:
+          PNPM_CONFIG_STORE_DIR: ${{ env.CH_CI_ROOT }}/setup-minimum/store
+          npm_config_store_dir: ${{ env.CH_CI_ROOT }}/setup-minimum/store
+          NPM_CONFIG_USERCONFIG: ${{ env.CH_CI_ROOT }}/setup-minimum/npmrc
+          NPM_CONFIG_GLOBALCONFIG: ${{ env.CH_CI_ROOT }}/setup-minimum/global-npmrc
+          NPM_CONFIG_CACHE: ${{ env.CH_CI_ROOT }}/setup-minimum/cache
+          PNPM_HOME: ${{ env.CH_CI_ROOT }}/setup-minimum/home
+          XDG_CACHE_HOME: ${{ env.CH_CI_ROOT }}/setup-minimum/cache
+          XDG_CONFIG_HOME: ${{ env.CH_CI_ROOT }}/setup-minimum/config
+          XDG_DATA_HOME: ${{ env.CH_CI_ROOT }}/setup-minimum/data
+          XDG_STATE_HOME: ${{ env.CH_CI_ROOT }}/setup-minimum/state
+        with:
+          dest: ${{ env.CH_CI_ROOT }}/pnpm-minimum
+          run_install: false
+      - name: Minimum Node checks
+        id: minimum
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-lanes.mts run minimum "$(command -v pnpm)"
+      - uses: actions/setup-node@v4
+        id: node_current
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        with:
+          node-version: '24'
+          check-latest: true
+      - uses: pnpm/action-setup@v4
+        id: pnpm_current
+        if: ${{ !cancelled() && steps.node_current.outcome == 'success' }}
+        env:
+          PNPM_CONFIG_STORE_DIR: ${{ env.CH_CI_ROOT }}/setup-current/store
+          npm_config_store_dir: ${{ env.CH_CI_ROOT }}/setup-current/store
+          NPM_CONFIG_USERCONFIG: ${{ env.CH_CI_ROOT }}/setup-current/npmrc
+          NPM_CONFIG_GLOBALCONFIG: ${{ env.CH_CI_ROOT }}/setup-current/global-npmrc
+          NPM_CONFIG_CACHE: ${{ env.CH_CI_ROOT }}/setup-current/cache
+          PNPM_HOME: ${{ env.CH_CI_ROOT }}/setup-current/home
+          XDG_CACHE_HOME: ${{ env.CH_CI_ROOT }}/setup-current/cache
+          XDG_CONFIG_HOME: ${{ env.CH_CI_ROOT }}/setup-current/config
+          XDG_DATA_HOME: ${{ env.CH_CI_ROOT }}/setup-current/data
+          XDG_STATE_HOME: ${{ env.CH_CI_ROOT }}/setup-current/state
+        with:
+          dest: ${{ env.CH_CI_ROOT }}/pnpm-current
+          run_install: false
+      - name: Current Node checks
+        id: current
+        if: ${{ !cancelled() && steps.pnpm_current.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-lanes.mts run current "$(command -v pnpm)"
+      - name: Require both Node results
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        shell: bash
+        env:
+          CH_CI_MINIMUM_OUTCOMES: ${{ steps.node_minimum.outcome }},${{ steps.pnpm_minimum.outcome }},${{ steps.minimum.outcome }}
+          CH_CI_CURRENT_OUTCOMES: ${{ steps.node_current.outcome }},${{ steps.pnpm_current.outcome }},${{ steps.current.outcome }}
+        run: node scripts/ci-lanes.mts report
+      - name: Retain lane receipts and complete command logs
+        id: artifacts
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-checks-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CH_CI_ROOT }}/results
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove owned temporary files
+        if: ${{ always() && steps.prepare.outcome == 'success' && steps.artifacts.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CH_CI_ROOT" == /tmp/ch-client.* && -d "$CH_CI_ROOT" && ! -L "$CH_CI_ROOT" ]]
+          [[ "$(cat "$CH_CI_ROOT/.client-ci-owned")" == "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+          rm -rf -- "$CH_CI_ROOT"

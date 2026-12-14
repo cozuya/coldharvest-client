@@ -1,0 +1,137 @@
+# ColdHarvest client specification
+
+Issue #4 — unattended local go, latest-only resume, and admin seed
+is authoritative for the current local research slice. Its C01–C11 events cover offline login checks,
+development receipts/settings, provider execution, automatic selection and a fresh prior-resolution screen, independent
+initial solves and critiques, complete retention, capacity stops and argumentless latest-only recovery.
+Issue #5 authorizes its sequential implementation
+batches; a specification or accepted server contract is not evidence that the client works yet.
+
+Issue #4 supersedes conflicting portions of the broader client issue #1:
+no quota/balance preflight, random scouting provider, per-target/stage consent or `resume --path`.
+`go` authorizes the bounded initial workflow. Fresh novelty passes before target reveal; solving starts
+immediately. Additional search batches still require explicit Continue. Setup owns one-time disclosures.
+Issue #1 still governs unchanged installation, packaging, Clack quality, privacy, independent contexts
+and later features. Optional round 2, repository creation and Lean/verify are deferred. `run <problem>`
+([server #41](https://github.com/cozuya/coldharvest/issues/41)) adds one attempt on a named catalog problem; `target` resolves the participant's own description into one exact
+statement first and starts that attempt only after an explicit Yes on the proposal shown.
+
+## Scope ownership
+
+- Client #4: current behavior; client #5: implementation and acceptance.
+- [Server #7](https://github.com/cozuya/coldharvest/issues/7): service state/API behavior; [server #16](https://github.com/cozuya/coldharvest/issues/16): companion implementation.
+- [Accepted server contract handoff](https://github.com/cozuya/coldharvest/issues/24#issuecomment-6506030876): immutable `go-v1.4` package, fixtures, source commit and digest (server #24 S01; the earlier [go-v1.3 handoff](https://github.com/cozuya/coldharvest/issues/20#issuecomment-6475664198) remains historical). Consume this artifact rather than copying transport DTOs or importing a sibling checkout at runtime.
+- Client #2: delivered installation/login-placeholder/pong foundation, retained until explicitly replaced by later batches.
+- [Main project #2](https://github.com/cozuya/coldharvest/issues/2): broader product, website and publication; [main #3](https://github.com/cozuya/coldharvest/issues/3): future funded gateway; [server #6](https://github.com/cozuya/coldharvest/issues/6): future production website authentication.
+
+The unpublished `LOCAL DEVELOPMENT` build remains fixed to `http://127.0.0.1:3030`. Issues #4/#5
+extend the older handshake exception to an explicitly labelled development receipt and local research.
+This is not public OAuth or an endpoint selector; production artifacts must exclude the development path.
+
+Keep this file as the specification entry point, not a second API or behavior specification. Tests and receipts must
+distinguish deterministic provider fixtures, actual packed-client/server/Mongo integration, and live
+provider checks. `AGENTS.md` says when an agent may run live checks. No ordinary tests/CI may spend
+subscriptions or API funds.
+
+The owner's 2026-10-27 execution-limit change raises the default per-task retrieval ceiling to 100
+and task deadline to 90 minutes (5,400,000 ms), including derived provider controls. It does not
+change candidate-cycle allowances, provider dispatch permissions, unknown-state recovery, probe
+or HTTP deadlines, heartbeat/lease intervals, cancellation cleanup or the pinned service contract.
+
+The owner's 2026-10-28 first-publication task authorizes a separate `npm-preview/` package:
+an offline `inspect <directory>` utility for extracted exports, released as `coldharvest@next`.
+It shares no development-client runtime, service contracts, profiles or research workflows.
+The root package remains private; its installation and execution behavior is unchanged.
+
+Client #11 owns the client implementation
+of role profiles and Codex 0.164.0 compatibility, paired with server #20. Its C00/C01 interface work
+was implemented against the immutable go-v1.3 B01 contract; existing go-v1.2 inputs, archives and
+public-preview separation remain intact. Contract parsing alone does not enable execution: the
+native executors enforce role profiles and observed budgets; API executors enforce provider caps
+and cumulative continuation budgets. Client #15 C02 replaced the advertised revision with go-v1.4 (below). Operator
+activation, installed-client replacement and live research require separate authorization.
+
+Client #15 delivered the go-v1.4 client
+([server #23](https://github.com/cozuya/coldharvest/issues/23)) in batches C00–C10:
+native harness versions are recorded rather than gated, with behaviour checks naming any missing
+capability and observed version (C01). The immutable go-v1.4 contract is pinned and new starts and
+takeovers advertise go-v1.4 (C02). Negotiation is exact: this client never starts or resumes work
+under a go-v1.3 profiled plan, while those invocations stay readable and their evidence transferable.
+The Codex and Claude Code adapters run a computation-enabled solve inside each CLI's own sandbox, in a
+fresh scratch directory separate from private evidence, after non-inference sandbox readiness checks
+(C03, C04). Their commands, outputs and produced files are captured, bounded by the pinned limits and
+uploaded as the go-v1.4 computation log; critiques receive that evidence in contract order (C05).
+#157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
+asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and
+synced it at the next start (C06); never-answered stayed off. `go` does not prompt. The
+plan summary uses the invocation-pinned answer, including on resume after a setting change.
+go-v1.4 runs use parallel provider lanes (C07): one task at a time per provider, with
+both initial solves able to run together. A returned candidate can be reviewed as soon as
+its designated provider is free. Service mutations and heartbeat renewals share a queue;
+provider calls do not. Cancellation drains both lanes before reconciliation, and restart
+reconciles each retained execution without repeating uncertain work. Solo and legacy invocations
+keep their sequential driver. During parallel work, public workspace reconstruction happens at
+round end or recovery; each task's private and central evidence is retained as it settles.
+Dual failure recovery (C08) lets task-local provider and evidence failures settle independently;
+healthy in-flight work finishes and its surviving candidates receive opposite-provider reviews.
+Only a proven pre-submission capacity rejection can retry on explicit bare `resume`.
+A quota response received after submission stays unknown. Unknown work is never retried:
+`resume` first reconciles retained evidence, then offers a default-no confirmation to abandon
+each exact unknown solve or critique. The prompt explains that work may still be running or billed
+without a visible result. Noninteractive resume cannot confirm abandonment. A saved confirmation
+replays only for its original execution; late evidence remains transferable after abandonment
+without reopening that slot. A lost lease or participant cancellation stops both lanes and
+drains their captures before recovery. Closure names contributing, failed and abandoned providers.
+A non-laned step reported `interrupted` (#54) has nothing to reconcile: `resume` explains why the invocation is stuck
+and offers a default-no choice to close that attempt (no provider call). A journaled closure replays only for its
+original execution, even without a terminal; see [selected attempts](selected-attempts.md).
+
+The C09 qualification matrix uses installed native/API emulators against the exact accepted
+Fastify server and isolated Mongo; no live provider calls occur in tests. See
+[test execution](test-performance.md) for maintained coverage and the historical C09 receipt
+for its recorded commit/artifact, review, CI and pass/skip identities. The
+[C10 operator handoff](next-version-client-operator.md) prepares exact-package installation,
+every-role metadata readiness and the separately authorized parallel dogfood. It performs no
+owner installation, activation or inference, and never resumes invocation 10.
+
+Client #22 hardens that implementation
+and its development tooling. The [current status and dated receipt ledger](client-status.md)
+separate the historical C09 package from the current candidate. Its full qualification,
+installation, every-role readiness and live research remain separate owner gates; the old
+C09 receipt does not qualify changed code.
+
+Client #25 governed the bounded reliability
+update across isolated client/server branches. Its [contract and implementation status](reliability-update.md)
+supersedes the historical pin above: new starts use go-v1.5 and the updated 256-file native solve profile.
+Resume preserves the retained go-v1.4 or go-v1.5 plan and its pinned limits. [Client #28](compact-recovery.md)
+supersedes the advertised revision: new starts now use go-v1.6 (compact solves, 400-minute solve deadline,
+execution controls), and go-v1.4/v1.5 plans still resume under their own revisions. Server #41 supersedes it
+again: new starts use go-v1.7 (selected attempts: `run`, `target`), and go-v1.4–v1.6 plans resume under their own revisions.
+Server #46 supersedes it again: new starts use go-v1.8 (target recovery, joint-cap API-key screens, the native
+computation file budget), and go-v1.4–v1.7 plans resume under their own revisions. Server #48 supersedes it again:
+new starts use go-v1.9 (the 400-command native allowance, task-budget-v3 status, computation-log-v4 and
+provider-request accounting on native receipts), and go-v1.4–v1.8 plans resume under their own revisions. Server #54
+supersedes it again: new starts use go-v1.10 (settled definite failures, native joint screen budgets, model-facing
+output rules), and go-v1.4–v1.9 plans resume under their own revisions.
+New snapshots prefer retained research capture bytes and label model-only or transformed copies.
+Final capture never certifies which bytes executed; conflicting model copies remain in the full
+answer archive. Snapshot requests and byte identities survive acknowledgment loss and reconstruction.
+The updated server policy requires owner activation; existing pinned limits and pending evidence remain unchanged.
+
+V3 profiles explicitly request material novelty leads; inaccessible material evidence cannot support
+a clean pass. Selection and handoff separate service receipt timing from unverified model dates and
+do not claim that every citation was freshly fetched. Old pinned grammars and retained receipts
+remain readable; a changed acknowledged preparation is never silently rewritten or redispatched.
+
+Authorized post-run novelty reassessments append a new exact-version assessment. Fresh service
+reads can change current standing without changing workflow completion or its revision. The client
+preserves historical receipts, serializes refreshes and blocks undispatched preparation and solves on an adverse standing;
+in-flight evidence and required critiques remain recoverable. Readable exports append sanitized,
+ordered standing observations separately from immutable research bytes. A retired target's cached
+standing is explicitly historical; it is not presented as a fresh lookup.
+
+New native v3 solve inputs include acknowledged client-probed Python availability. Retries retain
+the original input and timestamp; this adds no computation permission or server certification.
+Readable exports preserve all logical references in immutable alias indexes, group verified
+runtime-root captures separately, and label truncated commands and unknown durations. Bounded
+snapshot selections retain full omitted-entry references and all archived file bytes.

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sh text eol=lf
+test/fixtures/prior-resolution-v1.json -text
+test/fixtures/round-trips/*.json -text
+test/fixtures/streams/*.json.gz binary
+test/fixtures/novelty-lookups/** -text

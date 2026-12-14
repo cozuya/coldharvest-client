@@ -1,0 +1,139 @@
+// #67 H02: why a go-v2 attempt ended, in plain words, for every end that is not a research result. The
+// service names the end by a key (`closeReason`); an end this client does not know is said by its key.
+import type { BuildProfile } from '../profile.ts';
+import { sanitizeTerminalText } from '../text.ts';
+import type { CardRow } from '../ui/card.ts';
+import { modelUnavailableLine } from './model-access.ts';
+import type { LaunchWorkflow } from './session.ts';
+
+/** The ends that are research results or a finished collection: the attempt says it is complete. */
+const complete = new Set(['research_complete', 'collection_complete']);
+
+/** Admission and selection ends: why the target was not worked on. */
+const ends: Readonly<Record<string, string>> = {
+  not_solve_ready:
+    'this target version is not ready for a solve: its catalog entry lacks a frozen exact statement, assumptions, resolution criteria, success standard or source locator',
+  // #67 H08: the catalog admission end for a target whose record holds a proof or refutation.
+  catalog_prior_resolved: 'this target already has a proof or refutation on record',
+  prior_resolution_found: 'its prior-resolution screen found that the exact statement is already resolved',
+  check_incomplete:
+    'its prior-resolution check is incomplete (a lead stayed unresolved or a source could not be read), so no solve was started',
+  inactive_work_type: "the target's work type is not active",
+  record_ineligible: 'the proposed record did not meet the standing-record admission requirements',
+  record_superseded: 'the screen established a stronger result under the same rules',
+  record_disputed: 'the screen found exact source evidence disputing the incumbent',
+  admission_hold: 'the catalog holds this target from new attempts',
+  duplicate: 'the catalog records this target as a duplicate of, or equivalent to, another target',
+  scout_difficulty: 'its selection rating is above the four-star limit',
+  already_attempted: 'this target has already been attempted',
+  unscreened_catalog_target: 'this catalog target has not been screened yet',
+  target_reserved: 'another attempt is working on this target',
+  reservation_lost: 'its reservation of the target was lost',
+  novelty_head_changed: "the target's prior-resolution record changed while it was being screened",
+  preparation_failed: 'its solve preparation failed; its evidence is kept and nothing was repeated',
+  attempt_closed: 'you closed it; its evidence is kept and nothing was repeated',
+  target_withdrawn: 'you withdrew the target request before a target was confirmed',
+  participant_chose_another_candidate: 'you chose another ranked candidate before any work on this one',
+};
+/**
+ * A screen that failed definitely, after its one re-screen where another provider could take it, ends the
+ * attempt with the failed task's settlement cause.
+ */
+const screenCauses: Readonly<Record<string, string>> = {
+  output_contract: "the model's answer did not meet the output contract",
+  provider_refusal: "the provider's safeguards refused it",
+  task_timeout: 'it reached its time limit',
+  participant_interrupted: 'you interrupted it',
+  capacity_exhausted: "the provider's usage allowance was exhausted",
+  retryable_throttle: 'the provider throttled it',
+  unsupported_capability: 'the provider route lacks a capability it needs',
+  input_too_large: 'its input was too long for the model',
+  provider_auth: 'the provider login failed',
+  model_rollback: 'the provider ran a different model',
+  computation_budget: 'it reached its computation budget',
+  local_storage: 'local storage failed',
+  provider_failure: 'the provider failed',
+  authority_lost_before_start: 'its lease was lost before it started',
+};
+
+/** Plain words for an end key; an unknown key is said as it is, made safe for the terminal. */
+export function endReason(reason: string): string {
+  if (Object.hasOwn(ends, reason)) return ends[reason]!;
+  if (Object.hasOwn(screenCauses, reason)) return `its prior-resolution screen failed: ${screenCauses[reason]}`;
+  return `it ended for the reason "${sanitizeTerminalText(reason, { maxLength: 100 })}"`;
+}
+
+/**
+ * #157: a GO that ranks the seed inventory and finds nothing to rank ends without searching instead. It is said
+ * plainly, with the step that can help (`name` is the command to type).
+ */
+const nothingLeft: Readonly<Record<string, (name: string) => string>> = {
+  inventory_exhausted: (name) =>
+    `Nothing left to research: no eligible open problem in your fields is left in the seed inventory for this attempt. Widen your fields with \`${name} setup\`, then run \`${name} go\` again.`,
+  inventory_work_types: (name) =>
+    `Nothing to research: the selected work type has no seed inventory. Choose open problems with \`${name} setup\` (or \`${name} go --work-type open_problem\`), then run \`${name} go\` again.`,
+  inventory_unreadable: (name) =>
+    `Attempt ended without a research result: the seed inventory for your fields could not be read. Try \`${name} go\` again later.`,
+};
+/** The parts of a workflow its end is said from; `tasks` (in creation order, as the service lists them) is optional. */
+type Ended = Pick<LaunchWorkflow, 'command' | 'status' | 'closeReason'> & {
+  readonly tasks?: readonly Pick<LaunchWorkflow['tasks'][number], 'role' | 'state'>[];
+};
+/**
+ * C3: a menu whose scout fails is counted as offered, so after failed scouts the next cycle's menu is empty and the
+ * service ends the GO as `inventory_exhausted`, the same as a selection with nothing left. When the attempt's last
+ * scout failed, both facts are said, without the advice to widen fields: the failure, not the fields, is likely why.
+ */
+const scoutFailed = (workflow: Pick<Ended, 'status' | 'closeReason' | 'tasks'>) => {
+  if (workflow.status !== 'completed' || workflow.closeReason !== 'inventory_exhausted') return false;
+  const last = workflow.tasks?.filter((task) => task.role === 'scout').at(-1);
+  return last !== undefined && ['failed', 'unknown', 'closed'].includes(last.state);
+};
+/** Whether the attempt ended because the seed inventory had nothing for its selection (#157), which is no failure. */
+export const nothingLeftToRank = (workflow: Pick<Ended, 'status' | 'closeReason' | 'tasks'>) =>
+  workflow.status === 'completed' &&
+  (workflow.closeReason === 'inventory_exhausted' || workflow.closeReason === 'inventory_work_types') &&
+  !scoutFailed(workflow);
+
+/** The line that ends an attempt's report: complete, or why it ended without a research result. */
+export function endLine(workflow: Ended, name = 'coldharvest'): string {
+  const what =
+    workflow.command === 'seed' ? 'Collection' : workflow.command === 'recritique' ? 'Re-critique' : 'Attempt';
+  const reason = workflow.closeReason;
+  if (scoutFailed(workflow))
+    return `${what} ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run \`${name} go\` again to start a new attempt.`;
+  if (workflow.status === 'completed' && reason !== null && Object.hasOwn(nothingLeft, reason))
+    return nothingLeft[reason]!(name);
+  // go-v2.55: the plan refused the run's model (Mythos 5.2); this client has recorded it, so the same command again is
+  // staged on the fallback.
+  if (reason === 'model_unavailable') return modelUnavailableLine('claude-mythos-5-2');
+  if (workflow.status === 'completed' && (reason === null || complete.has(reason))) return `${what} complete.`;
+  const said = reason === null ? 'it was closed' : endReason(reason);
+  return workflow.status === 'closed'
+    ? `${what} closed: ${said}.`
+    : `${what} ended without a research result: ${said}.`;
+}
+
+/** Whether the attempt has already ended for a reason that is not a research result (nothing is attempted). */
+export function endedWithoutResearch(workflow: Pick<LaunchWorkflow, 'status' | 'closeReason'>): boolean {
+  return (
+    workflow.status === 'closed' ||
+    (workflow.status === 'completed' && workflow.closeReason !== null && !complete.has(workflow.closeReason))
+  );
+}
+
+/**
+ * C4: research is public. A release build's origin is the website, where a target's page lists its runs once public
+ * reads include them: a run that dispatched a solve, once it has ended and started at least 30 minutes ago (the
+ * service's `publicRunFilter`). A development build has no website origin and shows none.
+ */
+export function publicPageRows(
+  profile: Pick<BuildProfile, 'kind' | 'backendOrigin'>,
+  targetNo: number | null
+): CardRow[] {
+  if (profile.kind !== 'release' || targetNo === null) return [];
+  return [
+    { label: 'Public page', value: new URL(`/catalog/${targetNo}`, profile.backendOrigin).href, exact: true },
+    'A run that reaches its solve appears there once it has ended, and no sooner than 30 minutes after it started.',
+  ];
+}

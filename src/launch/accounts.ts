@@ -1,0 +1,530 @@
+// The go-v2 local account: the development receipt, the settings the service last acknowledged and the
+// provider keys. A separate file from the go-v1 account store, which stays readable and is never rewritten.
+import { type ModelAccessEntry, storedModelAccessSchema, withModelAccess } from './model-access.ts';
+import { LOCAL_DEVELOPMENT, releaseStateFolder, type BuildProfile } from '../profile.ts';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  accountSettingsSchema,
+  canonicalTransportJson,
+  idSchema,
+  instantSchema,
+  loginResponseSchema,
+  accountAuthorizationResponseSchema,
+} from '@coldharvest/contracts/go-v2';
+import { accountFile, providerKeySchema } from '../persistence/accounts.ts';
+import { PrivateStore, PrivateStoreError } from '../persistence/private-store.ts';
+import { targetSourceSchema } from './target-source.ts';
+
+export const launchAccountSchema = z.strictObject({
+  accountId: idSchema,
+  handle: z.string().min(1).max(200),
+  receipt: loginResponseSchema.shape.receipt.nullable(),
+  validUntil: instantSchema.nullable(),
+  // Informational only. Every admin action is still authorized by the service.
+  capabilities: loginResponseSchema.shape.capabilities,
+  settings: accountSettingsSchema,
+  keys: z.strictObject({ openai: providerKeySchema.nullable(), anthropic: providerKeySchema.nullable() }),
+  /** The notices the participant accepted in `setup`, by version. */
+  disclosures: z.strictObject({ contribution: z.string().nullable(), byok: z.string().nullable() }),
+  /**
+   * go-v2.14 (#93): where `go` looks for targets, as chosen in `setup` on this machine. Absent until chosen: a GO
+   * start then asks for the recommended inventory.
+   */
+  targetSource: targetSourceSchema.optional(),
+  claimedGuests: z.array(idSchema).max(10000).optional(),
+  claimedIndexPending: z.boolean().optional(),
+  /**
+   * The contract revision this account's session was negotiated at: the revision its login was sent with. The
+   * service binds what the session may send and read to it (go-v2.28: a spend minimum). Absent for a session an
+   * earlier build logged in, which is treated as older.
+   */
+  sessionRevision: z.string().min(1).max(200).optional(),
+  /** go-v2.55: what this machine's probes found about the preferred models of its plan (Mythos 5.2), with when. */
+  modelAccess: storedModelAccessSchema.optional(),
+});
+export type LaunchAccount = z.infer<typeof launchAccountSchema>;
+// The identity a login was sent with. The revision is stored as text, not as the current contract's literal:
+// a file written by an older build must stay readable after an upgrade.
+const sentClientSchema = z.strictObject({
+  name: z.literal('coldharvest'),
+  version: z.string().min(1).max(200),
+  contractRevision: z.string().min(1).max(200),
+});
+type SentClient = z.infer<typeof sentClientSchema>;
+const stateSchema = z
+  .strictObject({
+    version: z.literal(1),
+    active: idSchema.nullable(),
+    accounts: z.array(launchAccountSchema),
+    /**
+     * A login whose reply has not been stored yet, as it was first sent: its key and the client identity of
+     * the build that sent it. A lost reply is replayed with the same bytes, also after an upgrade.
+     */
+    loginAttempt: z.strictObject({ idempotencyKey: idSchema, client: sentClientSchema }).nullable(),
+    guest: z
+      .strictObject({
+        participantId: idSchema.nullable(),
+        // go-v2.25: the Terms version the participant accepted before this guest was first requested.
+        pending: z
+          .strictObject({
+            idempotencyKey: idSchema,
+            client: sentClientSchema,
+            acceptedTermsVersion: z
+              .string()
+              .regex(/^[A-Za-z0-9._-]{1,100}$/)
+              .optional(),
+          })
+          .nullable(),
+        claim: z.strictObject({ idempotencyKey: idSchema, accountId: idSchema }).optional(),
+      })
+      .optional(),
+    authorization: accountAuthorizationResponseSchema.nullable().optional(),
+    authorizationClaimGuestId: idSchema.nullable().optional(),
+    browserLogin: z.boolean().optional(),
+  })
+  .superRefine((state, ctx) => {
+    const ids = state.accounts.map((account) => account.accountId);
+    if (new Set(ids).size !== ids.length || (state.active !== null && !ids.includes(state.active)))
+      ctx.addIssue({ code: 'custom', message: 'The active account must exist uniquely.' });
+    const claimed = state.accounts.flatMap((account) => account.claimedGuests ?? []);
+    if (
+      new Set(claimed).size !== claimed.length ||
+      state.accounts.some((account) => account.claimedGuests?.includes(account.accountId)) ||
+      (state.guest?.participantId && claimed.includes(state.guest.participantId))
+    )
+      ctx.addIssue({ code: 'custom', message: 'Invalid confirmed guest history association.' });
+    if (state.guest?.participantId && !ids.includes(state.guest.participantId))
+      ctx.addIssue({ code: 'custom', message: 'Invalid guest enrollment.' });
+  });
+type State = z.infer<typeof stateSchema>;
+/**
+ * A guest whose claim the server confirmed. Its receipt and keys were deleted or moved on confirmation; a command
+ * that read the guest before then (a `setup` still answering in another terminal) cannot write them back.
+ */
+const claimed = (state: State, accountId: string) =>
+  state.accounts.some((account) => account.claimedGuests?.includes(accountId));
+
+/** What a guest attachment did with one of the guest's provider keys (see `attachedLogin`). */
+export type GuestKeyOutcome = { provider: 'openai' | 'anthropic'; outcome: 'moved' | 'deleted' };
+
+/** The go-v2 accounts file; a release build's is its own (see launchJournalRoot). */
+export const launchAccountFile = (
+  env: Readonly<NodeJS.ProcessEnv>,
+  profile: Pick<BuildProfile, 'kind' | 'backendOrigin'> = LOCAL_DEVELOPMENT
+) =>
+  profile.kind === 'release'
+    ? path.join(path.dirname(path.dirname(accountFile(env))), releaseStateFolder(profile), 'launch-accounts.json')
+    : path.join(path.dirname(accountFile(env)), 'launch-accounts.json');
+
+function applyLoginReply(
+  state: State,
+  reply: z.infer<typeof loginResponseSchema>,
+  sessionRevision: string,
+  activate = true
+): LaunchAccount {
+  const prior = state.accounts.find((value) => value.accountId === reply.participant.id);
+  const account: LaunchAccount = {
+    accountId: reply.participant.id,
+    handle: reply.participant.handle,
+    receipt: reply.receipt,
+    validUntil: reply.validUntil,
+    capabilities: reply.capabilities,
+    // A cached revision newer than the reply's is kept: a late login replay never rolls settings back.
+    settings: prior && prior.settings.revision > reply.settings.revision ? prior.settings : reply.settings,
+    keys: prior?.keys ?? { openai: null, anthropic: null },
+    disclosures: prior?.disclosures ?? { contribution: null, byok: null },
+    ...(prior?.targetSource ? { targetSource: prior.targetSource } : {}),
+    ...(prior?.claimedGuests ? { claimedGuests: prior.claimedGuests } : {}),
+    ...(prior?.claimedIndexPending ? { claimedIndexPending: true } : {}),
+    ...(prior?.modelAccess ? { modelAccess: prior.modelAccess } : {}),
+    sessionRevision,
+  };
+  state.accounts = [...state.accounts.filter((value) => value.accountId !== account.accountId), account];
+  if (activate) state.active = account.accountId;
+  return account;
+}
+
+export class LaunchAccounts {
+  private readonly store: PrivateStore<State>;
+  constructor(file: string) {
+    this.store = new PrivateStore(file, stateSchema, () => ({
+      version: 1,
+      active: null,
+      accounts: [],
+      loginAttempt: null,
+    }));
+  }
+  /**
+   * go-v2.46: every receipt and provider key this store keeps, for every account (signed out or not, the guest
+   * included). Text that goes out as public research must hold none of them.
+   */
+  async retainedSecrets(): Promise<string[]> {
+    const state = await this.store.read();
+    return [
+      ...state.accounts.flatMap((account) => [account.receipt, account.keys.openai, account.keys.anthropic]),
+      // A browser login still pending: its device code signs this machine in, and its user code and link approve it.
+      state.authorization?.deviceCode,
+      state.authorization?.userCode,
+      state.authorization?.verificationUriComplete,
+      // A guest enrollment or login still pending: its key replays the request and recovers its session.
+      state.guest?.pending?.idempotencyKey,
+      state.loginAttempt?.idempotencyKey,
+    ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  }
+  /** The signed-in account, or null. An expired receipt is still returned: the service decides. */
+  async active(): Promise<LaunchAccount | null> {
+    const state = await this.store.read();
+    const account = state.accounts.find((value) => value.accountId === state.active);
+    return account?.receipt ? account : null;
+  }
+  /**
+   * The pending login, or a new one for this build. A pending login sent under another contract revision
+   * cannot be sent by this build at all; it is replaced, which only means a new session.
+   */
+  async loginAttempt(
+    client: SentClient,
+    expectedGuestReceipt?: string | null
+  ): Promise<NonNullable<State['loginAttempt']>> {
+    let attempt!: NonNullable<State['loginAttempt']>;
+    await this.store.update((state) => {
+      const activeGuestReceipt =
+        state.active && state.active === state.guest?.participantId
+          ? (state.accounts.find((value) => value.accountId === state.active)?.receipt ?? null)
+          : null;
+      if (expectedGuestReceipt !== undefined && activeGuestReceipt !== expectedGuestReceipt)
+        throw new PrivateStoreError('conflict');
+      if (state.loginAttempt?.client.contractRevision !== client.contractRevision)
+        state.loginAttempt = { idempotencyKey: randomUUID(), client };
+      attempt = structuredClone(state.loginAttempt);
+    });
+    return attempt;
+  }
+  /**
+   * Drops a pending login the service refused for good (its session has since expired or was revoked, or
+   * the key is taken): replaying it could never succeed, and a new login only means a new session.
+   */
+  async forgetLogin(idempotencyKey: string): Promise<void> {
+    await this.store.update((state) => {
+      if (state.loginAttempt?.idempotencyKey === idempotencyKey) state.loginAttempt = null;
+    });
+  }
+  async loggedIn(
+    reply: z.infer<typeof loginResponseSchema>,
+    browser = false,
+    expectedDeviceCode: string | null = null,
+    claimedGuest?: { guestParticipantId: string; idempotencyKey: string }
+  ): Promise<LaunchAccount> {
+    return (await this.attachedLogin(reply, browser, expectedDeviceCode, claimedGuest)).account;
+  }
+  /**
+   * `loggedIn`, and for a server-confirmed guest claim what happened to each of the guest's provider keys: it
+   * moved into the account's empty slot, or the account already had a key for that provider, which is kept, and
+   * the guest's was deleted.
+   */
+  async attachedLogin(
+    reply: z.infer<typeof loginResponseSchema>,
+    browser = false,
+    expectedDeviceCode: string | null = null,
+    claimedGuest?: { guestParticipantId: string; idempotencyKey: string }
+  ): Promise<{ account: LaunchAccount; guestKeys: GuestKeyOutcome[] }> {
+    let account!: LaunchAccount;
+    let guestKeys: GuestKeyOutcome[] = [];
+    await this.store.update((state) => {
+      guestKeys = [];
+      if (
+        state.loginAttempt?.idempotencyKey !== reply.idempotencyKey ||
+        (state.authorization?.deviceCode ?? null) !== expectedDeviceCode
+      )
+        throw new PrivateStoreError('conflict');
+      if (claimedGuest) {
+        if (
+          state.guest?.participantId !== claimedGuest.guestParticipantId ||
+          state.guest.claim?.accountId !== reply.participant.id ||
+          state.guest.claim.idempotencyKey !== claimedGuest.idempotencyKey
+        )
+          throw new PrivateStoreError('conflict');
+        delete state.guest;
+      } else if (state.guest?.participantId === reply.participant.id) {
+        // New account: same id, old ordinary guest receipt replaced in place.
+        delete state.guest;
+      }
+      account = applyLoginReply(state, reply, state.loginAttempt.client.contractRevision);
+      if (claimedGuest) {
+        // The server revoked every guest session in the claim, so the guest's receipt can no longer be used:
+        // it is deleted, not kept. Each guest provider key moves into the account's own slot when that slot is
+        // empty. When the account already has a key for that provider, the account's key is kept and the
+        // guest's is deleted. Nothing of the guest's credentials is retained anywhere.
+        const guestAccount = state.accounts.find((value) => value.accountId === claimedGuest.guestParticipantId);
+        if (guestAccount) {
+          guestAccount.receipt = null;
+          guestAccount.validUntil = null;
+          for (const provider of ['openai', 'anthropic'] as const) {
+            const guestKey = guestAccount.keys[provider];
+            guestAccount.keys[provider] = null;
+            if (guestKey === null) continue;
+            if (account.keys[provider] === null) {
+              account.keys[provider] = guestKey;
+              guestKeys.push({ provider, outcome: 'moved' });
+            } else if (account.keys[provider] !== guestKey) guestKeys.push({ provider, outcome: 'deleted' });
+          }
+        }
+        account.claimedGuests = [...new Set([...(account.claimedGuests ?? []), claimedGuest.guestParticipantId])];
+        account.claimedIndexPending = true;
+      }
+      state.loginAttempt = null;
+      state.authorization = null;
+      state.authorizationClaimGuestId = null;
+      state.browserLogin = browser;
+    });
+    return { account, guestKeys };
+  }
+  /** Only an authoritative atomic index rebuild for this exact association can mark it complete. */
+  async claimedIndexReady(accountId: string, expected: readonly string[]) {
+    await this.store.update((state) => {
+      const account = state.accounts.find((value) => value.accountId === accountId);
+      if (!account || canonicalTransportJson(account.claimedGuests ?? []) !== canonicalTransportJson(expected))
+        throw new PrivateStoreError('conflict');
+      account.claimedIndexPending = false;
+    });
+  }
+  /** Existing ordinary guest receipt, even when a previous build signed in to another account. */
+  async retainedGuest() {
+    const state = await this.store.read();
+    return (
+      state.accounts.find((value) => value.accountId === state.guest?.participantId && value.receipt !== null) ?? null
+    );
+  }
+  /**
+   * Persist only the account-bound replay key; the original receipt stays in the ordinary account slot. A new claim
+   * needs a browser grant begun with the guest proof, or (`development`) a standalone development login, which has
+   * no browser grant.
+   */
+  /** Forgets a claim the service refused before acting on it (a development server without development claims). */
+  async withdrawGuestClaim(accountId: string, idempotencyKey: string) {
+    await this.store.update((state) => {
+      const claim = state.guest?.claim;
+      if (claim?.accountId === accountId && claim.idempotencyKey === idempotencyKey) delete state.guest!.claim;
+    });
+  }
+  async guestClaimAttempt(
+    reply: z.infer<typeof loginResponseSchema>,
+    expectedDeviceCode: string | null,
+    expectedGuest: Pick<LaunchAccount, 'accountId' | 'receipt'> | null,
+    development = false
+  ) {
+    let attempt: { guestParticipantId: string; guestReceipt: string; idempotencyKey: string } | null = null;
+    await this.store.update((state) => {
+      if (
+        state.loginAttempt?.idempotencyKey !== reply.idempotencyKey ||
+        (state.authorization?.deviceCode ?? null) !== expectedDeviceCode
+      )
+        throw new PrivateStoreError('conflict');
+      const guest = state.guest;
+      const retained = state.accounts.find(
+        (value) => value.accountId === guest?.participantId && value.receipt !== null
+      );
+      if (
+        (retained?.accountId ?? null) !== (expectedGuest?.accountId ?? null) ||
+        (retained?.receipt ?? null) !== (expectedGuest?.receipt ?? null)
+      )
+        throw new PrivateStoreError('conflict');
+      if (!guest?.participantId || guest.participantId === reply.participant.id) return;
+      const receipt = retained?.receipt;
+      if (!receipt) throw new PrivateStoreError('conflict');
+      if (guest.claim && guest.claim.accountId !== reply.participant.id) throw new PrivateStoreError('conflict');
+      if (
+        !guest.claim &&
+        (development
+          ? expectedDeviceCode !== null
+          : !expectedDeviceCode || state.authorizationClaimGuestId !== guest.participantId)
+      )
+        throw new PrivateStoreError('conflict');
+      guest.claim ??= { accountId: reply.participant.id, idempotencyKey: randomUUID() };
+      attempt = {
+        guestParticipantId: guest.participantId,
+        guestReceipt: receipt,
+        idempotencyKey: guest.claim.idempotencyKey,
+      };
+    });
+    return attempt as { guestParticipantId: string; guestReceipt: string; idempotencyKey: string } | null;
+  }
+  async guestState() {
+    return (await this.store.read()).guest ?? null;
+  }
+  async activateGuest(): Promise<LaunchAccount | null> {
+    let account: LaunchAccount | null = null;
+    await this.store.update((state) => {
+      const existing = state.accounts.find((value) => value.accountId === state.guest?.participantId);
+      if (existing?.receipt) {
+        if (state.active !== existing.accountId) {
+          state.authorization = null;
+          state.authorizationClaimGuestId = null;
+          state.loginAttempt = null;
+        }
+        state.active = existing.accountId;
+        account = structuredClone(existing);
+      }
+    });
+    return account;
+  }
+  /**
+   * The guest login to send: a pending one exactly as it was first sent, or a new one that records the Terms
+   * version the participant accepted, if any.
+   */
+  async guestAttempt(client: SentClient, acceptedTermsVersion?: string) {
+    let attempt!: { idempotencyKey: string; client: SentClient; acceptedTermsVersion?: string | undefined };
+    await this.store.update((state) => {
+      state.guest ??= { participantId: null, pending: null };
+      if (state.guest.participantId) throw new PrivateStoreError('conflict');
+      state.guest.pending ??= {
+        idempotencyKey: randomUUID(),
+        client,
+        ...(acceptedTermsVersion === undefined ? {} : { acceptedTermsVersion }),
+      };
+      attempt = structuredClone(state.guest.pending);
+    });
+    return attempt;
+  }
+  async forgetGuestAttempt(idempotencyKey: string) {
+    await this.store.update((state) => {
+      if (state.guest?.participantId === null && state.guest.pending?.idempotencyKey === idempotencyKey)
+        delete state.guest;
+    });
+  }
+  async loggedGuestIn(reply: z.infer<typeof loginResponseSchema>) {
+    let account!: LaunchAccount;
+    await this.store.update((state) => {
+      if (!state.guest || state.guest.pending?.idempotencyKey !== reply.idempotencyKey)
+        throw new PrivateStoreError('conflict');
+      const sessionRevision = state.guest.pending.client.contractRevision;
+      state.guest.participantId = reply.participant.id;
+      state.guest.pending = null;
+      // If an account login completed while the guest enrollment was in flight,
+      // retain the guest receipt without silently changing the selected account.
+      const activate = state.active === null || state.active === reply.participant.id;
+      if (activate) {
+        // A prior account-only grant cannot attach this newly enrolled guest.
+        state.authorization = null;
+        state.authorizationClaimGuestId = null;
+        state.loginAttempt = null;
+      }
+      account = applyLoginReply(state, reply, sessionRevision, activate);
+    });
+    if ((await this.active())?.accountId !== account.accountId) throw new PrivateStoreError('conflict');
+    return account;
+  }
+  async browserAuthorization() {
+    const state = await this.store.read();
+    return {
+      preferred: state.browserLogin === true,
+      pending: state.authorization ?? null,
+      claimGuestId: state.authorizationClaimGuestId ?? null,
+    };
+  }
+  async saveAuthorization(
+    authorization: z.infer<typeof accountAuthorizationResponseSchema> | null,
+    expectedDeviceCode: string | null,
+    expectedAttempt: string,
+    claimGuestId: string | null = null
+  ) {
+    await this.store.update((state) => {
+      if (
+        (state.authorization?.deviceCode ?? null) !== expectedDeviceCode ||
+        state.loginAttempt?.idempotencyKey !== expectedAttempt
+      )
+        throw new PrivateStoreError('conflict');
+      if (authorization && claimGuestId && state.guest?.participantId !== claimGuestId)
+        throw new PrivateStoreError('conflict');
+      state.authorization = authorization;
+      state.authorizationClaimGuestId = authorization ? claimGuestId : null;
+    });
+  }
+  /**
+   * go-v2.55: keeps what a probe (or a run the plan refused) found about one preferred model, in place of any earlier
+   * result for it. Nothing else of the account changes; an account that is gone or claimed keeps nothing.
+   */
+  async recordModelAccess(accountId: string, entry: ModelAccessEntry): Promise<void> {
+    await this.store.update((state) => {
+      const account = state.accounts.find((value) => value.accountId === accountId);
+      if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
+      account.modelAccess = withModelAccess(account.modelAccess, entry);
+    });
+  }
+  /** What `setup` changed for one account. A mutation's reply never moves settings to an older revision. */
+  async update(
+    accountId: string,
+    change: Partial<Pick<LaunchAccount, 'settings' | 'keys' | 'disclosures' | 'validUntil' | 'targetSource'>>,
+    /** #156 B1 #2: only while the account still holds this exact receipt (a consent given to that session). */
+    receipt?: LaunchAccount['receipt']
+  ): Promise<LaunchAccount> {
+    let updated!: LaunchAccount;
+    await this.store.update((state) => {
+      const account = state.accounts.find((value) => value.accountId === accountId);
+      if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
+      if (receipt !== undefined && account.receipt !== receipt) throw new PrivateStoreError('conflict');
+      if (change.settings) {
+        if (
+          change.settings.revision === account.settings.revision &&
+          canonicalTransportJson(change.settings) !== canonicalTransportJson(account.settings)
+        )
+          throw new PrivateStoreError('conflict');
+        if (change.settings.revision > account.settings.revision) account.settings = change.settings;
+      }
+      if (change.keys) account.keys = change.keys;
+      if (change.disclosures) account.disclosures = change.disclosures;
+      if (change.targetSource) account.targetSource = change.targetSource;
+      if (change.validUntil !== undefined) account.validUntil = change.validUntil;
+      updated = structuredClone(account);
+    });
+    return updated;
+  }
+  /**
+   * The service's own current answer (the `session` read every command starts with) replaces the cache, also
+   * with a lower revision: a development database that was recreated starts its revisions again, and a cache
+   * that only ever moved forward would then refuse every start for good.
+   */
+  /**
+   * Stores what the service said of the session `receipt` names. #156 K3-2: a sign-in elsewhere that replaced that
+   * receipt meanwhile keeps its own session; the account is returned as it now is, for the caller to compare.
+   */
+  async refreshed(
+    accountId: string,
+    settings: LaunchAccount['settings'],
+    validUntil: LaunchAccount['validUntil'],
+    receipt: LaunchAccount['receipt']
+  ): Promise<LaunchAccount> {
+    let updated!: LaunchAccount;
+    await this.store.update((state) => {
+      const account = state.accounts.find((value) => value.accountId === accountId);
+      if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
+      if (account.receipt === receipt) {
+        account.settings = settings;
+        account.validUntil = validUntil;
+      }
+      updated = structuredClone(account);
+    });
+    return updated;
+  }
+  async logout(confirmedGuestReceipt: string | null = null): Promise<void> {
+    await this.store.update((state) => {
+      const account = state.accounts.find((value) => value.accountId === state.active);
+      const activeGuest = account && account.accountId === state.guest?.participantId;
+      if (
+        (activeGuest && account.receipt !== confirmedGuestReceipt) ||
+        (confirmedGuestReceipt !== null && (!activeGuest || account.receipt !== confirmedGuestReceipt))
+      )
+        throw new PrivateStoreError('conflict');
+      if (account) {
+        account.receipt = null;
+        account.validUntil = null;
+      }
+      state.active = null;
+      state.loginAttempt = null;
+      state.authorization = null;
+      state.authorizationClaimGuestId = null;
+      if (state.guest?.participantId === null || account?.accountId === state.guest?.participantId) delete state.guest;
+    });
+  }
+}
