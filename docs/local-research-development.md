@@ -436,6 +436,47 @@ pass it re-reviewed available for another. A re-review that does not approve fin
 with only the borrowed statement and its drafting record; nothing is proved. An earlier check that failed its
 proof is not re-reviewed: without a fidelity approval it drafts a new statement.
 
+### Lean is the gate: fidelity labels (go-v2.57)
+
+From go-v2.57 a fresh check no longer stops on what the models found. Only mechanical failures stop it before or
+during the proof: a statement that does not elaborate, an unsendable back-translation, `sorry` or an axiom outside
+the allowed set, a failed build or kernel replay, the cap, an interruption. A completed review (with its fidelity
+review) is always back-translated and judged, and its verdicts and the judge's become the check's `fidelity`
+(`verification-fidelity.ts`, the same rule as the contract's `verificationFidelityLabel`):
+
+- **matches**: a clean checklist, the claim matched (or a scoped match whose citations were all read and confirmed),
+  and the reviewer and judge agree it is faithful, or agree a scoped core is weaker by design;
+- **stronger** (stronger than asked): clean, the claim matched, each check says faithful or stronger with at least
+  one stronger, and a stronger reviewer finds the catalog problem's claim follows;
+- **weaker**: a cited edition that could not be read (named in `fidelity.unread`), a citation the review did not
+  confirm or assess, or both checks finding it weaker;
+- **different**: a check finds it different and neither finds it faithful or stronger;
+- **disputed**: anything else, including checklist issues, an unmatched claim, and a judge or translation with no
+  usable verdict.
+
+Every label is at least as good as the old rule: a statement `verificationCheckApproves` accepts is labelled matches
+or stronger (`test/verification-fidelity.test.mts` checks every combination). A cited edition that refuses or lacks
+the cited statement no longer stops the check: the review goes ahead without it (the reviewer is told to mark it
+unmatched for missing evidence) and the statement is labelled weaker, naming it; a transient lookup failure still
+pauses for a retry. When Lean passes, `verify` exits ok and says "Lean-checked · " and the label ("matches the
+problem as stated", "proves more than asked", "fidelity disputed", "weaker than asked", "a different statement"),
+with the sentence that explains it in the result card and `verify.md`. `publish` accepts every label and carries
+it: `evidence/verification.json` records `fidelity`, and for any label but matches the README's claim box and the
+repository's About line say so (proves more than asked, weaker than asked, differs from the problem as asked, or a
+disputed match). No one is contacted about a statement in question: for weaker, different and disputed, publish
+writes no email draft and says that outreach is offered for results whose statement matches the problem, and no
+source byline is read for recipients. For those labels the drafter's scope prose is not stated as the checked
+conclusion either: the README shows the exact Lean statement instead, the result card and `verify.md` call it the
+proposed conclusion, and a standing-record solve states the incumbent without claiming the improvement. A back-translation or judge call rejected before
+it ran stops the check before its proof, since no label can be formed from it; so does a labelled check whose saved
+back-translation phase evidence is missing, which the service requires at finish. A labelled
+statement is reused for a new proof only when its label is matches or stronger and the two model checks agreed (the
+service finishes a reused check only under the agreement rule), so CH-220218's pair is drafted afresh after a failed
+proof. Re-reviews keep the go-v2.43 agreement rule. `verify` and `publish` need a sign-in from go-v2.57 on: the
+service hands a labelled check only to such a session. The automatic redraft
+on a weaker or different consensus or an unreadable edition (`fidelity.redraft`) is the next client change; until
+then `redraft` is always null.
+
 ## Contract provenance
 
 The installed client consumes `vendor/coldharvest-contracts-go-v2.55.tgz` (776,576 bytes, SHA-256
@@ -2129,9 +2170,9 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `abb8fabcc52acb3435e77024bc0c82ec8cb8c728`, tree
-`905977468054a89ba7cba5b5b09cc0f75b69a754` (go-v2.56: whether Lean can state a novelty attempt's problem). The previous
-pins were `dd46a415f87655a477ab132de62e8dc07d963ba4` (go-v2.55: maintenance windows and preferred-model access), `b6026524077f9238a2f4ddf1ff016cac3bfe6572` (go-v2.53: stage time estimates), `c10fe00a4bfa1bb335152f496eb4f86c5a403431` (go-v2.52: a stronger Lean statement passes when the catalog problem's
+The current launch coupled pin is server `41378bb88805daaf6e199db8954901ad0ad2842c`, tree
+`5625430fc8b27a0871bc102b202a227cd676c916` (go-v2.57: Lean is the gate; fidelity labels). The previous
+pins were `abb8fabcc52acb3435e77024bc0c82ec8cb8c728` (go-v2.56: whether Lean can state a novelty attempt's problem), `dd46a415f87655a477ab132de62e8dc07d963ba4` (go-v2.55: maintenance windows and preferred-model access), `b6026524077f9238a2f4ddf1ff016cac3bfe6572` (go-v2.53: stage time estimates), `c10fe00a4bfa1bb335152f496eb4f86c5a403431` (go-v2.52: a stronger Lean statement passes when the catalog problem's
 claim follows), `ff70e5f4633dc7267e5a33ea367bf87a2626ca82` (the MVP gate's server: go-v2.51; its
 migration 0049 registers the catalog's thirty disciplines, which the coupled fixtures reuse),
 `024705c0803f484b1b37e1d0534974ac87a2aa21` (go-v2.50 `run` on any numbered catalog problem), `339c908e6c9a84883abd01344553be39ca2b7c6c` (go-v2.48 subfield helpers), `ddb4c4075375e04281097cdd9fb776fca806f710` (go-v2.44: usage as a share of a plan week), `ec41c422e82c2ee0b5aa0307fbb213be5cc70c73` (go-v2.43: fidelity reviews and back-translation), `02c85ca3c0e2f4c05667b779652308525d6eb9dd` (go-v2.40: Lean by others), `8c960c5893e297d5756af0cfe69928f976c9df1b` (go-v2.39: open `run` and the run preview), `81daee9e11f2571d6ff3986cfebed5e7b54a0cc9` (go-v2.37: target warnings, admin-only run/target, usage and interrupt

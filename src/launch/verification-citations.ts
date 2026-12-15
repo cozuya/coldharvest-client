@@ -157,6 +157,8 @@ export async function readCitationSources(
   let retryMessage: string | null = null;
   // The stop a publisher's refusal set; it is the reported stop only if no later stop replaced it.
   let refusal: string | null = null;
+  // A lookup that may succeed on a later try (a network or server failure): the citation is not final.
+  let transient = false;
   for (const citation of hypotheses) {
     const { url: citationUrl, theorem } = citation;
     let source: (typeof evidence)[number]['source'] = null;
@@ -219,10 +221,16 @@ export async function readCitationSources(
       ) {
         unavailable = 'The cited edition was unavailable for independent review. ' + error.message;
         if (error.status === 401 || error.status === 403) refusal = unavailable;
-      }
+      } else transient = true;
     }
     evidence.push({ citationUrl, source });
   }
   // A publisher refused the reported edition: a new draft can cite an open one.
-  return { citations: evidence, unavailable, retryMessage, refused: unavailable !== null && unavailable === refusal };
+  return {
+    citations: evidence,
+    unavailable,
+    retryMessage,
+    transient,
+    refused: unavailable !== null && unavailable === refusal,
+  };
 }

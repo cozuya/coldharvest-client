@@ -3,6 +3,7 @@
 import type { VerificationCheck } from '@coldharvest/contracts/go-v2';
 import { expandedStatementLink, leanSourceBlock, resultStatementFile } from './verification-statement-text.ts';
 import { providerName } from '../ui/names.ts';
+import { passedFidelity } from './verification-fidelity.ts';
 
 import { spendBasis } from './spend-label.ts';
 
@@ -40,13 +41,29 @@ export function verificationScopeDetails(scope: ClaimScope, passed = true) {
   ];
 }
 
+/**
+ * Whether a check's scope prose describes what Lean checked: a pass whose statement the reviews confirmed. go-v2.57: a
+ * pass labelled weaker, different or disputed may rest on a scope the review rejected, which stays proposed.
+ */
+export const scopeConfirmed = (check: Pick<VerificationCheck, 'status' | 'fidelity'>) =>
+  check.status === 'passed' &&
+  (!check.fidelity || check.fidelity.label === 'matches' || check.fidelity.label === 'stronger');
+
 export function scopedPassLabel(scope: ClaimScope) {
-  return scope.hypotheses.length ? 'Lean-verified under cited hypotheses' : 'Lean-verified (core claim)';
+  return scope.hypotheses.length ? 'Lean-checked under cited hypotheses' : 'Lean-checked (core claim)';
 }
 
 /** go-v2.52: a passed check whose Lean type is stronger than the catalog problem proved more than it asks. */
-export const provesMoreThanAsked = (check: Pick<VerificationCheck, 'status' | 'review'>) =>
-  check.status === 'passed' && check.review?.targetVerdict === 'stronger';
+/**
+ * A pass whose review found the statement stronger with the catalog problem's claim following from it. go-v2.57: such a
+ * statement may carry another label (the judge disagreed), and one whose claim does not follow can pass too; neither
+ * proves more than asked.
+ */
+export const provesMoreThanAsked = (check: Pick<VerificationCheck, 'status' | 'review' | 'fidelity'>) =>
+  check.status === 'passed' &&
+  check.review?.targetVerdict === 'stronger' &&
+  check.review.catalogClaim?.follows === true &&
+  (!check.fidelity || check.fidelity.label === 'stronger');
 
 /** Every check, newest first. */
 export function verifyMarkdown(
@@ -64,14 +81,16 @@ export function verifyMarkdown(
     const route = check.formalizer;
     const scope = check.statement?.scope;
     out.push(
-      `## ${check.status === 'passed' && scope ? scopedPassLabel(scope) : words(check.status)} — ${check.checkedAt}`,
+      `## ${passedFidelity(check)?.title ?? (check.status === 'passed' && scope ? scopedPassLabel(scope) : words(check.status))} — ${check.checkedAt}`,
       '',
       `Check ${check.id}. Formalizer: ${providerName(route.provider)} ${route.modelId} (${route.effort}, ${words(route.mode)}).`,
       ''
     );
     if (scope)
-      for (const { label, value } of verificationScopeDetails(scope, check.status === 'passed'))
+      for (const { label, value } of verificationScopeDetails(scope, scopeConfirmed(check)))
         out.push(label + ': ' + value, '');
+    const fidelity = passedFidelity(check);
+    if (fidelity) out.push(fidelity.line + '.', '');
     if (provesMoreThanAsked(check))
       out.push('Proves more than asked: the catalog problem’s claim follows from the verified Lean statement.', '');
     if (check.cause) out.push(`Cause: ${check.cause}`, '');

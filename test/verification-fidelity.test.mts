@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { verificationCheckApproves } from '@coldharvest/contracts/go-v2';
+
+import {
+  fidelityLine,
+  unreadCitations,
+  verificationFidelityLabel,
+  verificationStatementReusable,
+} from '../src/launch/verification-fidelity.ts';
+import { missingBackTranslationEvidence } from '../src/launch/verification-delivery.ts';
+import { scopeConfirmed, verificationScopeDetails } from '../src/launch/verify-output.ts';
+
+const typeSha256 = 'a'.repeat(64);
+const citation = {
+  binders: [1],
+  paper: 'Ghebleh, Bruhat order on A(n,2)',
+  theorem: 'Theorem 3.2',
+  edition: 'arXiv:2401.15431v1',
+  url: 'https://arxiv.org/abs/2401.15431v1',
+  statement: 'The published statement.',
+};
+const scope = { checked: 'The core claim under the cited theorem.', omissions: [], hypotheses: [citation] };
+const statement = (scoped: boolean) => ({ typeSha256, ...(scoped && { scope }) }) as never;
+const item = (verdict: 'ok' | 'issue') => ({ verdict, reason: 'Compared.' });
+const checklist = (clean: boolean) => ({
+  quantifiers: item('ok'),
+  domainsAndTypes: item('ok'),
+  hypotheses: item(clean ? 'ok' : 'issue'),
+  boundsAndConstants: item('ok'),
+  edgeCases: item('ok'),
+  junkValues: item('ok'),
+});
+const review = (fields: {
+  verdict: string | null;
+  target: string | null;
+  clean?: boolean;
+  follows?: boolean | undefined;
+  scoped?: 'faithful' | 'unmatched';
+}) =>
+  ({
+    typeSha256,
+    verdict: fields.verdict,
+    note: fields.verdict && 'A note.',
+    targetVerdict: fields.target,
+    targetNote: fields.target && 'The target note.',
+    checklist: fields.target && checklist(fields.clean ?? true),
+    ...(fields.target === 'stronger' &&
+      fields.follows !== undefined && {
+        catalogClaim: { follows: fields.follows, note: 'Instantiate n = 4.' },
+      }),
+    ...(fields.scoped && {
+      scopeReview: { scope, assessments: [{ verdict: fields.scoped, reason: 'Compared with the source.' }] },
+    }),
+  }) as never;
+const judged = (verdict: string | null, translated = true) =>
+  ({
+    typeSha256,
+    translation: { statement: translated ? 'A translation.' : null },
+    judge: verdict ? { verdict, reason: 'Judged.' } : null,
+  }) as never;
+
+const verdicts = ['matches', 'matches_scoped', 'weaker', 'stronger', 'differs'];
+const targets = ['faithful', 'weaker', 'stronger', 'different'];
+
+test('no check the old rule approves gets a worse label than matches or stronger', () => {
+  let approved = 0;
+  for (const scoped of [false, true])
+    for (const verdict of verdicts)
+      for (const target of targets)
+        for (const clean of [true, false])
+          for (const follows of [undefined, true, false])
+            for (const assessment of [undefined, 'faithful', 'unmatched'] as const)
+              for (const judge of [...targets, null]) {
+                if (target !== 'stronger' && follows !== undefined) continue;
+                const s = statement(scoped);
+                const r = review({ verdict, target, clean, follows, ...(assessment && { scoped: assessment }) });
+                const b = judged(judge);
+                const label = verificationFidelityLabel(s, r, b, []);
+                if (verificationCheckApproves(s, r, b)) {
+                  approved++;
+                  assert.ok(label === 'matches' || label === 'stronger', JSON.stringify({ verdict, target, judge }));
+                  assert.equal(label, target === 'stronger' ? 'stronger' : 'matches');
+                }
+              }
+  // Faithful, scoped weaker and stronger-with-follows approvals were all exercised.
+  assert.ok(approved >= 3);
+});
+
+test('CH-220218: the reviewer found it stronger with the claim following, the judge faithful: stronger', () => {
+  const r = review({ verdict: 'matches', target: 'stronger', follows: true });
+  assert.equal(verificationFidelityLabel(statement(false), r, judged('faithful'), []), 'stronger');
+  // The judge alone finding it stronger is stronger too; a claim that does not follow is disputed.
+  const faithful = review({ verdict: 'matches', target: 'faithful' });
+  assert.equal(verificationFidelityLabel(statement(false), faithful, judged('stronger'), []), 'stronger');
+  const unfollowed = review({ verdict: 'matches', target: 'stronger', follows: false });
+  assert.equal(verificationFidelityLabel(statement(false), unfollowed, judged('faithful'), []), 'disputed');
+});
+
+test('labels for the checks that no longer stop', () => {
+  const s = statement(false);
+  const faithful = review({ verdict: 'matches', target: 'faithful' });
+  assert.equal(verificationFidelityLabel(s, faithful, judged('faithful'), []), 'matches');
+  // A checklist issue, a claim the reviewer did not match, or a missing judge: disputed, never a stop.
+  assert.equal(
+    verificationFidelityLabel(
+      s,
+      review({ verdict: 'matches', target: 'faithful', clean: false }),
+      judged('faithful'),
+      []
+    ),
+    'disputed'
+  );
+  assert.equal(
+    verificationFidelityLabel(s, review({ verdict: 'weaker', target: 'faithful' }), judged('faithful'), []),
+    'disputed'
+  );
+  assert.equal(verificationFidelityLabel(s, faithful, judged(null), []), 'disputed');
+  assert.equal(verificationFidelityLabel(s, faithful, judged('faithful', false), []), 'disputed');
+  assert.equal(verificationFidelityLabel(s, faithful, null, []), 'disputed');
+  assert.equal(
+    verificationFidelityLabel(s, review({ verdict: null, target: null }), judged('faithful'), []),
+    'disputed'
+  );
+  // Consensus weaker or different, and different against anything that does not support the statement.
+  assert.equal(
+    verificationFidelityLabel(s, review({ verdict: 'weaker', target: 'weaker' }), judged('weaker'), []),
+    'weaker'
+  );
+  assert.equal(
+    verificationFidelityLabel(s, review({ verdict: 'differs', target: 'different' }), judged('different'), []),
+    'different'
+  );
+  assert.equal(
+    verificationFidelityLabel(s, review({ verdict: 'differs', target: 'different' }), judged('weaker'), []),
+    'different'
+  );
+  assert.equal(
+    verificationFidelityLabel(s, review({ verdict: 'differs', target: 'different' }), judged('faithful'), []),
+    'disputed'
+  );
+});
+
+test('a confirmed citation keeps matches; an unread or unconfirmed one is weaker, by name', () => {
+  const scoped = statement(true);
+  const confirmed = review({ verdict: 'matches_scoped', target: 'weaker', scoped: 'faithful' });
+  assert.equal(verificationFidelityLabel(scoped, confirmed, judged('weaker'), []), 'matches');
+  const rests = fidelityLine('matches', confirmed, judged('weaker'), [], scoped);
+  assert.match(rests, /^Lean-checked · matches the problem as stated; it rests on Theorem 3\.2 \(Ghebleh/u);
+  // A scoped statement whose review assessed no citation rests on unconfirmed ones.
+  assert.equal(
+    verificationFidelityLabel(scoped, review({ verdict: 'matches', target: 'faithful' }), judged('faithful'), []),
+    'weaker'
+  );
+  const unconfirmed = review({ verdict: 'weaker', target: 'weaker', scoped: 'unmatched' });
+  assert.equal(verificationFidelityLabel(scoped, unconfirmed, judged('faithful'), []), 'weaker');
+  const unread = unreadCitations(scoped, [{ citationUrl: citation.url, source: null }]);
+  assert.deepEqual(unread, [{ url: citation.url, theorem: 'Theorem 3.2' }]);
+  assert.equal(verificationFidelityLabel(scoped, confirmed, judged('weaker'), unread), 'weaker');
+  assert.equal(
+    fidelityLine('weaker', confirmed, judged('weaker'), unread, scoped),
+    'Lean-checked · weaker than asked: it rests on Theorem 3.2 at https://arxiv.org/abs/2401.15431v1, which the review could not read'
+  );
+  assert.deepEqual(unreadCitations(scoped, [{ citationUrl: citation.url, source: { url: citation.url } }]), []);
+});
+
+test('panel b1-r1: one unread theorem cited for two binder groups is named once', () => {
+  const twice = {
+    typeSha256,
+    scope: { ...scope, hypotheses: [citation, { ...citation, binders: [2] }] },
+  } as never;
+  const unread = unreadCitations(twice, [
+    { citationUrl: citation.url, source: null },
+    { citationUrl: citation.url, source: null },
+  ]);
+  assert.deepEqual(unread, [{ url: citation.url, theorem: 'Theorem 3.2' }]);
+});
+
+test('panel b1-r1: a weaker label with nothing unread names the citation the review did not confirm or assess', () => {
+  const scoped = statement(true);
+  // Both target verdicts faithful, yet weaker: the cited theorem was not confirmed. The note is not the reason.
+  const unconfirmed = review({ verdict: 'matches', target: 'faithful', scoped: 'unmatched' });
+  assert.equal(verificationFidelityLabel(scoped, unconfirmed, judged('faithful'), []), 'weaker');
+  assert.equal(
+    fidelityLine('weaker', unconfirmed, judged('faithful'), [], scoped),
+    'Lean-checked · weaker than asked: it rests on Theorem 3.2 (Ghebleh, Bruhat order on A(n,2)), which the review did not confirm'
+  );
+  const unassessed = review({ verdict: 'matches', target: 'faithful' });
+  assert.match(fidelityLine('weaker', unassessed, judged('faithful'), [], scoped), /which the review did not assess$/u);
+  // Both checks finding the statement itself weaker: the review's own note.
+  const s = statement(false);
+  const weaker = review({ verdict: 'weaker', target: 'weaker' });
+  assert.equal(verificationFidelityLabel(s, weaker, judged('weaker'), []), 'weaker');
+  assert.equal(
+    fidelityLine('weaker', weaker, judged('weaker'), [], s),
+    'Lean-checked · weaker than asked: The target note.'
+  );
+});
+
+test('panel b1-r2: a dispute between agreeing verdicts names what the review found besides them', () => {
+  const s = statement(false);
+  const issue = review({ verdict: 'matches', target: 'faithful', clean: false });
+  assert.equal(verificationFidelityLabel(s, issue, judged('faithful'), []), 'disputed');
+  assert.equal(
+    fidelityLine('disputed', issue, judged('faithful'), [], s),
+    'Lean-checked · fidelity disputed: the statement review found issues in hypotheses'
+  );
+  const unfollowed = review({ verdict: 'matches', target: 'stronger', follows: false });
+  assert.equal(verificationFidelityLabel(s, unfollowed, judged('stronger'), []), 'disputed');
+  assert.match(fidelityLine('disputed', unfollowed, judged('stronger'), [], s), /the problem’s claim does not follow/u);
+  const differs = review({ verdict: 'differs', target: 'faithful' });
+  assert.equal(verificationFidelityLabel(s, differs, judged('faithful'), []), 'disputed');
+  assert.match(
+    fidelityLine('disputed', differs, judged('faithful'), [], s),
+    /did not match the solve’s claim \(differs\)$/u
+  );
+  // Disagreeing verdicts are still named as such.
+  assert.match(
+    fidelityLine('disputed', differs, judged('weaker'), [], s),
+    /the statement review found it faithful; the independent judge found it weaker$/u
+  );
+});
+
+test('panel b1-r3: each label says only what the checks found', () => {
+  const s = statement(false);
+  // The judge alone found it stronger: the review never assessed whether the claim follows.
+  const faithful = review({ verdict: 'matches', target: 'faithful' });
+  assert.equal(verificationFidelityLabel(s, faithful, judged('stronger'), []), 'stronger');
+  assert.equal(
+    fidelityLine('stronger', faithful, judged('stronger'), [], s),
+    'Lean-checked · proves more than asked: the independent judge found it stronger than the problem'
+  );
+  // The judge alone found it different: its reason, not the reviewer's note of a weaker statement.
+  const weaker = review({ verdict: 'weaker', target: 'weaker' });
+  assert.equal(verificationFidelityLabel(s, weaker, judged('different'), []), 'different');
+  assert.equal(
+    fidelityLine('different', weaker, judged('different'), [], s),
+    'Lean-checked · this proves a different statement from the catalog problem: Judged.'
+  );
+  // Both found it stronger, with no catalog-claim assessment recorded (an earlier review): not assessed.
+  const unassessed = review({ verdict: 'matches', target: 'stronger' });
+  assert.equal(verificationFidelityLabel(s, unassessed, judged('stronger'), []), 'disputed');
+  assert.match(fidelityLine('disputed', unassessed, judged('stronger'), [], s), /was not assessed$/u);
+});
+
+test('panel b1-r2: assessments of another scope do not confirm or fault this statement’s citations', () => {
+  const scoped = statement(true);
+  const other = {
+    ...(review({ verdict: 'matches_scoped', target: 'weaker', scoped: 'unmatched' }) as object),
+    scopeReview: {
+      scope: { ...scope, checked: 'Another reading.' },
+      assessments: [{ verdict: 'unmatched', reason: 'Compared.' }],
+    },
+  } as never;
+  assert.equal(verificationFidelityLabel(scoped, other, judged('weaker'), []), 'weaker');
+  assert.match(fidelityLine('weaker', other, judged('weaker'), [], scoped), /which the review did not assess$/u);
+});
+
+test('panel b1-r1: a failed check is reused only where the service will finish the reuse (the agreement rule)', () => {
+  const s = statement(false);
+  const fidelity = (label: string) => ({ label, unread: [], redraft: null }) as never;
+  const agreed = review({ verdict: 'matches', target: 'faithful' });
+  assert.equal(verificationStatementReusable(s, agreed, judged('faithful'), fidelity('matches')), true);
+  const strongerAgreed = review({ verdict: 'matches', target: 'stronger', follows: true });
+  assert.equal(verificationStatementReusable(s, strongerAgreed, judged('stronger'), fidelity('stronger')), true);
+  // CH-220218's pair labels stronger, but the reviewer and judge disagree: drafted afresh, never reused.
+  assert.equal(verificationStatementReusable(s, strongerAgreed, judged('faithful'), fidelity('stronger')), false);
+  assert.equal(verificationStatementReusable(s, agreed, judged('stronger'), fidelity('stronger')), false);
+  // Labels that do not count are never reused.
+  for (const label of ['disputed', 'weaker', 'different'])
+    assert.equal(verificationStatementReusable(s, agreed, judged('faithful'), fidelity(label)), false);
+});
+
+test('each label reads as a statement about the statement, never about the checkers', () => {
+  const s = statement(false);
+  const r = review({ verdict: 'matches', target: 'stronger', follows: true });
+  const lines = (['matches', 'stronger', 'disputed', 'weaker', 'different'] as const).map((label) =>
+    fidelityLine(label, r, judged('faithful'), [], s)
+  );
+  for (const line of lines) {
+    assert.match(line, /^Lean-checked · /u);
+    assert.doesNotMatch(line, /unreliable|not approved|failed/iu);
+  }
+  assert.equal(
+    lines[2],
+    'Lean-checked · fidelity disputed: the statement review found it stronger; the independent judge found it faithful'
+  );
+});
+
+test('panel b1-r3: a labelled check needs the evidence of every back-translation receipt, judged or not', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'ch-fidelity-evidence-'));
+  const receipt = (executionId: string) => ({
+    executionId,
+    spendMicrousd: 1,
+    route: { provider: 'anthropic', mode: 'subscription', modelId: 'claude-sonnet-5-5', effort: 'high' },
+  });
+  // A translation that returned nothing usable, so no judge ran: no verdict, yet labelled (disputed).
+  const backTranslation = { typeSha256, translation: { ...receipt('t-1'), statement: null }, judge: null } as never;
+  const fidelity = { label: 'disputed', unread: [], redraft: null } as never;
+  assert.equal(
+    await missingBackTranslationEvidence(directory, { backTranslation, fidelity }),
+    'evidence/phase-t-1.json'
+  );
+  // An unlabelled check without a judge verdict, or a reused approval, needs none here.
+  assert.equal(await missingBackTranslationEvidence(directory, { backTranslation }), null);
+  assert.equal(
+    await missingBackTranslationEvidence(directory, { backTranslation, fidelity, reusedApprovalFrom: 'earlier' }),
+    null
+  );
+});
+
+test('panel b1-r3: scope prose reads as checked only for a pass the reviews confirmed', () => {
+  const labelled = (label: string) => ({ status: 'passed', fidelity: { label, unread: [], redraft: null } }) as never;
+  for (const label of ['matches', 'stronger']) assert.equal(scopeConfirmed(labelled(label)), true, label);
+  for (const label of ['weaker', 'different', 'disputed']) {
+    assert.equal(scopeConfirmed(labelled(label)), false, label);
+    const rows = verificationScopeDetails(scope as never, scopeConfirmed(labelled(label)));
+    assert.equal(rows[0]!.label, 'Proposed conclusion');
+    assert.equal(rows.at(-1)!.label, 'Proposed hypothesis');
+  }
+  // A pass from before labels keeps its approved scope; a failed check never confirms one.
+  assert.equal(scopeConfirmed({ status: 'passed' } as never), true);
+  assert.equal(scopeConfirmed({ status: 'failed', fidelity: { label: 'matches' } } as never), false);
+});

@@ -9,7 +9,7 @@ import {
   repairSeedStop,
   sourceAuditStop,
 } from '../verification-delivery.ts';
-import { verificationScopeDetails } from '../verify-output.ts';
+import { scopeConfirmed, verificationScopeDetails } from '../verify-output.ts';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -993,6 +993,8 @@ export async function publicationEvidence(options: EvidenceOptions) {
       checkId: check.id,
       resultRevisionId: check.resultRevisionId,
       status: check.status,
+      // go-v2.57: the statement's fidelity label and any cited theorem the review could not read, as recorded.
+      ...(check.fidelity && { fidelity: check.fidelity }),
       checkedAt: check.checkedAt,
       originalManifest: check.manifest,
       ...(verifiedProofExport && { verifiedProofExport }),
@@ -1065,7 +1067,9 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const recordedScope = {
     ...(formalScope && {
       verificationKind: formalScope.hypotheses.length ? ('conditional' as const) : ('core' as const),
-      formalDisclosure: verificationScopeDetails(formalScope).map(({ label, value }) => label + ': ' + value),
+      formalDisclosure: verificationScopeDetails(formalScope, scopeConfirmed(check)).map(
+        ({ label, value }) => label + ': ' + value
+      ),
     }),
     covered: claimScope.description,
     assumptions: claimScope.assumptions,
@@ -1131,9 +1135,12 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const outcome = context.claim.outcome;
   const record = standingRecord && {
     ...standingRecord,
-    improvement: checksRecordImprovement({ problem, claim: context.claim })
-      ? context.claim.standingRecordResult?.value
-      : undefined,
+    // go-v2.57: only a statement the reviews confirmed establishes the solve's improvement; one labelled weaker,
+    // different or disputed states the incumbent alone.
+    improvement:
+      scopeConfirmed(check) && checksRecordImprovement({ problem, claim: context.claim })
+        ? context.claim.standingRecordResult?.value
+        : undefined,
   };
   const claim: PublicationCheckedClaim =
     claimKind === 'counterexample' || claimKind === 'refutation'
@@ -1209,6 +1216,7 @@ export async function publicationEvidence(options: EvidenceOptions) {
     subjects: card.fields.map(({ label }) => label),
     // Presentation receives the same selected records as the author; it never reopens a verification.
     formalScope,
+    ...(check.fidelity && { fidelity: check.fidelity }),
     literature: novelty.providers.flatMap(
       ({ delivery }) =>
         delivery.output?.sources.filter(
@@ -1301,6 +1309,7 @@ export async function publicationEvidence(options: EvidenceOptions) {
         formalizer: check.formalizer,
         statementOrigin: check.statement.origin,
         review: check.review,
+        ...(check.fidelity && { fidelity: check.fidelity }),
         proofExecutions: check.proofExecutions,
         checkedAt: check.checkedAt,
       }),

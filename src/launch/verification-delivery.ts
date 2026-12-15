@@ -1,6 +1,7 @@
 import { sanitizeTerminalText } from '../text.ts';
 import {
   provesMoreThanAsked,
+  scopeConfirmed,
   scopedPassLabel,
   verificationScopeDetails,
   verificationSpendBasis,
@@ -19,7 +20,6 @@ import {
   safeRelativePathSchema,
   transportLimits,
   verificationBackTranslationApproves,
-  verificationCheckApproves,
   verifyCompletedReviewSchema,
   verificationCheckSchema,
   verificationContextSchema,
@@ -30,6 +30,7 @@ import {
   jsonArtifactRefSchema,
 } from '@coldharvest/contracts/go-v2';
 import { backTranslationReceipts } from './verification-backtranslation.ts';
+import { passedFidelity, verificationStatementStands } from './verification-fidelity.ts';
 import { publishImmutable, settlePublishedFile, syncDirectory } from '../persistence/atomic-file.ts';
 import { EXIT } from '../exit-codes.ts';
 import { usdText } from '../providers/usage-report.ts';
@@ -191,6 +192,8 @@ const pendingSchema = z.strictObject({
   retriedExecutions: verificationResultSchema.shape.retriedExecutions,
   /** go-v2.43 (VF2): the blind back-translation and its judge. */
   backTranslation: verificationResultSchema.shape.backTranslation,
+  /** go-v2.57: the statement's fidelity label, from the recorded review and judge verdicts. */
+  fidelity: verificationResultSchema.shape.fidelity,
   unapprovedReview: z.literal(true).optional(),
   status: verificationResultSchema.shape.status,
   cause: verificationResultSchema.shape.cause,
@@ -344,6 +347,33 @@ async function retainEvidenceFiles(directory: string, files: readonly Verificati
   return identities;
 }
 
+/**
+ * The back-translation receipts whose exact phase evidence the service requires at finish: those of a judged
+ * back-translation (go-v2.43), and every one of a labelled check (go-v2.57), unless its approval was reused, whose
+ * earlier check published them.
+ */
+function requiredBackTranslationEvidence(
+  result: Pick<Pending, 'backTranslation' | 'fidelity' | 'reusedApprovalFrom'>
+): Set<string> {
+  return new Set(
+    (result.backTranslation?.judge?.verdict || result.fidelity) && !result.reusedApprovalFrom
+      ? backTranslationReceipts(result.backTranslation).map(({ executionId }) => executionId)
+      : []
+  );
+}
+
+/** The first required back-translation phase file missing from a check's directory, or null. */
+export async function missingBackTranslationEvidence(
+  directory: string,
+  result: Pick<Pending, 'backTranslation' | 'fidelity' | 'reusedApprovalFrom'>
+): Promise<string | null> {
+  const required = requiredBackTranslationEvidence(result);
+  for (const receipt of backTranslationReceipts(result.backTranslation))
+    if (required.has(receipt.executionId) && !(await readVerificationPhaseResearch(directory, receipt)))
+      return proofPhasePath(receipt.executionId);
+  return null;
+}
+
 export async function stageVerificationDelivery(
   directory: string,
   result: Omit<Pending, 'files'>,
@@ -357,11 +387,7 @@ export async function stageVerificationDelivery(
   // go-v2.43 (VF2): the service requires the exact inputs of a judged back-translation this check ran (a reused approval
   // published them with its own check). One that is missing here is named now rather than refused at finish. A judge
   // that returned no verdict (never sent, or unusable) may have no evidence and is delivered as it stands.
-  const required = new Set(
-    result.backTranslation?.judge?.verdict && !result.reusedApprovalFrom
-      ? backTranslationReceipts(result.backTranslation).map(({ executionId }) => executionId)
-      : []
-  );
+  const required = requiredBackTranslationEvidence(result);
   for (const receipt of [
     result.estimate,
     result.statementExecution,
@@ -863,12 +889,13 @@ async function publishVerificationResult(
           !unapprovedReview &&
           statement &&
           (!result.estimate || result.estimate.output) &&
-          verificationCheckApproves(statement, result.review, result.backTranslation)
+          verificationStatementStands(statement, result.review, result.backTranslation, result.fidelity)
         ) {
           // go-v2.43 (VF2): a delivery staged before the upgrade replays a checkpoint the service already accepted, but
           // the service refuses a new one without a back-translation. That result cannot be delivered: it is closed
           // with its files kept on this machine, and the next verify starts a new check.
-          const legacy = !verificationBackTranslationApproves(statement, result.review, result.backTranslation);
+          const legacy =
+            !result.fidelity && !verificationBackTranslationApproves(statement, result.review, result.backTranslation);
           const checkpointed = await service
             .call(
               'checkpointVerificationStatement',
@@ -883,6 +910,7 @@ async function publishVerificationResult(
                 statementExecution: result.statementExecution,
                 review: verifyCompletedReviewSchema.parse(result.review),
                 ...(result.backTranslation && { backTranslation: result.backTranslation }),
+                ...(result.fidelity && { fidelity: result.fidelity }),
                 capMicrousd: result.capMicrousd,
               },
               receipt,
@@ -1037,8 +1065,11 @@ async function publishVerificationResult(
         );
       if (check.cause) rows.push({ label: 'Cause', value: check.cause });
       const scope = check.statement?.scope;
-      if (scope) rows.push(...verificationScopeDetails(scope, check.status === 'passed'));
-      // go-v2.52: the Lean statement is stronger than the catalog problem, whose claim follows from it.
+      if (scope) rows.push(...verificationScopeDetails(scope, scopeConfirmed(check)));
+      const fidelity = passedFidelity(check);
+      if (fidelity) rows.push({ label: 'Fidelity', value: fidelity.line });
+      // go-v2.52: the Lean statement is stronger than the catalog problem, whose claim follows from it (the reviewer's
+      // note says how, beside any label).
       if (provesMoreThanAsked(check))
         rows.push({
           label: 'Proves more than asked',
@@ -1061,7 +1092,9 @@ async function publishVerificationResult(
       if (summary && listed) rows.push({ label: 'Summary', value: displayPath(summary), exact: true });
       await ui.card({
         tone: check.status === 'passed' ? 'success' : check.status === 'failed' ? 'stop' : 'warning',
-        title: check.status === 'passed' && scope ? scopedPassLabel(scope) : 'Lean verification ' + check.status,
+        title:
+          fidelity?.title ??
+          (check.status === 'passed' && scope ? scopedPassLabel(scope) : 'Lean verification ' + check.status),
         rows,
       });
       // The hint names publish only when publish can take this attempt; otherwise the novelty check it still needs.
@@ -1088,10 +1121,11 @@ async function publishVerificationResult(
     }
     if (options.foreign)
       await ui.line('Solved by ' + sanitizeTerminalText(options.foreign.solver, { maxLength: 64 }) + ' · Lean by you');
+    const fidelity = passedFidelity(check);
     await ui.line(
-      'Lean verification ' +
-        check.status +
-        (provesMoreThanAsked(check) ? ' · proves more than asked' : '') +
+      (fidelity
+        ? fidelity.line
+        : 'Lean verification ' + check.status + (provesMoreThanAsked(check) ? ' · proves more than asked' : '')) +
         (check.cause ? ' · ' + check.cause : '') +
         ' · ' +
         elapsedText(check.elapsedMs) +

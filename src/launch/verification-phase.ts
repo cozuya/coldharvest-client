@@ -733,7 +733,7 @@ async function runVerificationPhaseOnce(
           phaseInstructions[input.phase] +
           (options.statementCheck ? '\n' + statementCheckInstructions : '') +
           (pinnedReview
-            ? '\nJudge citations using the supplied paper headers, theorem passages and definition excerpts. Each excerpt is bounded. For each dependency, check that its passage actually defines the term in the theorem’s sense. A null passage or an unsearched term signals missing evidence. If a needed definition is missing, report “definition not retrieved” and name it. Mark an unsupported hypothesis unmatched and distinguish missing evidence from a demonstrated difference in scope.'
+            ? '\nJudge citations using the supplied paper headers, theorem passages and definition excerpts. Each excerpt is bounded. For each dependency, check that its passage actually defines the term in the theorem’s sense. A null passage or an unsearched term signals missing evidence. If a needed definition is missing, report “definition not retrieved” and name it. Mark an unsupported hypothesis unmatched and distinguish missing evidence from a demonstrated difference in scope. A citation whose source is null could not be read: mark it unmatched for missing evidence.'
             : '') +
           ('context' in input && input.context.attempt.problem.refutation
             ? '\nThe original target is a published assertion at the supplied edition and locator. The Lean proposition checks the selected witness or disproof, preserving the original hypotheses and the recorded scope. For a counterexample, establish that the witness meets those hypotheses and violates the conclusion. When the selected result is partial, formalize only its checked scope.'

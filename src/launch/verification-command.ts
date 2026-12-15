@@ -9,6 +9,13 @@ import {
   readCitationSources,
 } from './verification-citations.ts';
 import { checklistLabels, verificationScopeDetails } from './verify-output.ts';
+import {
+  verificationStatementReusable,
+  fidelityLine,
+  unreadCitations,
+  verificationFidelityLabel,
+  type Fidelity,
+} from './verification-fidelity.ts';
 import { rereviewInputs } from './verification-rereview.ts';
 import {
   backTranslationDefinitions,
@@ -41,6 +48,7 @@ import {
   verifyReviewStoredOutputSchema,
   verificationFidelityApproves,
   verificationBackTranslationApproves,
+  verificationHasFidelity,
   verifyStatementEvidenceSchema,
   verifyStatementOutputSchema,
   type VerificationLane,
@@ -135,6 +143,7 @@ import {
   verificationFinishedLocally,
   verificationJournalStartSchema,
   verificationLocalScopeSchema as scopeSchema,
+  missingBackTranslationEvidence,
 } from './verification-delivery.ts';
 import {
   localVerificationApprovalIds,
@@ -626,7 +635,10 @@ async function backTranslate(
   const resumable = (value: typeof translated) =>
     value.interrupted && value.unsent && value.receipt.spendMicrousd === 0;
   let paused: string | null = resumable(translated) ? 'The back-translation was interrupted.' : null;
-  if (paused === null && translation !== null && paid !== null) {
+  // go-v2.57: a call rejected before it ran leaves no phase evidence, and the service finishes a labelled check only
+  // with evidence for each back-translation receipt; so the check stops before a paid proof it could not deliver.
+  if (paused === null && translated.unsent) stopped = 'The back-translation was not sent.';
+  if (paused === null && stopped === null && translation !== null && paid !== null) {
     let left = remainingMicrousd - paid - failedFirst;
     // The same reserve as any later phase: the largest observed cost on this route, with the floor.
     const judgeFloor = Math.max(paid, failedFirst, reserveFloor);
@@ -668,6 +680,7 @@ async function backTranslate(
       phase.signal.throwIfAborted();
       if (judged.earlier) earlier.push(judged.earlier);
       if (resumable(judged)) paused = 'The back-translation judge was interrupted.';
+      else if (judged.unsent) stopped = 'The back-translation judge was not sent.';
     }
   }
   const backTranslation = backTranslationRecord(statement.typeSha256, translated, judged);
@@ -684,12 +697,18 @@ async function backTranslate(
 }
 
 /** go-v2.43 (VF2): the blind translation and the judge's verdict, and whether it agrees with the reviewer. */
-async function showBackTranslation(ui: Options['ui'], review: RecordedReview, backTranslation: VerifyBackTranslation) {
+async function showBackTranslation(
+  ui: Options['ui'],
+  review: RecordedReview,
+  backTranslation: VerifyBackTranslation,
+  /** A re-review of an earlier pass still needs both reviews to agree (go-v2.57 keeps that rule for re-reviews). */
+  rereview = false
+) {
   const { translation, judge } = backTranslation;
   if (translation.statement !== null) await ui.line('Back-translation: ' + translation.statement, 640);
   if (judge?.verdict) {
     await ui.line('Judged against the catalog problem: ' + judge.verdict + ' · ' + judge.reason, 320);
-    if (judge.verdict !== review.targetVerdict)
+    if (rereview && judge.verdict !== review.targetVerdict)
       await ui.line(
         'The judge found the statement ' +
           judge.verdict +
@@ -703,10 +722,10 @@ async function showBackTranslation(ui: Options['ui'], review: RecordedReview, ba
 /** Each reason a review falls short, on its own line: the claim, the catalog problem and each checklist issue. */
 async function showReviewIssues(ui: Options['ui'], statement: ReviewedStatement, review: RecordedReview) {
   if (review.verdict === 'matches' && statement.scope)
-    await ui.line('The reviewer did not approve the omissions and cited hypotheses in the proposed scope.');
+    await ui.line('The reviewer did not match the omissions and cited hypotheses in the proposed scope.');
   else if (review.verdict === 'matches_scoped' && !verificationReviewApproves(statement, review))
     await ui.line(
-      'The reviewer’s scoped match does not approve this exact scope with a faithful assessment of every citation.'
+      'The reviewer’s scoped match does not cover this exact scope with a faithful assessment of every citation.'
     );
   else if (review.verdict !== 'matches' && review.verdict !== 'matches_scoped')
     await ui.line('Statement review: ' + review.verdict + ' · ' + review.note, 320);
@@ -974,16 +993,17 @@ async function spikeCanStart(root: string, attemptId: string, resultRevisionId: 
 }
 
 /**
- * go-v2.52: whether a saved review approved its statement, for settling an interrupted publication of that statement
- * only. The back-translation is not saved beside the review, so its own rule decides here; a stronger review with its
- * catalog claim following counts. The proof and the finished check still require both reviews.
+ * go-v2.52: whether a saved review let its statement's source be published, for settling an interrupted publication of
+ * that statement only. go-v2.57 (Lean is the gate): every completed review with the fidelity review does, whatever it
+ * found, since the label never stops a check; a historical review without one only when it approved. The proof and the
+ * finished check still require the back-translation and the label (or, for a re-review, the agreement rule).
  */
 export function savedReviewApproves(
   statement: Parameters<typeof verificationFidelityApproves>[0],
   review: NonNullable<Parameters<typeof verificationFidelityApproves>[1]>
 ): boolean {
   return review.checklist !== undefined
-    ? verificationFidelityApproves(statement, review)
+    ? review.verdict !== null && verificationHasFidelity(review)
     : verificationReviewApproves(statement, review);
 }
 
@@ -1223,8 +1243,9 @@ async function prepareStatement(
     !last.cause?.includes('stopped the proof under its safety policy') &&
     !last.cause?.startsWith('Formalizer stopped: refusal') &&
     last.resultRevisionId === chosen.resultRevisionId &&
-    // go-v2.43 (VF2): only an approval with its fidelity review and an agreeing back-translation is reused.
-    verificationBackTranslationApproves(last.statement, last.review, last.backTranslation)
+    // go-v2.43 (VF2): only an approval with its fidelity review and an agreeing back-translation is reused; from
+    // go-v2.57, a labelled statement only when its label counts (matches or stronger).
+    verificationStatementReusable(last.statement, last.review, last.backTranslation, last.fidelity)
       ? last.id
       : undefined;
   // go-v2.42 (VF): a pass approved before the fidelity review is re-reviewed, never reused; its proof stands if approved.
@@ -1481,7 +1502,12 @@ async function prepareStatement(
         location &&
         approval &&
         verificationApprovalMatches(approval, prior) &&
-        verificationBackTranslationApproves(approval.statement, approval.review, approval.backTranslation) &&
+        verificationStatementReusable(
+          approval.statement,
+          approval.review,
+          approval.backTranslation,
+          approval.fidelity
+        ) &&
         prior.review &&
         prior.statement &&
         canonicalTransportJson(approval.review) === canonicalTransportJson(prior.review) &&
@@ -1549,9 +1575,11 @@ async function prepareStatement(
                 ', which stopped at the source audit before building: ' +
                 repair.cause
             );
-          const { retriedExecutions: _previousRetries, ...previousApproval } = approval;
+          const { retriedExecutions: _previousRetries, fidelity: previousFidelity, ...previousApproval } = approval;
           await retainVerificationJson(directory, 'approval.json', {
             ...previousApproval,
+            // A reused statement carries its label and unread citations, never the first check's superseded draft.
+            ...(previousFidelity && { fidelity: { ...previousFidelity, redraft: null } }),
             projectDirectory,
             estimate: null,
             capMicrousd: cap,
@@ -1778,7 +1806,7 @@ async function prepareStatement(
         stop = translated.stopped;
         // A re-review is offered again rather than paused: its retried calls are recorded with it.
         retried.push(...translated.earlier);
-        if (backTranslation) await showBackTranslation(ui, review, backTranslation);
+        if (backTranslation) await showBackTranslation(ui, review, backTranslation, true);
         if (translated.spendMicrousd === null) {
           await ui.line('Verification stopped because provider spend is unavailable.');
           await ui.path(directory, 'Saved verification:');
@@ -2708,8 +2736,8 @@ async function prepareStatement(
   const retainedCitations = hypotheses.length
     ? await readVerificationJson(reviewRoot, 'cited-sources.json', citationSources)
     : null;
-  const { citations, unavailable, retryMessage, refused } = retainedCitations
-    ? { citations: retainedCitations, unavailable: null, retryMessage: null, refused: false }
+  const { citations, unavailable, retryMessage, transient } = retainedCitations
+    ? { citations: retainedCitations, unavailable: null, retryMessage: null, transient: false }
     : await readCitationSources(hypotheses, signal, options.lookup);
   if (hypotheses.length) {
     if (
@@ -2725,31 +2753,14 @@ async function prepareStatement(
         'The saved citation evidence does not identify the edition in this draft. Set the verification aside to start a new check.'
       );
     }
-    if (!previousReview && citations.some((item) => item.source === null)) {
-      if (unavailable) {
-        await ui.line(unavailable);
-        const settled =
-          (await settleEarly(
-            'incomplete',
-            unavailable,
-            {
-              estimate: checkpoint.estimate,
-              statement,
-              statementExecution,
-              toolchain: installation.evidence,
-              capMicrousd,
-            },
-            reviewedStatementFiles(source, sources, installation.pin)
-          )) ?? EXIT.setup;
-        // Only once the stop is delivered does the next verify draft again.
-        if (refused && settled === EXIT.ok)
-          await ui.line(
-            'The review reads each cited edition without a subscription. Running verify again drafts a new statement, which can cite an openly readable edition of the same theorem.'
-          );
-        return settled;
-      }
-      // A transient lookup failure can be retried from the frozen draft. No review
-      // request or immutable citation record exists yet.
+    // A transient lookup failure can be retried from the frozen draft. No review request or immutable citation record
+    // exists yet. A cited edition that cannot be read at all (refused, missing, no such statement) is final: the
+    // review goes ahead without it, and the check is labelled as resting on it (go-v2.57).
+    if (
+      !previousReview &&
+      !retainedCitations &&
+      (transient || (!unavailable && citations.some((item) => !item.source)))
+    ) {
       await ui.line(
         retryMessage ??
           'Verification paused before review because a cited published statement could not be read. Run verify again to retry.'
@@ -2757,6 +2768,7 @@ async function prepareStatement(
       await ui.path(directory, 'Saved verification:');
       return EXIT.setup;
     }
+    if (unavailable) await ui.line(unavailable + ' The review goes ahead without it.');
     options.checkPublicEvidence?.(JSON.stringify(citations));
     await retainVerificationJson(reviewRoot, 'cited-sources.json', citations);
   }
@@ -2828,9 +2840,10 @@ async function prepareStatement(
   if (reviewed.earlier) retriedExecutions.push(reviewed.earlier);
   const verdict = verifyReviewStoredOutputSchema.safeParse(reviewed.output);
   // #92 B5: the reviewed Lean statement on screen, up to 15 lines; the checkpoint file holds all of it.
+  // go-v2.57: every completed review goes on to the proof, so its statement is shown whatever the review found.
   if (
     verdict.success &&
-    verificationFidelityApproves(statement, {
+    verificationHasFidelity({
       ...reviewed.receipt,
       ...verdict.data,
       catalogClaim: verdict.data.catalogClaim ?? undefined,
@@ -2928,11 +2941,11 @@ async function prepareStatement(
     // go-v2.52: stored only with a stronger verdict; the reviewer's null for any other verdict is left out.
     ...(catalogClaim && { catalogClaim }),
   };
-  const sourcesAvailable = citations.every((item) => item.source !== null);
-  // go-v2.42 (VF): the review approves only with its fidelity review: a clean checklist and a faithful (or scoped
-  // weaker) type. go-v2.43 (VF2): the blind back-translation's judge must then agree with it.
-  const reviewApproved = sourcesAvailable && verificationFidelityApproves(statement, review);
-  if (!reviewApproved) await showReviewIssues(ui, statement, review);
+  const unread = unreadCitations(statement, citations);
+  // go-v2.57 (Lean is the gate): a completed review with its fidelity review goes on to the back-translation and the
+  // proof whatever it found. Its verdicts, and the judge's, become the check's fidelity label; only Lean can fail it.
+  const reviewApproved = verificationHasFidelity(review);
+  if (!verificationFidelityApproves(statement, review) || unread.length) await showReviewIssues(ui, statement, review);
   if (reviewApproved && review.spendMicrousd === null) {
     await ui.line('Verification stopped because provider spend is unavailable.');
     await ui.path(directory, 'Saved verification:');
@@ -3023,10 +3036,19 @@ async function prepareStatement(
       }
     }
   }
-  const approved =
-    reviewApproved &&
-    backTranslationStop === null &&
-    verificationBackTranslationApproves(statement, review, backTranslation);
+  const fidelity: Fidelity | null =
+    reviewApproved && backTranslation
+      ? { label: verificationFidelityLabel(statement, review, backTranslation, unread), unread, redraft: null }
+      : null;
+  // go-v2.57: the service finishes a labelled check only with the phase evidence of each back-translation receipt; a
+  // missing file (a lost saved phase) stops the check here, before a proof it could not deliver is paid for.
+  if (fidelity && backTranslationStop === null) {
+    const missing = await missingBackTranslationEvidence(directory, { backTranslation, fidelity });
+    if (missing) backTranslationStop = 'The saved back-translation evidence (' + missing + ') is missing.';
+  }
+  const approved = !!fidelity && backTranslationStop === null;
+  if (approved)
+    await ui.line(fidelityLine(fidelity.label, review, backTranslation, unread, statement, 'Statement fidelity'), 320);
   if (retireReview || !approved) {
     await ui.line('Verification stopped before proof.');
     if (!retireReview && options.onStatementCheckpoint) {
@@ -3036,14 +3058,9 @@ async function prepareStatement(
     }
     const outcome = retireReview
       ? { status: 'incomplete' as const, cause: retireCause }
-      : !sourcesAvailable
-        ? {
-            status: 'incomplete' as const,
-            cause: 'A cited published statement was unavailable for independent review.',
-          }
-        : backTranslationStop
-          ? { status: 'incomplete' as const, cause: backTranslationStop }
-          : unapprovedOutcome(statement, review, backTranslation);
+      : backTranslationStop
+        ? { status: 'incomplete' as const, cause: backTranslationStop }
+        : unapprovedOutcome(statement, review, backTranslation);
     const pending = await stageVerificationDelivery(
       directory,
       {
@@ -3076,7 +3093,7 @@ async function prepareStatement(
     return deliverVerificationResult(directory, draft, request, pending, leanPath, options);
   }
   // go-v2.52: a review with a catalog-claim assessment approves only with its back-translation, so both are bound.
-  if (!(await verifyApprovedStatementSchema.safeParseAsync({ statement, review, backTranslation })).success)
+  if (!(await verifyApprovedStatementSchema.safeParseAsync({ statement, review, backTranslation, fidelity })).success)
     throw new VerificationDraftError('The statement review could not be bound to the exact Lean type.');
   signal.throwIfAborted();
   if ((await verificationWorkspace(latest, false, ownsFolder(options))).leanPath !== leanPath)
@@ -3107,9 +3124,10 @@ async function prepareStatement(
     capMicrousd,
     review,
     backTranslation,
+    fidelity,
     sameProvider,
   });
-  if (options.onStatementCheckpoint) await ui.line('Statement approved. The verification checkpoint is saved.');
+  if (options.onStatementCheckpoint) await ui.line('Statement reviewed. The verification checkpoint is saved.');
   return continueApproved(
     directory,
     request,

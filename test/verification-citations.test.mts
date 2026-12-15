@@ -290,11 +290,14 @@ test('a publisher refusal stops the review unread and is marked as one a new dra
   });
   assert.match(missing.unavailable!, /HTTP 404/);
   assert.equal(missing.refused, false);
+  assert.equal(missing.transient, false);
   const busy = await readCitationSources([paywalled], t.signal, async () => {
     throw new LookupUnavailable('HTTP 429.', 429);
   });
   assert.equal(busy.unavailable, null);
   assert.equal(busy.refused, false);
+  // go-v2.57: a transient failure is marked, so the review waits for a retry rather than going ahead without it.
+  assert.equal(busy.transient, true);
   // With several citations, the refusal is reported only when it is the stop the participant is shown.
   const second = { ...paywalled, url: 'https://journal.example.org/article/2', theorem: 'Theorem 2' };
   const reads = (statuses: Record<string, number>) => async (url: URL) => {

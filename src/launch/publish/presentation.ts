@@ -89,7 +89,11 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
   const legacy = claim.scope.formalDisclosure ?? [];
   const fields = (label: string) =>
     legacy.filter((line) => line.startsWith(label)).map((line) => line.slice(label.length));
-  const checked = formal?.checked ?? fields('Checked conclusion: ')[0];
+  // go-v2.57: a statement labelled anything but matches or stronger can pass with a scope the review did not confirm;
+  // its drafter's prose is then no checked conclusion, so the exact Lean statement stands in for it.
+  const label = evidence.fidelity?.label;
+  const confirmed = label === undefined || label === 'matches' || label === 'stronger';
+  const checked = confirmed ? (formal?.checked ?? fields('Checked conclusion: ')[0]) : undefined;
   const omissions = formal?.omissions ?? fields('Outside the Lean statement: ').map((claim) => ({ kind: null, claim }));
   const hypotheses = formal
     ? formal.hypotheses.map((h) => ({
@@ -123,7 +127,18 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
     publicationResultScopeNote(claim.scope),
     evidence.package.proof.usesNativeDecide ? 'Uses native Lean evaluation.' : '',
   ].filter(Boolean);
-  const statusParts = [status + '.', ...coverage];
+  // go-v2.57: a statement whose fidelity is not a plain match says what the model checks found about it.
+  const fidelityNote =
+    label === 'stronger'
+      ? 'The Lean statement proves more than the problem asks.'
+      : label === 'weaker'
+        ? 'The Lean statement is weaker than the problem asks.'
+        : label === 'different'
+          ? 'The Lean statement differs from the problem as asked.'
+          : label === 'disputed'
+            ? 'Whether the Lean statement matches the problem is disputed.'
+            : '';
+  const statusParts = [status + '.', ...(fidelityNote ? [fidelityNote] : []), ...coverage];
   const neutralCoverage = new Set([
     'full',
     'full.',
@@ -175,7 +190,7 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
       : fallback.length <= 350
         ? fallback
         : aboutPrefix + shortTarget + '.' + suffix;
-  return { checked, omissions, hypotheses, title, status, description };
+  return { checked, omissions, hypotheses, title, status, fidelityNote, description };
 }
 
 export function publicationPresentation(
@@ -355,7 +370,12 @@ export function publicationPresentation(
       '# ' + literal(title),
       draft?.definitions,
       '**By ' + literal(author) + ', with AI assistance in proof development and formalization.**',
-      '> [' + result.status + '](' + checkedConclusionLink + ')',
+      '> [' +
+        result.status +
+        '](' +
+        checkedConclusionLink +
+        ')' +
+        (result.fidelityNote ? ' ' + literal(result.fidelityNote) : ''),
       draft?.intro,
       poser ? literal(poser) : '',
       credit ? literalParagraphs(credit) : '',

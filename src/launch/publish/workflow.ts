@@ -12,7 +12,7 @@ import { elapsedText, runStage, type StageUi } from '../../ui/stage.ts';
 import { providerName } from '../../ui/names.ts';
 import { PublicationHandoffError } from './record.ts';
 import { settlePublicationTopics } from './recovery.ts';
-import { deliverPublicationHandoff, noPublicationOutreach } from './handoff.ts';
+import { deliverPublicationHandoff, noPublicationOutreach, outreachNotOffered, outreachOffered } from './handoff.ts';
 import { publicationSubjectTopics, pendingTopicMessage, PublicationTopicConflict } from './metadata.ts';
 import { publicationPresentation, publicationHeadline, type PublicationResultFacts } from './presentation.ts';
 import { draftPrivacy, type SavedPublicationAuthor } from './author.ts';
@@ -120,6 +120,8 @@ export interface PublicationEvidence {
   resultFacts: PublicationResultFacts;
   verifiedProofExport?: string;
   formalScope?: NonNullable<VerifiedCheck['statement']>['scope'];
+  /** go-v2.57: the checked statement's fidelity label, which the publication carries. Older checks have none. */
+  fidelity?: VerifiedCheck['fidelity'];
   literature?: readonly {
     title: string;
     authors: readonly string[] | null;
@@ -509,9 +511,12 @@ async function publishAttempt(
       route.mode === 'subscription'
         ? '$15 API-equivalent. Subscription usage is shown at equivalent API prices and can exceed $15 in one session. The allowance covers drafting and README scope review. The ledger is checked before repository creation.'
         : '$15 in estimated API usage at published list rates, billed to your API account. A native session can exceed this amount. The allowance covers drafting and README scope review. The ledger is checked before repository creation.';
+    // go-v2.57: a statement whose fidelity is in question is published, but no one is written to about it.
+    const offersOutreach = outreachOffered(evidence.fidelity?.label);
     let hasRecipient = !!outreach.poserNames?.length;
     let unreadableFallback = false;
-    if (!hasRecipient && outreach.papers.some((paper) => paper.authors.length)) {
+    // With no draft to address, a source byline is never read for recipients, so an unreadable one cannot stop it.
+    if (offersOutreach && !hasRecipient && outreach.papers.some((paper) => paper.authors.length)) {
       try {
         hasRecipient = extractPublicationRecipients(outreach.papers).length > 0;
       } catch (error) {
@@ -521,13 +526,14 @@ async function publishAttempt(
     }
     // A typed poser can replace an unreadable byline. The original fallback is
     // still validated when the participant skips, so partial lists aren't silently used.
-    const poserDisclosure =
-      'A name you enter will appear in the repository and outreach draft.' +
-      (hasRecipient
-        ? ' Enter a name to address the draft to that person, or skip to use source bylines.'
-        : unreadableFallback
-          ? ' The source byline could not be used. Enter a name to continue.'
-          : ' If you skip, no email draft will be written.');
+    const poserDisclosure = !offersOutreach
+      ? 'A name you enter will appear in the repository.'
+      : 'A name you enter will appear in the repository and outreach draft.' +
+        (hasRecipient
+          ? ' Enter a name to address the draft to that person, or skip to use source bylines.'
+          : unreadableFallback
+            ? ' The source byline could not be used. Enter a name to continue.'
+            : ' If you skip, no email draft will be written.');
     if (ui.card)
       await ui.card({
         tone: 'info',
@@ -543,9 +549,10 @@ async function publishAttempt(
                 ? ' (using recipients from readable sources)'
                 : ''),
           })),
+          ...(!offersOutreach ? [{ label: 'Outreach', value: outreachNotOffered }] : []),
           ...(promptForPoser
             ? [{ label: 'Poser credit', value: poserDisclosure }]
-            : !hasRecipient
+            : !hasRecipient && offersOutreach
               ? [
                   {
                     label: 'Outreach',
@@ -557,8 +564,10 @@ async function publishAttempt(
         ],
       });
     else {
+      if (!offersOutreach) await ui.line(outreachNotOffered);
       if (promptForPoser) await ui.line(poserDisclosure);
-      else if (!hasRecipient) await ui.line('No recipient was identified. This publication will have no email draft.');
+      else if (!hasRecipient && offersOutreach)
+        await ui.line('No recipient was identified. This publication will have no email draft.');
       const unread = options.unreadBylines?.() ?? [];
       if (unread.length)
         await ui.line(
@@ -598,7 +607,12 @@ async function publishAttempt(
       status: headline.status,
       coreOnly: headline.omissions.length > 0,
     };
-    const emailTemplate = validatePublicationOutreach(outreach, evidence.exclusions, emailPresentation);
+    // The publication inputs are checked either way; recipients only where a draft is offered.
+    const emailTemplate = validatePublicationOutreach(
+      offersOutreach ? outreach : { ...outreach, papers: [] },
+      evidence.exclusions,
+      emailPresentation
+    );
     const historicalReadable =
       proof.restatementDeclaration === undefined
         ? readableStatement
@@ -1185,7 +1199,10 @@ async function publishAttempt(
       },
       validate(repo) {
         githubPublicationRepoSchema.parse(repo);
-        const email = deliveryEmail.to.length ? publicationEmail(outreach, repo, checked, deliveryPresentation) : null;
+        const email =
+          offersOutreach && deliveryEmail.to.length
+            ? publicationEmail(outreach, repo, checked, deliveryPresentation)
+            : null;
         const publication = {
           repo,
           visibilityAtCreation: 'private' as const,
@@ -1239,7 +1256,10 @@ async function publishAttempt(
       pushed.recoveryPath,
       ui,
       signal,
-      () => (publication.email ? options.handoff(attemptId, publication) : ui.line(noPublicationOutreach)),
+      () =>
+        publication.email
+          ? options.handoff(attemptId, publication)
+          : ui.line(offersOutreach ? noPublicationOutreach : outreachNotOffered),
       options.attemptSelector && (() => options.attemptSelector!(attemptId))
     );
     try {

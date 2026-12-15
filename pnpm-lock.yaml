@@ -15,8 +15,8 @@ importers:
         specifier: 1.9.0
         version: 1.9.0
       '@coldharvest/contracts':
-        specifier: file:vendor/coldharvest-contracts-go-v2.56.tgz
-        version: file:vendor/coldharvest-contracts-go-v2.56.tgz
+        specifier: file:vendor/coldharvest-contracts-go-v2.57.tgz
+        version: file:vendor/coldharvest-contracts-go-v2.57.tgz
       '@xmldom/xmldom':
         specifier: 0.9.12
         version: 0.9.12
@@ -143,9 +143,9 @@ packages:
     resolution: {integrity: sha512-tEj8X2No2A1c9NDnZECxiiJ8TP3vmFlN9tLlLeSaMqVW4tUmVG2R4qpv/eP4zymWxnymYLkLcIYVV0VcWj3RCQ==}
     engines: {node: '>= 20.12.0'}
 
-  '@coldharvest/contracts@file:vendor/coldharvest-contracts-go-v2.56.tgz':
-    resolution: {integrity: sha512-mPJ+sc2jUhTmuoSYg79LsliZtvBo73z2iPAQNPzi2rincP06jVQkPYbZpobUYDcao/dOKveJvXAbqzBqkxLahQ==, tarball: file:vendor/coldharvest-contracts-go-v2.56.tgz}
-    version: 0.0.0-go-v2.56
+  '@coldharvest/contracts@file:vendor/coldharvest-contracts-go-v2.57.tgz':
+    resolution: {integrity: sha512-CUWdk9aeYoRskFYUVZWTLmkCSabGfBVd4AcmdVTcYDvaKNHoFxGH+X9wXPZLi/2q+S67jRArf9Pr9SaWUXBLCg==, tarball: file:vendor/coldharvest-contracts-go-v2.57.tgz}
+    version: 0.0.0-go-v2.57
     engines: {node: '>=24.12.0 <25'}
 
   '@types/debug@4.1.13':
@@ -694,7 +694,7 @@ snapshots:
       fast-wrap-ansi: 0.2.2
       sisteransi: 2.0.0
 
-  '@coldharvest/contracts@file:vendor/coldharvest-contracts-go-v2.56.tgz':
+  '@coldharvest/contracts@file:vendor/coldharvest-contracts-go-v2.57.tgz':
     dependencies:
       zod: 4.6.7
 

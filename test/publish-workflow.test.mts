@@ -3990,6 +3990,55 @@ test('the longest target and combined scope disclosures fit the actual standalon
   assert.ok(description.length <= 350);
 });
 
+test('go-v2.57: a statement whose fidelity is not a plain match says so in the About field', () => {
+  const notes = {
+    matches: null,
+    stronger: 'The Lean statement proves more than the problem asks.',
+    weaker: 'The Lean statement is weaker than the problem asks.',
+    different: 'The Lean statement differs from the problem as asked.',
+    disputed: 'Whether the Lean statement matches the problem is disputed.',
+  } as const;
+  for (const [label, note] of Object.entries(notes) as [keyof typeof notes, string | null][]) {
+    const input = evidence();
+    input.fidelity = { label, unread: [], redraft: null };
+    input.package.proof = { ...input.package.proof, usesNativeDecide: true };
+    input.outreach.claim = {
+      kind: 'proof',
+      statement: 'P',
+      outcome: 'partial',
+      scope: { kind: 'unknown', verificationKind: 'core' },
+    };
+    // The longest target still fits the About field with the note.
+    const { description } = publicationHeadline(
+      input,
+      { ...input.outreach, title: 'A'.repeat(1000), novelty: { verdict: 'inconclusive', checkedAt: date } },
+      'CH-40'
+    );
+    assert.ok(description.length <= 350, label);
+    if (note) assert.ok(description.includes(note), description);
+    else assert.doesNotMatch(description, /Lean statement (?:proves|is weaker|differs)|disputed/u);
+  }
+  // Panel b1-r2: a scope the review did not confirm is not stated as the checked conclusion.
+  for (const label of ['matches', 'stronger', 'weaker', 'different', 'disputed'] as const) {
+    const input = evidence();
+    input.fidelity = { label, unread: [], redraft: null };
+    input.formalScope = {
+      checked: 'The drafter reads this type as the core claim.',
+      omissions: [{ kind: 'provability', claim: 'Provability in the named theory.' }],
+      hypotheses: [],
+    };
+    const { description } = publicationHeadline(
+      input,
+      { ...input.outreach, novelty: { verdict: 'inconclusive', checkedAt: date } },
+      'CH-40'
+    );
+    assert.equal(
+      description.includes('Checked conclusion: The drafter reads this type as the core claim.'),
+      label === 'matches' || label === 'stronger',
+      label + ': ' + description
+    );
+  }
+});
 for (const [kind, disclosure] of [
   ['unknown', 'The scope of this result is unknown.'],
   ['conditional', 'The result is conditional.'],
@@ -4512,6 +4561,53 @@ test('publishing without a readable name records the push and writes no outreach
   assert.equal(records[0]!.record.email, null);
   assert.deepEqual(drafts, []);
   assert.match(lines.join('\n'), /No author or poser could be read from the source; no email draft was written/);
+});
+
+test('panel b1-r2: with no outreach draft, an unreadable source byline does not stop publication', async (t) => {
+  const { options, input, records, drafts } = await fixture(t);
+  input.fidelity = { label: 'disputed', unread: [], redraft: null };
+  delete input.poserAttribution;
+  input.outreach.papers = [{ text: 'An unusable byline\u200F', authors: [{ name: { start: 0, end: 19 } }] }];
+  assert.equal(await runPublication(options), 0);
+  assert.equal(records[0]!.record.email, null);
+  assert.deepEqual(drafts, []);
+  // The same byline still stops a publication that would write a draft.
+  const matched = await fixture(t);
+  matched.input.fidelity = { label: 'matches', unread: [], redraft: null };
+  delete matched.input.poserAttribution;
+  matched.input.outreach.papers = input.outreach.papers;
+  await assert.rejects(runPublication(matched.options), /Publication outreach requires readable text/);
+});
+
+test('go-v2.57: a statement whose fidelity is in question is published with its label and no outreach draft', async (t) => {
+  for (const label of ['weaker', 'different', 'disputed', 'stronger'] as const) {
+    const { options, input, drafts, lines, records, github } = await fixture(t);
+    input.fidelity = { label, unread: [], redraft: null };
+    let readme = '';
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0, label);
+    assert.equal(records.length, 1);
+    const claimBox = readme.split('\n').find((line) => line.startsWith('> [Lean-checked'))!;
+    if (label === 'stronger') {
+      // A statement that proves more than asked still counts: its draft is written as before.
+      assert.ok(records[0]!.record.email, label);
+      assert.match(claimBox, /The Lean statement proves more than the problem asks\./u);
+      assert.doesNotMatch(lines.join('\n'), /Outreach is offered for results/u);
+      continue;
+    }
+    assert.equal(records[0]!.record.email, null, label);
+    assert.deepEqual(drafts, []);
+    assert.match(
+      lines.join('\n'),
+      /Outreach is offered for results whose statement matches the problem; no email draft was written\./u
+    );
+    assert.doesNotMatch(lines.join('\n'), /No author or poser could be read/u);
+    assert.match(claimBox, /The Lean statement (?:is weaker than|differs from)|is disputed/u);
+  }
 });
 
 test('Gyires keeps the 4×4 bound, open general case and native certificate trust visible', async (t) => {

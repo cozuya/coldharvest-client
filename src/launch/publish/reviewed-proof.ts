@@ -284,6 +284,8 @@ export async function publicationProofInventory(origin: ReviewOrigin, options: R
       !approved.success ||
       !exact(statementSurface(approved.data.statement), statementSurface(check.statement)) ||
       !exact(approved.data.review, check.review) ||
+      // go-v2.57: the label the proof ran under is the published check's.
+      !exact(approved.data.fidelity ?? null, check.fidelity ?? null) ||
       !input.projectFiles
     )
       throw new Error('The archived proof input differs from its published approval.');

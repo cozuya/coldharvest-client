@@ -1,5 +1,5 @@
 import { publicationDraftHintSelector, verificationPrefixMatches } from '../verification-selector.ts';
-import { deliverPublicationHandoff, noPublicationOutreach } from './handoff.ts';
+import { deliverPublicationHandoff, noPublicationDraft } from './handoff.ts';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -473,7 +473,7 @@ export async function recoverConfirmedPublications(
         recovered++;
         await ui.line('Recovered the confirmed publication at ' + created.repo + '.');
         if (!handoff) {
-          if (!publication.email) await ui.line(noPublicationOutreach);
+          if (!publication.email) await ui.line(noPublicationDraft);
           else if (deferDraftHint) deferDraftHint(draft.attemptId);
           else await ui.line('Open the email draft with coldharvest publish draft ' + (await hintSelector()) + '.');
         }

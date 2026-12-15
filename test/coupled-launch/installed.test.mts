@@ -1203,7 +1203,10 @@ test('installed verify delivers a paid proof with a new project digest after reu
       assert.ok(failed.toolchain && failed.review);
       const dispatches = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       await client.scenario(scenario);
-      assert.match(await verify(), /Reusing the statement approved in check[\s\S]*Lean verification passed/);
+      assert.match(
+        await verify(),
+        /Reusing the statement approved in check[\s\S]*Lean-checked · matches the problem as stated/
+      );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.reusedApprovalFrom, failed.id);
       assert.notEqual(passed.toolchain!.toolchainSha256, failed.toolchain.toolchainSha256);
@@ -1241,7 +1244,7 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
         })
       );
       const verify = () => client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: 150_000 });
-      assert.match(await verify(), /Lean verification passed/);
+      assert.match(await verify(), /Lean-checked · matches the problem as stated/);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.review?.targetVerdict, 'faithful');
       // A publication names a novelty check as well as its pass: one finished through the service, as the publish
@@ -1290,7 +1293,8 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
         const stored = await readLaunchJson(f.store, verificationCheckSchema, previous.record, session);
         const checkedAt = new Date(previous.checkedAt.getTime() + 1);
         const { targetVerdict: _v, targetNote: _n, checklist: _c, ...review } = stored.review;
-        const { backTranslation: dropped, ...recorded } = stored;
+        // Nor a fidelity label (go-v2.57).
+        const { backTranslation: dropped, fidelity: _fidelity, ...recorded } = stored;
         // A check from before the fidelity review had no back-translation, so its known spend has none of that
         // phase's receipts (go-v2.50 sums a check's spend over its distinct phase receipts).
         const translatedSpend = dropped
@@ -1400,7 +1404,11 @@ test('go-v2.52: installed verify passes a stronger statement whose catalog claim
       roles.verify_backjudge.research = roles.verify_backjudge.submissions[0];
       await client.scenario(scenario);
       const output = await client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: 150_000 });
-      assert.match(output, /Lean verification passed\nProves more than asked: Synthetic: the first conjunct/);
+      // go-v2.57: labelled stronger; the reviewer's note on how the claim follows stays beside the label.
+      assert.match(
+        output,
+        /Lean-checked · proves more than asked\n[\s\S]*Proves more than asked: Synthetic: the first conjunct/
+      );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
       assert.equal(passed.review?.targetVerdict, 'stronger');
@@ -1622,12 +1630,13 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       await expire(secondPath.split('/').at(-2)!);
       await fs.unlink(marker);
       const beforePublication = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
-      assert.match(
-        await run(),
-        /Lean verification incomplete[\s\S]*The statement review did not approve this exact claim and scope \(differs\)/
-      );
+      // go-v2.57 (Lean is the gate): the differing review no longer ends the check. Its statement goes to its proof
+      // (already dispatched before the interruptions), which Lean fails on the drafted placeholder.
+      assert.match(await run(3), /Lean verification failed[\s\S]*Forbidden Lean source mechanism: sorry/);
       const refused = (await index.read())![0]!.verified?.[0];
       assert.equal(refused?.review?.verdict, 'differs');
+      // The reviewer found it different; the fixture's judge read it as the catalog problem: disputed.
+      assert.equal(refused?.fidelity?.label, 'disputed');
       assert.ok(refused?.id && ![first, secondPath.split('/').at(-2)!].includes(refused.id));
       assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, beforePublication);
       assert.equal(
@@ -1635,6 +1644,9 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
         helpful
       );
       await fs.unlink(path.join(attempt.resultsPath, 'lean', 'Helpful.lean'));
+      // go-v2.57: that statement reached its proof, so it stays in Main.lean (and in its evidence); it imports the file
+      // just removed, so it goes too before the next draft.
+      await fs.unlink(path.join(attempt.resultsPath, 'lean', 'Main.lean'));
 
       await scripts('matches', null, false, 20, 'draft refusal');
       assert.match(await run(3), /Lean verification failed[\s\S]*Forbidden Lean source mechanism: native_decide/);
@@ -1831,7 +1843,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       const proofCalls = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       const result = await run();
       assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, proofCalls);
-      assert.match(result, /Lean verification passed/);
+      assert.match(result, /Lean-checked · /);
       assert.match(result, /uses native_decide/);
       assert.match(result, /client-attested/);
       assert.match(result, /Lean checks the proof of the formal statement/);
@@ -1839,7 +1851,8 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       const checks = row!.verified!;
       assert.deepEqual(
         checks.map(({ status }) => status),
-        ['incomplete', 'failed', 'failed', 'incomplete', 'failed', 'failed', 'failed', 'incomplete', 'passed']
+        // go-v2.57: the differing review's check is no longer stopped (incomplete) but failed by Lean.
+        ['failed', 'failed', 'failed', 'incomplete', 'failed', 'failed', 'failed', 'incomplete', 'passed']
       );
       const passed = checks.at(-1)!;
       assert.equal(passed.proofExecutions.length, 1);
@@ -2045,7 +2058,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       });
       await client.scenario(verification);
       const printed = await client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: leanCommandTimeout });
-      assert.match(printed, /Lean verification passed/);
+      assert.match(printed, /Lean-checked · /);
       const firstPass = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(firstPass.status, 'passed');
       assert.ok(firstPass.statement);
@@ -2210,7 +2223,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       const incomplete = await recordStoppedCheck('incomplete');
       assert.match(
         await client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: leanCommandTimeout }),
-        /Lean verification passed/
+        /Lean-checked · /
       );
       const checks = (await index.read())![0]!.verified!;
       const passed = checks.at(-1)!;
@@ -3021,12 +3034,21 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
         /earlier version of \S+, which cannot verify with back-translated statements\. Run \S+ login, then \S+ verify again\. Nothing was started\./
       );
       assert.equal((await client.audits()).length, audited);
-      // go-v2.52: nor can a sign-in the service would refuse a catalog-claim assessment from.
-      for (const entry of stale.accounts) entry.sessionRevision = 'go-v2.51';
-      await fs.writeFile(accountFile, JSON.stringify(stale), { mode: 0o600 });
+      // go-v2.52: nor can a sign-in the service would refuse a catalog-claim assessment from; go-v2.57: nor one that
+      // cannot read back a labelled check.
+      for (const revision of ['go-v2.51', 'go-v2.56']) {
+        for (const entry of stale.accounts) entry.sessionRevision = revision;
+        await fs.writeFile(accountFile, JSON.stringify(stale), { mode: 0o600 });
+        assert.match(
+          await client.run(['verify', attempt.problem.target, '--yes'], { code: 3 }),
+          /earlier version of \S+, which cannot record current statement reviews\. Run \S+ login, then \S+ verify again\. Nothing was started\./
+        );
+        assert.equal((await client.audits()).length, audited);
+      }
+      // go-v2.57: nor publish through one that cannot read back a labelled check.
       assert.match(
-        await client.run(['verify', attempt.problem.target, '--yes'], { code: 3 }),
-        /earlier version of \S+, which cannot record current statement reviews\. Run \S+ login, then \S+ verify again\. Nothing was started\./
+        await client.run(['publish'], { code: 3 }),
+        /earlier version of \S+, which cannot read back current Lean checks\. Run \S+ login, then \S+ publish again\. Nothing was started\./
       );
       assert.equal((await client.audits()).length, audited);
       await fs.writeFile(accountFile, saved, { mode: 0o600 });
@@ -4591,7 +4613,7 @@ test('installed verify checks the exact historical 86-row covering array and str
         })
       );
       const verified = await runRecordVerification(t, client, account.accountId, attempt.attemptId, 18 * 60_000);
-      assert.match(verified, /Lean verification passed/);
+      assert.match(verified, /Lean-checked · /);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
       assert.equal(passed.resultRevisionId, attempt.eligibleResultId);
@@ -4721,7 +4743,7 @@ test('installed standing-record novelty and publication retain the exact verifie
       );
       assert.match(
         await runRecordVerification(t, client, account.accountId, attempt.attemptId, 4 * 60_000),
-        /Lean verification passed/
+        /Lean-checked · /
       );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');

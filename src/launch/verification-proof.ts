@@ -16,8 +16,8 @@ import {
   transportLimits,
   verificationContextSchema,
   verificationBackTranslationApproves,
-  verificationCheckApproves,
   verifyBackTranslationSchema,
+  verifyFidelitySchema,
   verifyCompletedReviewSchema,
   verifyExecutionReceiptSchema,
   verifyLeanSourcePathSchema,
@@ -56,9 +56,11 @@ import {
   stageVerificationDelivery,
   verificationFinishedLocally,
   type VerificationFileIdentity,
+  missingBackTranslationEvidence,
 } from './verification-delivery.ts';
 import { writeVerificationSource } from './verification-inputs.ts';
 import { backTranslationReceipts } from './verification-backtranslation.ts';
+import { verificationStatementStands } from './verification-fidelity.ts';
 import { approvedMainFindings, moduleConversion, proofMainSource } from './verification-main-file.ts';
 import { auxiliaryProofDifference } from './verification-drift.ts';
 import {
@@ -186,6 +188,8 @@ export const verificationApproval = verificationStatementCheckpoint.extend({
   review: verifyCompletedReviewSchema,
   /** go-v2.43 (VF2): the blind back-translation and its judge, which the approval also needs. */
   backTranslation: verifyBackTranslationSchema.optional(),
+  /** go-v2.57: the statement's fidelity label; with it, Lean alone gates the proof. Older approvals carry none. */
+  fidelity: verifyFidelitySchema.optional(),
   sameProvider: z.boolean(),
 });
 
@@ -193,7 +197,7 @@ type RetainedApproval = z.infer<typeof verificationApproval>;
 
 export function verificationApprovalMatches(
   approval: RetainedApproval | null,
-  check: Pick<VerificationCheck, 'statement' | 'review' | 'backTranslation'>
+  check: Pick<VerificationCheck, 'statement' | 'review' | 'backTranslation' | 'fidelity'>
 ): approval is RetainedApproval {
   const { statement, review } = check;
   const backTranslation = check.backTranslation ?? undefined;
@@ -210,16 +214,18 @@ export function verificationApprovalMatches(
     approval.review.executionId === review.executionId &&
     approval.review.typeSha256 === review.typeSha256 &&
     canonicalTransportJson(approval.backTranslation ?? null) === canonicalTransportJson(backTranslation ?? null) &&
-    // Each check under the rule it was approved by: a pass from before go-v2.42 or go-v2.43 is still published.
-    verificationCheckApproves(approval.statement, approval.review, approval.backTranslation) &&
-    verificationCheckApproves(statement, review, backTranslation) &&
-    verificationCheckApproves(approval.statement, review, backTranslation)
+    canonicalTransportJson(approval.fidelity ?? null) === canonicalTransportJson(check.fidelity ?? null) &&
+    // Each check under the rule it was approved by: a pass from before go-v2.42 or go-v2.43 is still published, and
+    // from go-v2.57 a statement stands on its fidelity record, Lean being the gate.
+    verificationStatementStands(approval.statement, approval.review, approval.backTranslation, approval.fidelity) &&
+    verificationStatementStands(statement, review, backTranslation, check.fidelity) &&
+    verificationStatementStands(approval.statement, review, backTranslation, check.fidelity)
   );
 }
 
 export async function localVerificationApprovalDirectories(
   root: string,
-  checks: readonly Pick<VerificationCheck, 'id' | 'statement' | 'review' | 'backTranslation'>[],
+  checks: readonly Pick<VerificationCheck, 'id' | 'statement' | 'review' | 'backTranslation' | 'fidelity'>[],
   signal: AbortSignal
 ) {
   const ids = new Map<string, string>();
@@ -936,13 +942,33 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
   const toolchainMatches = Object.entries(approval.toolchain).every(
     ([key, value]) => installation.evidence[key as keyof Approval['toolchain']] === value
   );
-  if (!toolchainMatches || !verificationCheckApproves(approval.statement, approval.review, approval.backTranslation))
+  if (
+    !toolchainMatches ||
+    !verificationStatementStands(approval.statement, approval.review, approval.backTranslation, approval.fidelity)
+  )
     throw new Error('The approved verification changed.');
+  // go-v2.57: nor is a proof paid for that the service could not finish for want of its back-translation evidence.
+  if (approval.fidelity) {
+    const missing = await missingBackTranslationEvidence(directory, approval);
+    if (missing) {
+      await ui.line(
+        'The saved back-translation evidence (' +
+          missing +
+          ') is missing, so this check cannot be delivered. Nothing more is sent. Run verify again for a new statement check.'
+      );
+      await retainVerificationJson(directory, 'closed.json', { reason: 'back-translation evidence missing' });
+      await ui.path(directory, 'Saved verification:');
+      return { code: EXIT.setup };
+    }
+  }
   // go-v2.43 (VF2): the statement is checkpointed when the check is delivered, and the service now checkpoints only a
   // back-translated approval and accepts no proof without that checkpoint. An approval saved here before the upgrade
   // can therefore be neither proved nor delivered: it is closed with its paid work kept on this machine, and nothing
   // more is sent (not even an admitted round, which may not have reached its provider).
-  if (!verificationBackTranslationApproves(approval.statement, approval.review, approval.backTranslation)) {
+  if (
+    !approval.fidelity &&
+    !verificationBackTranslationApproves(approval.statement, approval.review, approval.backTranslation)
+  ) {
     await retainVerificationJson(directory, 'closed.json', { reason: 'approved before back-translation' });
     await ui.line(
       'This statement was approved before statements were back-translated, and the service now accepts only back-translated approvals. Its saved work is kept on this machine and nothing more is sent. Run verify again for a new statement check.'
@@ -1122,6 +1148,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
               statement: approval.statement,
               review: approval.review,
               ...(approval.backTranslation && { backTranslation: approval.backTranslation }),
+              ...(approval.fidelity && { fidelity: approval.fidelity }),
             },
             capMicrousd: cap,
           },
@@ -1421,6 +1448,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       ...(approval.retriedExecutions && { retriedExecutions: approval.retriedExecutions }),
       ...(approval.reusedApprovalFrom && { reusedApprovalFrom: approval.reusedApprovalFrom }),
       ...(approval.backTranslation && { backTranslation: approval.backTranslation }),
+      ...(approval.fidelity && { fidelity: approval.fidelity }),
       estimate: approval.estimate,
       statement: approval.statement,
       review: approval.review,

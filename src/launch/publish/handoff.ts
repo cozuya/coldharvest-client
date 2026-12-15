@@ -21,6 +21,17 @@ type HandoffUi = Pick<LocalUi, 'line' | 'path'>;
 const missingHistory =
   'The saved publication needs its linked check history. Run coldharvest sync and try the draft again.';
 export const noPublicationOutreach = 'No author or poser could be read from the source; no email draft was written.';
+/**
+ * go-v2.57 (owner via main, 2026-12-14): no one is contacted about a result whose statement is in question, so a
+ * statement labelled weaker, different or disputed is published without an email draft.
+ */
+export const outreachNotOffered =
+  'Outreach is offered for results whose statement matches the problem; no email draft was written.';
+/** Where the reason is not known (a recovered publication), only the fact. */
+export const noPublicationDraft = 'This publication has no email draft.';
+export function outreachOffered(label: string | undefined) {
+  return label === undefined || label === 'matches' || label === 'stronger';
+}
 const oldMessage = /^Hi [^\n]*,\n\nLean 4 checked a proof of this exact statement:\n\n/u;
 
 // Older receipts stored the exact compiler type and solver notes inside the message.
@@ -168,7 +179,7 @@ export async function savePublicationHandoff(
   render: () => PublicationEmail | null | Promise<PublicationEmail | null> = () => publication.email
 ) {
   if (!publication.email) {
-    await ui.line(noPublicationOutreach);
+    await ui.line(noPublicationDraft);
     return;
   }
   const directory = path.join(root, 'drafts');

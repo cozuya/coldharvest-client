@@ -1781,8 +1781,8 @@ test('verify.md lists every check newest first with its statement, review, check
     hypotheses: [],
   };
   for (const [scope, label] of [
-    [core, 'Lean-verified (core claim)'],
-    [{ ...core, hypotheses: [cited] }, 'Lean-verified under cited hypotheses'],
+    [core, 'Lean-checked (core claim)'],
+    [{ ...core, hypotheses: [cited] }, 'Lean-checked under cited hypotheses'],
   ] as const) {
     const unsuccessful = verifyMarkdown([
       { ...newer, statement: { ...older.statement!, scope: { ...scope, hypotheses: [...scope.hypotheses] } } },

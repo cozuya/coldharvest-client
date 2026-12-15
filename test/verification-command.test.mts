@@ -1743,9 +1743,11 @@ test('go-v2.52: a re-review that finds the type stronger passes only when the ca
       // still settled on resume, by the review's own rule.
       assert.equal(verificationCheckApproves(finish.statement, finish.review), false);
       assert.equal(savedReviewApproves(finish.statement, finish.review), true);
-      // A scoped match is never stronger: its claim following does not approve it.
+      // go-v2.57: any completed review published its source (a scoped match labelled weaker among them); only an
+      // unusable review did not.
       const scoped = { ...finish.review, verdict: 'matches_scoped' };
-      assert.equal(savedReviewApproves(finish.statement, scoped), false);
+      assert.equal(savedReviewApproves(finish.statement, scoped), true);
+      assert.equal(savedReviewApproves(finish.statement, { ...finish.review, verdict: null }), false);
       assert.match(f.shown.join('\n'), /proves more than asked/i);
     } else {
       assert.equal(finish.status, 'failed');
@@ -1989,6 +1991,39 @@ test('VF2 (hardening): a back-translation stopped before it was sent keeps the a
   const [first, second] = f.requests.filter(({ task }) => task.launch.outputRole === 'verify_backtranslate');
   assert.notEqual(first!.executionId, second!.executionId);
   assert.deepEqual(checkpoints, [true]);
+});
+
+test('panel b1-r2: a judge refused before it ran stops the check before a proof the service could not finish', {
+  skip: !toolchainRoot,
+  timeout: 180_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain });
+  const create = f.options.executor;
+  f.options.executor = (...args) => {
+    const native = create(...args);
+    return {
+      ...native,
+      async dispatchLaunch(prepared, ...rest) {
+        const result = await native.dispatchLaunch(prepared, ...rest);
+        if (prepared.request.task.launch.outputRole !== 'verify_backjudge') return result;
+        // Refused by the provider before execution, not interrupted: no phase evidence exists for it.
+        return { ...result, state: 'rejected_before_execution', failure: 'unsupported_capability', research: null };
+      },
+    };
+  };
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  // go-v2.57: no label is formed from a judge that never ran, and no proof is paid for.
+  assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  assert.match(f.shown.join('\n'), /Verification stopped before proof/);
+  // No approval (and so no label) is saved for a proof to start from.
+  await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
+  assert.ok(!f.requests.some(({ task }) => task.launch.outputRole === 'formalize'));
 });
 
 test('VF2 (hardening): a judge the cap cannot admit pauses the check, and the next run raises the cap for it', {
@@ -5431,6 +5466,32 @@ test('verification reviews a frozen compiler type and saves only matching approv
     }
   );
 
+  await t.test(
+    'CH-220218: a stronger review whose claim follows and a faithful judge go on to the proof, labelled stronger',
+    async (subtest) => {
+      const catalogClaim = { follows: true, note: 'Instantiate n = 4: the asked example.' };
+      const f = await fixture(subtest, {
+        toolchain,
+        fidelity: { ...fidelity('stronger'), catalogClaim },
+        judgeVerdict: 'faithful',
+        highSpend: 400_000_000,
+      });
+      f.budgetReplies.push('150.25');
+      assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+      assert.deepEqual(f.phases().slice(0, 4), [
+        'verify_statement',
+        'verify_review',
+        'verify_backtranslate',
+        'verify_backjudge',
+      ]);
+      const approval = await f.saved('approval.json');
+      assert.deepEqual(approval.fidelity, { label: 'stronger', unread: [], redraft: null });
+      assert.equal(approval.backTranslation.judge.verdict, 'faithful');
+      const shown = f.shown.join('\n');
+      assert.match(shown, /Statement fidelity · proves more than asked; the problem’s claim follows from it/);
+      assert.doesNotMatch(shown, /not approved|Verification stopped before proof/);
+    }
+  );
   for (const verdict of ['matches', 'weaker', 'stronger', 'differs'] as const) {
     await t.test('a fresh opposite-provider review returns ' + verdict, async (subtest) => {
       const f = await fixture(subtest, { toolchain, verdict, highSpend: 400_000_000 });
@@ -5438,8 +5499,9 @@ test('verification reviews a frozen compiler type and saves only matching approv
       assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
       assert.equal((await f.saved('consent.json')).capMicrousd, 150_250_000);
       assert.ok(f.prompts.includes('Spending cap in dollars (API-equivalent, Enter keeps $50.00)'));
-      // VF2: an approving review is back-translated and judged on the review lane's route.
-      const back = verdict === 'matches' ? (['verify_backtranslate', 'verify_backjudge'] as const) : [];
+      // VF2: the review is back-translated and judged on the review lane's route. go-v2.57: whatever the review found;
+      // its verdict becomes the statement's fidelity label and Lean decides the check.
+      const back = ['verify_backtranslate', 'verify_backjudge'] as const;
       assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', ...back]);
       assert.deepEqual(
         f.requests.map(({ task }) => task.model.provider),
@@ -5450,17 +5512,20 @@ test('verification reviews a frozen compiler type and saves only matching approv
       assert.match(f.requests[1]!.user, /elaboratedType/);
       assert.doesNotMatch(f.requests[1]!.user, /public theorem exactClaim/);
       assert.equal((await f.saved('review.json')).review.verdict, verdict);
-      if (verdict === 'matches') {
-        const approval = await f.saved('approval.json');
-        assert.equal(approval.capMicrousd, 150_250_000);
-        assert.equal(approval.statement.origin.kind, 'written');
-      } else {
-        assert.match(f.shown.join('\n'), /Verification stopped before proof/);
-        await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
-      }
+      const approval = await f.saved('approval.json');
+      assert.equal(approval.capMicrousd, 150_250_000);
+      assert.equal(approval.statement.origin.kind, 'written');
+      // The reviewer and judge agree here (the judge repeats the review's target verdict): a weaker or different consensus
+      // labels the statement so; a stronger one without a catalog-claim assessment is disputed. None stops the check.
+      assert.deepEqual(approval.fidelity, {
+        label: { matches: 'matches', weaker: 'weaker', stronger: 'disputed', differs: 'different' }[verdict],
+        unread: [],
+        redraft: null,
+      });
+      assert.doesNotMatch(f.shown.join('\n'), /Verification stopped before proof/);
     });
   }
-  await t.test('failed and rejected drafts leave the workspace ready for a same-path retry', async (subtest) => {
+  await t.test('a failed draft leaves the workspace ready for a same-path retry', async (subtest) => {
     const f = await fixture(subtest, { toolchain });
     const lean = path.join(f.resultsPath, 'lean');
     f.state.draftedSource = source.replace('n = n', 'MissingDraftType');
@@ -5478,12 +5543,8 @@ test('verification reviews a frozen compiler type and saves only matching approv
     assert.ok((await fs.stat(path.join(lean, 'evidence', failed!.id, 'evidence', 'build.log'))).isFile());
     await assert.rejects(fs.stat(path.join(lean, 'Main.lean')), { code: 'ENOENT' });
 
-    f.state.draftedSource = source;
-    f.state.verdict = 'differs';
-    assert.equal(await f.run('CH-40', true), EXIT.ok);
-    assert.equal((await f.saved('review.json')).review.verdict, 'differs');
-    await assert.rejects(fs.stat(path.join(lean, 'Main.lean')), { code: 'ENOENT' });
-
+    // go-v2.57: a review no longer rejects a draft (the verdict loop above takes a differing one to its proof), so
+    // only the failed draft is retried here.
     f.state.draftedSource = source.replace('n : Nat', 'm : Nat').replace('n = n', 'm = m');
     f.state.verdict = 'matches';
     assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
@@ -5566,7 +5627,10 @@ test('verification reviews a frozen compiler type and saves only matching approv
     assert.deepEqual(f.phases(), []);
     // The saved run is continued (the preselected choice); its review asks to raise the cap.
     f.confirmReplies.push(true);
-    assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+    // go-v2.57: the review (differs) no longer ends the check; it goes on toward the back-translation, which the
+    // API-key review's unreported spend cannot be budgeted against, so the check pauses as an approved one always did.
+    assert.equal(await f.run('CH-40'), EXIT.setup, f.shown.join('\n'));
+    assert.match(f.shown.join('\n'), /Verification stopped because provider spend is unavailable\./);
     assert.match(f.prompts.at(-1)!, /Raise the cap for this run to/);
     const allowance = nextRequestLimits(f.state.lanes.review.profile, noProgress, 'ordinary')!;
     assert.equal(f.requests.at(-1)!.task.launch.request?.jointTokens, allowance.jointTokens);
@@ -8112,13 +8176,23 @@ test('scoped reviews bind the citation source and stop hidden assumptions and ci
       body: Buffer.from('Only Theorem 1 appears.'),
     });
     await f.run(f.index.attemptId, true);
-    assert.deepEqual(f.phases(), ['verify_statement']);
-    const delivery = await f.saved('delivery.json');
-    assert.equal(delivery.status, 'incomplete');
-    assert.match(delivery.cause, /did not supply a readable statement/);
-    assert.equal(delivery.review, null);
+    // go-v2.57: the review goes ahead without the unreadable edition, and the statement rests on it, by name.
+    assert.deepEqual(f.phases().slice(0, 4), [
+      'verify_statement',
+      'verify_review',
+      'verify_backtranslate',
+      'verify_backjudge',
+    ]);
+    assert.match(f.shown.join('\n'), /did not supply a readable statement .* The review goes ahead without it\./);
+    const { fidelity } = await f.saved('approval.json');
+    assert.deepEqual(fidelity, {
+      label: 'weaker',
+      unread: [{ url: hypothesis.url, theorem: hypothesis.theorem }],
+      redraft: null,
+    });
+    assert.equal((await f.saved('cited-sources.json'))[0].source, null);
   });
-  await t.test('a refused edition settles the draft and says a new draft can cite an open edition', async (subtest) => {
+  await t.test('a refused edition is reviewed without it and labels the statement weaker', async (subtest) => {
     const f = await fixture(subtest, {
       toolchain,
       scope: { checked: 'Every natural number equals itself.', omissions: [], hypotheses: [hypothesis] },
@@ -8127,15 +8201,19 @@ test('scoped reviews bind the citation source and stop hidden assumptions and ci
       throw new LookupUnavailable('Access was refused (HTTP 403).', 403);
     };
     await f.run(f.index.attemptId, true);
-    assert.deepEqual(f.phases(), ['verify_statement']);
-    const delivery = await f.saved('delivery.json');
-    assert.equal(delivery.status, 'incomplete');
-    assert.equal(
-      delivery.cause,
-      'The cited edition was unavailable for independent review. Access was refused (HTTP 403).'
+    assert.deepEqual(f.phases().slice(0, 4), [
+      'verify_statement',
+      'verify_review',
+      'verify_backtranslate',
+      'verify_backjudge',
+    ]);
+    assert.ok(
+      f.shown.includes(
+        'The cited edition was unavailable for independent review. Access was refused (HTTP 403). The review goes ahead without it.'
+      ),
+      f.shown.join('\n')
     );
-    assert.equal(delivery.review, null);
-    assert.match(f.shown.join('\n'), /without a subscription\. Running verify again drafts a new statement/);
+    assert.equal((await f.saved('approval.json')).fidelity.label, 'weaker');
   });
   for (const assessment of ['faithful', 'unmatched', 'restates_claim'] as const) {
     await t.test(assessment, async (subtest) => {
@@ -8189,8 +8267,8 @@ test('scoped reviews bind the citation source and stop hidden assumptions and ci
         body: Buffer.from('Theorem 3.14. A natural number exists. Proof: take zero.'),
       });
       assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
-      // VF2: an approving review is then back-translated blind and judged.
-      assert.equal(f.requests.length, assessment === 'faithful' ? 4 : 2, f.shown.join('\n'));
+      // VF2: the review is then back-translated blind and judged (go-v2.57: whatever it found).
+      assert.equal(f.requests.length, 4, f.shown.join('\n'));
       assert.match(f.requests[0]!.system, /Do not conjoin that corollary/);
       assert.match(f.requests[0]!.system, /source audit rejects instance declarations/);
       const reviewRequest = f.requests.find(({ task }) => task.launch.outputRole === 'verify_review')!;
@@ -8239,8 +8317,14 @@ test('scoped reviews bind the citation source and stop hidden assumptions and ci
         assert.equal(await fs.readFile(consentFile, 'utf8'), consent);
         await assert.rejects(f.saved('proof-provider-start.json'), { code: 'ENOENT' });
       } else {
-        assert.match(f.shown.join('\n'), /Verification stopped before proof/);
-        await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
+        // go-v2.57: an unconfirmed citation is no stop. Here the reviewer and judge both found the statement different
+        // (a hidden False, or the claim assumed), which the contract's rule names before the unconfirmed citation.
+        assert.doesNotMatch(f.shown.join('\n'), /Verification stopped before proof/);
+        assert.equal((await f.saved('approval.json')).fidelity.label, 'different');
+        assert.match(
+          f.shown.join('\n'),
+          /Statement fidelity · this proves a different statement from the catalog problem/
+        );
       }
     });
   }

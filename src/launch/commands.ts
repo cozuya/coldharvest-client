@@ -48,7 +48,7 @@ import {
   leadSourceMatches,
   supportsResultHeadline,
   supportsVerificationBackTranslation,
-  supportsCatalogClaim,
+  supportsFidelityLabel,
   supportsSpendMinimum,
   runPreviewText,
   type NoveltyCheck,
@@ -1858,10 +1858,19 @@ async function launchOnce(
         return EXIT.setup;
       }
       // go-v2.52: nor one that the service would refuse a stronger statement's catalog-claim assessment from, which a
-      // review may return only after its provider has run.
-      if (command.kind === 'verify' && !supportsCatalogClaim(currentAccount.sessionRevision ?? null)) {
+      // review may return only after its provider has run. go-v2.57: nor one that cannot read back the fidelity label
+      // every fresh check now carries, which the service hands only a session signed in since then.
+      if (command.kind === 'verify' && !supportsFidelityLabel(currentAccount.sessionRevision ?? null)) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot record current statement reviews. Run ${name} login, then ${name} verify again. Nothing was started.`
+        );
+        return EXIT.setup;
+      }
+      // go-v2.57: the service hands a labelled Lean check only to a session signed in since then, so publishing one
+      // through an older sign-in would read as an out-of-date client. Sign in again first.
+      if (command.kind === 'publish' && !supportsFidelityLabel(currentAccount.sessionRevision ?? null)) {
+        await ui.line(
+          `This sign-in was made by an earlier version of ${name}, which cannot read back current Lean checks. Run ${name} login, then ${name} publish again. Nothing was started.`
         );
         return EXIT.setup;
       }
@@ -4625,12 +4634,13 @@ async function launchOnce(
         return null;
       }
       // go-v2.52: a sign-in from before then is not handed every stored Lean check, so its exports are kept as written.
+      // go-v2.57: nor one from before labelled checks, which the service does not hand it.
       const signedIn = await accounts.active();
       const written = await writeResultsFolder({
         ...at,
         workflow,
         destination,
-        verificationHistory: !signedIn || supportsCatalogClaim(signedIn.sessionRevision ?? null),
+        verificationHistory: !signedIn || supportsFidelityLabel(signedIn.sessionRevision ?? null),
         lockRoot: path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'results-locks'),
         noveltyRoot: path.join(
           path.dirname(launchJournalRoot(context.env, context.profile)),
