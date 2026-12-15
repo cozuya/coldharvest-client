@@ -2175,9 +2175,10 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `41378bb88805daaf6e199db8954901ad0ad2842c`, tree
-`5625430fc8b27a0871bc102b202a227cd676c916` (go-v2.57: Lean is the gate; fidelity labels). The previous
-pins were `abb8fabcc52acb3435e77024bc0c82ec8cb8c728` (go-v2.56: whether Lean can state a novelty attempt's problem), `dd46a415f87655a477ab132de62e8dc07d963ba4` (go-v2.55: maintenance windows and preferred-model access), `b6026524077f9238a2f4ddf1ff016cac3bfe6572` (go-v2.53: stage time estimates), `c10fe00a4bfa1bb335152f496eb4f86c5a403431` (go-v2.52: a stronger Lean statement passes when the catalog problem's
+The current launch coupled pin is server `b1c9e3e0238fd6c929e35b845291c32ed5561994`, tree
+`8fdd2bb23aa785415a9f3c8c5fff55d6c7cf9c32` (go-v2.57; the post-solve novelty check stages GPT-6.1 Terra, so
+`live-gate serve --novelty` checks Terra). The previous pins were `41378bb88805daaf6e199db8954901ad0ad2842c` (go-v2.57:
+Lean is the gate; fidelity labels), `abb8fabcc52acb3435e77024bc0c82ec8cb8c728` (go-v2.56: whether Lean can state a novelty attempt's problem), `dd46a415f87655a477ab132de62e8dc07d963ba4` (go-v2.55: maintenance windows and preferred-model access), `b6026524077f9238a2f4ddf1ff016cac3bfe6572` (go-v2.53: stage time estimates), `c10fe00a4bfa1bb335152f496eb4f86c5a403431` (go-v2.52: a stronger Lean statement passes when the catalog problem's
 claim follows), `ff70e5f4633dc7267e5a33ea367bf87a2626ca82` (the MVP gate's server: go-v2.51; its
 migration 0049 registers the catalog's thirty disciplines, which the coupled fixtures reuse),
 `024705c0803f484b1b37e1d0534974ac87a2aa21` (go-v2.50 `run` on any numbered catalog problem), `339c908e6c9a84883abd01344553be39ca2b7c6c` (go-v2.48 subfield helpers), `ddb4c4075375e04281097cdd9fb776fca806f710` (go-v2.44: usage as a share of a plan week), `ec41c422e82c2ee0b5aa0307fbb213be5cc70c73` (go-v2.43: fidelity reviews and back-translation), `02c85ca3c0e2f4c05667b779652308525d6eb9dd` (go-v2.40: Lean by others), `8c960c5893e297d5756af0cfe69928f976c9df1b` (go-v2.39: open `run` and the run preview), `81daee9e11f2571d6ff3986cfebed5e7b54a0cc9` (go-v2.37: target warnings, admin-only run/target, usage and interrupt

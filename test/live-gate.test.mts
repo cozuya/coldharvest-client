@@ -776,7 +776,7 @@ test('the CH-40 spike needs two measured valid assessments and can report scient
     },
     providers: (
       [
-        ['openai', 'gpt-6-luna'],
+        ['openai', 'gpt-6.1-terra'],
         ['anthropic', 'claude-sonnet-5-5'],
       ] as const
     ).map(([provider, modelId]) => ({

@@ -62,7 +62,8 @@ export function gateRoutes(policy: GatePolicy, openaiModel: GateOpenAIFrontierMo
 export function requireNoveltyDeliveries(check: NoveltyCheck | undefined, target: 'CH-40' | 'CH-96' = 'CH-40') {
   const expected = new Map([
     ['anthropic', 'claude-sonnet-5-5'],
-    ['openai', 'gpt-6-luna'],
+    // Server b1c9e3e (2026-12-15): the post-solve novelty check runs on GPT-6.1 Terra, the class of Sonnet 5.5.
+    ['openai', 'gpt-6.1-terra'],
   ]);
   if (check?.input.problem.target !== target || check.providers.length !== expected.size)
     throw new GateRefusal(`The novelty spike must store a ${target} check on both subscription lanes.`);

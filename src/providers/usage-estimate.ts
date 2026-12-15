@@ -13,9 +13,14 @@ export type PricingUsage = {
   longWrite: number | null;
 };
 const count = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
+// The models the service stages for these roles: retrieval runs on Luna or Haiku; the post-solve novelty check runs on
+// GPT-6.1 Terra (server b1c9e3e, 2026-12-15) or Sonnet 5.5, the same class on both providers.
+const knownModels: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  novelty: { openai: ['gpt-6-luna', 'gpt-6.1-terra'], anthropic: ['claude-haiku-5-5', 'claude-sonnet-5-5'] },
+  target_resolution: { openai: ['gpt-6-luna'], anthropic: ['claude-haiku-5-5'] },
+};
 const knownModel = (profile: ExecutionProfile) =>
-  (profile.role === 'novelty' || profile.role === 'target_resolution') &&
-  profile.model.modelId === (profile.model.provider === 'openai' ? 'gpt-6-luna' : 'claude-haiku-5-5');
+  !!knownModels[profile.role]?.[profile.model.provider]?.includes(profile.model.modelId);
 
 export function verificationRates({ modelId, provider }: { modelId: string; provider: string }) {
   const rates = Object.hasOwn(spendRates, modelId) ? spendRates[modelId] : undefined;
@@ -89,7 +94,11 @@ export function apiEquivalentEstimate(
     kind: 'api_equivalent',
     tokenMicrousd,
     toolMicrousd: priced !== null && Number.isSafeInteger(priced) ? priced : null,
-    pricingAsOf: verificationReview ? spendPricingDate(profile.model.modelId) : pricingAsOf,
+    // Luna and Haiku keep the date their retrieval rates were taken; any other model is dated by its own rates.
+    pricingAsOf:
+      verificationReview || !['gpt-6-luna', 'claude-haiku-5-5'].includes(profile.model.modelId)
+        ? spendPricingDate(profile.model.modelId)
+        : pricingAsOf,
     pricingSource: openai
       ? 'https://developers.openai.com/api/docs/pricing'
       : 'https://platform.claude.com/docs/en/about-claude/pricing',

@@ -2927,7 +2927,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       assert.equal((await client.audits()).filter((row) => row.kind === 'dispatch').length, beforeCapped);
       delete cappedEnv.COLDHARVEST_CHECK_LIMIT_USD;
       const route = await client.run(['check', '--novelty']);
-      assert.match(route, /gpt-6-luna \(high\): passed/);
+      assert.match(route, /gpt-6\.1-terra \(high\): passed/);
       assert.match(route, /claude-sonnet-5-5 \(high\): passed/);
       assert.match(route, /novelty route check passed on the tested subscription routes/);
       assert.match(await client.run(['go']), ended);

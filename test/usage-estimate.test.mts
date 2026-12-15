@@ -57,3 +57,24 @@ test('a verification estimate is dated by its model: its own checked date, or th
   // An inherited name is never a model: it falls back to the table date.
   assert.equal(spendPricingDate('constructor'), spendPricingAsOf);
 });
+
+test('novelty API-key estimates price the post-solve models, GPT-6.1 Terra and Sonnet 5.5', async () => {
+  for (const [provider, modelId, other] of [
+    ['openai', 'gpt-6.1-terra', 'gpt-6.1-sol'],
+    ['anthropic', 'claude-sonnet-5-5', 'claude-opus-5-5'],
+  ] as const) {
+    const { profile } = await researchProfileFixtures(provider, 'api_key');
+    const novelty = { ...profile, role: 'novelty', model: { ...profile.model, modelId } } as typeof profile;
+    assert.ok((estimateTokens(novelty, [usage]) ?? 0) > 0, modelId);
+    // Dated by the model's own rates, never the earlier retrieval-rate date.
+    assert.equal(
+      apiEquivalentEstimate(novelty, 1, { searchCalls: 0, fetchCalls: 0, failedSearchCalls: 0, failedFetchCalls: 0 })
+        ?.pricingAsOf,
+      spendPricingDate(modelId)
+    );
+    assert.notEqual(spendPricingDate(modelId), '2026-10-28');
+    // Only the staged models: another priced model in this role is not estimated, nor Terra or Sonnet in another role.
+    assert.equal(estimateTokens({ ...novelty, model: { ...novelty.model, modelId: other } }, [usage]), null, other);
+    assert.equal(estimateTokens({ ...novelty, role: 'target_resolution' } as typeof profile, [usage]), null, modelId);
+  }
+});

@@ -76,9 +76,9 @@ export const coupledServer = () => (loaded ??= loadServer());
 // main: the registry offers website disciplines, and a GO ranks only the seed inventory (no internet fallback); the
 // launch fixture seeds a synthetic inventory. Client-go J moves it to a66ae7b, where a standalone development login's
 // own session claims this install's guest. Client-go Q4/E/S move it to bc871cd, which serves go-v2.25; K3 moves it
-// to b966230, which serves go-v2.28; N2b moves it to e505de5, which serves go-v2.29; E2 to b94f074, which serves go-v2.35; N3/R2 to 81daee9, which serves go-v2.37; HW-C to 8c960c5, which serves go-v2.39; HW-C2 to 02c85ca, which serves go-v2.40; VF to ec41c42, which serves go-v2.43; U3 to ddb4c40, which serves go-v2.44; helpers to 339c908, which serves go-v2.48; RC1 to 024705c, which serves go-v2.50; the MVP gate to ff70e5f, which recommends go-v2.50; catalog-claim to c10fe00, which serves go-v2.52; stage estimates to b602652, which serves go-v2.53; maintenance and model access to dd46a41, which serves go-v2.55; Lean discipline to abb8fab, which serves go-v2.56; fidelity labels to 41378bb, which serves go-v2.57. The suites use separate pins.
-export const LAUNCH_SERVER_COMMIT = '41378bb88805daaf6e199db8954901ad0ad2842c';
-export const LAUNCH_SERVER_TREE = '5625430fc8b27a0871bc102b202a227cd676c916';
+// to b966230, which serves go-v2.28; N2b moves it to e505de5, which serves go-v2.29; E2 to b94f074, which serves go-v2.35; N3/R2 to 81daee9, which serves go-v2.37; HW-C to 8c960c5, which serves go-v2.39; HW-C2 to 02c85ca, which serves go-v2.40; VF to ec41c42, which serves go-v2.43; U3 to ddb4c40, which serves go-v2.44; helpers to 339c908, which serves go-v2.48; RC1 to 024705c, which serves go-v2.50; the MVP gate to ff70e5f, which recommends go-v2.50; catalog-claim to c10fe00, which serves go-v2.52; stage estimates to b602652, which serves go-v2.53; maintenance and model access to dd46a41, which serves go-v2.55; Lean discipline to abb8fab, which serves go-v2.56; fidelity labels to 41378bb, which serves go-v2.57; novelty on GPT-6.1 Terra to b1c9e3e, which serves go-v2.57. The suites use separate pins.
+export const LAUNCH_SERVER_COMMIT = 'b1c9e3e0238fd6c929e35b845291c32ed5561994';
+export const LAUNCH_SERVER_TREE = '8fdd2bb23aa785415a9f3c8c5fff55d6c7cf9c32';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;
