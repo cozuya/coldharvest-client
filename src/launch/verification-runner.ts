@@ -117,8 +117,10 @@ export function verificationCommandRetryable(run: VerificationCommandRun): boole
 export function verificationCommandStop(phase: string, run: VerificationCommandRun) {
   if (run.diskLimit === 'free_space')
     return 'The verification volume ran below 4 GiB free. Free space before retrying.';
+  // The macOS guard measures the volume's free space, so another program's writes count too (the owner's Mac: a
+  // concurrent `ch run` on the same disk stopped a clean check). A proof round's rerun checks its saved files (verification-proof.ts).
   if (run.diskLimit === 'growth')
-    return 'The verification volume grew by more than 2 GiB. Retry with other disk writes paused.';
+    return 'Lean checking paused: more than 2 GiB was written to this disk while it ran, often by another program (for example another coldharvest run). Let that finish first.';
   const reason = verificationUnavailableReason(run);
   return phase + ' ' + run.outcome + (reason ? ': ' + reason : '') + '.';
 }

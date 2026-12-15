@@ -5095,3 +5095,51 @@ test('the copy advice names the check, every approval it reused, the attempt’s
   await rm(join(root, 'verify-original'), { recursive: true });
   assert.equal(await copyFrom(), null);
 });
+
+test('CH-55532: a JSON evidence record is checked by its strings, so a link before an escaped line break is one link', async () => {
+  const { inspectPublicationModelInput } = await import('../src/launch/publish/model.ts');
+  const scanner = () => publicationScanner({ privateTexts: [], privateFileSha256: [] });
+  // As publish builds it: the source is followed at once by a statement that starts "Let\r\n", escaped in JSON.
+  const record = JSON.stringify({
+    originalQuestion: {
+      source: 'https://arxiv.org/abs/1401.0300',
+      statement: 'Let\r\n$[u,\\,_nv]:=[u,\\overbrace{v,\\dots,v}^n]$ be the left-normed commutator.',
+    },
+  });
+  assert.match(record, /1401\.0300","statement":"Let\\r\\n/);
+  await inspectPublicationModelInput({ publicEvidence: ['first', record] }, scanner());
+  // A link inside a record that cannot be published is still refused, naming the record's field.
+  const signed = JSON.stringify({
+    originalQuestion: { source: 'https://papers.example.test/result?X-Amz-Signature=synthetic-signature' },
+  });
+  await assert.rejects(inspectPublicationModelInput({ publicEvidence: ['first', signed] }, scanner()), (error) => {
+    assert.ok(error instanceof PublicationReferenceRefusal);
+    return true;
+  });
+  const nested = JSON.stringify({
+    notes: ['See [the result](https://papers.example.test/result?sig=synthetic-signature) here.'],
+  });
+  await assert.rejects(inspectPublicationModelInput({ publicEvidence: [nested] }, scanner()), (error) => {
+    assert.ok(error instanceof PublicationReferenceRefusal);
+    assert.match(String(error.where), /publicEvidence\[0\]/);
+    return true;
+  });
+  // Only the decoded strings show these: a member name or an overwritten member holding a link that is no address.
+  // The refusal names the string's position in its record, never a member name (it is the record's text).
+  const bad = '[paper](http://invalid.example:99999)';
+  for (const [record, position] of [
+    [`{${JSON.stringify(bad)}:1}`, 1],
+    [`{"note":${JSON.stringify(bad)},"note":"plain"}`, 2],
+  ] as const)
+    await assert.rejects(inspectPublicationModelInput({ publicEvidence: [record] }, scanner()), (error) => {
+      assert.ok(error instanceof PublicationReferenceRefusal);
+      assert.equal(error.where, `the publication input field publicEvidence[0] (JSON string ${position})`);
+      assert.doesNotMatch(error.lines().join('\n'), /invalid\.example|paper/);
+      return true;
+    });
+  // A NUL that a paper's text escaped in a record is text, not a binary file.
+  await inspectPublicationModelInput(
+    { publicEvidence: [JSON.stringify({ excerpt: 'Table\u0000 row from https://arxiv.org/abs/1401.0300' })] },
+    scanner()
+  );
+});

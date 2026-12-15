@@ -5,7 +5,12 @@ import { z } from 'zod';
 import { projectGrammar } from '../output.ts';
 import { inspectPublicationAttachment, inspectPublicationMarkdown } from './archive.ts';
 import { publicationSlugError } from './github.ts';
-import { checkPublicationHtmlLinks, publicationReferenceCheck, PublicationReferenceRefusal } from './links.ts';
+import {
+  checkPublicationHtmlLinks,
+  publicationReferenceCheck,
+  PublicationReferenceRefusal,
+  streamPublicationWebLinks,
+} from './links.ts';
 import {
   publicationDocuments,
   publicationSourceManifest,
@@ -125,10 +130,45 @@ const inventory = (files: readonly PublicationSourceFile[]) =>
 
 type EvidenceScanner = ReturnType<typeof publicationScanner>;
 
-async function inspectModelEvidence(value: string, scan: EvidenceScanner, signal?: AbortSignal) {
+/**
+ * Every string token of a value that is a JSON object or array (the evidence records are canonical JSON), decoded, in
+ * order: member names and repeated members included. Else undefined. Read as Markdown, JSON text joins a link to what
+ * follows it, since an escaped line break (`\r\n`) is not whitespace (CH-55532: `"source":"https://arxiv.org/abs/…",
+ * "statement":"Let\r\n$[u,…` was refused as one address), so a record's links are checked in each of its strings.
+ */
+function jsonStrings(value: string): string[] | undefined {
+  if (!/^\s*[[{]/u.test(value)) return undefined;
+  try {
+    JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+  // In valid JSON a quote outside a string opens one, so the tokens are found in order.
+  return [...value.matchAll(/"(?:[^"\\]|\\.)*"/gu)].map((token) => JSON.parse(token[0]) as string);
+}
+
+async function inspectModelEvidence(value: string, scan: EvidenceScanner, signal?: AbortSignal, json = false) {
   const check = publicationTextCheck(scan);
   scan.checkTextDigest(value);
   await inspectPublicationAttachment('evidence.txt', new Blob([value]), scan, signal);
+  // A JSON record's private text and signatures are scanned above as it is sent; its strings are checked one by one.
+  if (json) return;
+  inspectPublicationMarkdown(value, scan, signal);
+  signal?.throwIfAborted();
+  checkPublicationHtmlLinks(value, publicationReferenceCheck(check, 'source'), check);
+}
+
+/** A string decoded from a JSON record is text, never a file: a NUL a paper's text escaped there is not binary. */
+function inspectDecodedEvidence(value: string, scan: EvidenceScanner, signal?: AbortSignal, json = false) {
+  const check = publicationTextCheck(scan);
+  scan.checkTextDigest(value);
+  const inspect = scan.file();
+  inspect(value);
+  inspect();
+  const links = streamPublicationWebLinks(publicationReferenceCheck(check, 'source'));
+  links(value);
+  links();
+  if (json) return;
   inspectPublicationMarkdown(value, scan, signal);
   signal?.throwIfAborted();
   checkPublicationHtmlLinks(value, publicationReferenceCheck(check, 'source'), check);
@@ -136,22 +176,26 @@ async function inspectModelEvidence(value: string, scan: EvidenceScanner, signal
 
 export async function inspectPublicationModelInput(context: object, scanner: EvidenceScanner, signal?: AbortSignal) {
   // Each value keeps its field path, so a refused link can say where it was (CH-55532).
-  const values: [unknown, string][] = [[context, '']];
+  // A string decoded from a JSON record is named by its position there, never by a member name, which is its text.
+  const values: [unknown, string, boolean][] = [[context, '', false]];
   const scanned = new Set<string>();
   while (values.length) {
-    const [value, where] = values.pop()!;
+    const [value, where, decoded] = values.pop()!;
     if (typeof value === 'string' && !scanned.has(value)) {
       scanned.add(value);
+      const strings = jsonStrings(value);
       try {
-        await inspectModelEvidence(value, scanner, signal);
+        if (decoded) inspectDecodedEvidence(value, scanner, signal, strings !== undefined);
+        else await inspectModelEvidence(value, scanner, signal, strings !== undefined);
       } catch (error) {
         if (error instanceof PublicationReferenceRefusal && !error.where)
           error.where = 'the publication input field ' + (where || 'value');
         throw error;
       }
+      strings?.forEach((member, index) => values.push([member, `${where} (JSON string ${index + 1})`, true]));
     } else if (value && typeof value === 'object') {
       for (const [key, member] of Object.entries(value))
-        values.push([member, Array.isArray(value) ? where + '[' + key + ']' : where ? where + '.' + key : key]);
+        values.push([member, Array.isArray(value) ? where + '[' + key + ']' : where ? where + '.' + key : key, false]);
     }
   }
   const inspect = scanner.file();
