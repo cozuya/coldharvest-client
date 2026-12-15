@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { projectGrammar } from '../output.ts';
 import { inspectPublicationAttachment, inspectPublicationMarkdown } from './archive.ts';
 import { publicationSlugError } from './github.ts';
-import { checkPublicationHtmlLinks, publicationReferenceCheck } from './links.ts';
+import { checkPublicationHtmlLinks, publicationReferenceCheck, PublicationReferenceRefusal } from './links.ts';
 import {
   publicationDocuments,
   publicationSourceManifest,
@@ -135,15 +135,23 @@ async function inspectModelEvidence(value: string, scan: EvidenceScanner, signal
 }
 
 export async function inspectPublicationModelInput(context: object, scanner: EvidenceScanner, signal?: AbortSignal) {
-  const values: unknown[] = [context];
+  // Each value keeps its field path, so a refused link can say where it was (CH-55532).
+  const values: [unknown, string][] = [[context, '']];
   const scanned = new Set<string>();
   while (values.length) {
-    const value = values.pop();
+    const [value, where] = values.pop()!;
     if (typeof value === 'string' && !scanned.has(value)) {
       scanned.add(value);
-      await inspectModelEvidence(value, scanner, signal);
+      try {
+        await inspectModelEvidence(value, scanner, signal);
+      } catch (error) {
+        if (error instanceof PublicationReferenceRefusal && !error.where)
+          error.where = 'the publication input field ' + (where || 'value');
+        throw error;
+      }
     } else if (value && typeof value === 'object') {
-      for (const member of Object.values(value)) values.push(member);
+      for (const [key, member] of Object.entries(value))
+        values.push([member, Array.isArray(value) ? where + '[' + key + ']' : where ? where + '.' + key : key]);
     }
   }
   const inspect = scanner.file();

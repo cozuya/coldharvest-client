@@ -1,3 +1,4 @@
+import { PublicationReferenceRefusal } from './links.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { StageEstimateLine } from '../stage-estimates.ts';
 import type {
@@ -102,6 +103,11 @@ export interface PublicationAttempt {
   earlierRepos: readonly string[];
   localEvidenceAvailable?: boolean;
   publicationBlock?: string;
+  /**
+   * An attempt solved on another machine whose check is here: the folders that machine needs to publish it (the
+   * check's `verify-*` folder and its evidence workspace), and this machine's ColdHarvest state folder they sit under.
+   */
+  elsewhereCopy?: { folders: readonly string[]; stateRoot: string };
 }
 
 export interface PublicationSelection {
@@ -153,7 +159,7 @@ export interface PublicationWorkflow {
   workParent: string;
   /** Private participant storage that survives cleanup of the disposable work directory. */
   recoveryParent: string;
-  ui: StageUi & Pick<LocalUi, 'choose' | 'confirm'> & Partial<Pick<LocalUi, 'card' | 'inputText'>>;
+  ui: StageUi & Pick<LocalUi, 'choose' | 'confirm'> & Partial<Pick<LocalUi, 'card' | 'inputText' | 'path'>>;
   /** #92 B6: the original sources whose byline could not be read, once the evidence is read. */
   unreadBylines?: () => readonly string[];
   handoff(attemptId: string, publication: PublicationRecord): Promise<void>;
@@ -265,9 +271,30 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
   if (options.showPublished)
     candidates.sort((a, b) => Number(Boolean(a.earlier.length)) - Number(Boolean(b.earlier.length)));
   if (!candidates.length) {
-    const blocked = visible.find((attempt) => attempt.publicationBlock && eligibleChecks(attempt));
-    if (blocked) {
-      await ui.line('Nothing to publish. ' + blocked.publicationBlock);
+    const blocked = visible.filter((attempt) => attempt.publicationBlock && eligibleChecks(attempt));
+    if (blocked[0]) {
+      const copies = blocked.filter(
+        (attempt): attempt is typeof attempt & { elsewhereCopy: NonNullable<PublicationAttempt['elsewhereCopy']> } =>
+          !!attempt.elsewhereCopy
+      );
+      // The reason shown first is the one the advice below answers.
+      await ui.line('Nothing to publish. ' + (copies[0] ?? blocked[0]).publicationBlock);
+      if (copies[0]) {
+        // Until a solving machine can adopt a check verified elsewhere: what to copy there.
+        await ui.line(
+          'To publish from the machine that solved it, copy each folder below from this machine’s ColdHarvest state folder to the same place under that machine’s, keeping its permissions (for example with rsync -a). Every copied file and folder, and any folder you create above them there, must stay private to you: chmod 700 for folders and 600 for files.'
+        );
+        await (ui.path?.(copies[0].elsewhereCopy.stateRoot, 'This machine’s ColdHarvest state folder:') ??
+          ui.line('This machine’s ColdHarvest state folder: ' + copies[0].elsewhereCopy.stateRoot));
+        for (const { target, elsewhereCopy } of copies)
+          for (const folder of elsewhereCopy.folders)
+            await (ui.path?.(folder, 'Folder for ' + target + ':') ?? ui.line('Folder for ' + target + ': ' + folder));
+        // --all: the solving machine may have published it before, with a receipt this machine never saw.
+        await ui.line('Then, on the machine that solved it, run');
+        await ui.line(options.commandName + ' sync');
+        await ui.line('and then');
+        await ui.line(options.commandName + ' publish --all');
+      }
       return EXIT.ok;
     }
     const missingEvidence = visible.some(
@@ -320,6 +347,11 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
   } catch (error) {
     if (error instanceof PublicationIneligibleError && !signal.aborted) {
       await ui.line(error.message);
+      return EXIT.setup;
+    }
+    // CH-55532: a link publication cannot carry is named, with its field and reason, before anything is spent.
+    if (error instanceof RefusedLinkStop && !signal.aborted) {
+      for (const line of error.refusal.lines()) await ui.line(line);
       return EXIT.setup;
     }
     // #92 B6: a known failure ends on a card that says what happened, what was spent, what was kept and what to do.
@@ -416,6 +448,27 @@ function waitingClock() {
   };
 }
 
+/** A refused link found while checking publication inputs, before any model or repository work. */
+class RefusedLinkStop extends Error {
+  readonly refusal: PublicationReferenceRefusal;
+  constructor(refusal: PublicationReferenceRefusal) {
+    super(refusal.message);
+    this.refusal = refusal;
+  }
+}
+
+async function stopOnRefusedLink<T>(run: () => T | Promise<T>, where?: string): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof PublicationReferenceRefusal) {
+      error.where ??= where;
+      throw new RefusedLinkStop(error);
+    }
+    throw error;
+  }
+}
+
 async function publishAttempt(
   options: PublicationWorkflow,
   {
@@ -501,7 +554,14 @@ async function publishAttempt(
   const work = await mkdtemp(join(options.workParent, 'publish-work-'));
   try {
     const sources = await stagePublicationSources(work, packageInput, signal);
-    await inspectPublicationSources(sources, evidence.exclusions, signal);
+    await stopOnRefusedLink(async () => {
+      try {
+        await inspectPublicationSources(sources, evidence.exclusions, signal);
+      } catch (error) {
+        if (error instanceof PublicationReferenceRefusal) error.where ??= 'the checked Lean sources';
+        throw error;
+      }
+    });
     const checkedSource = new TextDecoder('utf-8', { fatal: true }).decode(
       await readFile(join(sources.root, 'Verification.lean'), { signal })
     );
@@ -589,29 +649,31 @@ async function publishAttempt(
       if (error) throw new Error(error);
       const name = input?.trim();
       if (input && name) {
-        checkIdentity(input);
+        await stopOnRefusedLink(() => checkIdentity(input), 'the poser name you entered');
         ownerProvidedPoser = { targetVersionId: poserAttribution.targetVersionId, name };
         outreach.poserNames = [name];
       }
     }
-    for (const name of outreach.poserNames ?? []) checkIdentity(name);
+    for (const name of outreach.poserNames ?? []) await stopOnRefusedLink(() => checkIdentity(name), 'a poser name');
     const poserReview = outreach.poserNames ? { poserNames: outreach.poserNames.map(publicationPoserDisplayName) } : {};
     if (poserReview.poserNames?.length) {
       const credit = publicationPoserCredit(poserReview.poserNames);
-      await inspectPublicationModelInput({ ...poserReview, credit }, scanner, signal);
+      await stopOnRefusedLink(() => inspectPublicationModelInput({ ...poserReview, credit }, scanner, signal));
     }
     const headline = publicationHeadline(evidence, outreach, target);
-    checkIdentity(headline.description);
+    await stopOnRefusedLink(() => checkIdentity(headline.description), 'the repository description');
     const emailPresentation = {
       author: github.account.name,
       status: headline.status,
       coreOnly: headline.omissions.length > 0,
     };
     // The publication inputs are checked either way; recipients only where a draft is offered.
-    const emailTemplate = validatePublicationOutreach(
-      offersOutreach ? outreach : { ...outreach, papers: [] },
-      evidence.exclusions,
-      emailPresentation
+    const emailTemplate = await stopOnRefusedLink(() =>
+      validatePublicationOutreach(
+        offersOutreach ? outreach : { ...outreach, papers: [] },
+        evidence.exclusions,
+        emailPresentation
+      )
     );
     const historicalReadable =
       proof.restatementDeclaration === undefined
@@ -629,31 +691,34 @@ async function publishAttempt(
       ...(maskedStartReadable &&
         maskedStartReadable !== readableStatement && { maskedStartReadableStatement: maskedStartReadable }),
     };
-    const request = await publicationModelRequest(
-      route,
-      {
-        ...packageInput,
-        proof: {
-          ...proof,
-          ...(readableStatement && readableStatement !== checkedSource.trimEnd() && { readableStatement }),
+    const sourceEvidence = await publicationSourceExcerpts(sources, signal);
+    const request = await stopOnRefusedLink(() =>
+      publicationModelRequest(
+        route,
+        {
+          ...packageInput,
+          proof: {
+            ...proof,
+            ...(readableStatement && readableStatement !== checkedSource.trimEnd() && { readableStatement }),
+          },
+          claim: outreach.claim,
+          resultFacts: evidence.resultFacts,
+          originalQuestion: outreach.question,
+          citationUrls: evidence.recordedCitations?.urls ?? [],
+          originalSources: evidence.recordedCitations?.originals ?? [],
+          title,
+          target,
+          verifiedAt,
+          novelty,
+          publicEvidence: evidence.publicEvidence,
+          sourceEvidence,
+          historicalAuthorEvidence,
         },
-        claim: outreach.claim,
-        resultFacts: evidence.resultFacts,
-        originalQuestion: outreach.question,
-        citationUrls: evidence.recordedCitations?.urls ?? [],
-        originalSources: evidence.recordedCitations?.originals ?? [],
-        title,
-        target,
-        verifiedAt,
-        novelty,
-        publicEvidence: evidence.publicEvidence,
-        sourceEvidence: await publicationSourceExcerpts(sources, signal),
-        historicalAuthorEvidence,
-      },
-      github.account.name,
-      options.now.getUTCFullYear(),
-      evidence.exclusions,
-      signal
+        github.account.name,
+        options.now.getUTCFullYear(),
+        evidence.exclusions,
+        signal
+      )
     );
     const { restatementSignature, ...sourceQuoteProof } = proof;
     const publicSignature = proof.restatementSignatureNameChecked ? restatementSignature : undefined;

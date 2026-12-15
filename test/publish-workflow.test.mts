@@ -1,3 +1,4 @@
+import { PublicationReferenceRefusal } from '../src/launch/publish/links.ts';
 import { publicationIneligibilityText, publicationLaneSchema } from '@coldharvest/contracts/go-v2';
 import { profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import {
@@ -17,7 +18,11 @@ import { verificationScopeDetails } from '../src/launch/verify-output.ts';
 import { publicationNovelty } from '../src/launch/publish/evidence.ts';
 import { publicationCollectionEntry, printedCollectionCredit } from '../src/launch/publish/collection.ts';
 import { publicationPoserAttribution, publicationPoserMaxLength } from '../src/launch/publish/poser.ts';
-import { publicationWorkflowUi } from '../src/launch/publish/command.ts';
+import {
+  publicationElsewhereCopy,
+  publicationJournalInventory,
+  publicationWorkflowUi,
+} from '../src/launch/publish/command.ts';
 import { PassThrough } from 'node:stream';
 import { publicationHeadline } from '../src/launch/publish/presentation.ts';
 import {
@@ -694,6 +699,69 @@ test('an unavailable source or unresolved push is excluded before authoring', as
     assert.equal(lines.at(-1), 'Nothing to publish. ' + publicationBlock);
   }
   assert.deepEqual(events, []);
+});
+
+test('an attempt solved on another machine names the folders to copy there, then sync and publish', async (t) => {
+  const { options, events, lines } = await fixture(t);
+  const block = 'This attempt was solved on another machine.';
+  const elsewhereCopy = {
+    folders: ['verification/account/verify-abc', 'verification/account/own/attempt'],
+    stateRoot: '/state/coldharvest/release',
+  };
+  const target = publicationAttempt().target;
+  // Another attempt's block is listed first; the heading is the reason the advice answers.
+  options.readAttempts = async () => [
+    { ...publicationAttempt(), id: 'other', publicationBlock: 'Reconcile its saved recovery files.' },
+    { ...publicationAttempt(), publicationBlock: block, elsewhereCopy },
+  ];
+  assert.equal(await runPublication(options), 0);
+  assert.deepEqual(lines, [
+    'Nothing to publish. ' + block,
+    'To publish from the machine that solved it, copy each folder below from this machine’s ColdHarvest state folder to the same place under that machine’s, keeping its permissions (for example with rsync -a). Every copied file and folder, and any folder you create above them there, must stay private to you: chmod 700 for folders and 600 for files.',
+    'This machine’s ColdHarvest state folder: ' + elsewhereCopy.stateRoot,
+    ...elsewhereCopy.folders.map((folder) => 'Folder for ' + target + ': ' + folder),
+    'Then, on the machine that solved it, run',
+    'ch sync',
+    'and then',
+    'ch publish --all',
+  ]);
+  // The installed command's adapter forwards the exact-path renderer, so the paths are shown verbatim.
+  const shown: [string, string | undefined][] = [];
+  const adapted = publicationWorkflowUi(
+    {
+      ...options.ui,
+      path: async (value: string, label?: string) => {
+        shown.push([value, label]);
+      },
+    },
+    { env: {}, stdout: new PassThrough() as never }
+  );
+  lines.length = 0;
+  assert.equal(await runPublication({ ...options, ui: adapted }), 0);
+  assert.deepEqual(shown, [
+    [elsewhereCopy.stateRoot, 'This machine’s ColdHarvest state folder:'],
+    ...elsewhereCopy.folders.map((folder) => [folder, 'Folder for ' + target + ':'] as [string, string]),
+  ]);
+  assert.deepEqual(events, []);
+});
+
+test('a refused link in the publication inputs is named with its field and reason, and nothing is created', () => {
+  const address = new PublicationReferenceRefusal('https://example.org/paper?key=abc#frag', 'address');
+  address.where = 'the publication input field novelty.summary';
+  assert.deepEqual(address.lines(), [
+    'Publication stopped before anything was created. A link in the publication input field novelty.summary cannot be published: it is not a valid shareable web address, or it carries a credential or signature. It is not shown.',
+  ]);
+  // Only the host is shown: a credential in the path, user or an encoded query never is.
+  for (const reference of [
+    'https://api.example.com/v1/sk-abcdefghijklmnopqrstuv/data?X-Amz-Signature=x',
+    'https://u:pw@host:99999/x?X-Amz-Signature=1',
+    'https://example.org/paper%3FX-Amz-Signature%3Dsecretvalue',
+    's3://bucket/key?X-Amz-Signature=1',
+  ])
+    for (const line of new PublicationReferenceRefusal(reference, 'address').lines())
+      assert.doesNotMatch(line, /sk-|pw|secretvalue|bucket|Signature|example|host/);
+  const hidden = new PublicationReferenceRefusal('https://example.org/SECRET', 'private');
+  assert.ok(hidden.lines().every((line) => !line.includes('SECRET') && !line.includes('example.org')));
 });
 
 test('replay setup requires a usable fresh route or an accepted saved draft before dispatch', async (t) => {
@@ -1415,7 +1483,7 @@ test('known private model context and malformed documents fence later capabiliti
 });
 
 test('invalid proof bytes, private files, failed replay and invalid outreach all stop before GitHub creation', async (t) => {
-  const { options, input, events } = await fixture(t);
+  const { options, input, events, lines } = await fixture(t);
   const checked = input.package.checked;
   input.package.checked = [{ ...checked[0]!, sha256: 'b'.repeat(64) }, ...checked.slice(1)];
   await assert.rejects(runPublication(options), /SHA-256|hash|changed/i);
@@ -1437,7 +1505,14 @@ test('invalid proof bytes, private files, failed replay and invalid outreach all
     ...input.outreach.question,
     url: 'https://papers.example.test/?access_token=private-credential',
   };
-  await assert.rejects(runPublication(options), /shareable URL/);
+  // The original question's link is named and the command ends plainly, without showing the credential.
+  lines.length = 0;
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.match(
+    lines.join('\n'),
+    /A link in the original question’s source address contains private text from this attempt’s inputs or your credentials, so it is not shown\./
+  );
+  assert.doesNotMatch(lines.join('\n'), /private-credential/);
   assert.ok(!events.includes('git'));
   assert.ok(!events.includes('create') && !events.includes('draft') && !events.includes('record'));
   assert.deepEqual(await readdir(options.workParent), []);
@@ -1655,7 +1730,7 @@ test('wrong citation authors and hidden copyright fail before package replay', a
 });
 
 test('checks the source inventory and private URLs even without outreach before dispatch', async (t) => {
-  const { options, input, events } = await fixture(t);
+  const { options, input, events, lines } = await fixture(t);
   const { checked } = input.package;
   input.package.checked = checked.filter(({ path }) => path !== 'Verification.lean');
   await assert.rejects(runPublication(options), /must supply the Lake project/);
@@ -1665,7 +1740,14 @@ test('checks the source inventory and private URLs even without outreach before 
     ...input.outreach.question,
     url: 'https://papers.example.test/?access_token=private-credential',
   };
-  await assert.rejects(runPublication(options), /shareable URL/);
+  // The original question's link is named and the command ends plainly, without showing the credential.
+  lines.length = 0;
+  assert.equal(await runPublication(options), EXIT.setup);
+  assert.match(
+    lines.join('\n'),
+    /A link in the original question’s source address contains private text from this attempt’s inputs or your credentials, so it is not shown\./
+  );
+  assert.doesNotMatch(lines.join('\n'), /private-credential/);
   assert.ok(!events.includes('model') && !events.includes('replay') && !events.includes('git'));
 });
 
@@ -1997,7 +2079,16 @@ test('rejects a known oversized source before dispatching the model', async (t) 
 });
 
 test('refuses signed evidence links before model spend and accepts a shareable reference', async (t) => {
-  const { options, input, github, events } = await fixture(t);
+  const { options, input, github, events, lines } = await fixture(t);
+  // CH-55532: the refusal ends the command plainly, naming the field, instead of throwing.
+  const refused = async () => {
+    lines.length = 0;
+    assert.equal(await runPublication(options), EXIT.setup);
+    assert.match(
+      lines.join('\n'),
+      /^Publication stopped before anything was created\. A link in the publication input field publicEvidence\[0\]/m
+    );
+  };
   for (const url of [
     'https://papers.example.test/result?X-Amz-Signature=synthetic-signature',
     'https://papers.example.test/result?X-Goog-Signature=synthetic-signature',
@@ -2006,7 +2097,7 @@ test('refuses signed evidence links before model spend and accepts a shareable r
     '//intranet/result?sig=synthetic-signature',
   ]) {
     input.publicEvidence = ['See ' + url];
-    await assert.rejects(runPublication(options), /shareable URL/);
+    await refused();
   }
   for (const excerpt of [
     '<a href="https://papers.example.test/result?version=2&amp;X-Amz-Signature=synthetic-signature">Source</a>',
@@ -2028,12 +2119,12 @@ test('refuses signed evidence links before model spend and accepts a shareable r
     '[contact](mailto:example@example.test?subject=Private%20fixture%20observation)',
   ]) {
     input.publicEvidence = [excerpt];
-    await assert.rejects(runPublication(options), /shareable URL/);
+    await refused();
   }
   input.publicEvidence = [
     String.raw`{"url":"https:\/\/papers.example.test\/result?label=Private%20fixture%20observation"}`,
   ];
-  await assert.rejects(runPublication(options), /shareable URL/);
+  await refused();
   assert.ok(!events.includes('model'));
   input.publicEvidence = [
     'See https://papers.example.test/result?version=2#lemma-4',
@@ -4951,3 +5042,56 @@ for (const verdict of ['approved', 'rejected', 'unavailable'] as const) {
     assert.ok(email.body.endsWith('Best regards,\n' + authorName));
   });
 }
+
+test('the copy advice names the check, every approval it reused, the attempt’s other journals and its workspace', async (t) => {
+  const state = await mkdtemp(join(tmpdir(), 'publish-elsewhere-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const root = join(state, 'verification', 'account');
+  const ids = { original: 'a1a1a1a1-1111-4111-8111-111111111111', selected: 'b2b2b2b2-2222-4222-8222-222222222222' };
+  const journal = async (name: string, files: Record<string, unknown>) => {
+    await mkdir(join(root, name), { recursive: true, mode: 0o700 });
+    for (const [file, value] of Object.entries(files))
+      await writeFile(join(root, name, file), JSON.stringify(value), { mode: 0o600 });
+  };
+  await journal('verify-original', {
+    'published.json': { id: ids.original },
+    'start.json': { attemptId: 'other-attempt' },
+    'scope.json': {},
+    'approval.json': {},
+  });
+  await journal('verify-selected', {
+    'published.json': { id: ids.selected },
+    'start.json': { attemptId: 'attempt' },
+    'scope.json': {},
+    'approval.json': { reusedApprovalFrom: ids.original },
+  });
+  await journal('verify-earlier-statement', { 'start.json': { attemptId: 'attempt' }, 'closed.json': {} });
+  // Interrupted: copied, it would be resumed on the other machine.
+  await journal('verify-interrupted', { 'start.json': { attemptId: 'attempt' } });
+  await journal('verify-unrelated', { 'start.json': { attemptId: 'unrelated' } });
+  const workspace = join(root, 'own', 'attempt');
+  await mkdir(workspace, { recursive: true, mode: 0o700 });
+  const signal = new AbortController().signal;
+  const copyFrom = async () =>
+    publicationElsewhereCopy(
+      await publicationJournalInventory(root, signal),
+      join(root, 'verify-selected'),
+      workspace,
+      'attempt'
+    );
+  const copy = await copyFrom();
+  assert.deepEqual(copy, {
+    stateRoot: state,
+    folders: [
+      'verification/account/verify-selected',
+      'verification/account/verify-original',
+      'verification/account/verify-earlier-statement',
+      'verification/account/own/attempt',
+    ],
+  });
+  // A lineage journal missing a record publication reads, or missing here, cannot be copied: no copy is advised.
+  await rm(join(root, 'verify-original', 'scope.json'));
+  assert.equal(await copyFrom(), null);
+  await rm(join(root, 'verify-original'), { recursive: true });
+  assert.equal(await copyFrom(), null);
+});

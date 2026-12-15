@@ -677,6 +677,16 @@ attempt, nothing left behind is offered again (`adoption-local-development.json`
 adoption does not stop the command. A check run on another machine is not carried: its approval lineage stays in that
 machine's verification journal.
 
+Publishing needs the solve's records and the check's journal on one machine. When an attempt was verified here but
+solved elsewhere, `publish` says so and, where this machine reads the evidence and holds the check's whole approval
+lineage (each journal with its receipt, start, scope and approval), lists the folders to copy: those journals, the
+attempt's other finished or closed journals and its `own/<attempt>` workspace, each relative to the ColdHarvest state
+folder. They are copied with their permissions to the same place on the solving machine, followed there by `sync` and
+`publish --all`. No copy is offered when an external Lean source would refuse publication anyway.
+
+A link publication cannot carry ends `publish` before anything is created, naming the field that held it and whether it
+is invalid or carries a credential, signature or private text. The link itself is never printed.
+
 The reviewer sees the compiler's elaborated type and representation in a fresh
 session on the other enabled provider. With one provider, the terminal identifies
 the fresh same-provider session. The local checkpoint retains the exact source,

@@ -9,6 +9,7 @@ import { verificationLeanPinFor } from '../verification-pins.ts';
 import { publicationPinsMatch } from '../verification-toolchain.ts';
 import type { StageUi } from '../../ui/stage.ts';
 import * as fs from 'node:fs/promises';
+import { z } from 'zod';
 import path from 'node:path';
 import type { PublicationLane } from '@coldharvest/contracts/go-v2';
 import { EXIT } from '../../exit-codes.ts';
@@ -32,7 +33,9 @@ import {
   savedPublicationAuthors,
   type DraftPrivacy,
 } from './author.ts';
-import { localVerificationApprovalIds } from '../verification-proof.ts';
+import { localVerificationApprovalDirectories } from '../verification-proof.ts';
+import { readVerificationJson } from '../verification-phase.ts';
+import { verificationFinishedLocally } from '../verification-delivery.ts';
 import { importsPinnedVerificationModule } from '../verification-inputs.ts';
 import {
   externalPublicationSource,
@@ -92,8 +95,73 @@ export function publicationWorkflowUi(
     line: ui.line.bind(ui),
     ...(ui.stage && { stage: ui.stage.bind(ui) }),
     ...(ui.card && { card: ui.card.bind(ui) }),
+    ...(ui.path && { path: ui.path.bind(ui) }),
     ...(ui.inputText && usesClack(context) && context.stdin?.isTTY && { inputText: ui.inputText.bind(ui) }),
   };
+}
+
+const lineageApproval = z.object({ reusedApprovalFrom: z.string().uuid().nullish() });
+const journalAttempt = z.object({ attemptId: z.string() });
+
+/** One read of the account's journals: finished checks by published ID, and journals by attempt. */
+export async function publicationJournalInventory(verificationRoot: string, signal: AbortSignal) {
+  const root = await fs.realpath(verificationRoot);
+  const finished = new Map<string, string>();
+  const byAttempt = new Map<string, string[]>();
+  for (const name of (await fs.readdir(root)).sort()) {
+    signal.throwIfAborted();
+    if (!name.startsWith('verify-')) continue;
+    const directory = path.join(root, name);
+    const receipt = await verificationFinishedLocally(directory).catch(() => null);
+    if (receipt) finished.set(receipt.id, directory);
+    const start = await readVerificationJson(directory, 'start.json', journalAttempt).catch(() => null);
+    const closed = (await fs.lstat(path.join(directory, 'closed.json')).catch(() => null))?.isFile();
+    // An interrupted journal is left out: copied, it would be resumed there as pending work.
+    if (start && (receipt || closed))
+      byAttempt.set(start.attemptId, [...(byAttempt.get(start.attemptId) ?? []), directory]);
+  }
+  return { verificationRoot, root, finished, byAttempt };
+}
+
+const lineageRecords = ['published.json', 'start.json', 'scope.json', 'approval.json'];
+
+/**
+ * What the machine that solved an attempt needs from this one to publish its check: the check's journal, every
+ * journal its approval was reused from, the attempt's other journals (publication reads their earlier statements)
+ * and its evidence workspace. Each is named relative to the state folder as configured (`verification/<account>/…`),
+ * so the copy lands where `publish` looks on the other machine. Null when a lineage journal is not here whole: the
+ * check cannot be copied, and no copy is advised.
+ */
+export async function publicationElsewhereCopy(
+  inventory: Awaited<ReturnType<typeof publicationJournalInventory>>,
+  journal: string,
+  workspace: string,
+  attemptId: string
+) {
+  const { root, finished, byAttempt, verificationRoot } = inventory;
+  const journals = [path.join(root, path.basename(journal))];
+  for (let current = journals[0]!; ; ) {
+    for (const record of lineageRecords)
+      if (!(await fs.lstat(path.join(current, record)).catch(() => null))?.isFile()) return null;
+    const approval = await readVerificationJson(current, 'approval.json', lineageApproval).catch(() => null);
+    if (!approval) return null;
+    if (!approval.reusedApprovalFrom) break;
+    const next = finished.get(approval.reusedApprovalFrom);
+    if (!next || journals.includes(next)) return null;
+    journals.push(next);
+    current = next;
+  }
+  const workspaceReal = await fs.realpath(workspace).catch(() => null);
+  if (!workspaceReal) return null;
+  const stateRoot = path.dirname(path.dirname(verificationRoot));
+  const account = path.relative(stateRoot, verificationRoot);
+  const folders: string[] = [];
+  for (const folder of new Set([...journals, ...(byAttempt.get(attemptId) ?? []), workspaceReal])) {
+    const inside = path.relative(root, folder);
+    if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return null;
+    folders.push(path.join(account, inside));
+  }
+  return { folders, stateRoot };
 }
 
 export async function runPublicationCommand(options: PublicationOptions) {
@@ -243,7 +311,9 @@ async function runLockedPublication(options: PublicationOptions, workParent: str
         const check = entry.verified?.at(-1);
         return check?.status === 'passed' ? [check] : [];
       });
-      const localChecks = await localVerificationApprovalIds(options.verificationRoot, checks, signal);
+      const localChecks = await localVerificationApprovalDirectories(options.verificationRoot, checks, signal);
+      // Read once per listing, and only if an attempt needs copy advice.
+      let inventory: ReturnType<typeof publicationJournalInventory> | undefined;
       const unreadable = await index.unreadablePublicationReceipts(signal);
       const localAttempts = new Map(entries.map((entry) => [entry.attemptId, entry]));
       if (!selectedAttemptId && unreadable.size)
@@ -269,15 +339,21 @@ async function runLockedPublication(options: PublicationOptions, workParent: str
                   options.verificationRoot
                 ).catch(() => null)
               : null;
+          const elsewhere =
+            !!workspace && !workspace.ownFolder && !!options.solvedHere && !(await options.solvedHere(attempt.id));
+          const external =
+            statement?.origin.kind === 'existing' &&
+            !importsPinnedVerificationModule(statement.origin, statement.relativePath, statement.source.sha256);
+          const approvalFolder = check && localChecks.get(check.id);
+          // An external source refuses publication on every machine, so it is named before "solved elsewhere".
           const publicationBlock = blockedPath
             ? wslWindowsDriveMessage
             : recovery.blockedAttempts.has(attempt.id)
               ? 'This attempt has an unresolved GitHub publication. Reconcile its saved recovery files before publishing again.'
-              : workspace && !workspace.ownFolder && options.solvedHere && !(await options.solvedHere(attempt.id))
-                ? solvedElsewhere
-                : statement?.origin.kind === 'existing' &&
-                    !importsPinnedVerificationModule(statement.origin, statement.relativePath, statement.source.sha256)
-                  ? externalPublicationSource
+              : external
+                ? externalPublicationSource
+                : elsewhere
+                  ? solvedElsewhere
                   : undefined;
           const available =
             !blockedPath &&
@@ -285,10 +361,23 @@ async function runLockedPublication(options: PublicationOptions, workParent: str
             !!workspace &&
             // #112: a private workspace on a Windows drive mounted below the verification state is not read either.
             (workspace.ownFolder || !(await isWslWindowsPath(workspace.resultsPath, context.env, { within: true })));
+          // Advice only where this machine itself reads the evidence; any read failure just drops the advice.
+          const copy =
+            publicationBlock === solvedElsewhere && available && workspace && approvalFolder
+              ? await (inventory ??= publicationJournalInventory(options.verificationRoot, signal))
+                  .then((journals) =>
+                    publicationElsewhereCopy(journals, approvalFolder, workspace.resultsPath, attempt.id)
+                  )
+                  .catch(() => {
+                    signal.throwIfAborted();
+                    return null;
+                  })
+              : null;
           return {
             ...attempt,
             localEvidenceAvailable: Boolean(available),
             ...(publicationBlock ? { publicationBlock } : {}),
+            ...(copy && { elsewhereCopy: copy }),
           };
         })
       );

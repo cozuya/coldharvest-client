@@ -9,7 +9,12 @@ import {
   readablePublicationText,
   type ReviewedPublicationSummary,
 } from './scope.ts';
-import { checkPublicationWebLinks, publicationReferenceCheck, sourceUrl } from './links.ts';
+import {
+  checkPublicationWebLinks,
+  PublicationReferenceRefusal,
+  publicationReferenceCheck,
+  sourceUrl,
+} from './links.ts';
 import { publicationScanner, publicationTextCheck, type PublicationExclusions } from './privacy.ts';
 import { publicationMetadataCheck, type CheckedPublicationPackage } from './validation.ts';
 
@@ -97,6 +102,17 @@ const printedEmail = new RegExp(
     '(?![\\p{L}\\p{M}\\p{N}\\p{Pd}@·]|[.。．｡][\\p{L}\\p{M}\\p{N}_.。．｡])',
   'gu'
 );
+
+/** The outreach link check, naming which part of the outreach held a refused link (CH-55532). */
+function outreachLinks(value: string, check: (value: string) => void, where: string) {
+  try {
+    check(value);
+    checkPublicationWebLinks(value, publicationReferenceCheck(check));
+  } catch (error) {
+    if (error instanceof PublicationReferenceRefusal && !error.where) error.where = where;
+    throw error;
+  }
+}
 
 function oneLine(value: string, allowScriptJoiners = false): string {
   return prose(value, allowScriptJoiners).trim().replace(/\s+/gu, ' ');
@@ -273,12 +289,9 @@ export function publicationDraft(
   const { question, scope } = input;
   for (const value of [input.title, input.paperTitle]) {
     if (!value) continue;
-    check(value);
+    outreachLinks(value, check, value === input.title ? 'the result title' : 'the original paper title');
     const visible = publicationTitle(value);
-    if (visible) {
-      check(visible);
-      checkPublicationWebLinks(visible, publicationReferenceCheck(check));
-    }
+    if (visible) outreachLinks(visible, check, value === input.title ? 'the result title' : 'the original paper title');
   }
   const title = publicationTitle(input.title);
   const claim = publicationClaimSummary(
@@ -377,16 +390,14 @@ export function publicationDraft(
 
 function checkedEmail(email: PublicationEmail, check: (value: string) => void) {
   const { to, subject, body } = email;
-  check(subject);
-  checkPublicationWebLinks(subject, publicationReferenceCheck(check));
+  outreachLinks(subject, check, 'the email subject');
   check(body);
-  check(recipientLine(to));
+  outreachLinks(recipientLine(to), check, 'the email recipients');
   for (const { name, email } of to) {
-    check(name);
-    checkPublicationWebLinks(name, publicationReferenceCheck(check));
-    if (email) check(email);
+    outreachLinks(name, check, 'a recipient name');
+    if (email) outreachLinks(email, check, 'a recipient address');
   }
-  checkPublicationWebLinks(body, publicationReferenceCheck(check));
+  outreachLinks(body, check, 'the email draft');
   return email;
 }
 
@@ -410,36 +421,40 @@ function outreachDraft(
       : [];
   const { claim } = input;
   // Keep checking the exact publication inputs before spending or creating a repository.
-  for (const value of [
-    input.title,
-    input.paperTitle,
-    input.collectionCredit && collectionCreditLine(input.collectionCredit),
-    input.statementReview,
-    ...(input.searchLimits ?? []),
-    presentation.headline,
-    input.reviewedResult,
-    input.reviewedSummary?.result,
-    input.reviewedSummary?.hypotheses,
-    ...(input.novelty.verdict === 'prior_partial' ? [input.novelty.relatedWork, input.novelty.distinction] : []),
-    input.question.location,
-    input.question.assumptions,
-    input.question.assertion?.statement,
-    input.question.assertion?.sourceVersion,
-    input.question.record?.sourceVersion,
-    input.question.record?.incumbent,
-    input.question.record?.comparison,
-    claim.statement,
-    claim.scope.covered,
-    claim.scope.kind === 'partial' && claim.scope.remaining,
-    ...(claim.scope.formalDisclosure ?? []),
-    ...(claim.scope.assumptions ?? []),
-    'reviewedClaim' in claim ? claim.reviewedClaim : null,
-    'refutedStatement' in claim ? claim.refutedStatement : null,
-  ]) {
-    if (!value) continue;
-    check(value);
-    checkPublicationWebLinks(value, publicationReferenceCheck(check));
-  }
+  const fields: [string, string | false | null | undefined][] = [
+    ['the result title', input.title],
+    ['the original paper title', input.paperTitle],
+    ['the collection credit', input.collectionCredit && collectionCreditLine(input.collectionCredit)],
+    ['the statement review', input.statementReview],
+    ...(input.searchLimits ?? []).map((value, i) => ['search limit ' + (i + 1), value] as [string, string]),
+    ['the headline', presentation.headline],
+    ['the reviewed result', input.reviewedResult],
+    ['the reviewed summary’s result', input.reviewedSummary?.result],
+    ['the reviewed summary’s hypotheses', input.reviewedSummary?.hypotheses],
+    ...(input.novelty.verdict === 'prior_partial'
+      ? ([
+          ['the novelty review’s related work', input.novelty.relatedWork],
+          ['the novelty review’s distinction', input.novelty.distinction],
+        ] as [string, string][])
+      : []),
+    ['the original question’s location', input.question.location],
+    ['the original question’s assumptions', input.question.assumptions],
+    ['the original question’s statement', input.question.assertion?.statement],
+    ['the original question’s source version', input.question.assertion?.sourceVersion],
+    ['the record’s source version', input.question.record?.sourceVersion],
+    ['the record’s incumbent', input.question.record?.incumbent],
+    ['the record’s comparison', input.question.record?.comparison],
+    ['the claim', claim.statement],
+    ['the claim’s covered scope', claim.scope.covered],
+    ['the claim’s remaining scope', claim.scope.kind === 'partial' && claim.scope.remaining],
+    ...(claim.scope.formalDisclosure ?? []).map(
+      (value) => ['the claim’s formal disclosure', value] as [string, string]
+    ),
+    ...(claim.scope.assumptions ?? []).map((value) => ['the claim’s assumptions', value] as [string, string]),
+    ['the reviewed claim', 'reviewedClaim' in claim ? claim.reviewedClaim : null],
+    ['the refuted statement', 'refutedStatement' in claim ? claim.refutedStatement : null],
+  ];
+  for (const [where, value] of fields) if (value) outreachLinks(value, check, where);
   const { question } = input;
   for (const label of [
     question.location,
@@ -452,11 +467,27 @@ function outreachDraft(
   }
   for (const disclosure of publicationScopeDisclosure(claim.scope, question.assumptions)) prose(disclosure);
   const paperTitle = publicationTitle(input.paperTitle);
-  if (paperTitle) {
-    check(paperTitle);
-    checkPublicationWebLinks(paperTitle, publicationReferenceCheck(check));
+  if (paperTitle) outreachLinks(paperTitle, check, 'the original paper title');
+  let privateText = false;
+  try {
+    sourceUrl(question.url, (part) => {
+      try {
+        check(part);
+      } catch (error) {
+        privateText = true;
+        throw error;
+      }
+    });
+  } catch (error) {
+    // CH-55532: the original question's link is named like any other refused link.
+    if (error instanceof PublicationReferenceRefusal) {
+      error.where ??= 'the original question’s source address';
+      throw error;
+    }
+    const refusal = new PublicationReferenceRefusal(question.url, privateText ? 'private' : 'address');
+    refusal.where = 'the original question’s source address';
+    throw refusal;
   }
-  sourceUrl(question.url, check);
   noveltyParagraph(input.novelty, null);
   const { scope } = claim;
   const partial = claim.outcome === 'partial' || scope.kind === 'partial';

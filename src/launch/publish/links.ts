@@ -3,6 +3,7 @@ import remarkGfm from 'remark-gfm';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
 import {
+  PublicationReferenceRefusal,
   inspectPublicationEscapes,
   isPublicationCredentialPlaceholder,
   isPublicationSignatureParameter,
@@ -117,19 +118,28 @@ function linkWithoutDelimiters(link: string): string {
   }
 }
 
+export { PublicationReferenceRefusal } from './privacy.ts';
+
 function checkPublicationWebReference(value: string, check: CheckReference, purpose: ReferencePurpose): void {
   // Resolve markup destinations for local checking only. No network request is made.
   const url = URL.parse(value, 'https://publication.invalid/');
   check(value);
+  let privateText = false;
+  const scan: CheckReference = (part) => {
+    try {
+      check(part);
+    } catch (error) {
+      privateText = true;
+      throw error;
+    }
+  };
   try {
     const decoded = decodeUrlPart(value);
-    if (decoded !== value) checkUrlPart(decoded, check, 7);
+    if (decoded !== value) checkUrlPart(decoded, scan, 7);
     if (!url) throw new Error();
-    if (url.protocol === 'http:' || url.protocol === 'https:') sourceUrl(url.href, check, purpose);
+    if (url.protocol === 'http:' || url.protocol === 'https:') sourceUrl(url.href, scan, purpose);
   } catch {
-    throw new Error(
-      'Publication refused because a valid, shareable URL without credentials or private text is required.'
-    );
+    throw new PublicationReferenceRefusal(value, privateText ? 'private' : 'address');
   }
 }
 

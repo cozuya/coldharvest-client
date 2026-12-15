@@ -61,6 +61,46 @@ const referenceToken = /[^\s"'<>\x1b`]+/g;
 const webReferenceStart =
   /(?:\bhttps?(?::\/\/|%(?:25){0,7}3a%(?:25){0,7}2f%(?:25){0,7}2f)|^\?|(?:^|[=([{,:])(?:\/|\.\.?\/|[a-z0-9_.~%-]+\/|[a-z0-9_~-]+\.[a-z0-9_.~%-]+))/i;
 
+/**
+ * A link publication cannot carry, with what was wrong with it. `where` is filled in by the caller that knows which
+ * field held it, so the terminal can say so instead of failing unexpectedly (CH-55532).
+ */
+export class PublicationReferenceRefusal extends Error {
+  where: string | undefined;
+  readonly reference: string;
+  readonly reason: 'private' | 'address';
+  constructor(
+    reference: string,
+    reason: 'private' | 'address',
+    message = 'Publication refused because a valid, shareable URL without credentials or private text is required.'
+  ) {
+    super(message);
+    this.reference = reference;
+    this.reason = reason;
+  }
+  /**
+   * The lines that explain it: the field and the reason, never the link. A signature, credential or private text can
+   * sit in any part of it, encoded or not, and the scan that refused it may have stopped before checking the rest.
+   */
+  lines(): string[] {
+    const where = this.where ? ' in ' + this.where : '';
+    const stopped = 'Publication stopped before anything was created. ';
+    if (this.reason === 'private')
+      return [
+        stopped +
+          'A link' +
+          where +
+          ' contains private text from this attempt’s inputs or your credentials, so it is not shown.',
+      ];
+    return [
+      stopped +
+        'A link' +
+        where +
+        ' cannot be published: it is not a valid shareable web address, or it carries a credential or signature. It is not shown.',
+    ];
+  }
+}
+
 function checkSignedParameters(
   text: string,
   start: number,
@@ -83,7 +123,9 @@ function checkSignedParameters(
       let key = match[2]!;
       for (let depth = 0; depth <= 8; depth++) {
         if (isPublicationSignatureParameter(key))
-          throw new Error(
+          throw new PublicationReferenceRefusal(
+            token,
+            'address',
             'Publication refused because a shareable URL without credentials or private text is required.'
           );
         if (!key.includes('%')) break;
