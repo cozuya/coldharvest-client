@@ -6,6 +6,7 @@ import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { auxiliaryProofDifference, definitionDrift, driftCause, driftHead } from '../src/launch/verification-drift.ts';
 import { publicationReplayScript } from '../src/launch/publish/reproduction.ts';
 import { executionMayHaveStarted } from '../src/providers/storage.ts';
@@ -14,6 +15,9 @@ import { approvedMainFindings, proofMainSource } from '../src/launch/verificatio
 import {
   bindsApprovedTable,
   refusedOnlyForModuleForm,
+  refusedByEarlierTypeMatch,
+  restatementRefusal,
+  restatementSmartUnfoldingAuditDriver,
   verificationDriftCause,
   withNamedDrift,
 } from '../src/launch/verification-checker.ts';
@@ -22,6 +26,7 @@ import {
   convertedApprovalInventory,
   deriveModuleStatement,
   laterRoundBegun,
+  nextRoundPrepared,
   afterModuleStatement,
   leanDecided,
   ModuleStatementFailure,
@@ -1026,4 +1031,51 @@ test('#156 H8: the settled-phases line labels a minimum spend as the closing car
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
+});
+
+test('CH-55532: only a 0.1.0–0.1.4 audit’s restatement or witness refusal of the frozen theorem is checked again', () => {
+  const frozen = { typeSha256: 'a'.repeat(64) };
+  const driver = (sha256: string) => ({ relativePath: 'evidence/checker.lean', bytes: Buffer.alloc(0), sha256 });
+  const refused = {
+    status: 'failed' as const,
+    cause: restatementRefusal,
+    checker: { mainTypeSha256: frozen.typeSha256 } as never,
+    toolchain: {} as never,
+    files: [driver(restatementSmartUnfoldingAuditDriver)],
+  };
+  assert.equal(refusedByEarlierTypeMatch(refused, frozen), true);
+  // A joint witness was matched by the same comparison.
+  const noWitness =
+    'The Lean hypotheses have no checked joint witness. In Verification.lean, use one nested existential…';
+  assert.equal(refusedByEarlierTypeMatch({ ...refused, cause: noWitness }, frozen), true);
+  // A witness refused for its project definitions had already matched its type: the current audit refuses it too.
+  const projectWitness =
+    'witness has the expected joint-witness type after unfolding, but its type uses project definitions (CH.f). State…';
+  assert.equal(refusedByEarlierTypeMatch({ ...refused, cause: projectWitness }, frozen), false);
+  // The current audit's own refusal, an unrecorded audit, another cause, another main type or a pass is final.
+  assert.equal(refusedByEarlierTypeMatch({ ...refused, files: [driver('b'.repeat(64))] }, frozen), false);
+  assert.equal(refusedByEarlierTypeMatch({ ...refused, files: [] }, frozen), false);
+  assert.equal(refusedByEarlierTypeMatch({ ...refused, cause: 'Lean build failed.' }, frozen), false);
+  assert.equal(
+    refusedByEarlierTypeMatch({ ...refused, checker: { mainTypeSha256: 'c'.repeat(64) } as never }, frozen),
+    false
+  );
+  assert.equal(refusedByEarlierTypeMatch({ ...refused, status: 'passed' as never }, frozen), false);
+  // The audit 0.1.4 shipped is that driver; the current one is not, and its earlier passes remain publishable.
+  assert.notEqual(
+    verificationSha256(readFileSync(new URL('../src/launch/verification-audit.lean', import.meta.url))),
+    restatementSmartUnfoldingAuditDriver
+  );
+});
+
+test('CH-55532: a saved round is rechecked only while the next round has no prepared request', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-type-match-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  assert.equal(await nextRoundPrepared(root, 6), false);
+  await fs.mkdir(path.join(root, 'proof-7'), { mode: 0o700 });
+  assert.equal(await nextRoundPrepared(root, 6), false);
+  await fs.writeFile(path.join(root, 'proof-7', 'admission.json'), '{}', { mode: 0o600 });
+  assert.equal(await nextRoundPrepared(root, 6), false);
+  await fs.writeFile(path.join(root, 'proof-7', 'proof-dispatch.json'), '{}', { mode: 0o600 });
+  assert.equal(await nextRoundPrepared(root, 6), true);
 });

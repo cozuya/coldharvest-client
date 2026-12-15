@@ -42,6 +42,7 @@ import {
   freezeVerificationType,
   VerificationDraftError,
   refusedOnlyForModuleForm,
+  refusedByEarlierTypeMatch,
   verificationAuditFormat,
   withNamedDrift,
   type VerificationLocalResult,
@@ -414,6 +415,7 @@ export async function approvedTypeRepresentation(
 }
 
 export const moduleFormRecheck = 'module-form-recheck';
+export const typeMatchRecheck = 'type-match-recheck';
 
 const moduleStatementFile = 'module-statement.json';
 const auxiliaryProofsSchema = z.strictObject({
@@ -752,6 +754,17 @@ export async function convertedApprovalInventory(
  * `executionMayHaveStarted` judges started, or any other record. Its admission, its saved request (written before
  * preparation) and unsent preparations are not. Unreadable counts as begun.
  */
+/** CH-55532: the next round has a saved provider request, sent or not. */
+export async function nextRoundPrepared(directory: string, number: number) {
+  try {
+    await fs.access(path.join(directory, 'proof-' + (number + 1), 'proof-dispatch.json'));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return true;
+  }
+}
+
 export async function laterRoundBegun(directory: string, number: number) {
   const next = path.join(directory, 'proof-' + (number + 1));
   try {
@@ -1337,6 +1350,33 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
             ' matches the approved statement in the module form every proof now starts from. Checking its saved files again.'
         );
       checked = rechecked;
+    }
+    // CH-55532: a refusal by the 0.1.0–0.1.4 audit, whose restatement and witness comparison could not unfold a
+    // project's structural recursion, is checked again by the current audit from the saved files: no provider round
+    // and no new spend. Its verdict is kept beside the first, which stays as it was. As above, only while no later
+    // round may have been paid for, and a saved verdict is final.
+    if (checked && !checked.retryable) {
+      const typeMatchRoot = path.join(round, typeMatchRecheck);
+      const savedTypeMatch = await readVerificationRound(typeMatchRoot, executionId, projectSha256);
+      if (savedTypeMatch && !savedTypeMatch.retryable) {
+        verdictRoot = typeMatchRoot;
+        checked = savedTypeMatch;
+      } else if (
+        refusedByEarlierTypeMatch(checked, approval.frozen) &&
+        !(await laterRoundBegun(directory, number)) &&
+        // A next round already prepared carries a request written for this refusal; it is not rewritten here.
+        !(await nextRoundPrepared(directory, number))
+      ) {
+        verdictRoot = typeMatchRoot;
+        await privateDirectory(verdictRoot, true);
+        await ui.line(
+          'Proof attempt ' +
+            number +
+            ' was refused by an earlier version’s restatement and witness comparison. Checking its saved files again' +
+            ' under the corrected comparison.'
+        );
+        checked = savedTypeMatch;
+      }
     }
     if (!checked || checked.retryable) {
       const checkStarted = performance.now();

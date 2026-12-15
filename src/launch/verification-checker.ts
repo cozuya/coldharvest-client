@@ -493,9 +493,13 @@ const citedBinderIssue =
 // These predecessor audits also emitted the independently validated restatement signature.
 // They also require the archived instance display context when instances were elided.
 // 6e618604 preceded #140's quoting of scoped core tokens; its proof checks are unchanged.
+// 07006fde (0.1.0 to 0.1.4) compared restatement and witness types with smart unfolding on (CH-55532). It accepted
+// only what the current driver accepts, so its passes stand.
+export const restatementSmartUnfoldingAuditDriver = '07006fde458bc15307131b7c37b1f802213641b695efbaf324f09452695059e5';
 export const priorInstanceContextAuditDrivers = [
   'f1ce0a09fea2098e5b0d74f7cdc995d1406484e9f8bd5b27411a6228034cdb0a',
   '6e61860496d5f166a0546fc321aab3f1f0ce0300d794eac09167b500cdd9e5d8',
+  restatementSmartUnfoldingAuditDriver,
 ];
 export const previousSignatureAuditDrivers = [
   ...priorInstanceContextAuditDrivers,
@@ -784,6 +788,26 @@ function retainedMain(checked: VerificationLocalResult) {
   const log = checked.files.find(({ relativePath }) => relativePath === 'evidence/build.log');
   const main = log && readVerificationAuditLog(log.bytes)?.declarations.find(({ role }) => role === 'main');
   return main?.typeRepresentation ? { ...main, typeRepresentation: main.typeRepresentation } : null;
+}
+
+export const restatementRefusal = 'The Mathlib-level restatement is missing or has a different theorem type.';
+// A witness refused for using project definitions had already matched its type, so the current audit refuses it too.
+const witnessRefusal = /^The Lean hypotheses have no checked joint witness\./u;
+
+/**
+ * CH-55532: a round whose main theorem matched the frozen type, refused by the 0.1.0–0.1.4 audit for its restatement or
+ * joint witness. That audit compared them with smart unfolding on, which never unfolds a project's structural recursion
+ * at a variable, so the refusal may be wrong; it cannot say. The saved project is checked again, in full, under the
+ * corrected comparison; nothing is sent to a provider, and a genuinely different restatement is refused again.
+ */
+export function refusedByEarlierTypeMatch(
+  checked: VerificationLocalResult,
+  frozen: Pick<FrozenVerificationType, 'typeSha256'>
+): boolean {
+  if (checked.status !== 'failed' || checked.checker.mainTypeSha256 !== frozen.typeSha256) return false;
+  if (checked.cause !== restatementRefusal && !witnessRefusal.test(checked.cause ?? '')) return false;
+  const driver = checked.files.find(({ relativePath }) => relativePath === 'evidence/checker.lean')?.sha256;
+  return driver === restatementSmartUnfoldingAuditDriver;
 }
 
 /**
@@ -1086,8 +1110,7 @@ export async function checkVerificationProject(
     const allowed = new Set([...verifyAllowedAxioms, ...checker.nativeDecideAxioms]);
     if (checker.declarations.some(({ axioms }) => axioms.some((axiom) => !allowed.has(axiom))))
       return fail('A Lean declaration depends on an axiom outside the verified allowlist.');
-    if (!report.hasRestatement)
-      return fail('The Mathlib-level restatement is missing or has a different theorem type.');
+    if (!report.hasRestatement) return fail(restatementRefusal);
     if (report.witnessRequired && !report.witnessed) {
       const requirement =
         'State the joint-witness type using only Lean/Mathlib definitions, like the restatement. Unfold project definitions in that type.';

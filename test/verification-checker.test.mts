@@ -1,5 +1,5 @@
 import { verificationTypeDigest } from '@coldharvest/contracts/go-v2';
-import { readVerificationRestatement } from '../src/launch/verification-checker.ts';
+import { readVerificationRestatement, restatementRefusal } from '../src/launch/verification-checker.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
@@ -1185,6 +1185,39 @@ test('real pinned Lean builds and replays the exact staged proof under the local
       assert.match(result.cause!, /using only Lean\/Mathlib definitions/);
     }
   });
+
+  await t.test(
+    'CH-55532: a restatement of a project structural recursion binds; a genuinely different type is still refused',
+    async (caseContext) => {
+      // The project function has Nat.repeat's shape. Applied to a variable it unfolds only without smart unfolding,
+      // as in the kernel; the 0.1.0–0.1.4 audit refused every restatement of such a type.
+      const statement =
+        coreHeader +
+        '@[expose] public def rep (f : Nat → Nat) : Nat → Nat → Nat\n  | 0, a => a\n  | n + 1, a => f (rep f n a)\n' +
+        'public theorem main (n : Nat) (_h : 3 ≤ n) : rep (· + 1) n 0 = rep (· + 1) n 0 := by sorry\n';
+      const proof = await proofFixture(caseContext, toolchain, statement);
+      await proof.writeMain(statement.replace('by sorry', 'rfl'));
+      const witness = 'theorem jointWitness : ∃ n : Nat, ∃ _h : 3 ≤ n, True := ⟨3, Nat.le_refl 3, trivial⟩\n';
+      const restate = (step: number) =>
+        restatementHeader +
+        `theorem restatement : ∀ (n : Nat), 3 ≤ n → Nat.repeat (· + ${step}) n 0 = Nat.repeat (· + ${step}) n 0 :=\n` +
+        '  fun _ _ => rfl\n' +
+        witness;
+      await proof.writeRestatement(restate(1));
+      const result = await proof.check();
+      assert.equal(result.status, 'passed', result.cause + ' ' + JSON.stringify(result.checker));
+      assert.match(
+        result.checker.declarations.find(({ role }) => role === 'restatement')?.declaration ?? '',
+        /\brestatement$/
+      );
+      assert.equal(result.checker.nonvacuity, 'witnessed');
+      // Provable and trusted, but another function: not definitionally the approved theorem.
+      await proof.writeRestatement(restate(2));
+      const refused = await proof.check();
+      assert.equal(refused.status, 'failed', JSON.stringify(refused.checker));
+      assert.equal(refused.cause, restatementRefusal);
+    }
+  );
 
   await t.test(
     'universe names, hygienic binders and filled proofs inside definitions keep the approved type',

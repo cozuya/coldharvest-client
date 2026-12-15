@@ -576,13 +576,17 @@ def witnessType (env : Environment) (type : Expr) (groups : Array (Array Nat)) :
 
 /-- Universe parameter names are local to each declaration. The candidate's own universe
 parameters may take any levels, while `expected` keeps its parameters fixed unless
-`flexible` lists them. -/
+`flexible` lists them. Smart unfolding is off, as in the kernel: with it, a project function
+defined by structural recursion and applied to a bound variable never unfolds, so no
+restatement in Lean/Mathlib terms could match a type that uses one (CH-55532). Definitional
+equality itself is unchanged; a different type is still refused. -/
 def matchesType (candidate : ConstantInfo) (expected : Expr) (flexible : List Name := []) :
     MetaM Bool := withoutModifyingState do
   let candidateType := candidate.type.instantiateLevelParams candidate.levelParams
     (← candidate.levelParams.mapM fun _ => mkFreshLevelMVar)
   let expected := expected.instantiateLevelParams flexible (← flexible.mapM fun _ => mkFreshLevelMVar)
-  withTransparency .all (isDefEq candidateType expected)
+  withOptions (fun options => smartUnfolding.set options false) <|
+    withTransparency .all (isDefEq candidateType expected)
 
 def findLibraryMain (env : Environment) (projectModule : Name) (identifier : String)
     (libraryModule : Name) : MetaM ConstantInfo := do

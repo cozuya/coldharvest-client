@@ -696,7 +696,12 @@ its repair hint, so a forbidden mechanism is fixed while the model can still fix
 file; it does not run the audit). A proof file may declare a top-level `instance`: the frozen type digests bind
 the theorem's elaborated expression and every definition it uses, the Mathlib-level restatement and joint
 witness use trusted constants only, and kernel replay with the axiom allowlist bounds what any declaration
-proves. A statement draft keeps the ban, because canonical instances are elided from the display the reviewer
+proves. The restatement and witness are matched by definitional equality with smart unfolding off, as in the
+kernel, so a project function defined by structural recursion can be restated at a variable (CH-55532). The
+0.1.0–0.1.4 audit compared with smart unfolding on and refused every such restatement. On resume, a round that
+audit refused for its restatement or for having no joint witness, whose main theorem matched and after which no
+round was prepared, is checked again from its saved files under the corrected comparison, with no provider work. The
+new verdict is kept beside the first; a genuinely different restatement is refused again. A statement draft keeps the ban, because canonical instances are elided from the display the reviewer
 approves. When `verify` reuses an earlier approval whose last proof stopped at the source audit, the new
 check's first round starts from that proof's retained Lean files, told the recorded cause and what the
 current audit still finds, so it is a repair rather than a fresh formalization.

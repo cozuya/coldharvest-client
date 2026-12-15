@@ -60,6 +60,7 @@ import { readVerificationJson } from '../verification-phase.ts';
 import {
   convertedApprovalInventory,
   moduleFormRecheck,
+  typeMatchRecheck,
   readModuleStatement,
   verificationApproval,
   verificationApprovalMatches,
@@ -960,9 +961,14 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const actualSha256 = verificationSha256(canonicalTransportJson(verificationInventory(actual)));
   const bound = (directory: string) =>
     readBoundRound(directory, finalExecution!.executionId, actualSha256).catch(() => null);
-  // V3: a round checked again against the module-form table keeps its passing verdict beside the first.
-  const recheck = path.join(finalRound, moduleFormRecheck);
-  const rechecked = finalExecution ? await bound(recheck) : null;
+  // V3: a round checked again against the module-form table keeps its passing verdict beside the first, and so does a
+  // round checked again after an earlier audit's restatement comparison (CH-55532).
+  let recheck = path.join(finalRound, typeMatchRecheck);
+  let rechecked = finalExecution ? await bound(recheck) : null;
+  if (!rechecked) {
+    recheck = path.join(finalRound, moduleFormRecheck);
+    rechecked = finalExecution ? await bound(recheck) : null;
+  }
   const round = rechecked ?? (finalExecution ? await bound(finalRound) : null);
   // V3: a proof held to the client's module-form table (not the frozen one) carries that derivation, so the package's
   // reader compares exactly with it. Unknown when the round is unreadable, so carried then too when one exists.
