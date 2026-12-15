@@ -1006,6 +1006,80 @@ test('no eligible candidates, an inexact selector, and ambiguous --yes spend not
   await assert.rejects(fs.stat(f.root), { code: 'ENOENT' });
 });
 
+test('CH-55532: a named result whose current check passed says so, with its label and next command', async (t) => {
+  const f = await fixture(t);
+  const checker = {
+    elapsedMs: 1,
+    build: null,
+    kernelReplay: null,
+    warnings: 0,
+    sourceAudit: null,
+    nonvacuity: 'witnessed',
+    mainTypeSha256: 'a'.repeat(64),
+    declarations: [],
+    unproven: [],
+    usesNativeDecide: false,
+    nativeDecideAxioms: [],
+  };
+  const passed = {
+    id: fixtureId(90),
+    checkedAt: '2026-12-15T05:19:36.045Z',
+    status: 'passed',
+    cause: null,
+    resultRevisionId: f.index.eligibleResultId,
+    attemptId: f.index.attemptId,
+    manifest: null,
+    review: { targetVerdict: 'stronger', catalogClaim: { follows: true, note: 'It follows.' } },
+    checker,
+    leanPath: null,
+  } as unknown as NonNullable<NoveltyIndexEntry['verified']>[number];
+  f.index.verified = [passed];
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  // Approved before go-v2.57: no recorded label; the review's stronger-with-claim-following rule names it.
+  assert.equal(
+    f.shown.at(-1),
+    'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked). Run ch novelty CH-40 before publishing it.'
+  );
+  // A go-v2.57 label is said as recorded.
+  f.index.verified = [{ ...passed, fidelity: { label: 'matches', unread: [] } } as unknown as typeof passed];
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.match(
+    f.shown.at(-1)!,
+    /^CH-40 is already Lean-checked \(passed 2026-12-15, matches the problem as stated\)\./u
+  );
+  // An older pass under cited hypotheses says so.
+  f.index.verified = [
+    { ...passed, statement: { scope: { hypotheses: [{ theorem: 'T', paper: 'P' }] } } } as unknown as typeof passed,
+  ];
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.match(f.shown.at(-1)!, /\(passed 2026-12-15, under cited hypotheses\)\./u);
+  // A re-reviewed pass with its novelty check is not sent to publish, which has no local approval for it.
+  f.index.verified = [{ ...passed, inheritedProof: { checkId: fixtureId(91) } } as unknown as typeof passed];
+  f.index.noveltyCheck = [{ id: fixtureId(92), verdict: 'inconclusive' }] as unknown as typeof f.index.noveltyCheck;
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.equal(f.shown.at(-1), 'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked).');
+  f.index.noveltyCheck = [];
+  // A second attempt on CH-40: the hint names this attempt, never the number another attempt shares.
+  f.index.verified = [passed];
+  f.entries.push({ ...f.index, attemptId: fixtureId(13), verified: [], completedAt: '2026-12-16T00:00:00.000Z' });
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok);
+  assert.match(
+    f.shown.at(-1)!,
+    /^CH-40 \([0-9a-f]{8,}\) is already Lean-checked .* Run ch novelty [0-9a-f]{8,} before/u
+  );
+  f.entries.pop();
+  // Without a selector, and for a check that did not pass, nothing changes.
+  assert.equal(await f.run(undefined, true), EXIT.ok);
+  assert.equal(f.shown.at(-1), 'Nothing to verify');
+  f.index.verified = [{ ...passed, status: 'failed' } as unknown as typeof passed];
+  f.options.routes = [];
+  const before = f.shown.length;
+  assert.notEqual(await f.run('CH-40', true), EXIT.ok);
+  assert.ok(!f.shown.slice(before).some((line) => /already Lean-checked/.test(line)), f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 0);
+  assert.equal(f.requests.length, 0);
+});
+
 test('#156: verify selects a renumbered target by its current number; a former one names the new number', async (t) => {
   const f = await fixture(t);
   // The setup check stops each run after selection, so nothing is spent.
@@ -1438,6 +1512,8 @@ test('explicit recheck can replace a pass with missing provenance, files or appr
     const canRecheck = scenario !== 'complete';
     assert.equal(await f.run(f.index.attemptId), EXIT.ok);
     assert.equal(f.startBodies.length, canRecheck ? 1 : 0);
+    // CH-55532: a complete pass with its publication evidence is named as checked, and nothing is started.
+    if (!canRecheck) assert.match(f.shown.at(-1)!, /^CH-40 is already Lean-checked \(passed/u);
     assert.deepEqual(f.phases(), []);
   }
 });

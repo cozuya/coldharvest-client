@@ -8,10 +8,11 @@ import {
   citationSources,
   readCitationSources,
 } from './verification-citations.ts';
-import { checklistLabels, verificationScopeDetails } from './verify-output.ts';
+import { checklistLabels, provesMoreThanAsked, scopedPassLabel, verificationScopeDetails } from './verify-output.ts';
 import {
   verificationStatementReusable,
   fidelityLine,
+  fidelityTitle,
   unreadCitations,
   verificationFidelityLabel,
   type Fidelity,
@@ -144,6 +145,7 @@ import {
   verificationJournalStartSchema,
   verificationLocalScopeSchema as scopeSchema,
   missingBackTranslationEvidence,
+  verifiedNextStep,
 } from './verification-delivery.ts';
 import {
   localVerificationApprovalIds,
@@ -326,12 +328,62 @@ async function candidatesForVerification(
   ).flat();
 }
 
+/**
+ * A named result whose current check passed is not offered again: say so, with its label and the next command, instead
+ * of "Nothing to verify" (CH-55532). Null when the selector names no single such result. The attempt is named as the
+ * delivery card names it, and publish is suggested only where the card would suggest it.
+ */
+async function alreadyCheckedLine(
+  { selector }: Selection,
+  entries: readonly NoveltyIndexEntry[],
+  named: ReadonlySet<string> | undefined,
+  options: Pick<Options, 'commandName' | 'solvedHere'>
+) {
+  if (!selector) return null;
+  const passed = entries.flatMap((entry) => {
+    const check = entry.verified?.at(-1);
+    return (entry.attemptId === selector || named?.has(entry.attemptId)) &&
+      check?.status === 'passed' &&
+      check.resultRevisionId === entry.eligibleResultId
+      ? [{ entry, check }]
+      : [];
+  });
+  if (passed.length !== 1) return null;
+  const { entry, check } = passed[0]!;
+  const scope = check.statement?.scope;
+  const label = check.fidelity
+    ? fidelityTitle(check.fidelity.label).replace(/^Lean-checked · /u, '')
+    : scope
+      ? scopedPassLabel(scope).replace(/^Lean-checked /u, '')
+      : provesMoreThanAsked(check)
+        ? 'proves more than asked'
+        : null;
+  // A re-reviewed pass has no local approval to publish from; an attempt solved elsewhere cannot be published here.
+  const elsewhere =
+    !!check.inheritedProof || (options.solvedHere ? !(await options.solvedHere(entry.attemptId)) : false);
+  const next = verifiedNextStep(entry, elsewhere);
+  const name = verificationHintSelector(entry, entries);
+  const subject = name === entry.problem.target ? name : entry.problem.target + ' (' + name + ')';
+  return (
+    subject +
+    ' is already Lean-checked (' +
+    ['passed' + (check.checkedAt ? ' ' + check.checkedAt.slice(0, 10) : ''), ...(label ? [label] : [])].join(', ') +
+    ').' +
+    (next === 'novelty'
+      ? ' Run ' + options.commandName + ' novelty ' + name + ' before publishing it.'
+      : next
+        ? ' Run ' + options.commandName + ' ' + next + ' to publish it.'
+        : '')
+  );
+}
+
 async function chooseCandidate(
   selection: Selection,
   candidates: Candidate[],
   options: Options,
   /** #156: the attempts the selector names, resolved once against the whole index. */
-  named?: ReadonlySet<string>
+  named?: ReadonlySet<string>,
+  entries: readonly NoveltyIndexEntry[] = []
 ) {
   const { ui, signal, commandName } = options;
   const { selector, yes } = selection;
@@ -339,7 +391,7 @@ async function chooseCandidate(
     ({ attempt }) => !selector || selector === attempt.attemptId || !!named?.has(attempt.attemptId)
   );
   if (matches.length === 0) {
-    await ui.line('Nothing to verify');
+    await ui.line((await alreadyCheckedLine(selection, entries, named, options)) ?? 'Nothing to verify');
     return { code: EXIT.ok };
   }
   if (yes && selector && matches.length === 1) return { chosen: matches[0]! };
@@ -3418,7 +3470,7 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   }
   // #156: the attempts a CH-N selector names, resolved once against the whole index, bound recovery as well.
   const named = numbered ? new Set(numbered.entries.map(({ attemptId }) => attemptId)) : undefined;
-  const choice = await chooseCandidate(selection, candidates, options, named);
+  const choice = await chooseCandidate(selection, candidates, options, named, entries);
   if (!choice.chosen) return choice.code;
   if (
     (await options.resultsPathAllowed?.(choice.chosen.attempt.resultsPath, choice.chosen.attempt.attemptId)) === false

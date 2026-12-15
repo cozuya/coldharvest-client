@@ -1939,7 +1939,8 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
         manifest.files.every(({ relativePath }: { relativePath: string }) => !relativePath.startsWith('.ch-tmp/'))
       );
       assert.equal(await f.collection('verification_checks').countDocuments(), 9);
-      assert.match(await run(), /Nothing to verify/);
+      // CH-55532: the passed result is named, not offered again.
+      assert.match(await run(), /is already Lean-checked \(passed \d{4}-\d{2}-\d{2}/);
       await fs.unlink(noveltyIndexFile(client.env));
       await client.run(['sync']);
       const [rebuilt] = (await index.read())!;
