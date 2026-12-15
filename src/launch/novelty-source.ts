@@ -209,6 +209,36 @@ export function noveltyAccessKey(url: string): string {
   return key.startsWith('arxiv:') && key.endsWith('@unversioned') ? key.slice(0, -'@unversioned'.length) : key;
 }
 
+export const participantPaper = 'Participant-supplied DOI';
+
+/** Match the whole recorded identifier. On doi.org even /pdf and /full can be part of the DOI. */
+function participantPaperId(check: NoveltyCheck) {
+  // Historical report summaries may omit the lookup list entirely.
+  const lead = check.input.lookups?.find((row) => row.service === 'Source links' && row.query === participantPaper)
+    ?.results[0];
+  return lead ? recordedIdentifier(lead.url) : null;
+}
+
+export function requestedPaperIncluded(check: NoveltyCheck, doi: string) {
+  const id = participantPaperId(check);
+  return id !== null && id === recordedIdentifier(doi);
+}
+
+/** A lead in the frozen input says nothing about what the reviewers actually accessed. */
+export function participantPaperLimit(check: NoveltyCheck) {
+  const key = participantPaperId(check);
+  if (!key) return null;
+  const citations = check.providers.flatMap(
+    ({ delivery }) => delivery.output?.sources.filter((source) => recordedIdentifier(source.url) === key) ?? []
+  );
+  if (citations.some(({ access }) => access === 'full_text')) return null;
+  if (citations.some(({ access }) => access === 'abstract' || access === 'snippet'))
+    return 'The supplied DOI was cited only from an abstract or search summary.';
+  return citations.length
+    ? 'The reports could not access the paper at the supplied DOI.'
+    : 'No report cited the supplied DOI directly. Check the paper before drawing conclusions.';
+}
+
 const omittedExcerpt = '[Omitted to fit the report limit.]';
 const reportLimit = 64 * 1024;
 

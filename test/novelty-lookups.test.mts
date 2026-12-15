@@ -15,8 +15,8 @@ import {
   type LookupReader,
 } from '../src/launch/novelty-http.ts';
 import { leanArchives } from '../src/launch/novelty-lean.ts';
-import { noveltyLookups } from '../src/launch/novelty-lookups.ts';
-import { scholarlyLookups } from '../src/launch/novelty-scholarly.ts';
+import { noveltyLookups, noveltySearchGuidance } from '../src/launch/novelty-lookups.ts';
+import { numberedProblemQueries, scholarlyLookups } from '../src/launch/novelty-scholarly.ts';
 import { recordCandidate } from './helpers/standing-record.mts';
 
 const openFixture = (file: string) => readFile(new URL(`./fixtures/novelty-lookups/${file}`, import.meta.url));
@@ -978,7 +978,46 @@ test('CH-110 searches its matrix-product statement and recent submissions in the
     .map((call) => call.searchParams.get('search') ?? call.searchParams.get('query') ?? '')
     .join(' ');
   assert.match(keywords, /covering numbers linear/);
-  assert.doesNotMatch(keywords, /kourovka|notebook/i);
+  assert.match(keywords, /Kourovka 16\.21/);
+  assert.doesNotMatch(keywords, /notebook/i);
+});
+
+test('a numbered problem keeps topical queries, follows its references and freezes a separate unverified paper', async () => {
+  const checked = context(false);
+  const problem = checked.attempt.problem;
+  problem.title = 'Kourovka Notebook 17.80';
+  problem.statement = 'Is the group infinite when x = 1.25? (See also 11.18.) See also 11.18.';
+  problem.sources = [];
+  const f = await fakeReaders();
+  const doi = '10.1234/(Example)01:2<3>;4';
+  const input = await noveltyLookups(checked, async () => earlier, new AbortController().signal, f.read, doi);
+  const ids = ['Kourovka 17.80', 'Kourovka 11.18'];
+  assert.deepEqual(numberedProblemQueries(problem), ids);
+  for (const service of ['OpenAlex', 'Semantic Scholar', 'MathOverflow']) {
+    const queries = input.lookups.filter((row) => row.service === service).map((row) => row.query);
+    assert.ok(
+      queries.some((q) => /group infinite/i.test(q)),
+      service
+    );
+    for (const q of ids) assert.ok(queries.includes(q), service + ' · ' + q);
+  }
+  const lead = input.lookups[0]!;
+  assert.equal(lead.service, 'Source links');
+  assert.equal(lead.results[0]?.url, 'https://doi.org/10.1234/%28Example%2901%3A2%3C3%3E%3B4');
+  assert.equal(lead.results[0]?.title, 'DOI ' + doi);
+  assert.match(lead.results[0]!.detail!, /unverified/i);
+  assert.ok(!f.calls.some((call) => call.hostname === 'doi.org'));
+  const directions = noveltySearchGuidance({ problem, lookups: input.lookups }).join(' ');
+  assert.match(directions, /cross-references.*participant-supplied DOI.*bare DOI in quotes.*partial answers/);
+  assert.ok(!directions.includes(doi) && !directions.includes(problem.title));
+  assert.deepEqual(noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: [] }), []);
+  assert.deepEqual(numberedProblemQueries({ ...problem, title: 'Problem 42' }), []);
+  assert.deepEqual(numberedProblemQueries({ ...problem, title: 'Erdős Problem #113' }), ['Erdős 113']);
+  assert.deepEqual(numberedProblemQueries({ ...problem, statement: 'See 1.1. See 2.2. See 3.3.' }), [
+    ids[0],
+    'Kourovka 1.1',
+    'Kourovka 2.2',
+  ]);
 });
 
 test('a formula-only catalog entry keeps mathematical lookup terms', async () => {

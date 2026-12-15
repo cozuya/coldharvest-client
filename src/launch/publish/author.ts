@@ -531,26 +531,28 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
   const templates: (Pick<PublicationModelRequest, 'instructions'> & { context?: object })[] = history.draft
     ? [history.draft, ...publicationRecoveryContexts(history.draft).map((context) => ({ ...history.draft!, context }))]
     : [publicationDraftingTemplate(), publicationDraftingTemplate(true), publicationDraftingTemplate(false, true)];
-  const sourceCreditTemplates = templates.map((template) => ({
-    ...template,
-    instructions: template.instructions.map((line) =>
-      line === publicationSourceInstruction ? previousPublicationSourceInstruction : line
-    ),
-  }));
-  const earlierReadmeTemplates = sourceCreditTemplates.map((template) => ({
+  // Preserve the exact earlier opening for paid drafts. Assemble older variants from
+  // that template only, so recovery never accepts an invented mixture of prompt versions.
+  const previousTemplates = templates.map((template) => ({
     ...template,
     instructions: template.instructions.map((line) =>
       line === publicationReadmeInstructions[0] ? previousPublicationReadmeOpening : line
     ),
   }));
-  const proposalTemplates = [...templates, ...sourceCreditTemplates].map((template) => ({
+  const sourceCreditTemplates = previousTemplates.map((template) => ({
     ...template,
     instructions: template.instructions.map((line) =>
-      line === publicationReadmeInstructions[0] ? editorialPublicationReadmeOpening : line
+      line === publicationSourceInstruction ? previousPublicationSourceInstruction : line
     ),
   }));
-  const publishTemplates = [...templates, ...sourceCreditTemplates, ...earlierReadmeTemplates, ...proposalTemplates];
-  const supportedTemplates = [...publishTemplates, ...earlierReadmeTemplates.map(previousPublicationCiTemplate)];
+  const proposalTemplates = [...previousTemplates, ...sourceCreditTemplates].map((template) => ({
+    ...template,
+    instructions: template.instructions.map((line) =>
+      line === previousPublicationReadmeOpening ? editorialPublicationReadmeOpening : line
+    ),
+  }));
+  const publishTemplates = [...templates, ...previousTemplates, ...sourceCreditTemplates, ...proposalTemplates];
+  const supportedTemplates = [...publishTemplates, ...sourceCreditTemplates.map(previousPublicationCiTemplate)];
   const expectedInputs = new Map<string, Set<string> | null>();
   for (const template of supportedTemplates) {
     const digest = await transportDigest(

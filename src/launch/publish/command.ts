@@ -2,6 +2,7 @@ import { publicationDraftHintSelector, verificationHintSelector } from '../verif
 import type { StageEstimateLine } from '../stage-estimates.ts';
 import { reviewPublicationReadme, savedScopeReviewSpend, preflightScopeReview } from './scope-review.ts';
 import { LaunchServiceError } from '../service.ts';
+import { TransportError } from '../../http.ts';
 import { requirePublicationAuthorRoute } from './route-preflight.ts';
 import { providerName } from '../../ui/names.ts';
 import { publicationProofIdentity } from './proof-identity.ts';
@@ -14,6 +15,7 @@ import path from 'node:path';
 import type { PublicationLane } from '@coldharvest/contracts/go-v2';
 import { EXIT } from '../../exit-codes.ts';
 import type { CliContext } from '../../context.ts';
+import { RELEASE_ORIGIN, type BuildProfile } from '../../profile.ts';
 import { publicationHandoffEmail, savePublicationHandoff } from './handoff.ts';
 import type { LocalUi } from '../../ui/local.ts';
 import { privateDirectory } from '../../providers/storage.ts';
@@ -163,6 +165,33 @@ export async function publicationElsewhereCopy(
     folders.push(path.join(account, inside));
   }
   return { folders, stateRoot };
+}
+
+/** A public run number belongs to a result, not to its catalog entry or verification. */
+export async function publicationRunNumber(
+  profile: BuildProfile,
+  service: Pick<LaunchService, 'call'>,
+  receipt: string,
+  signal: AbortSignal,
+  attemptId: string,
+  resultRevisionId: string | null
+) {
+  if (profile.kind !== 'release' || profile.backendOrigin !== RELEASE_ORIGIN || !resultRevisionId) return null;
+  try {
+    const { target } = await service.call('findVerificationTarget', {}, undefined, receipt, signal, {
+      result: resultRevisionId,
+    });
+    return target.own && target.attemptId === attemptId && target.resultRevisionId === resultRevisionId
+      ? target.runNumber
+      : null;
+  } catch (error) {
+    signal.throwIfAborted();
+    // A missing public run or dropped connection can leave out this optional link. Propagate
+    // explicit service errors (including authentication and maintenance) before starting paid work.
+    if (error instanceof TransportError || (error instanceof LaunchServiceError && error.code === 'NOT_FOUND'))
+      return null;
+    throw error;
+  }
 }
 
 export async function runPublicationCommand(options: PublicationOptions) {
@@ -489,8 +518,15 @@ async function runLockedPublication(options: PublicationOptions, workParent: str
         verificationRoot: options.verificationRoot,
         ...(options.paperLookup ? { paperLookup: options.paperLookup } : {}),
       });
-      // #92 B6: the workflow names these in its pre-run card.
-      return checked.evidence;
+      const runNumber = await publicationRunNumber(
+        context.profile,
+        service,
+        receipt,
+        signal,
+        entry.attemptId,
+        entry.eligibleResultId
+      );
+      return runNumber ? { ...checked.evidence, runNumber } : checked.evidence;
     },
     authorStopUnconfirmed() {
       return publicationAuthorStopUnconfirmed(workParent, signal);

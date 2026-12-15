@@ -223,7 +223,7 @@ export type LaunchCommand =
   | { kind: 'resume'; now?: true }
   | { kind: 'publish'; all?: boolean; draftAttemptId?: string; formalizer?: ClientProvider }
   | { kind: 'check'; novelty?: true; verify?: true; publish?: true }
-  | { kind: 'novelty' | 'verify'; selector: string | null; yes: boolean; formalizer?: ClientProvider }
+  | { kind: 'novelty' | 'verify'; selector: string | null; yes: boolean; formalizer?: ClientProvider; doi?: string }
   | {
       kind: 'go';
       path: string | null;
@@ -632,6 +632,7 @@ async function launchOnce(
         return [
           command.kind,
           command.selector,
+          command.doi && '--doi ' + command.doi,
           command.formalizer && '--formalizer ' + command.formalizer,
           command.yes ? '--yes' : null,
         ]

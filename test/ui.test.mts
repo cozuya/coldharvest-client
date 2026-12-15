@@ -155,6 +155,8 @@ test('help lists accurate syntax and separate alias commands', () => {
     '  alias status         Report whether the optional ch shortcut is usable.',
     '  alias install        Create the ch shortcut only if no other ch exists.',
     '  alias remove         Remove only ColdHarvest’s own ch shortcut.',
+    '  novelty [CH-number, attempt ID or prefix] [--doi <id>] [--formalizer openai|anthropic] [--yes]',
+    '                       --doi adds a paper for review. Its identifier becomes public.',
     '  verify [CH-number, attempt ID or prefix] [--formalizer openai|anthropic] [--yes]',
     '  verify <run number or result ID> [--formalizer openai|anthropic] [--yes]',
     '  sync [--path <directory>] [--relocate]',

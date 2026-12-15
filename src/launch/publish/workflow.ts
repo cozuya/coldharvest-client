@@ -49,6 +49,7 @@ import {
 import {
   extractPublicationRecipients,
   publicationEmail,
+  publicationSearchSummary,
   validatePublicationOutreach,
   type PublicationNovelty,
   type PublicationOutreachInput,
@@ -120,6 +121,7 @@ export interface PublicationSelection {
 
 export interface PublicationEvidence {
   selection: PublicationSelection;
+  runNumber?: number;
   /**
    * #156 H2-1: the fetched novelty check's publication text. The author states the text the participant chose
    * from, so the two must agree; a check corrected since the list was read is chosen again.
@@ -634,14 +636,21 @@ async function publishAttempt(
     }
     // A typed poser can replace an unreadable byline. The original fallback is
     // still validated when the participant skips, so partial lists aren't silently used.
-    const poserDisclosure = !offersOutreach
-      ? 'A name you enter will appear in the repository.'
-      : 'A name you enter will appear in the repository and outreach draft.' +
-        (hasRecipient
-          ? ' Enter a name to address the draft to that person, or skip to use source bylines.'
-          : unreadableFallback
-            ? ' The source byline could not be used. Enter a name to continue.'
-            : ' If you skip, no email draft will be written.');
+    const creditHint = outreach.collectionCredit?.entry
+      ? 'Credit the person who proposed this entry. Collection editors are credited separately. '
+      : '';
+    const poserDisclosure =
+      creditHint +
+      (!offersOutreach
+        ? 'A name you enter will appear in the repository.'
+        : 'A name you enter will appear in the repository and outreach draft.' +
+          (hasRecipient
+            ? ' Enter a name to address the draft to that person, or skip to use source bylines.'
+            : unreadableFallback
+              ? ' The source byline could not be used. Enter a name to continue.'
+              : ' If you skip, no email draft will be written.'));
+    const priorWork =
+      novelty.verdict === 'no_prior_found' && !novelty.paperLimit ? null : publicationSearchSummary(novelty);
     if (ui.card)
       await ui.card({
         tone: 'info',
@@ -650,6 +659,7 @@ async function publishAttempt(
         title,
         rows: [
           ...publicationWarnings,
+          ...(priorWork ? [{ label: 'Prior work', value: priorWork }] : []),
           ...earlier.map((repo) => ({ label: 'Earlier repository', value: repo, exact: true })),
           ...(options.unreadBylines?.() ?? []).map((url) => ({
             label: 'Byline not read',
@@ -661,7 +671,7 @@ async function publishAttempt(
           })),
           ...(!offersOutreach ? [{ label: 'Outreach', value: noDraftNotice }] : []),
           ...(promptForPoser
-            ? [{ label: 'Poser credit', value: poserDisclosure }]
+            ? [{ label: 'Problem credit', value: poserDisclosure }]
             : !hasRecipient && offersOutreach
               ? [
                   {
@@ -677,6 +687,7 @@ async function publishAttempt(
         ],
       });
     else {
+      if (priorWork) await ui.line(priorWork);
       if (!offersOutreach) await ui.line(noDraftNotice);
       if (promptForPoser) await ui.line(poserDisclosure);
       else if (!hasRecipient && offersOutreach)
@@ -777,6 +788,7 @@ async function publishAttempt(
     const publicSignature = proof.restatementSignatureNameChecked ? restatementSignature : undefined;
     const renderedPackage = {
       ...packageInput,
+      ...(evidence.runNumber && { runNumber: evidence.runNumber }),
       proof: {
         ...sourceQuoteProof,
         ...(publicSignature && { restatementSignature: publicSignature }),
@@ -811,9 +823,10 @@ async function publishAttempt(
       return {
         draftSha256: await transportDigest(authored.documents),
         candidate: {
-          // No proposed headline ships. Retain the null field and exact review
-          // instructions so a previously reviewed identical candidate can be reused.
+          // The former headline proposals stay retired. A collection subject is
+          // reviewed in its exact place in the rendered heading.
           proposal: null,
+          ...(headline.numbered && authored.manuscript.topic && { topic: authored.manuscript.topic }),
           readme: documents['README.md'],
         },
         approvedRecord: {

@@ -56,11 +56,29 @@ export function searchWords(text: string): string[] {
     ),
   ];
 }
-// A numbered catalog entry identifies the source but need not appear in later work.
+// Keep the mathematical search even when a later paper uses only the collection name and number.
 function catalogLabel(title: string) {
-  return /^(?:[\p{L}\p{M}’' -]{0,70}\b(?:notebook|catalog(?:ue)?|problems?|questions?|conjectures?)\s*(?:no\.?\s*)?[#№]?\s*|[＃#]?)[0-9]+(?:[.:-][0-9]+)*(?:\s*\([a-z]\))?\s*[.)]?$/iu.test(
+  return /^(?:([\p{L}\p{M}’' -]{0,70})\b(?:notebook|catalog(?:ue)?|problems?|questions?|conjectures?)\s*(?:no\.?\s*)?[＃#№]?\s*|[＃#]?)([0-9]+(?:[.:-][0-9]+)*)(?:\s*\([a-z]\))?\s*[.)]?$/iu.exec(
     title.trim()
   );
+}
+
+export function numberedProblemQueries(problem: Pick<LookupContext['attempt']['problem'], 'title' | 'statement'>) {
+  const label = catalogLabel(problem.title);
+  const name = label?.[1]?.trim();
+  const number = label?.[2];
+  if (!name || !number || number.length > 32) return [];
+  const numbers = new Set([number]);
+  // A bare decimal in a formula is not a cross-reference. Follow at most two explicit pointers
+  // in the original question, and only within the collection's numbering convention.
+  const pointers =
+    /\b(?:see(?: also)?|cf\.)\s+(?:(?:problem|question|conjecture)\s+)?[#№]?(\d{1,9}(?:\.\d{1,9})?)(?=\.?(?:$|[),;\s]))/giu;
+  for (const match of problem.statement.matchAll(pointers)) {
+    const ref = match[1]!;
+    if (ref.includes('.') === number.includes('.')) numbers.add(ref);
+    if (numbers.size === 3) break;
+  }
+  return [...numbers].map((id) => name + ' ' + id);
 }
 const questionWords = new Set(
   'given true false over every each exactly similar following answer such there exists suppose whether possible'.split(
@@ -590,11 +608,11 @@ export async function scholarlyLookups(
 ) {
   const timing = { signal, limit: AbortSignal.any([signal, clock]) };
   const terms = searchTerms(context);
-  // Keep broad assertion and witness searches on every service. Relevance-ranked searches get one extra variant.
+  const namedTerms = [...new Set([...terms, ...numberedProblemQueries(context.attempt.problem)])];
   const rankedTerms =
     context.attempt.problem.refutation && terms.length
-      ? [...terms, lookupText(`refutation counterexample ${terms[0]}`, 160)!]
-      : terms;
+      ? [...namedTerms, lookupText(`refutation counterexample ${terms[0]}`, 160)!]
+      : namedTerms;
   const available = context.attempt.problem.sources;
   const distinct = new Map<string, Source>();
   for (const source of [
@@ -626,7 +644,7 @@ export async function scholarlyLookups(
   const secondary = await Promise.all([
     zbmath(literalTerms, read, timing),
     oeis(context, literalTerms, read, timing),
-    mathOverflow(terms, read, timing),
+    mathOverflow(namedTerms, read, timing),
   ]);
   const records = [...primary.flat(), ...secondary.flat()];
   for (const service of ['OpenAlex', 'Semantic Scholar'] as const)

@@ -124,6 +124,10 @@ export function printedCollectionCredit(
   return { collection: entry.collection, entry: entry.number, label: entry.label, posers: [], editors };
 }
 
+export function collectionEditorCredit(credit?: CollectionCredit) {
+  return credit?.editors.length ? 'Collection edited by ' + credit.editors.join(' and ') + '.' : '';
+}
+
 export function collectionCreditLine(credit: CollectionCredit) {
   return (
     (credit.label ?? 'Problem') +
@@ -131,6 +135,6 @@ export function collectionCreditLine(credit: CollectionCredit) {
     ' in ' +
     credit.collection +
     '.' +
-    (credit.editors.length ? ' Collection editors: ' + credit.editors.join(' and ') + '.' : '')
+    (credit.editors.length ? ' ' + collectionEditorCredit(credit) : '')
   );
 }

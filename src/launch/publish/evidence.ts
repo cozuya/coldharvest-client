@@ -44,7 +44,7 @@ import {
   noveltyBlocksPublication,
   type NoveltyIndexEntry,
 } from '../novelty-index.ts';
-import { isOriginalNoveltySource, noveltyDeliverySourceKeys } from '../novelty-source.ts';
+import { isOriginalNoveltySource, noveltyDeliverySourceKeys, participantPaperLimit } from '../novelty-source.ts';
 import { noveltyLeanTarget, singleProviderSearchLimit } from '../novelty-report.ts';
 import type { LaunchSession, LaunchWorkflow } from '../session.ts';
 import { LaunchServiceError, type LaunchResponse, type LaunchService } from '../service.ts';
@@ -198,6 +198,8 @@ export function publicationSearchLimits(check: NoveltyCheck): string[] {
   const limits = new Set<string>();
   const singleProvider = singleProviderSearchLimit(check);
   if (singleProvider) limits.add(singleProvider);
+  const paperLimit = participantPaperLimit(check);
+  if (paperLimit) limits.add(paperLimit);
   const descriptions = {
     abstract_only: 'One or more searches accessed a source only through abstracts.',
     snippet_only: 'One or more searches accessed a source only through snippets.',
@@ -299,8 +301,14 @@ export function publicationNovelty(check: NoveltyCheck) {
   if (verdict === 'prior_found' || noveltyBlocksPublication(check))
     return { id: check.id, verdict: 'prior_found', checkedAt } as const;
   // The publish task states the supplied headline exactly (policy v22).
-  const text = noveltyHeadlineLines(headline).join('\n');
-  if (verdict !== 'prior_partial') return { id: check.id, verdict, checkedAt, headline: text };
+  const paperLimit = participantPaperLimit(check);
+  const record = {
+    id: check.id,
+    checkedAt,
+    headline: noveltyHeadlineLines(headline).join('\n'),
+    ...(paperLimit && { paperLimit }),
+  };
+  if (verdict !== 'prior_partial') return { ...record, verdict };
   // go-v2.29: the server admits a prior_partial check for a standard_met result without requiring its own partial
   // evidence, so the related work is the first readable partial result any report cites, if one does.
   const reports = check.providers.flatMap(({ delivery }) => (delivery.output ? [delivery.output] : []));
@@ -335,12 +343,10 @@ export function publicationNovelty(check: NoveltyCheck) {
     reports[0]?.summary;
   if (!distinction) return null;
   return {
-    id: check.id,
+    ...record,
     verdict,
-    checkedAt,
     relatedWork: related?.title ?? relatedLean?.url ?? null,
     distinction,
-    headline: text,
   };
 }
 

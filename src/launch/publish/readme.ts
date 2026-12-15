@@ -1,4 +1,5 @@
 import { readablePublicationText } from './scope.ts';
+import { RELEASE_ORIGIN } from '../../profile.ts';
 import { expandedStatementFile, expandedStatementLink, leanSourceBlock } from '../verification-statement-text.ts';
 import { posix } from 'node:path';
 import type { Element, ElementContent, Root } from 'hast';
@@ -47,7 +48,13 @@ export const editorialPublicationReadmeOpening =
   'Write the surrounding mathematical prose in Markdown. Propose a concise mathematical H1 title in plain text, without inline Markdown or math syntax, and immediately follow it with a plain Markdown blockquote containing a single plain-text line that begins “Proposed claim:”. The claim is one sentence of at most 230 characters and states the Lean-checked result, including its domain and any cited hypothesis. Then write an introductory paragraph naming the source and explaining the question. A separate scope review decides whether the proposed title, claim and surrounding prose appear publicly. The client owns the verification status and checked conclusion.';
 
 export const publicationReadmeInstructions = [
-  previousPublicationReadmeOpening,
+  [
+    'Write mathematical prose for a reader arriving from a link. Begin with an H1 working title. If the title is only a numbered collection entry, use “# Topic: ” followed by a short plain-text noun phrase naming the mathematical objects (at most 80 characters, no claim or punctuation). The client keeps the entry number and may append this subject after review.',
+    'Open the introduction with one bold sentence answering the question, including the domain and any material qualifications. Give the key idea in one or two sentences. State any partial, conditional or mismatched scope immediately. Save formal definitions for the next section. The client supplies the byline, source, verification status and navigation. Do not repeat them or draft a claim box.',
+    'Make PROOF.md a self-contained argument. Show the difficult deductions and why they work, including the bridge from a computation or certificate to the conclusion when relevant. Leave the short numbered outline to the README.',
+    'In PRIOR_ART.md compare the closest earlier results with the exact claim, including the cases covered and left open. Never infer an original publication year, edition or priority from a later printing. Keep the required search headline verbatim and distinguish coverage gaps from evidence.',
+    'Keep the model credits and evidence identifiers in PROVENANCE.md. Explain limitations that affect verification or interpretation. Omit drafting instructions and commentary about the author input, context window or files supplied by hash.',
+  ].join(' '),
   'Use these H2 headings in order: The question and what is proved; Proof overview; Encoding notes; Provenance. End with the supplied copyright in a separate paragraph.',
   'Under “The question and what is proved”, introduce the mathematical objects, quote or paraphrase the question and explain it with display math and a small example if available. The client supplies the status table, checked conclusion, omissions, assumptions and theorem citations. Do not write those sections or repeat the record’s omitted claims elsewhere. Keep additional mathematical observations in your commentary.',
   publicationSourceInstruction,
@@ -800,6 +807,10 @@ export function publicationOpening(readme: string, opening: string, fallbackTitl
   return readme.slice(0, offset) + '\n\n' + opening + '\n\n' + readme.slice(offset).replace(/^(?:[ \t]*\r?\n)+/u, '');
 }
 
+export function publicationRunUrl(number?: number) {
+  return number && Number.isSafeInteger(number) && number > 0 ? RELEASE_ORIGIN + '/run/' + number : null;
+}
+
 export function publicationCitationKey(link: string): string {
   // Compare the same HTTP resource after the Markdown renderer's URI encoding. Fragments identify passages within it.
   // Markdown percent-escapes the IPv6 host delimiters. Restore only a complete IPv6
@@ -971,7 +982,7 @@ export const announcementSections = [
   'Trust model',
   'Reproduce the verification',
   'Provenance',
-  'Discovery and novelty-checking summary',
+  'Prior work',
   'License',
   'The checked Lean statement',
 ] as const;
@@ -1026,6 +1037,7 @@ function authorNarrative(source: string, copyright: string) {
       'original question assumptions',
       'standing record',
       announcementSections[5],
+      'Discovery and novelty-checking summary',
       'scope & assumptions',
       'cited published theorems',
       'references cited in the reviewed informal proof',
@@ -1241,7 +1253,14 @@ export function announcementDraft(source: string, copyright: string) {
   if (!math.some((node) => node.type === 'math' || (node.type === 'code' && node.lang === 'math')))
     throw new Error('Explain the mathematics using display math in the mathematical section.');
   const proposedTitle = normalize(visibleText(heading));
+  // Only the explicit subject format is eligible for the reviewed README. Never promote
+  // a saved working title or the old proposal/claim pair to a public title.
+  const topic =
+    !proposal && !discardedIntroduction && heading.children.every((child) => child.type === 'text')
+      ? /^Topic: ([\p{L}][\p{L}\p{N}\p{M} ’'-]{1,79})$/u.exec(proposedTitle)?.[1]
+      : undefined;
   return {
+    ...(topic && !editorialTerms.test(topic) && !reservedField.test(topic) && !trustField.test(topic) && { topic }),
     // Keep non-rendering link/footnote definitions in their original relative order.
     definitions: readme.slice(0, heading.position!.start.offset!).trim(),
     claim,

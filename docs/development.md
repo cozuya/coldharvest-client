@@ -58,7 +58,7 @@ README (usually `pnpm start`) and wait until it reports it is ready on `http://1
 | `ch helpers refresh --due` or `ch helpers refresh --subfield KEY` | Administrators can bootstrap or retry due subfields using a subscription. |
 | `ch close` | Discards the latest open attempt after confirmation. A provider call already dispatched may still run. |
 | `ch resume [--now]` | Reconciles this account’s latest invocation, preserving its provider allowances and completed work. After a subscription usage limit it says when the usage resets and starts nothing before then; `--now` tries sooner. |
-| `ch novelty [CH-number or attempt ID] [--yes]` | Searches for earlier work on an eligible completed solve and saves the check on the server and in `~/.coldharvest`. |
+| `ch novelty [CH-number or attempt ID] [--doi <id>] [--yes]` | Searches for earlier work on an eligible completed solve and saves the check on the server and in `~/.coldharvest`. The optional DOI becomes a public lead for each reviewer. |
 | `ch publish` | Selects an eligible checked result, creates a private GitHub repository using the local `gh` login, and saves a copyable email draft. |
 | `ch sync [--path <directory>] [--relocate]` | Writes or rebuilds the latest attempt's results folder from the service's public artifacts, without calling providers. Files you changed are kept and reported. `--relocate` makes the folder at `--path` the attempt's own results folder. |
 
@@ -117,7 +117,7 @@ The package is ESM. `tsconfig.json` is the strict no-emit typecheck for `src/`, 
 | `ch close` | Close the account’s latest open attempt after confirmation. Late receipts remain evidence only. Works across machines once the active lease is released. | 0, 3, 4, 130 |
 | `ch resume [--now]` | Reconcile this account’s latest invocation, transfer retained work and continue only safely recoverable tasks. Takes no ID or path. An attempt paused at a subscription usage limit waits for the reset the provider stated, printing the time left and starting nothing; `--now` tries sooner. | 0, 3, 4, 130 |
 | `ch alias status`, `ch alias install`, `ch alias remove` | Optional shortcut management (below). | 0 |
-| `ch novelty [CH-number or attempt ID] [--yes]` | Check a completed solve supported by critique. Use the catalog number for the latest eligible attempt or its ID for an exact attempt. `--yes` confirms without a prompt. | 0, 2, 3, 4, 130 |
+| `ch novelty [CH-number or attempt ID] [--doi <id>] [--yes]` | Check a completed solve supported by critique. Use the catalog number for the latest eligible attempt or its ID for an exact attempt. `--doi` adds one public paper identifier. `--yes` confirms without a prompt. | 0, 2, 3, 4, 130 |
 | `ch sync [--path <directory>] [--relocate]` | Write or rebuild a results folder from public artifacts and record GitHub repositories independently confirmed to be public. Edited files are kept and missing files are restored. `--relocate` adopts the folder at `--path` as the attempt's results folder. | 0, 2, 3, 4, 130 |
 | `ch verify [CH-number or attempt ID] [--yes]` | Choose a cap and verify an eligible attempt with Lean. An attempt with no results folder on this machine is checked from its published result. | 0, 2–4, 130 |
 | `ch verify <run number or result ID> [--yes]` | Verify another participant's public candidate proof with Lean. It shows who solved it and holds the result while the check runs (one verifier at a time; a saved check keeps it for 15 minutes). The check is credited to you on the run page; only the solver can publish. | 0, 2–4, 130 |

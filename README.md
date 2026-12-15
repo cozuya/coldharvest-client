@@ -96,6 +96,9 @@ To work on a problem you choose instead, name it: `coldharvest run CH-12`.
 | `novelty`, `verify`, `publish` | Search for earlier work on a solve, check it in Lean, and publish a checked result. |
 | `sync` | Write or rebuild the latest attempt's results folder. |
 
+If you know of an earlier paper, add its public DOI to the search with `coldharvest novelty CH-40 --doi 10.1234/example.1`.
+Replace the example with your problem number and the paper’s DOI. The search report tells you when reviewers could only access a summary or did not cite the DOI directly.
+
 `coldharvest --help` lists every option.
 
 ## Where results go

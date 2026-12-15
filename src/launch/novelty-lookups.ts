@@ -1,18 +1,46 @@
 import { canonicalTransportJson, noveltyLookupInputSchema } from '@coldharvest/contracts/go-v2';
 import { LookupUnavailable, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
-import { scholarlyLookups, type LookupContext } from './novelty-scholarly.ts';
+import { participantPaper } from './novelty-source.ts';
+import {
+  numberedProblemQueries,
+  scholarlyLookups,
+  type LookupContext,
+  type LookupRecord,
+} from './novelty-scholarly.ts';
 
 const totalLookupTime = 70_000;
 const inputLimit = 96 * 1024;
 const omitted = 'Some leads were omitted to fit the lookup input limit.';
+
+// Keep the actual title, references and DOI in the frozen research data, never in instructions.
+export function noveltySearchGuidance(input: {
+  problem: LookupContext['attempt']['problem'];
+  lookups: LookupRecord[];
+}) {
+  const guidance: string[] = [];
+  if (numberedProblemQueries(input.problem).length)
+    guidance.push(
+      'In addition to mathematical terms, search the open web by collection name and quoted problem number. Follow explicit cross-references in the question. Search their numbers separately and together, including preprint repositories such as Zenodo and author pages. Check sources for the original proposer and edition before attributing either. Do not infer first publication from a later edition.'
+    );
+  if (input.lookups.some((row) => row.service === 'Source links' && row.query === participantPaper))
+    guidance.push(
+      'Open the participant-supplied DOI and assess it explicitly in your sources. It is an unverified lead. If the landing page is unavailable, record that gap and search the web for the bare DOI in quotes to find another copy. Cite the copy actually consulted with its true access level. Continue the independent search.'
+    );
+  if (guidance.length)
+    guidance.push(
+      'Look for partial answers as well as complete solutions. Compare the exact hypotheses, parameter ranges and conclusions with this result. Cite substantive partial results and specify what remains uncovered. Distinguish claims seen in an abstract or review from the full text.'
+    );
+  return guidance;
+}
 
 /** The exact public lookup receipt frozen by startNoveltyCheck before model admission. */
 export async function noveltyLookups(
   context: LookupContext,
   earlier: LeanReader,
   signal: AbortSignal,
-  reader: LookupReader = readPublicLookup
+  reader: LookupReader = readPublicLookup,
+  doi?: string
 ) {
   const clock = AbortSignal.timeout(totalLookupTime);
   const within = (current: AbortSignal) => AbortSignal.any([current, clock]);
@@ -60,10 +88,31 @@ export async function noveltyLookups(
   signal.throwIfAborted();
   // Keep each search and its reported count even when the stored input cannot hold every lead.
   const lookups = [...scholarly, ...formal.map(({ lookup }) => lookup)];
+  // This is a link supplied for assessment, not a successful literature search or a verified citation.
+  // Keep it separate so trimming the largest result list cannot silently discard the requested paper.
+  const supplied: LookupRecord[] = doi
+    ? [
+        {
+          service: 'Source links',
+          query: participantPaper,
+          hits: 1,
+          results: [
+            {
+              title: 'DOI ' + doi,
+              url:
+                'https://doi.org/' +
+                doi.split('/').map(encodeURIComponent).join('/').replaceAll('(', '%28').replaceAll(')', '%29'),
+              detail: 'Unverified lead for review.',
+            },
+          ],
+          limitation: null,
+        },
+      ]
+    : [];
   const candidates = formal.flatMap(({ lean }) => lean).sort((a, b) => b.score - a.score);
   const distinct = new Map(candidates.map(({ lead }) => [canonicalTransportJson(lead), lead]));
   const lean = [...distinct.values()].slice(0, 32);
-  const input = { lookups, lean };
+  const input = { lookups: [...supplied, ...lookups], lean };
   const leanSummary = lookups.find(({ service }) => service === 'ColdHarvest')!;
   if (distinct.size > lean.length)
     leanSummary.limitation = [leanSummary.limitation, 'The check input retains up to 32 distinct Lean leads.']

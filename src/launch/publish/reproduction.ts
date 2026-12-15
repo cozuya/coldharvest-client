@@ -562,11 +562,54 @@ toolchain_dir=$(mktemp -d)/lean
 
 export const publicationReproductionGuide = `# Reproduce the checked proof
 
-Use a fresh checkout on Linux x86-64 with Git, Bash, Python 3, a systemd user manager with delegated cgroup v2 memory and task controllers, /usr/bin/bwrap version 0.11 or later with unprivileged user namespaces and overlay support, curl, GNU tar, zstd and sha256sum. Run from the repository root. Choose a new directory outside the checkout for Lean.
+Start with a fresh checkout of the commit you want to verify. Run the commands below from the repository root. They install the pinned Lean toolchain outside the checkout, fetch dependencies, rebuild the proof and replay the kernel checks.
+
+## 1. Check the host
+
+Use Linux x86-64 with the following tools.
+
+- Git, Bash, Python 3, curl, GNU tar, zstd and sha256sum
+- A systemd user manager with delegated cgroup v2 memory and task controllers
+- \`/usr/bin/bwrap\` version 0.11 or later with unprivileged user namespaces and overlay support
+
+## 2. Run the verification
+
+The first two commands check the host and the [package inventory](PACKAGE_SHA256SUMS) before any downloads. Stop if a command fails.
 
 ${publicationReproductionCommands}
 
-The reader normally obtains its project-output mount from the systemd user manager with TemporaryFileSystem. The host check exercises the actual scratch mount, cgroup limits and Bubblewrap overlay before downloads. If your systemd user manager cannot mount temporary filesystems, an administrator can provide a dedicated 2 GiB tmpfs owned by your user with mode 0700. Set PUBLICATION_BUILD_TMPFS to its mount point and repeat the host check. Use an idle mount for each replay. With no destination, the installer uses Elan. On Linux x86-64 it reuses the selected installation after checking its entire tree against the release fingerprint. If Elan installed different bytes or modes, use the explicit destination in the example. The install step verifies the Lean release archive by SHA-256 and records the full extracted runtime digest in this checkout. Replays compare both the runtime and dependency tree to those local acquisition receipts. The dependency step fetches into an empty package directory from an empty acquisition project seeded with the client’s fixed Lean configuration and [dependency revisions](lake-manifest.json), passes configured HTTP proxies and CA paths to the download tools, checks the complete cache download and records its local checksum. Replays verify that checksum. Keep the checkout and its local receipt under your control. Start with a fresh checkout to replace an interrupted or edited cache. The replay checks the [complete publication inventory](PACKAGE_SHA256SUMS), builds the project with warnings treated as errors, and checks the project bytes against the selected passing receipt. The [passing receipt](evidence/verification.json) names each declaration and its expected axioms. ColdHarvest privately checked the approved type, witness and native evaluations on a fresh build before measuring its proof export. The reader checks the archived declaration report, resolves the main theorem in its recorded module, and uses the pinned upstream leanexport to export the checked declarations with their transitive types and proofs. It compares the streamed SHA-256 with the [publication certificate](evidence/proof-export.json), then runs the pinned Lean kernel checker on each project module in turn, which re-checks each project declaration over the pinned dependency build. Start from the publication commit you intend to verify. The certificate records what ColdHarvest observed at publication; it is not a signature. The reader gives project Lake build outputs a private 2 GiB filesystem. Its directory metadata and bounded result capture share that mount. The publisher can reuse the original passing verification. When it rebuilds locally, it reserves 8 MiB for that overhead. Bubblewrap confines the build and the separate kernel replay to offline namespaces with the pinned toolchain and checked sources mounted read-only. The compiled dependency libraries stay read-only in both phases. Dependency bookkeeping and process temporary files use separate memory-backed filesystems outside the project-output quota. Their memory counts toward the phase limit. Each phase runs in a systemd scope limited to 64 tasks, zero swap and the smaller of 12 GiB or half of physical memory. The build has a 5-minute limit, theorem lookup and export each have a 10-minute limit, and kernel replay has a 60-minute limit.
+## 3. Interpret the result
 
-The [original passing receipt](evidence/verification.json) records the approved statement, toolchain and declaration audit. The [original build log](evidence/build.log) contains the historical compiled-tree digest. See the [verification report](VERIFICATION_REPORT.md) and [provenance](PROVENANCE.md) for the scope and trust assumptions.
+A successful replay checks the following evidence.
+
+1. The build treats warnings as errors and compares the project bytes with the [passing receipt](evidence/verification.json). The receipt names each declaration and its expected axioms.
+2. The replay checks the archived declaration report, resolves the main theorem in its recorded module and exports the declarations with their transitive types and proofs using the pinned leanexport.
+3. The export’s SHA-256 must match the [publication certificate](evidence/proof-export.json). The pinned Lean kernel checker then rechecks each project module against the pinned dependency build.
+
+ColdHarvest checked the approved type, witness and native evaluations on a fresh build before measuring the proof export. The certificate records what ColdHarvest observed at publication. It carries no signature. See the [verification report](VERIFICATION_REPORT.md) and [provenance](PROVENANCE.md) for the scope and trust assumptions. The [original build log](evidence/build.log) contains the historical compiled-tree digest.
+
+## Setup and troubleshooting
+
+### Temporary filesystem
+
+The host check exercises the scratch mount, cgroup limits and Bubblewrap overlay. By default the systemd user manager mounts a private 2 GiB filesystem using \`TemporaryFileSystem\`.
+
+If that mount fails, an administrator can provide a dedicated 2 GiB tmpfs owned by your user with mode 0700. Set \`PUBLICATION_BUILD_TMPFS\` to its mount point and repeat the host check. Use an idle mount for each replay.
+
+### Lean and dependency cache
+
+The installer verifies the Lean release archive by SHA-256 and records the extracted runtime digest in this checkout. Without a destination it uses Elan and checks the entire selected installation against the release fingerprint. If its bytes or modes differ, use a new directory as shown above.
+
+The dependency script starts from an empty acquisition project with a fixed Lean configuration and [dependency revisions](lake-manifest.json). It fetches into an empty package directory, passes configured HTTP proxies and CA paths to the download tools, checks the complete cache download and records its checksum.
+
+Each replay checks the runtime and dependency tree against those local receipts. Keep the checkout and receipts under your control. Start with a fresh checkout if a download was interrupted or the cache was edited.
+
+### Resource limits
+
+Bubblewrap runs the build and kernel replay offline with the pinned toolchain, checked sources and compiled dependency libraries mounted read-only.
+
+- Lake outputs, directory metadata and bounded result capture share the 2 GiB mount. A publisher rebuilding locally reserves 8 MiB for overhead and can reuse the original passing verification.
+- Dependency bookkeeping and temporary files use separate memory-backed filesystems outside the output quota. Their memory counts toward the phase limit.
+- Each phase runs in a systemd scope with up to 64 tasks, no swap and the smaller of 12 GiB or half of physical memory.
+- The build has 5 minutes, theorem lookup and export each have 10 minutes, and kernel replay has 60 minutes.
 `;

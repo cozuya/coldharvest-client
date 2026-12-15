@@ -1,7 +1,12 @@
 import { proofConflictWarning, sameOrStrongerProof, type LocalNoveltyNote } from './novelty-repair.ts';
 import { noveltyHeadlineLines, type NoveltyCheck, type PostSolveNoveltyOutput } from '@coldharvest/contracts/go-v2';
 import { sanitizeTerminalText } from '../text.ts';
-import { isOriginalNoveltySource, noveltyDeliverySourceKeys, noveltyAccessKey } from './novelty-source.ts';
+import {
+  isOriginalNoveltySource,
+  noveltyDeliverySourceKeys,
+  noveltyAccessKey,
+  participantPaperLimit,
+} from './novelty-source.ts';
 import {
   checkNoveltyHeadline,
   checksRecordImprovement,
@@ -36,9 +41,8 @@ export function noveltyLeanTarget(input: NoveltyCheck['input']) {
 }
 
 export function singleProviderSearchLimit(check: NoveltyCheck) {
-  return check.verdict === 'inconclusive' &&
-    check.providers.length === 1 &&
-    check.providers[0]?.delivery.output?.verdict === 'no_prior_found'
+  const reports = check.providers.flatMap(({ delivery }) => (delivery.output ? [delivery.output] : []));
+  return check.verdict === 'inconclusive' && reports.length === 1 && reports[0]?.verdict === 'no_prior_found'
     ? `One provider completed the search. A second report is required to conclude that no earlier ${
         check.input.problem.standingRecord
           ? checksRecordImprovement(check.input)
@@ -155,10 +159,14 @@ export const headlineLineMaxLength = 16_384;
 export function noveltyReportLines(check: NoveltyCheck): string[] {
   const headline = checkNoveltyHeadline(check);
   const [title, ...rest] = noveltyHeadlineLines(headline);
+  const paperLimit = participantPaperLimit(check);
+  const singleProvider = singleProviderSearchLimit(check);
   return [
     ...[noveltyTitle(check, title!), ...rest].map((line) =>
       line ? sanitizeTerminalText(line, { maxLength: headlineLineMaxLength }) : line
     ),
+    ...(paperLimit ? [paperLimit] : []),
+    ...(singleProvider ? [singleProvider] : []),
     ...findingSummaries(check),
   ];
 }
@@ -209,6 +217,8 @@ export function noveltyDetailLines(check: NoveltyCheck): string[] {
   }
   const singleProvider = singleProviderSearchLimit(check);
   if (singleProvider) limits.add(singleProvider);
+  const paperLimit = participantPaperLimit(check);
+  if (paperLimit) limits.add(paperLimit);
   const primaryGaps = gaps.filter((gap) => original(gap.url));
   const limitedProviders = check.providers.flatMap(({ delivery }) => {
     const report = delivery.output;
@@ -420,13 +430,17 @@ export function noveltyCard(
   const rows: CardRow[] = lines.filter(Boolean);
   const outcome = noveltyOutcome(check);
   const limited = full === snippetsOnlyHeadline || full === unreadHeadline;
+  const paperLimit = participantPaperLimit(check);
+  const singleProvider = singleProviderSearchLimit(check);
   // Keep the durable report's exact headline. The terminal separates access limits from the verdict.
   const title =
     outcome === 'found'
       ? 'Earlier work found'
-      : outcome === 'unchecked'
+      : outcome === 'unchecked' || (outcome === 'clear' && (paperLimit || singleProvider))
         ? 'Search incomplete'
         : 'No earlier record found';
+  if (paperLimit) rows.unshift({ label: 'Requested paper', value: paperLimit });
+  if (singleProvider) rows.unshift({ label: 'Reports', value: singleProvider });
   if (limited)
     rows.unshift({
       label: 'Coverage',
@@ -441,7 +455,7 @@ export function noveltyCard(
   for (const value of findingSummaries(check)) rows.push({ label: 'Findings', value });
   if (extras.cost) rows.push({ label: 'Cost', value: extras.cost });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
-  const tone = outcome === 'clear' && !limited ? 'info' : 'warning';
+  const tone = outcome === 'clear' && !limited && !paperLimit && !singleProvider ? 'info' : 'warning';
   const subject = extras.target ? 'Novelty · ' + extras.target : 'Novelty';
   return { compact: true, subject, tone, title, rows };
 }

@@ -1633,12 +1633,10 @@ test('reopens a private draft from an old push with a long theorem, stale notes 
     ),
   };
   assert.equal(await openPublicationHandoff(options), 0);
-  // The old draft is matched in its own words; the reopened draft states the owner's binary answer (go-v2.29).
-  assert.ok(
-    (await fs.readFile(written.at(-1)!, 'utf8')).includes(
-      "The search on 2026-01-01: Couldn't find any record of someone else doing this proof/solution on the internet."
-    )
-  );
+  // Match the old draft in its own words, then report the limitations of its selected check.
+  const reopened = await fs.readFile(written.at(-1)!, 'utf8');
+  assert.match(reopened, /The search was incomplete\..*records the search on 2026-01-01/);
+  assert.doesNotMatch(reopened, /Couldn't find any record/);
   publication.email = { ...publication.email, body: publication.email.body.replace('2026-01-01', '2026-01-02') };
   await assert.rejects(openPublicationHandoff(options), /linked check history/);
   publication.email = originalEmail;

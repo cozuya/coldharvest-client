@@ -32,6 +32,9 @@ import type { LocalNoveltyNote } from '../src/launch/novelty-repair.ts';
 import {
   annotatedNovelty,
   exactSourceLookup,
+  participantPaper,
+  participantPaperLimit,
+  requestedPaperIncluded,
   isOriginalNoveltySource,
   noveltyDeliverySourceKeys,
 } from '../src/launch/novelty-source.ts';
@@ -50,7 +53,7 @@ import {
 import { verifyMarkdown } from '../src/launch/verify-output.ts';
 import { attemptVerificationChecks } from '../src/launch/results.ts';
 import { LaunchServiceError } from '../src/launch/service.ts';
-import { publicationSearchLimits } from '../src/launch/publish/evidence.ts';
+import { publicationNovelty, publicationSearchLimits } from '../src/launch/publish/evidence.ts';
 import { recordCandidate, recordLeanPlan } from './helpers/standing-record.mts';
 import { publicationDraftHintSelector } from '../src/launch/verification-selector.ts';
 import { journalPublicationHandoffs, publicationDraftPrefixMatches } from '../src/launch/publish/recovery.ts';
@@ -2559,7 +2562,55 @@ test('taking in adopted attempts never replaces a damaged run index, which an au
   assert.notDeepEqual(await fs.readFile(f.file), damaged);
 });
 
-test("the owner's CH-1 run: a check that read no earlier work in full says so; one that did keeps the owner's words", () => {
+test('a requested DOI is only a lead until the check cites the paper', () => {
+  const check = makeCheck(makeAttempt(1, 40), 71, fixtureTime);
+  const url = 'https://doi.org/10.1234/synthetic.1';
+  check.input.lookups.unshift({
+    service: 'Source links',
+    query: participantPaper,
+    hits: 1,
+    limitation: null,
+    results: [{ title: 'DOI 10.1234/synthetic.1', url, detail: 'Unverified lead for review.' }],
+  });
+  const output = check.providers[0]!.delivery.output!;
+  output.sources = [];
+  const missing = participantPaperLimit(check)!;
+  assert.match(missing, /No report cited the supplied DOI/);
+  assert.ok(requestedPaperIncluded(check, '10.1234/SYNTHETIC.1'));
+  assert.ok(!requestedPaperIncluded(check, '10.1234/synthetic.1/full'));
+  const stored = publicationNovelty(check);
+  assert.ok(stored && stored.verdict !== 'prior_found');
+  assert.equal(stored.paperLimit, missing);
+  assert.ok(publicationSearchLimits(check).includes(missing));
+  assert.equal(noveltyMarkdown([check]).split(missing).length, 2);
+  assert.ok(noveltyReportLines(check).includes(missing));
+  assert.ok(JSON.stringify(noveltyCard(check, { cost: null, report: null })).includes(missing));
+  const cited = {
+    url,
+    title: 'Earlier cases',
+    authors: null,
+    year: null,
+    relation: 'related' as const,
+    evidenceKind: 'partial_result' as const,
+    evidence: 'Only for the even case.',
+  };
+  output.sources = [{ ...cited, access: 'blocked' }];
+  assert.match(participantPaperLimit(check)!, /could not access/);
+  output.sources = [{ ...cited, access: 'abstract' }];
+  assert.match(participantPaperLimit(check)!, /abstract or search summary/);
+  output.sources = [{ ...cited, access: 'full_text' }];
+  assert.equal(participantPaperLimit(check), null);
+  for (const path of ['/pdf', '/full', '/abstract']) {
+    output.sources[0]!.url = url + path;
+    assert.equal(participantPaperLimit(check), missing);
+  }
+  check.input.lookups[0]!.results[0]!.url = url + '/%28Example%29';
+  output.sources[0]!.url = url + '/(example)';
+  assert.ok(requestedPaperIncluded(check, '10.1234/synthetic.1/(example)'));
+  assert.equal(participantPaperLimit(check), null);
+});
+
+test('CH-1 distinguishes a single report from the prior work it read in full', () => {
   const contract = "Couldn't find any record of someone else doing this proof/solution on the internet.";
   const attempt = makeAttempt(1, 40);
   const own = 'https://example.org/target-source';
@@ -2591,14 +2642,25 @@ test("the owner's CH-1 run: a check that read no earlier work in full says so; o
   assert.equal(title([]), unreadHeadline);
   assert.equal(title([source('https://example.org/blocked', 'blocked')]), unreadHeadline);
   assert.equal(title([source(own, 'full_text')]), unreadHeadline);
-  // Earlier work read in full keeps the owner's words, on the card, in the plain lines and in novelty.md.
+  // The durable headline is separate from the card's notice that only one report came back.
   assert.equal(title([source('https://example.org/paper', 'full_text')]), contract);
   output.coverage = [];
   const read = noveltyCheckSchema.parse(check);
-  assert.equal(noveltyCard(read, { cost: null, report: null }).title, 'No earlier record found');
+  const card = noveltyCard(read, { cost: null, report: null });
+  assert.equal(card.title, 'Search incomplete');
+  assert.equal(card.tone, 'warning');
+  assert.match(JSON.stringify(card.rows), /second report is required/);
+  const failed = structuredClone(read.providers[0]!);
+  failed.profile.model.provider = failed.delivery.provider = 'other-provider';
+  failed.delivery.output = null;
+  failed.delivery.failure = 'Provider output was invalid';
+  read.providers.unshift(failed);
+  const afterFailure = noveltyCheckSchema.parse(read);
+  assert.equal(noveltyCard(afterFailure, { cost: null, report: null }).title, 'Search incomplete');
+  assert.match(publicationSearchLimits(afterFailure).join(' '), /second report is required/);
   output.sources = [source('https://example.org/snippet', 'snippet')];
   const snippets = noveltyCheckSchema.parse(check);
-  assert.equal(noveltyCard(snippets, { cost: null, report: null }).title, 'No earlier record found');
+  assert.equal(noveltyCard(snippets, { cost: null, report: null }).title, 'Search incomplete');
   assert.equal(noveltyReportLines(snippets)[0], snippetsOnlyHeadline);
   assert.match(noveltyMarkdown([snippets]), new RegExp(`\\n## ${snippetsOnlyHeadline.replace(/[().]/g, '\\$&')} — `));
 });

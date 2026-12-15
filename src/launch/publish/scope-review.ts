@@ -219,11 +219,15 @@ async function scopeReviewRequest(lane: PublicationLane, input: ReadmeScopeInput
   const request = await launchRequest(
     task,
     {
-      instructions:
-        'poserNames' in input.approvedRecord
-          ? instructions +
-            '\nAccept poser credit only for the names listed in approvedRecord.poserNames. An empty list permits no poser credit. Credit those names for the target problem only, independently of any source byline, locator, or edition.'
-          : instructions,
+      instructions: [
+        instructions,
+        'poserNames' in input.approvedRecord &&
+          'Accept poser credit only for the names listed in approvedRecord.poserNames. An empty list permits no poser credit. Credit those names for the target problem only, independently of any source byline, locator, or edition.',
+        'topic' in input.candidate &&
+          'The subject after the entry number must be a neutral noun phrase identifying the mathematics. Reject any claim, answer, credit or status in that phrase. Check the opening answer against the exact verified statement, including all restrictions.',
+      ]
+        .filter(Boolean)
+        .join('\n'),
       budget: budgetInstructions(profile),
       submit: { instructions: submitInstructions, tool: submitToolDefinition(role, provider, mode) },
       suppliedPolicies: [],

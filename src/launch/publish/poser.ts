@@ -37,5 +37,5 @@ export function publicationPoserDisplayName(name: string) {
 }
 
 export function publicationPoserCredit(displayNames: readonly string[]): string {
-  return displayNames.length ? 'Poser of the target problem: ' + displayNames.join(' and ') + '.' : '';
+  return displayNames.length ? 'Problem proposed by ' + displayNames.join(' and ') + '.' : '';
 }

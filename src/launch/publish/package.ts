@@ -11,6 +11,7 @@ import {
   publicationCitationKey,
   publicationTitle,
   validatePublicationDocumentLinks,
+  publicationRunUrl,
   type PublicationProof,
 } from './readme.ts';
 
@@ -59,6 +60,8 @@ export interface PublicationPackageInput {
   checked: readonly PublicationSourceFile[];
   proof: PublicationProof;
   noveltyDate: string;
+  /** Client-owned navigation for the selected result. Never an author-supplied citation. */
+  runNumber?: number;
   citationUrls?: readonly string[];
   embedsThirdPartyMaterial: boolean;
 }
@@ -294,6 +297,9 @@ function planDocuments(
   for (const { path, text } of contents) {
     if (path.endsWith('.md') && path !== 'README.md') validatePublicationDocumentLinks(text, paths, path, citations);
   }
+  // Only the rendered README gets the canonical link for this run.
+  const run = publicationRunUrl(input.runNumber);
+  if (run) citations?.add(publicationCitationKey(run));
   const title = publicationTitle(readme, input.proof, input.noveltyDate, paths, citations, authoredReadme);
   return { title, authored: generated };
 }

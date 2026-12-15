@@ -52,6 +52,7 @@ export type Command =
       readonly selector: string | null;
       readonly yes: boolean;
       readonly formalizer?: CommandProvider;
+      readonly doi?: string;
     }
   | {
       readonly kind: 'publish';
@@ -110,6 +111,7 @@ interface Operands {
   readonly choose: boolean;
   readonly now: boolean;
   readonly formalizer?: CommandProvider;
+  readonly doi?: string;
   readonly workTypes: readonly string[];
   readonly fields: readonly string[];
   readonly subfields: readonly string[];
@@ -139,6 +141,7 @@ function operands(
   let all = false;
   let yes = false;
   let formalizer: CommandProvider | undefined;
+  let doi: string | undefined;
   let novelty = false;
   let verify = false;
   let publish = false;
@@ -164,6 +167,18 @@ function operands(
       const provider = arg === '--formalizer' ? args[++i] : arg.slice('--formalizer='.length);
       if (provider !== 'openai' && provider !== 'anthropic') return '--formalizer requires openai or anthropic.';
       formalizer = provider;
+    } else if (command === 'novelty' && (arg === '--doi' || arg.startsWith('--doi='))) {
+      if (doi) return 'The novelty command accepts --doi only once.';
+      const value = arg === '--doi' ? args[++i] : arg.slice('--doi='.length);
+      // Accept a bare public identifier. Never forward an arbitrary URL, query string or fragment.
+      if (
+        !value ||
+        value.length > 200 ||
+        !/^10\.\d{4,9}\/[a-zA-Z0-9._:;()<>/-]+$/u.test(value) ||
+        value.split('/').some((part) => !part || part === '.' || part === '..')
+      )
+        return '--doi needs a bare public paper identifier such as 10.1234/example.1. Quote identifiers containing punctuation.';
+      doi = value;
     } else if ((command === 'novelty' || command === 'verify' || command === 'run') && arg === '--yes') {
       if (yes) return 'The ' + command + ' command accepts --yes only once.';
       yes = true;
@@ -234,6 +249,7 @@ function operands(
   return {
     positionals,
     ...(formalizer && { formalizer }),
+    ...(doi && { doi }),
     path,
     help,
     fresh,
@@ -313,6 +329,7 @@ function commandFor(
     choose,
     now,
     formalizer,
+    doi,
     workTypes,
     fields,
     subfields,
@@ -404,6 +421,7 @@ function commandFor(
         selector: catalog ? selector.toUpperCase() : selector,
         yes,
         ...(formalizer && { formalizer }),
+        ...(doi && { doi }),
       });
     }
     case 'seed': {

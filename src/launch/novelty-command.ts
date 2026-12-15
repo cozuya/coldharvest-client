@@ -38,7 +38,7 @@ import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
 import { adapterOf, launchRequest } from './engine.ts';
 import { nextNoveltyRepair, type NoveltyTurn } from './novelty-repair.ts';
 import { attemptsForTarget, targetSelectorLine, type NoveltyIndex, type NoveltyIndexEntry } from './novelty-index.ts';
-import { noveltyLookups } from './novelty-lookups.ts';
+import { noveltyLookups, noveltySearchGuidance } from './novelty-lookups.ts';
 import {
   localNoveltyArtifact,
   lockPendingNovelty,
@@ -53,11 +53,11 @@ import {
 import { launchMutation, LaunchServiceError, type LaunchService } from './service.ts';
 import { outcomeWords } from './go-output.ts';
 import type { LaunchTask } from './session.ts';
-import { noveltyDeliverySourceKeys } from './novelty-source.ts';
+import { noveltyDeliverySourceKeys, requestedPaperIncluded } from './novelty-source.ts';
 import { isVerificationPrefix, verificationHintSelector, verificationPrefixMatches } from './verification-selector.ts';
 
 type FrozenInput = z.infer<typeof noveltyTaskInputSchema>;
-type Selection = { selector: string | null; yes: boolean; formalizer?: string };
+type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
 type Route = { provider: string; mode: string };
 type Options = {
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
@@ -106,7 +106,7 @@ function attemptDetails(entry: NoveltyIndexEntry) {
 
 export async function selectNoveltyAttempt(
   entries: readonly NoveltyIndexEntry[],
-  { selector, yes }: Selection,
+  { selector, yes, doi }: Selection,
   ui: Pick<Options['ui'], 'line' | 'choose' | 'confirm'>,
   commandName: string,
   signal: AbortSignal,
@@ -202,6 +202,7 @@ export async function selectNoveltyAttempt(
       .filter(Boolean)
       .join(' · ') + suffix(selected.attemptId)
   );
+  if (doi) await ui.line('Paper to check · ' + doi + ' · This identifier will be public with the new search.');
   if (!yes) {
     // #92 B4: the question names the routes that will run, instead of a separate line.
     const named = typeof routes === 'function' ? await routes() : routes;
@@ -259,6 +260,7 @@ async function runLane(
       {
         instructions: [
           instructions,
+          ...noveltySearchGuidance(frozen),
           ...(frozen.searchInstructions
             ? [
                 'Apply these task-specific instructions to the search and to the comparison of Lean leads:\n' +
@@ -524,7 +526,10 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     if (prior) {
       await ui.line('Recovering the pending novelty check without running providers…');
       try {
-        return await journal.settle(prior, signal, true);
+        const recovered = await journal.settle(prior, signal, true);
+        if (selection.doi && (recovered.state !== 'stored' || !requestedPaperIncluded(recovered.check, selection.doi)))
+          await ui.line('To include the requested DOI in a new search, run novelty again with --doi.');
+        return recovered;
       } catch (error) {
         await reportPendingSpend(ui, (await journal.read().catch(() => null)) ?? prior, started);
         if (!signal.aborted) throw error;
@@ -581,7 +586,9 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
       noveltyLookups(
         lookupContext,
         (ref, limit, current) => readArtifactBytes(service, receipt, ref, limit, current),
-        signal
+        signal,
+        undefined,
+        selection.doi
       )
     );
     const startBody = {

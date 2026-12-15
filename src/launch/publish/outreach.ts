@@ -56,6 +56,8 @@ export type PublicationNovelty = (
 ) & {
   /** go-v2.29 (N1): the check's headline as the contract's plain-text lines (`noveltyHeadlineLines`). */
   headline?: string;
+  /** An access gap for the explicitly requested DOI, independent of the stored verdict. */
+  paperLimit?: string;
 };
 
 export interface PublicationOutreachInput {
@@ -216,39 +218,43 @@ function greeting(recipients: readonly PublicationRecipient[], salutation = 'Hi'
   return salutation + ' ' + (names.length ? names.join(', ') + ' and ' : '') + last + ',';
 }
 
+/** Describe the search, without treating the contract's binary publication gate as a priority claim. */
+export function publicationSearchSummary(novelty: PublicationNovelty) {
+  if (novelty.paperLimit)
+    return (
+      (novelty.verdict === 'prior_partial' && novelty.relatedWork
+        ? 'The search found related or weaker prior work. '
+        : '') +
+      'The search was incomplete. ' +
+      novelty.paperLimit
+    );
+  const limited = novelty.headline?.split('\n').some((line) => line.startsWith(noveltyHeadlineText.couldNotCheck));
+  if (novelty.verdict === 'inconclusive')
+    return 'The search was incomplete. Whether an earlier result covers the full claim remains open.';
+  if (novelty.verdict === 'prior_partial' && novelty.relatedWork)
+    return 'The search found related or weaker prior work.' + (limited ? ' Parts of the search were incomplete.' : '');
+  if (novelty.verdict === 'prior_partial')
+    return 'The search could not establish how much of this result was already known.';
+  return (
+    'The search found no earlier result covering the full claim in the sources checked.' +
+    (limited ? ' Parts of the search were incomplete.' : '')
+  );
+}
+
 function noveltyParagraph(novelty: PublicationNovelty, repository: string | null): string {
   const match = /^(\d{4}-\d{2}-\d{2})(?:$|T)/.exec(novelty.checkedAt);
   const date = match?.[1];
   const calendar = date ? new Date(date) : null;
   if (!date || !calendar || !Number.isFinite(calendar.getTime()) || calendar.toISOString().slice(0, 10) !== date)
     throw new Error('The recorded novelty check needs a valid date.');
-  switch (novelty.verdict) {
-    case 'no_prior_found':
-      return (
-        'The search on ' +
-        date +
-        ' found no earlier result for this checked claim within its coverage. The search provides no basis for a novelty claim.'
-      );
-    case 'inconclusive':
-      // go-v2.29 (N1): the owner's binary answer, never "inconclusive".
-      return (
-        'The search on ' +
-        date +
-        ': ' +
-        noveltyHeadlineText.notFound +
-        ' The search provides no basis for a novelty claim.'
-      );
-    case 'prior_partial':
-      return (
-        'The search on ' +
-        date +
-        // go-v2.29: the label alone establishes no related work; only a cited related source does.
-        (novelty.relatedWork ? ' found related or weaker prior work. ' : ': ' + noveltyHeadlineText.notFound + ' ') +
-        'The prior-art report describes the relationship and search limits' +
-        (repository ? ' (' + repository + '/blob/HEAD/PRIOR_ART.md)' : '') +
-        '. The search provides no basis for a novelty claim.'
-      );
-  }
+  return (
+    publicationSearchSummary(novelty) +
+    ' The prior-art review records the search on ' +
+    date +
+    ' and its limits' +
+    (repository ? ' (' + repository + '/blob/HEAD/PRIOR_ART.md)' : '') +
+    '. I make no claim of priority.'
+  );
 }
 
 function shortSubject(label: string, title: string): string {
@@ -522,16 +528,7 @@ function outreachDraft(
     presentation.status,
     repository && 'Repository: ' + sourceUrl(repository, check),
     scopeSentence,
-    // go-v2.29: a publishable check's answer is always the contract's not-found headline; related work is said apart.
-    'The prior-art search: ' +
-      noveltyHeadlineText.notFound +
-      (input.novelty.verdict === 'prior_partial' && input.novelty.relatedWork
-        ? ' It found related or weaker prior work.'
-        : '') +
-      // The headline names what the search could not check (a failed lane among them); the email says so.
-      (input.novelty.headline?.split('\n').some((line) => line.startsWith(noveltyHeadlineText.couldNotCheck))
-        ? ' Part of the search could not be checked; the prior-art review lists what.'
-        : ''),
+    publicationSearchSummary(input.novelty) + ' I make no claim of priority.',
     'I’d welcome any feedback on the formalization.',
     'Best regards,\n' + author,
   ]

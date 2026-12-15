@@ -533,7 +533,7 @@ weaker evidence. Choosing the critic's provider is a server change.
 
 ### Novelty headline and result headline (go-v2.29, client-go N2b)
 
-`novelty` ends on the contract's headline (`noveltyHeadlineLines(noveltyHeadline(reports))`, one report per lane,
+`novelty` records the contract's headline (`noveltyHeadlineLines(noveltyHeadline(reports))`, one report per lane,
 `null` for a failed lane, the target's own source left out): "Couldn't find any record of someone else doing this
 proof/solution on the internet." or "Found a record of someone else doing this proof/solution:" with its sources, then
 related work, what could not be checked and any note. It is derived from the cited sources, never from a verdict label,
@@ -980,6 +980,22 @@ finalization is interrupted by a service failure, `ch sync` uses the retained pr
 finish the check without running the providers again. Ctrl+C requests cancellation of a new check,
 and `ch sync` retries a pending cancellation after a connection failure. A check committed before
 cancellation remains in history. Interrupting recovery keeps the pending check available for `ch sync`.
+
+For entries like “Kourovka Notebook 16.21”, the direct searches retain mathematical terms and add the
+collection name, entry number and up to two explicit cross-references from the question. The reviewers
+also search by number and compare the ranges of any partial results. The existing time and byte limits apply.
+
+Use `ch novelty CH-40 --doi 10.1234/example.1` to ask every selected reviewer to check a particular paper.
+Supply one bare public DOI. Quote it in the shell if it contains punctuation such as parentheses.
+It is recorded in the frozen search input as an unverified source link. It never
+counts as a cited result by itself. If no report cites that DOI directly, or reviewers only saw summaries,
+the search report and publication list that limitation. A pending check retains its original inputs.
+After recovery the client suggests a new check only if the requested DOI was absent from the stored input
+or no check was stored.
+
+The terminal flags a missing second report when two are required for a negative conclusion. The README
+and outreach draft describe the selected search's coverage. The stored verdict, verbatim headline and
+publication eligibility rules are unchanged.
 
 `ch check --novelty` runs a small post-solve output task on each configured subscription lane.
 Fresh capped #69 checks stop before either current native adapter dispatches. The following #69 procedure requires bounded subscription routes. Stage the role in a disposable backend with `serve --novelty` and use
@@ -2234,6 +2250,12 @@ An already paid draft keeps the model and evidence it was bound to. The recorded
 outreach remains available offline with `ch publish draft <attempt-id>`. A compact attempt prefix must uniquely match the local index, durable publication receipts and recovery journal identities; an ambiguous or incomplete inventory requires the full ID. Publication verifies the saved approval's immutable scope and its predecessor-keyed renewal history against the selected check's recorded context and lanes. A reused approval is bound to the original review and approved source inventory; later proof work retains its own published context, including later findings, and only its own new spend. When a passing check's saved approval, start record, scope, renewal receipts, earlier published receipts or prior approvals are missing, its lineage cannot be established. Publication keeps all saved evidence and directs you to `ch verify <attempt>`, which offers an explicit recheck of that exact result. A symlinked ancestor of the state directory is resolved once, as verification does. For open problems, `ch publish` uses the selected target version’s recorded poser attribution.
 If none is recorded, the participant can type a public name or skip and use the existing source byline.
 The README and citation credit the poser separately from the collection editors.
+For numbered collections the README can include a short mathematical subject after the entry number.
+It appears only when the full README passes scope review. A production build links the selected result
+to its ColdHarvest run when the service confirms the attempt, result and owner. The checked statement
+and exact type remain available even when the introduction is withheld.
+Use `ch publish --all` to select an earlier publication again. Deleting the GitHub repository leaves
+its receipt intact. To include new literature, run `ch novelty` first, then publish from the same attempt.
 The outreach draft uses credited poser names without inferring their addresses from bylines.
 The prompt rejects control characters and bidirectional formatting marks. A typed name is saved in the local publication record, tied to that target version.
 If no recipient can be identified, the private push and receipt still complete. The client reports that it did

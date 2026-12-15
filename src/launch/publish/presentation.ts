@@ -1,16 +1,16 @@
-import { noveltyHeadlineText } from '@coldharvest/contracts/go-v2';
 import { publicationResultScopeNote, publicationTitle } from './scope.ts';
 import { publicationPoserCredit, publicationPoserDisplayName } from './poser.ts';
-import { collectionCreditLine } from './collection.ts';
+import { collectionCreditLine, collectionEditorCredit, publicationCollectionEntry } from './collection.ts';
 import { expandedStatementFile, expandedStatementLink, leanSourceBlock } from '../verification-statement-text.ts';
 import { publicationReproductionCommands } from './reproduction.ts';
-import type { PublicationOutreachInput } from './outreach.ts';
+import { publicationSearchSummary, type PublicationOutreachInput } from './outreach.ts';
 import type { PublicationDocument, PublicationPackageInput } from './package.ts';
 import { parsePublicationCitation } from './model.ts';
 import {
   type announcementDraft,
   announcementSections,
   publicationOpening,
+  publicationRunUrl,
   checkedConclusionAnchor,
   checkedConclusionLink,
   withoutDanglingReadmeLinks,
@@ -102,13 +102,22 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
         url: h.url,
       }))
     : fields('Assuming: ').map((statement) => ({ statement, citation: '', url: '' }));
-  const credit = outreach.poserNames?.length ? undefined : outreach.collectionCredit;
+  const collection = outreach.collectionCredit;
+  // A source may be titled “The Example Notebook” when the catalog calls it “Example Notebook”.
+  // The catalog title must itself be a numbered label, not a title that merely mentions a number.
+  const entryTitle = outreach.title?.trim() ?? '';
+  const numbered =
+    !!collection?.entry &&
+    (entryTitle === collection.collection + ' ' + collection.entry ||
+      (/\s\d+(?:\.\d+)+$/u.test(entryTitle) &&
+        publicationCollectionEntry(entryTitle, null, null)?.number === collection.entry));
+  const credit = outreach.poserNames?.length && !numbered ? undefined : collection;
   const prefix = publicationTitle(
     credit?.entry && credit.collection !== 'the cited collection' ? credit.collection + ' ' + credit.entry : target
   );
   const targetTitle = publicationTitle(outreach.title) || target;
   const title =
-    targetTitle.startsWith(prefix) && !/^(?:\d|\.\d)/u.test(targetTitle.slice(prefix.length))
+    numbered || (targetTitle.startsWith(prefix) && !/^(?:\d|\.\d)/u.test(targetTitle.slice(prefix.length)))
       ? targetTitle
       : prefix + ': ' + targetTitle;
   const status =
@@ -184,13 +193,35 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
           .slice(0, Math.max(0, budget - 1))
           .replace(/[\uD800-\uDBFF]$/u, '')
           .trimEnd() + '…';
+  // A collection number alone tells a reader little. Describe the package when there is no
+  // short, independently attested conclusion. Keep every qualification on restricted results.
+  const fullProof =
+    numbered &&
+    !checked &&
+    confirmed &&
+    claim.kind === 'proof' &&
+    claim.outcome === 'standard_met' &&
+    claim.scope.kind === 'full' &&
+    status === 'Lean-checked';
+  const proofAbout = fullProof
+    ? line(
+        [
+          'A Lean-checked proof for ' + topic + '.',
+          fidelityNote,
+          ...coverage,
+          'Includes the argument, exact hypotheses, Lean sources and instructions to reproduce the verification.',
+        ].join(' ')
+      )
+    : '';
   const description =
-    complete && complete.length <= 350
-      ? complete
-      : fallback.length <= 350
-        ? fallback
-        : aboutPrefix + shortTarget + '.' + suffix;
-  return { checked, omissions, hypotheses, title, status, fidelityNote, description };
+    proofAbout && proofAbout.length <= 350
+      ? proofAbout
+      : complete && complete.length <= 350
+        ? complete
+        : fallback.length <= 350
+          ? fallback
+          : aboutPrefix + shortTarget + '.' + suffix;
+  return { checked, omissions, hypotheses, title, status, fidelityNote, description, numbered };
 }
 
 export function publicationPresentation(
@@ -207,16 +238,12 @@ export function publicationPresentation(
   const facts = evidence.resultFacts;
   const proof = evidence.package.proof;
   const { claim, question, novelty } = outreach;
+  const searchLimits = outreach.searchLimits?.filter((limit) => limit !== novelty.paperLimit);
   const { scope } = claim;
   const poser = publicationPoserCredit(outreach.poserNames?.map(publicationPoserDisplayName) ?? []);
   const collection = outreach.collectionCredit;
-  const credit =
-    collection &&
-    (poser
-      ? collection.editors.length
-        ? 'Collection editors: ' + collection.editors.join(' and ') + '.'
-        : ''
-      : collectionCreditLine(collection));
+  const editors = collectionEditorCredit(collection);
+  const credit = collection && (poser ? editors : collectionCreditLine(collection));
   const original = destination(question.url);
   const declarationFile = facts.declarationFile
     .split('/')
@@ -227,7 +254,13 @@ export function publicationPresentation(
     ? [outreach.paperTitle, outreach.title].find((label) => label && !/\.tex(?:$|[:#])/iu.test(label)) ||
       'Original problem'
     : question.location;
-  const citationLabel = poser ? 'Source' : edition ? location + ', ' + edition : location;
+  const citationLabel = poser
+    ? 'Source'
+    : result.numbered && !edition
+      ? result.title
+      : edition
+        ? location + ', ' + edition
+        : location;
   const citation = '[' + linkLabel(citationLabel) + '](<' + original + '>)';
   const recordedSource =
     '[' + linkLabel(edition ? question.location + ', ' + edition : question.location) + '](<' + original + '>)';
@@ -281,7 +314,23 @@ export function publicationPresentation(
         destination(url) +
         '>)'
     );
-  const sources = [originalSource, ...sourceLinks].join(' · ');
+  const sources = [
+    result.numbered && !question.record && !question.assertion ? citation : originalSource,
+    ...sourceLinks,
+  ].join(' · ');
+  const attribution = [poser, result.numbered ? editors : credit || '']
+    .filter(Boolean)
+    .map(literalParagraphs)
+    .join(' ');
+  const runUrl = publicationRunUrl(evidence.runNumber);
+  const navigation = [
+    '[Read the proof](PROOF.md)',
+    '[Verify independently](REPRODUCE.md)',
+    '[Main Lean theorem](' + declarationLink + ')',
+    runUrl && '[ColdHarvest run #' + evidence.runNumber + '](' + runUrl + ')',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const axiomNote =
     facts.restatementAxioms?.length && facts.restatementAxioms.some((name) => !facts.axioms.includes(name))
       ? ' The restatement uses ' + facts.restatementAxioms.map(identifier).join(', ') + '.'
@@ -318,7 +367,11 @@ export function publicationPresentation(
     '### What Lean checks',
     result.checked
       ? literalParagraphs(result.checked)
-      : leanSourceBlock(proof.statement).replace(/^(`+)lean/u, '$1text'),
+      : proof.statement.length <= 240 && proof.statement.split('\n').length <= 5
+        ? leanSourceBlock(proof.statement).replace(/^(`+)lean/u, '$1text')
+        : 'See the [checked Lean statement](#the-checked-lean-statement) for the exact conclusion and hypotheses, or inspect the [approved type](' +
+          expandedStatementFile +
+          ').',
     scope.kind === 'partial' || claim.outcome === 'partial' ? 'Partial answer.' : '',
     publicationResultScopeNote(scope),
     ...(result.omissions.length
@@ -352,10 +405,9 @@ export function publicationPresentation(
   ]
     .filter(Boolean)
     .join('\n\n');
-  // Scope review may admit surrounding prose, but cannot create an independently
-  // attested mathematical headline. Keep the exact target identity and linked
-  // checked conclusion, especially when premises and exclusions are separate.
-  const title = result.title;
+  // A subject line is part of the reviewed manuscript. Old proposed claims and titles
+  // never enter this path. With no approved manuscript, only the recorded identity ships.
+  const title = result.numbered && draft?.topic ? result.title + ' — ' + draft.topic : result.title;
   const toolchainReceipt = proof.verifiedPlatform
     ? 'Verified on ' +
       proof.verifiedPlatform +
@@ -377,18 +429,15 @@ export function publicationPresentation(
         ')' +
         (result.fidelityNote ? ' ' + literal(result.fidelityNote) : ''),
       draft?.intro,
-      poser ? literal(poser) : '',
-      credit ? literalParagraphs(credit) : '',
-      sources,
-      '[Readable proof](PROOF.md) · [Main Lean theorem](' +
-        declarationLink +
-        ') · [Restatement](Verification.lean) · [Verification report](VERIFICATION_REPORT.md) · [Provenance](PROVENANCE.md) · [Prior art](PRIOR_ART.md) · [Citation](CITATION.cff)',
+      navigation,
+      [sources, attribution].filter(Boolean).join(' · '),
       '## ' + announcementSections[0],
       mathWithScope,
       '## ' + announcementSections[1],
       draft?.body[1] ?? 'See the [proof and its mathematical outline](PROOF.md).',
       ...(draft?.body[2] ? ['### Encoding notes', draft.body[2]] : []),
       '## ' + announcementSections[2],
+      '[Verification report](VERIFICATION_REPORT.md) · [Checked restatement](Verification.lean)',
       recordedAxioms + axiomNote,
       nativeNote,
       witness,
@@ -409,16 +458,12 @@ export function publicationPresentation(
       '## ' + announcementSections[4],
       'The work was directed by ' + literal(author) + (author.endsWith('.') ? '' : '.'),
       draft?.body[3],
+      '[Full provenance](PROVENANCE.md) · [Citation](CITATION.cff)',
       '## ' + announcementSections[5],
-      // go-v2.29: a publishable check's answer is always the contract's not-found headline; related work is said apart.
-      noveltyHeadlineText.notFound +
-        // A prior_partial label alone no longer establishes overlapping work: only a cited related source does.
-        (novelty.verdict === 'prior_partial' && novelty.relatedWork
-          ? ' The search found earlier work that overlaps part of this result.'
-          : '') +
+      publicationSearchSummary(novelty) +
         ' The [prior-art review](PRIOR_ART.md) records the search on ' +
         novelty.checkedAt.slice(0, 10) +
-        ' and its limits.',
+        ' and its limits. This review makes no claim of priority.',
       ...(literature.size
         ? [
             '### Publications discussed in the prior-art review',
@@ -540,14 +585,24 @@ export function publicationPresentation(
       report,
       'Verification report'
     ),
-    ...(outreach.searchLimits?.length &&
-      documents['PRIOR_ART.md'] && {
-        'PRIOR_ART.md': publicationOpening(
-          documents['PRIOR_ART.md'],
-          ['## Recorded search limits', ...outreach.searchLimits.map(literalParagraphs)].join('\n\n'),
-          'Prior-art review'
-        ),
-      }),
+    ...(documents['PRIOR_ART.md'] && {
+      'PRIOR_ART.md': publicationOpening(
+        documents['PRIOR_ART.md'],
+        [
+          publicationSearchSummary(novelty) + ' This review makes no claim of priority.',
+          ...(searchLimits?.length
+            ? ['## Search limits', searchLimits.map((limit) => '- ' + literal(limit)).join('\n')]
+            : []),
+          '## Search record',
+          // Preserve the exact stored answer even when the author paraphrased it. Quoted text from
+          // a search must not turn into active Markdown links or headings.
+          ...(novelty.headline && !documents['PRIOR_ART.md'].includes(novelty.headline)
+            ? [leanSourceBlock(novelty.headline).replace(/^(`+)lean/u, '$1text')]
+            : []),
+        ].join('\n\n'),
+        'Prior-art review'
+      ),
+    }),
     'PROVENANCE.md': publicationOpening(documents['PROVENANCE.md'] ?? '', provenance, 'Provenance'),
   };
   const readmeAnchors = publicationReadmeAnchors(rendered['README.md']!);

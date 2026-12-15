@@ -76,16 +76,69 @@ test('novelty CLI accepts the catalog name and exact attempt ID with explicit co
     ok: true,
     command: { kind: 'novelty', selector: early.attemptId, yes: false },
   });
+  const doi = '10.1234/synthetic.7';
+  for (const option of [['--doi', doi], ['--doi=' + doi]])
+    assert.deepEqual(parseArguments(['novelty', 'ch-40', ...option, '--formalizer', 'openai']), {
+      ok: true,
+      command: { kind: 'novelty', selector: 'CH-40', yes: false, formalizer: 'openai', doi },
+    });
+  for (const id of ['10.1016/S0021-8693(03)00123-4', '10.1002/(SICI)1234(2001)1:2<3::EXAMPLE>3.0.CO;2-Z'])
+    assert.equal(parseArguments(['novelty', '--doi', id]).ok, true);
+  for (const value of [
+    '',
+    'https://doi.org/' + doi,
+    doi + '?x=y',
+    doi + '#ref',
+    doi + '/..',
+    doi + '/./a',
+    doi + '//a',
+    doi + '/%2e%2e',
+    doi + '/a\\b',
+    doi + '\n',
+    doi.repeat(15),
+  ])
+    assert.equal(parseArguments(['novelty', '--doi', value]).ok, false);
   assert.deepEqual(parseArguments(['check', '--novelty']), { ok: true, command: { kind: 'check', novelty: true } });
   assert.deepEqual(parseArguments(['check', '--verify']), { ok: true, command: { kind: 'check', verify: true } });
   for (const args of [
     ['novelty', 'some-title'],
+    ['novelty', '--doi'],
+    ['novelty', '--doi', doi, '--doi=' + doi],
+    ['verify', '--doi', doi],
+    ['publish', '--doi', doi],
     ['novelty', '--yes', '--yes'],
     ['novelty', 'CH-40', 'CH-41'],
     ['check', 'CH-40'],
     ['check', '--novelty', '--verify'],
   ])
     assert.equal(parseArguments(args).ok, false);
+});
+
+test('novelty discloses the public DOI before asking to run the providers', async () => {
+  const shown: string[] = [];
+  const selected = await selectNoveltyAttempt(
+    [early],
+    { selector: early.attemptId, yes: false, doi: '10.1234/example' },
+    {
+      ...silent,
+      async line(message) {
+        shown.push(message);
+      },
+      async confirm(prompt) {
+        shown.push(prompt);
+        return false;
+      },
+    },
+    'ch',
+    signal,
+    [{ provider: 'openai', mode: 'subscription' }]
+  );
+  assert.deepEqual(selected, { code: 0 });
+  assert.deepEqual(shown.slice(1), [
+    'Paper to check · 10.1234/example · This identifier will be public with the new search.',
+    'Check CH-40 for earlier work with OpenAI (subscription)?',
+    'Novelty check skipped.',
+  ]);
 });
 
 test('novelty skips empty and ineligible selections without prompting', async () => {

@@ -169,7 +169,7 @@ test('new outreach uses the target title and omits the raw record', () => {
     'Lean-checked under a cited hypothesis',
     'Repository: ' + repository,
     'The review leaves coverage of the original question undetermined, and the result depends on the stated hypotheses and addresses only part of the original question.',
-    "The prior-art search: Couldn't find any record of someone else doing this proof/solution on the internet. It found related or weaker prior work.",
+    'The search found related or weaker prior work. I make no claim of priority.',
     'I’d welcome any feedback on the formalization.',
     'Best regards,\nFixture Owner',
   ]);
@@ -424,10 +424,9 @@ test('new outreach states the recorded scope and novelty without reproducing evi
     const draft = draftFor({ ...proof, question: { ...question, location: loc }, claim: { ...proof.claim, scope } });
     assert.equal(draft.subject, 'Lean-checked result: A synthetic question');
     assert.ok(draft.body.split('\n\n').includes(expected));
-    assert.ok(
-      draft.body.includes(
-        "The prior-art search: Couldn't find any record of someone else doing this proof/solution on the internet."
-      )
+    assert.match(
+      draft.body,
+      /no earlier result covering the full claim in the sources checked\. I make no claim of priority/
     );
     assert.doesNotMatch(draft.body, /21tkt|Unproved conclusion marker|Every instance/);
   }
@@ -447,16 +446,19 @@ test('new outreach states the recorded scope and novelty without reproducing evi
         "Couldn't find any record of someone else doing this proof/solution on the internet.\n\nCouldn't check: no usable report came back from OpenAI.",
     },
   });
-  assert.match(partlyChecked.body, /Part of the search could not be checked; the prior-art review lists what\./);
-  assert.doesNotMatch(inconclusive.body, /Part of the search could not be checked/);
-  assert.ok(unsupported.body.includes("Couldn't find any record of someone else doing this proof/solution"));
-  // go-v2.29 (N1): the owner's binary answer, never "inconclusive".
-  assert.ok(
-    inconclusive.body.includes(
-      "The prior-art search: Couldn't find any record of someone else doing this proof/solution on the internet."
-    )
-  );
+  assert.match(unsupported.body, /could not establish how much/);
+  for (const { body } of [inconclusive, partlyChecked]) {
+    assert.match(body, /The search was incomplete\..*full claim remains open/);
+    assert.doesNotMatch(body, /Couldn't find any record|no earlier result/);
+  }
   assert.doesNotMatch(inconclusive.body, /inconclusive/);
+  const paperLimit = 'No report cited the supplied DOI directly. Check the paper before drawing conclusions.';
+  const missingPaper = draftFor({
+    ...proof,
+    novelty: { verdict: 'no_prior_found', checkedAt: '2026-11-19', paperLimit },
+  });
+  assert.ok(missingPaper.body.includes('The search was incomplete. ' + paperLimit));
+  assert.doesNotMatch(missingPaper.body, /no earlier result/);
 });
 
 test('the copyable draft contains only the recipient header, subject and message', () => {

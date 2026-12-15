@@ -18,8 +18,12 @@ import { verificationScopeDetails } from '../src/launch/verify-output.ts';
 import { publicationNovelty } from '../src/launch/publish/evidence.ts';
 import { publicationCollectionEntry, printedCollectionCredit } from '../src/launch/publish/collection.ts';
 import { publicationPoserAttribution, publicationPoserMaxLength } from '../src/launch/publish/poser.ts';
+import { LOCAL_DEVELOPMENT, RELEASE_ORIGIN, releaseProfile } from '../src/profile.ts';
+import { LaunchServiceError, type LaunchService } from '../src/launch/service.ts';
+import { TransportError } from '../src/http.ts';
 import {
   publicationElsewhereCopy,
+  publicationRunNumber,
   publicationJournalInventory,
   publicationWorkflowUi,
 } from '../src/launch/publish/command.ts';
@@ -28,6 +32,7 @@ import { publicationHeadline } from '../src/launch/publish/presentation.ts';
 import {
   announcementDraft,
   editorialPublicationReadmeOpening,
+  previousPublicationReadmeOpening,
   publicationReadmeInstructions,
   withoutDanglingReadmeLinks,
   publicationReadmeAnchors,
@@ -437,6 +442,7 @@ test('runs the independent workflow through clean replay, private push, history 
   assert.match(lines.at(-1)!, /^Pushed https:\/\/github\.com\/synthetic-author\/.* · private · (?:\d+m )?\d+s$/);
   assert.deepEqual(lines.slice(0, -1), [
     publicationWarning,
+    'The search was incomplete. Whether an earlier result covers the full claim remains open.',
     'Provider · OpenAI · fixture-frontier · subscription',
     'Allowance · $15 API-equivalent for drafting and README scope review.',
     'A single session can exceed this amount. We check spend before creating the repository.',
@@ -464,13 +470,16 @@ test('runs the independent workflow through clean replay, private push, history 
   assert.match(request.instructions.join(' '), /client inserts the exact source code/);
   assert.match(
     request.instructions.join(' '),
-    /client supplies the public title and claim box from the approved verification/i
+    /one bold sentence answering the question.*material qualifications.*[Dd]o not repeat them or draft a claim box/
   );
   assert.match(
     request.instructions.join(' '),
     /Under “The question and what is proved”.*display math.*client supplies the status table/i
   );
   assert.match(request.instructions.join(' '), /Under “Proof overview”.*top-level numbered list/);
+  assert.match(request.instructions.join(' '), /self-contained argument.*difficult deductions/);
+  assert.match(request.instructions.join(' '), /Never infer an original publication year/);
+  assert.match(request.instructions.join(' '), /Omit drafting instructions/);
   assert.match(request.instructions.join(' '), /plain Markdown.*without raw HTML.*packaged paths/);
   assert.match(request.instructions.join(' '), /only keys are cff-version.*no other keys.*Omit all other CFF metadata/);
   assert.equal(request.context.copyright, 'Copyright 2026 Fixture Researcher.');
@@ -524,6 +533,117 @@ test('#156 H2-1: a novelty check corrected after the list was read is chosen aga
   assert(same.events.includes('model'));
 });
 
+test('public navigation resolves only the selected owned result on ColdHarvest', async () => {
+  const signal = new AbortController().signal;
+  const release = releaseProfile(RELEASE_ORIGIN);
+  const target = { own: true, attemptId: 'attempt-a', resultRevisionId: 'result-a', runNumber: 45 };
+  let calls = 0;
+  const service = {
+    async call(method, _params, _body, _receipt, _signal, query) {
+      calls++;
+      assert.equal(method, 'findVerificationTarget');
+      assert.deepEqual(query, { result: 'result-a' });
+      return { target } as never;
+    },
+  } satisfies Pick<LaunchService, 'call'>;
+  const resolve = (profile = release) =>
+    publicationRunNumber(profile, service, 'receipt', signal, 'attempt-a', 'result-a');
+  assert.equal(await resolve(LOCAL_DEVELOPMENT), null);
+  assert.equal(await resolve(releaseProfile('https://preview.example.test')), null);
+  assert.equal(calls, 0);
+  assert.equal(await resolve(), 45);
+  target.own = false;
+  assert.equal(await resolve(), null);
+  target.own = true;
+  target.attemptId = 'other';
+  assert.equal(await resolve(), null);
+  target.attemptId = 'attempt-a';
+  target.resultRevisionId = 'other';
+  assert.equal(await resolve(), null);
+  service.call = async () => {
+    throw new LaunchServiceError('NOT_FOUND');
+  };
+  assert.equal(await resolve(), null);
+  service.call = async () => {
+    throw new TransportError('timeout');
+  };
+  assert.equal(await resolve(), null);
+  service.call = async () => {
+    throw new LaunchServiceError('AUTH_EXPIRED');
+  };
+  await assert.rejects(resolve(), { code: 'AUTH_EXPIRED' });
+  await assert.rejects(
+    publicationRunNumber(release, service, 'receipt', AbortSignal.abort(), 'attempt-a', 'result-a'),
+    /abort/i
+  );
+});
+
+for (const verdict of ['approved', 'rejected'] as const)
+  test('a numbered collection entry leads with the reviewed result and a verified run link · ' + verdict, async (t) => {
+    const { options, input, github, stagedFiles } = await fixture(t);
+    const title = 'Example Notebook 12.34';
+    const topic = 'The structure of finite groups';
+    const lead = '**The assertion holds for every group of odd order.**';
+    input.runNumber = 45;
+    input.package.citationUrls = [input.outreach.question.url];
+    input.outreach.collectionCredit = {
+      collection: verdict === 'approved' ? 'The Example Notebook' : 'Example Notebook',
+      entry: '12.34',
+      posers: [],
+      editors: ['A. Editor'],
+    };
+    input.outreach.question.assumptions = 'The group has odd order.';
+    input.outreach.claim = { kind: 'proof', statement, scope: { kind: 'full' }, outcome: 'standard_met' };
+    input.poserAttribution = { targetVersionId: 'version', names: ['B. Proposer'] };
+    input.outreach.searchLimits = ['Only one report was returned.'];
+    const headline =
+      "Couldn't find any record of someone else doing this proof/solution on the internet.\n\nCouldn't check: no usable report came back from OpenAI.";
+    options.readAttempts = async () => [
+      {
+        ...publicationAttempt(),
+        result: 'standard_met',
+        title,
+        latestNovelty: { id: 'novelty-a', verdict: 'inconclusive', checkedAt: date + 'T11:00:00.000Z', headline },
+      },
+    ];
+    options.author = (request, meter) =>
+      meter.request(1, async () => {
+        assert.doesNotMatch(JSON.stringify(request), /coldharvest\.io\/run\/45/);
+        const output = modelOutput(request);
+        output.documents['README.md'] = output.documents['README.md']
+          .replace('# A synthetic proof', '# Topic: ' + topic)
+          .replace(/^> [^\n]*\n\nThe source asks[^\n]*/mu, lead);
+        return { output, spendMicrousd: 1 };
+      });
+    options.reviewReadme = async (review) => {
+      const candidate = (review.candidate as { readme: string }).readme;
+      assert.ok(candidate.startsWith('# ' + title + ' — ' + topic + '\n'));
+      assert.ok(candidate.includes(lead));
+      return { verdict, spendMicrousd: 0 };
+    };
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const description = args[4]?.about?.description ?? '';
+      assert.match(description, /A Lean-checked proof for Example Notebook 12\.34/);
+      assert.match(description, /exact hypotheses/);
+      assert.ok(!description.includes(topic));
+      const citation = JSON.parse(await readFile(join(args[1].root, 'CITATION.cff'), 'utf8'));
+      assert.equal(citation.title, title + (verdict === 'approved' ? ' — ' + topic : ''));
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+    const readme = stagedFiles().get('README.md')!;
+    assert.equal(readme.includes(topic), verdict === 'approved');
+    assert.equal(readme.includes(lead), verdict === 'approved');
+    assert.ok(readme.includes('[ColdHarvest run #45](https://coldharvest.io/run/45)'));
+    assert.match(readme, /Problem proposed by B\. Proposer.*Collection edited by A\. Editor/);
+    assert.ok(readme.includes('The group has odd order.'));
+    assert.match(readme, /The search was incomplete\./);
+    assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes(headline));
+    assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes('- Only one report was returned.'));
+    assert.match(stagedFiles().get('REPRODUCE.md')!, /## 1\. Check the host[\s\S]*## 3\. Interpret the result/);
+  });
+
 test('outreach-only metadata preserves every byte of the existing paid authoring request', async (t) => {
   const before = await fixture(t);
   const after = await fixture(t);
@@ -546,7 +666,7 @@ test('outreach-only metadata preserves every byte of the existing paid authoring
     async run(work, entry, signal) {
       assert.match(
         await readFile(join(work, 'PRIOR_ART.md'), 'utf8'),
-        /## Recorded search limits\s+Only abstracts were available/
+        /## Search limits\s+- Only abstracts were available/
       );
       return runner.run(work, entry, signal);
     },
@@ -2072,7 +2192,9 @@ test('publication replaces an authored Lean quotation with the checked source an
       const readme = await readFile(join(root, 'README.md'), 'utf8');
       assert.ok(readme.includes(statement));
       assert.ok(!readme.includes('theorem other'));
-      assert.ok(readme.includes(expanded));
+      assert.ok(!readme.includes(expanded));
+      assert.match(readme, /### What Lean checks\s+See the \[checked Lean statement\]\(#the-checked-lean-statement\)/);
+      assert.ok(readme.includes('[approved type](evidence/checked-type.txt)'));
       assert.equal(await readFile(join(root, 'evidence/checked-type.txt'), 'utf8'), expanded);
       assert.ok(readme.includes(createHash('sha256').update(expanded).digest('hex')));
       return runner.run(root, entry, signal);
@@ -2146,7 +2268,7 @@ test('supplies the same client manifest layout used during clean replay', async 
       assert.ok(readme.includes('> [Lean-checked](#coldharvest-what-lean-checks)'));
       assert.match(readme, /Main Lean theorem\]\(Synthetic\/Supporting.lean\)/);
       assert.match(readme, /By .*AI assistance/);
-      assert.ok(readme.indexOf('[Readable proof]') < readme.indexOf('```lean'));
+      assert.match(readme, /\[Read the proof\]\(PROOF\.md\).*\[Verify independently\]\(REPRODUCE\.md\)[\s\S]*```lean/u);
       const report = await readFile(join(work, 'VERIFICATION_REPORT.md'), 'utf8');
       assert.match(report, /Axioms recorded for this declaration: none/);
       const provenance = await readFile(join(work, 'PROVENANCE.md'), 'utf8');
@@ -2610,7 +2732,13 @@ test('publication checks the original subject label before normalizing a GitHub 
   assert.ok(!events.includes('model') && !events.includes('create') && !events.includes('push'));
 });
 
-for (const mode of ['editorial', 'legacy-long', 'legacy-whitespace', 'legacy-quoted-helper'] as const) {
+for (const mode of [
+  'previous-opening',
+  'editorial',
+  'legacy-long',
+  'legacy-whitespace',
+  'legacy-quoted-helper',
+] as const) {
   test(
     'saved publication authoring requires its intact native cost capture and honors legacy estimates: ' + mode,
     async (t) => {
@@ -2698,13 +2826,18 @@ for (const mode of ['editorial', 'legacy-long', 'legacy-whitespace', 'legacy-quo
         ...draft,
         context: oldContext,
         instructions:
-          mode === 'editorial'
+          mode === 'editorial' || mode === 'previous-opening'
             ? draft.instructions.map((line) =>
-                line === publicationReadmeInstructions[0] ? editorialPublicationReadmeOpening : line
+                line === publicationReadmeInstructions[0]
+                  ? mode === 'editorial'
+                    ? editorialPublicationReadmeOpening
+                    : previousPublicationReadmeOpening
+                  : line
               )
             : draft.instructions,
       };
-      if (mode === 'editorial') assert.notDeepEqual(savedDraft.instructions, draft.instructions);
+      if (mode === 'editorial' || mode === 'previous-opening')
+        assert.notDeepEqual(savedDraft.instructions, draft.instructions);
       const root = await mkdtemp(join(tmpdir(), 'publication-saved-cost-'));
       t.after(() => rm(root, { recursive: true, force: true }));
       const provider = await providerNatives(root);
@@ -3171,10 +3304,7 @@ for (const format of ['structured', 'legacy disclosure', 'legacy full match'] as
         markdown.split('\n').find((line) => line.startsWith('> ')),
         '> [' + (scoped ? 'Lean-checked under a cited hypothesis' : 'Lean-checked') + '](#coldharvest-what-lean-checks)'
       );
-      assert.deepEqual(
-        locations("Couldn't find any record of someone else doing this proof/solution on the internet.", readme),
-        ['README.md/Discovery and novelty-checking summary']
-      );
+      assert.deepEqual(locations('The search was incomplete.', readme), ['README.md/Prior work']);
       return publish(...args);
     };
     assert.equal(await runPublication(options), 0);
@@ -3558,7 +3688,7 @@ async function checkCh74Scope(t: TestContext, mode: 'approved' | 'rejected') {
     }
     assert.ok(readme.includes('The work was directed by ' + authorName));
     assert.ok(readme.includes('[Kourovka Notebook 10.2]'));
-    assert.match(readme, /The search found earlier work that overlaps/);
+    assert.match(readme, /The search found related or weaker prior work/);
     assert.doesNotMatch(
       readme,
       /Checked conclusion:|Outside the Lean statement:|Assumption stated by the solver:|21tkt\.tex|`https?:/iu
@@ -3812,7 +3942,7 @@ test("CH-127 announces Ghebleh's all-n counterexample and displays the checked s
         '## Trust model',
         '## Reproduce the verification',
         '## Provenance',
-        '## Discovery and novelty-checking summary',
+        '## Prior work',
         '## License',
         '## The checked Lean statement',
       ]
@@ -4173,7 +4303,7 @@ test('announcement links retain query parameters, footnotes and reference defini
     assert.ok(readme.includes('[q]: ' + input.outreach.question.url));
     assert.ok(readme.includes('[^note]: A note about the source edition.'));
     assert.ok(readme.includes('(<https://papers.example.test/article?volume=9&amp;issue=4>)'));
-    assert.ok(readme.includes("Couldn't find any record of someone else doing this proof/solution on the internet."));
+    assert.ok(readme.includes('The search was incomplete.'));
     return publish(...args);
   };
   assert.equal(await runPublication(options), 0);
@@ -4709,7 +4839,7 @@ for (const mode of ['skip', 'typed', 'recorded', 'no-terminal', 'no-byline', 'un
       for (const text of [readme.replaceAll('\\\\', '\\'), citation.message]) {
         if (creditPoser) assert.doesNotMatch(text, /11\.3/);
         for (const name of names) assert.equal(text.includes(name), creditPoser);
-        assert.equal(text.includes('Collection editors: E. I. Khukhro and V. D. Mazurov'), editors.length > 0);
+        assert.equal(text.includes('Collection edited by E. I. Khukhro and V. D. Mazurov'), editors.length > 0);
       }
       assert.doesNotMatch(JSON.stringify(citation.authors), /Anashin|Khukhro|Mazurov|علی/);
       assert.doesNotMatch(citation.message, /Wrong Poser/);
