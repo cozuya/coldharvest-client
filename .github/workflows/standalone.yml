@@ -3,7 +3,8 @@ name: Standalone archives
 # #169: the standalone `coldharvest` (no Node.js needed) for each target, built and checked on that target's own
 # GitHub-hosted runner. The release pipeline (release.yml) calls this for the tagged commit and publishes the archives
 # with SHA256SUMS in the GitHub release; a tag starts only that pipeline. A manual run builds and checks the archives
-# of the chosen branch or tag, without a release.
+# of the chosen branch or tag, without a release. The release builds the Linux archives first and the macOS one after
+# publishing (release-darwin.yml), so a macOS runner that never takes the job holds back neither npm nor the release.
 on:
   workflow_call:
     inputs:
@@ -11,6 +12,11 @@ on:
         description: 'The commit to build'
         required: true
         type: string
+      platforms:
+        description: 'linux, darwin or all'
+        required: false
+        type: string
+        default: all
   workflow_dispatch:
 
 permissions:
@@ -18,16 +24,21 @@ permissions:
 
 jobs:
   build:
-    name: standalone-${{ matrix.target }}
+    name: standalone-${{ matrix.runner == 'macos-15' && 'darwin-arm64' || matrix.runner == 'ubuntu-24.04-arm' && 'linux-arm64' || 'linux-x64' }}
     if: github.repository == 'cozuya/coldharvest-client'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: linux-x64, runner: ubuntu-24.04 }
-          - { target: linux-arm64, runner: ubuntu-24.04-arm }
-          - { target: darwin-arm64, runner: macos-15 }
+        # One runner per target: ubuntu-24.04 builds linux-x64, ubuntu-24.04-arm linux-arm64, macos-15 darwin-arm64.
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # A manual run has no inputs: it builds all three.
+        exclude:
+          - runner: ${{ inputs.platforms == 'linux' && 'macos-15' || 'none' }}
+          - runner: ${{ inputs.platforms == 'darwin' && 'ubuntu-24.04' || 'none' }}
+          - runner: ${{ inputs.platforms == 'darwin' && 'ubuntu-24.04-arm' || 'none' }}
     runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.runner == 'macos-15' && 'darwin-arm64' || matrix.runner == 'ubuntu-24.04-arm' && 'linux-arm64' || 'linux-x64' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -49,11 +60,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ls release-pack/coldharvest-*-${{ matrix.target }}.tar.gz
+          ls release-pack/coldharvest-*-"$TARGET".tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: standalone-${{ matrix.target }}
-          path: release-pack/coldharvest-*-${{ matrix.target }}.tar.gz
+          name: standalone-${{ env.TARGET }}
+          path: release-pack/coldharvest-*-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
           # A rerun of the run replaces its own artifact.
           overwrite: true

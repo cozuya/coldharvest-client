@@ -475,8 +475,23 @@ test('the release pipeline publishes by trusted publishing after the owner appro
   assert.match(release, /if \[ "\$EVENT" = push \] && \[ "\$commit" != "\$GITHUB_SHA" \]; then/);
   assert.equal((release.match(/contents: write/g) ?? []).length, 1);
   assert.match(job('release'), /\n    permissions:\n      contents: write\n/);
-  assert.match(job('release'), /needs: \[pack, archives, publish\]/);
-  assert.match(job('publish'), /needs: \[pack, archives\]/);
+  // npm and the GitHub release wait for the Linux archives only (hosted macOS runners can be short of capacity); the
+  // macOS archive is attached after the release, by the attaching workflow, with the commit the release names.
+  assert.match(job('archives'), /\n      platforms: linux\n/);
+  assert.match(job('publish'), /needs: \[pack, archives\]\n/);
+  assert.match(job('release'), /needs: \[pack, archives, publish\]\n/);
+  assert.match(job('release'), /for target in linux-x64 linux-arm64; do/);
+  assert.match(job('release'), /Built from commit \$COMMIT\./);
+  // The macOS archive is attached in a run of its own, so a wait for a macOS runner holds back no later release.
+  assert.match(
+    job('darwin'),
+    /\n    needs: \[pack, release\]\n    runs-on: ubuntu-24\.04\n    timeout-minutes: 5\n    permissions:\n      actions: write\n/
+  );
+  assert.match(
+    job('darwin'),
+    /gh workflow run release-darwin\.yml --repo "\$GITHUB_REPOSITORY" --ref main -f tag="\$TAG"/
+  );
+  assert.equal((release.match(/actions: write/g) ?? []).length, 1);
   // A manual run is a dry run: it never publishes and never touches a release.
   assert.match(release, /if \[ "\$INPUT_DRY_RUN" != true \]; then/);
   assert.match(job('publish'), /--dry-run/);
@@ -497,4 +512,46 @@ test('every action a workflow uses is pinned to a commit', () => {
       assert.match(m[1]!, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${name}: ${m[1]}`);
     }
   }
+});
+
+test('the macOS archive is attached later only to a published release, with nothing else changed', () => {
+  const workflows = path.join(project, '.github/workflows');
+  const release = fs.readFileSync(path.join(workflows, 'release.yml'), 'utf8');
+  const darwin = fs.readFileSync(path.join(workflows, 'release-darwin.yml'), 'utf8');
+  // Started by the release pipeline or by hand, with no token or secret and no npm step; only the attaching job may
+  // write contents.
+  assert.match(darwin, /\non:\n  workflow_dispatch:\n    inputs:\n      tag:\n(?:.*\n){3}\npermissions: \{\}\n/);
+  assert.doesNotMatch(darwin, /secrets\.|id-token|npm publish|NPM_TOKEN|cancel-in-progress: true/);
+  assert.match(darwin, /\npermissions: \{\}\n/);
+  assert.equal((darwin.match(/contents: write/g) ?? []).length, 1);
+  assert.match(darwin, /\n  attach:\n(?:.*\n)*?    permissions:\n      contents: write\n/);
+  for (const block of darwin.split(/\n\s+run: \|\n/).slice(1)) {
+    const body = block.split(/\n\s{0,6}(?:- |\w+:)/)[0]!;
+    assert.doesNotMatch(body, /\$\{\{/, 'a run script expands an expression');
+  }
+  // It builds the tagged commit's macOS archive and checks the release's archives before replacing SHA256SUMS.
+  assert.match(darwin, /ref: \$\{\{ needs\.check\.outputs\.commit \}\}\n      platforms: darwin\n/);
+  // Only a release whose notes name the tagged commit; its Linux archives are checked before the list is replaced.
+  assert.match(darwin, /grep -qF "Built from commit \$commit\."/);
+  assert.match(darwin, /sha256sum --strict -c SHA256SUMS\n            cp "\.\.\/built\/\$mac" \.\n/);
+  assert.doesNotMatch(darwin, /sha256sum -c/);
+  // The list is staged before SHA256SUMS is replaced, and a run without SHA256SUMS finishes from the staged one.
+  assert.match(
+    darwin,
+    /--clobber SHA256SUMS\.next\n            cp SHA256SUMS\.next SHA256SUMS\n            gh release upload "\$TAG" --repo "\$GITHUB_REPOSITORY" --clobber SHA256SUMS\n/
+  );
+  assert.match(darwin, /elif has SHA256SUMS\.next; then\n/);
+  // A failed read of the notes stops the job: the notes are edited only from a body read in full.
+  assert.match(darwin, /body=\$\(gh release view "\$TAG" --repo "\$GITHUB_REPOSITORY" --json body --jq \.body\)\n/);
+  assert.match(darwin, /tr -d '\\r'/);
+  assert.doesNotMatch(darwin, /\|\| true\n\s+gh release edit/);
+  // It removes exactly the line the release pipeline wrote.
+  const line = (text: string) => /pending='([^']+)'/.exec(text)![1];
+  assert.equal(line(darwin), line(release));
+  assert.match(darwin, /grep -vxF "\$pending"/);
+  // The archive workflow builds one platform group when called with one.
+  const standalone = fs.readFileSync(path.join(workflows, 'standalone.yml'), 'utf8');
+  assert.match(standalone, /runner: \$\{\{ inputs\.platforms == 'linux' && 'macos-15' \|\| 'none' \}\}/);
+  assert.match(standalone, /runner: \$\{\{ inputs\.platforms == 'darwin' && 'ubuntu-24\.04' \|\| 'none' \}\}/);
+  assert.match(standalone, /runner: \$\{\{ inputs\.platforms == 'darwin' && 'ubuntu-24\.04-arm' \|\| 'none' \}\}/);
 });

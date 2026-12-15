@@ -57,7 +57,9 @@ Each [GitHub release](https://github.com/cozuya/coldharvest-client/releases) has
 (x64, arm64) and macOS (Apple silicon). It carries its own Node.js. On Windows, use WSL and the Linux archive.
 Download the archive for your machine and `SHA256SUMS` into one folder. In that folder, set `archive` to its name
 (`coldharvest-0.1.8-linux-x64.tar.gz`, `coldharvest-0.1.8-linux-arm64.tar.gz` or
-`coldharvest-0.1.8-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum matches:
+`coldharvest-0.1.8-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum matches.
+A release can be published before its macOS archive is built: it then says so, and on a Mac you install with npm
+until the archive is attached.
 
 ```sh
 archive=coldharvest-0.1.8-linux-x64.tar.gz

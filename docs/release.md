@@ -26,7 +26,8 @@ The manual path below remains the fallback.
    - the tag is annotated, on `main`, and names the version that commit packs;
    - `pnpm pack:release` packs and audits the npm package, and its SHA-256 must equal the tag's `sha256:` line;
    - the commit has `release-notes/X.Y.Z.md`;
-   - the three standalone archives build and are checked on their own runners (`standalone.yml`).
+   - the two Linux standalone archives build and are checked on their own runners (`standalone.yml`); the macOS
+     one comes after the release (below).
 5. **The owner approves** the `npm` deployment in the run (Review deployments → Approve). Nothing is published
    before this, and everything published afterwards was built above.
 6. **The pipeline publishes the tarball to npm** by trusted publishing (OIDC). No token or secret exists, and npm adds
@@ -37,8 +38,22 @@ The manual path below remains the fallback.
    other bytes, the run stops.
 7. **It waits until the registry serves exactly those bytes** (sha1 and sha256), for up to 30 minutes, logging the
    listing and the tarball download separately; then it publishes the GitHub release:
-   the archives, `SHA256SUMS`, the npm tarball, and the notes. A published release for the tag is never changed; a
-   draft left by an interrupted run is completed.
+   the Linux archives, `SHA256SUMS`, the npm tarball, and the notes. A published release for the tag is never changed
+   but to attach its macOS archive (below); a draft left by an interrupted run is completed.
+
+**The macOS archive comes last.** Hosted macOS (Apple silicon) runners can be short of capacity, and a job no runner
+takes fails ("The job was not acquired by Runner of type hosted") or waits in the queue. So npm and the GitHub release
+wait for the Linux archives only. The release is published with them, a `SHA256SUMS` for them, the commit it was built
+from, and the line "The macOS (Apple silicon) archive is not attached yet: on a Mac, install with npm until it is."
+The run's last job, `archive-darwin`, then starts **Release macOS archive** (`.github/workflows/release-darwin.yml`) in
+a run of its own, so a wait for a macOS runner holds back no later release. That run builds and checks the macOS
+archive for the commit the release names, checks the release's Linux archives against `SHA256SUMS`, uploads the macOS
+archive with a `SHA256SUMS` that lists all three (staged first as `SHA256SUMS.next`, so the list is never lost), and
+removes that line. It changes nothing else, and nothing on npm. If no macOS runner takes its job, it fails alone; once
+macOS runners are available, choose **Re-run all jobs** on it, or start it from `main` for the tag
+(`gh workflow run release-darwin.yml --ref main -f tag=v0.1.8`). Run again, it finishes whatever an interrupted run
+left undone. A manual dry run of `release.yml` builds the Linux archives only. There are no self-hosted runners: the
+repository is public.
 
 Before publishing to npm, the pipeline checks again that the tag names the commit it packed: a tag moved or deleted
 while the run waited publishes nothing. If a run fails after its approval, fix the cause and choose **Re-run failed
@@ -48,7 +63,8 @@ One release runs at a time, and a running release is never cancelled; dry runs q
 one waiting run per queue, so push one release tag at a time: a third tag pushed while one release runs and another
 waits replaces the waiting one (choose **Re-run all jobs** on it afterwards). The workflow runs only in
 `cozuya/coldharvest-client`, on GitHub-hosted runners, with every action pinned to a commit. Only the approved publish
-job can request an OIDC token, and only the release job can write to the repository.
+job can request an OIDC token, and only the release job can write to the repository; `archive-darwin` may only start
+**Release macOS archive**, whose `attach` job may only upload the macOS archive and `SHA256SUMS` and edit the notes.
 
 ### Dry run
 

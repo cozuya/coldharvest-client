@@ -1,0 +1,176 @@
+name: Release macOS archive
+
+# Attaches the darwin-arm64 standalone archive to a published GitHub release. The release pipeline (release.yml)
+# publishes npm and the release with the Linux archives, then starts this in a run of its own: a wait for a hosted
+# macOS runner then holds back no later release. When no runner takes the job, run this by hand for the tag once one
+# does (docs/release.md). It builds and checks the archive for the commit the release names ("Built from commit …"),
+# checks the release's Linux archives against its SHA256SUMS, uploads the archive and a SHA256SUMS that lists all three
+# (staged first as SHA256SUMS.next, so the list is never lost), and removes the release's "not attached yet" line. It
+# changes nothing else, and nothing on npm. Run again, it finishes whatever an interrupted run left undone.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The release to complete, e.g. v0.1.8'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  check:
+    name: check
+    if: github.repository == 'cozuya/coldharvest-client'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      commit: ${{ steps.check.outputs.commit }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check the release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "Not a release tag: $TAG"
+            exit 1
+          fi
+          version=${TAG#v}
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.type)" != tag ]; then
+            echo "$TAG is not an annotated tag."
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          # A published release that names the commit its other assets were built from, which the tag still names.
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != false ]; then
+            echo "$TAG has no published release: release.yml publishes it first."
+            exit 1
+          fi
+          body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+          if ! printf '%s\n' "$body" | grep -qF "Built from commit $commit."; then
+            echo "The $TAG release does not say it was built from $commit, which $TAG names: nothing is attached."
+            exit 1
+          fi
+          printf 'tag=%s\ncommit=%s\nversion=%s\n' "$TAG" "$commit" "$version" >> "$GITHUB_OUTPUT"
+
+  archive:
+    name: archive
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/standalone.yml
+    with:
+      ref: ${{ needs.check.outputs.commit }}
+      platforms: darwin
+
+  attach:
+    name: attach
+    needs: [check, archive]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # One attachment at a time for each release; releases never displace one another's.
+    concurrency:
+      group: release-darwin-${{ needs.check.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: standalone-darwin-arm64
+          path: built
+      - name: Attach the archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          mac="coldharvest-$VERSION-darwin-arm64.tar.gz"
+          x64="coldharvest-$VERSION-linux-x64.tar.gz"
+          arm64="coldharvest-$VERSION-linux-arm64.tar.gz"
+          test -f "built/$mac"
+          # Checked again after the wait for a macOS runner: the tag still names the built commit, and its release is
+          # still published and still names that commit.
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$COMMIT" ]; then
+            echo "$TAG no longer names the built $COMMIT: nothing is attached."
+            exit 1
+          fi
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+          if [ "$draft" != false ] || ! printf '%s\n' "$body" | grep -qF "Built from commit $COMMIT."; then
+            echo "The $TAG release is no longer the published release built from $COMMIT: nothing is attached."
+            exit 1
+          fi
+          mkdir release
+          cd release
+          # An upload that failed can leave an empty asset in the `starter` state: it counts as absent, and the
+          # `--clobber` upload replaces it.
+          uploaded='.assets[] | select(.state == "uploaded") | .name'
+          names=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq "$uploaded")
+          has() { printf '%s\n' "$names" | grep -qxF "$1"; }
+          # Exactly the two Linux archives, and the macOS one if an earlier run attached it.
+          archives=$(printf '%s\n' "$names" | grep '\.tar\.gz$' | sort || true)
+          linux=$(printf '%s\n' "$arm64" "$x64" | sort)
+          all=$(printf '%s\n' "$mac" "$arm64" "$x64" | sort)
+          if [ "$archives" != "$linux" ] && [ "$archives" != "$all" ]; then
+            printf 'The %s release holds other archives than expected:\n%s\n' "$TAG" "$archives"
+            exit 1
+          fi
+          # The list is replaced through SHA256SUMS.next: uploaded before SHA256SUMS is replaced (which deletes it
+          # first), and removed after. Without SHA256SUMS, the staged list is the one to finish.
+          if has SHA256SUMS; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          elif has SHA256SUMS.next; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.next
+            mv SHA256SUMS.next SHA256SUMS
+          else
+            echo "The $TAG release has no SHA256SUMS: restore it from the release run's log before attaching."
+            exit 1
+          fi
+          listed=$(awk '{ print $2 }' SHA256SUMS | sort)
+          if [ "$listed" = "$all" ] && [ "$archives" = "$all" ]; then
+            # The archives are attached and listed: they must still be the listed bytes.
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$x64" --pattern "$arm64" --pattern "$mac"
+            sha256sum --strict -c SHA256SUMS
+            has SHA256SUMS || gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
+          elif [ "$listed" = "$linux" ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$x64" --pattern "$arm64"
+            sha256sum --strict -c SHA256SUMS
+            cp "../built/$mac" .
+            sha256sum "$mac" "$arm64" "$x64" | sort -k2 > SHA256SUMS.next
+            sha256sum --strict -c SHA256SUMS.next
+            cat SHA256SUMS.next
+            # The archive first (replacing one an interrupted run left unlisted), then the list that names it.
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$mac"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS.next
+            cp SHA256SUMS.next SHA256SUMS
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
+          else
+            printf 'The %s SHA256SUMS lists other archives than expected:\n%s\n' "$TAG" "$listed"
+            exit 1
+          fi
+          # The staged list goes, uploaded or not.
+          staged=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if printf '%s\n' "$staged" | grep -qxF SHA256SUMS.next; then
+            gh release delete-asset "$TAG" SHA256SUMS.next --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          # Only the pending line is removed, from notes read in full (a body edited on the web has CRLF line ends).
+          pending='The macOS (Apple silicon) archive is not attached yet: on a Mac, install with npm until it is.'
+          body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+          body=$(printf '%s\n' "$body" | tr -d '\r')
+          if printf '%s\n' "$body" | grep -qxF "$pending"; then
+            printf '%s\n' "$body" | grep -vxF "$pending" > ../notes.md
+            test -s ../notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file ../notes.md
+          fi
+          echo "The $TAG release has its macOS archive."

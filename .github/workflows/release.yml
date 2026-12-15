@@ -4,6 +4,10 @@ name: Release
 # package and builds the standalone archives; then it waits for the owner's approval of the `npm` environment, publishes
 # the already-built tarball to npm by trusted publishing (OIDC, with provenance; no token or secret exists), waits until
 # the registry serves exactly those bytes, and publishes the GitHub release. The npm trusted publisher names this file.
+# npm and the GitHub release wait for the Linux archives only: hosted macOS runners can be short of capacity, and a job
+# no runner takes would hold everything back. The release says its macOS archive is pending; then this run starts
+# release-darwin.yml in a run of its own (so a wait for a macOS runner holds back no later release), which builds that
+# archive and attaches it.
 #
 # A manual run is always a dry run of an existing tag: everything up to and including the approval, then
 # `npm publish --dry-run`; it creates or changes no release and keeps its outputs as run artifacts.
@@ -198,6 +202,7 @@ jobs:
     uses: ./.github/workflows/standalone.yml
     with:
       ref: ${{ needs.pack.outputs.commit }}
+      platforms: linux
 
   publish:
     name: publish-npm
@@ -372,9 +377,12 @@ jobs:
             echo "$TAG now names $tagged, not the built $COMMIT."
             exit 1
           fi
-          for target in linux-x64 linux-arm64 darwin-arm64; do
+          for target in linux-x64 linux-arm64; do
             test -f "coldharvest-$VERSION-$target.tar.gz"
           done
+          # The macOS archive is attached afterwards (release-darwin.yml), which removes this line and checks the
+          # commit line: every asset of the release is built from that commit.
+          pending='The macOS (Apple silicon) archive is not attached yet: on a Mac, install with npm until it is.'
           test "$(sha256sum "coldharvest-$VERSION.tgz" | cut -d' ' -f1)" = "$SHA256"
           sha256sum coldharvest-*-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
@@ -383,7 +391,9 @@ jobs:
           if [ "$PRERELEASE" = true ]; then package="coldharvest@$VERSION"; fi
           {
             echo "npm install -g $package, or npx $package go. Without Node.js: the standalone archive for your platform (README)."
-            echo "SHA-256 of the npm package: $SHA256; the archives' are in SHA256SUMS."
+            echo "SHA-256 of the npm package: $SHA256; the archives' are in SHA256SUMS. Built from commit $COMMIT."
+            echo
+            echo "$pending"
             echo
             cat notes.md
           } > ../release-notes.md
@@ -411,3 +421,22 @@ jobs:
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
             --title "coldharvest $VERSION" --notes-file ../release-notes.md "${assets[@]}"
+
+  # After the release, the macOS archive is built and attached in a run of its own (docs/release.md).
+  darwin:
+    name: archive-darwin
+    needs: [pack, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the macOS archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.pack.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run release-darwin.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+          echo "Release macOS archive is started for $TAG: it attaches the archive once a macOS runner takes its job."
