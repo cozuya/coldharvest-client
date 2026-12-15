@@ -2738,10 +2738,9 @@ test('#156 B4: go --choose interrupted at its Next question asks it again on res
     assert.equal(resumed.code, EXIT.ok, resumed.output);
     assert.deepEqual(asked, [1]);
     // `resume` reconciles only the GO: it closes it and names the run on the chosen candidate, which it does not start.
-    const switched =
-      /Closed this attempt before any work on its candidate\. Next: ch run CH-(\d+) to start CH-\1\./.exec(
-        resumed.output
-      );
+    const switched = /Closed this attempt before any work on its candidate\. Next: ch run CH-(\d+) to start it\./.exec(
+      resumed.output
+    );
     assert.ok(switched, resumed.output);
     assert.doesNotMatch(resumed.output, /Starting CH-\d+ instead/);
     const goEntry = (await c.journal()).invocations.find((entry) => entry.command === 'go')!;

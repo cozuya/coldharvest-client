@@ -30,7 +30,7 @@ export function remaining(ms: number): string {
 /** The participant's line for one provider's stop at its usage limit. */
 export function usageStopLine(stop: UsageStop, name: string, timeZone?: string): string {
   const provider = providerName(stop.provider);
-  if (stop.mode === 'api_key') return `Your ${provider} API credit ran out. Add credit, then run ${name} resume.`;
+  if (stop.mode === 'api_key') return `Your ${provider} API credit ran out. Add credit, then run ${name} resume`;
   return stop.resetsAt
     ? `You've hit your ${provider} usage limit (resets ${resetTime(stop.resetsAt, timeZone)}). Your work is saved: run ${name} resume then.`
     : `You've hit your ${provider} usage limit. Your work is saved: run ${name} resume when your usage resets.`;

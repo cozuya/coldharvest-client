@@ -154,7 +154,7 @@ export function presentHelp(context: CliContext): void {
     'Exit status: 0 success, 1 unexpected error, 2 invalid usage, 3 login/setup needed,',
     '             4 resumable/service error, 5 native Windows, 130 interrupted.',
     context.profile.kind === 'release'
-      ? `Service: ${context.profile.backendOrigin}. Resume reconciles only the latest invocation.`
+      ? `Resume reconciles only the latest invocation. Service: ${context.profile.backendOrigin}`
       : 'Login and research are LOCAL DEVELOPMENT only. Resume reconciles only the latest invocation.',
   ]);
 }
@@ -248,7 +248,7 @@ export function describeOutcome(outcome: BootstrapOutcome, context: CliContext):
       return failed(
         'The backend reply was not the expected pong.',
         {
-          not_http: `It was not an HTTP reply; another program may be using ${origin}.`,
+          not_http: `It was not an HTTP reply; ${origin} may be in use by another program.`,
           broken_body: 'Its body was not valid HTTP after the reply started.',
           not_json: 'It was not JSON.',
           invalid_json: 'Its JSON could not be read.',

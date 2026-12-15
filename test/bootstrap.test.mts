@@ -330,7 +330,7 @@ test('a non-HTTP answer on the port is a protocol mismatch, not an unreachable b
   assert.equal(result.code, 4);
   assert.match(
     result.stdout,
-    /The backend reply was not the expected pong\.\nIt was not an HTTP reply; another program may be using/
+    /The backend reply was not the expected pong\.\nIt was not an HTTP reply; [^\n]* may be in use by another program\./
   );
   assert.equal(result.stdout.includes('HPE_'), false);
   assertNoPong(result.stdout);

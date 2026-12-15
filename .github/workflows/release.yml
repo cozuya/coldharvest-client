@@ -203,7 +203,7 @@ jobs:
     name: publish-npm
     needs: [pack, archives]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     # The owner approves this deployment: nothing below runs until then. Everything it publishes is built above. A dry
     # run (dispatched from main) waits for approval in `npm-dry-run` instead: the trusted publisher names only `npm`,
     # whose deployments are limited to `v*` tags, so a dry run's token can publish nothing.
@@ -282,21 +282,59 @@ jobs:
           VERSION: ${{ needs.pack.outputs.version }}
           SHA1: ${{ needs.pack.outputs.sha1 }}
           SHA256: ${{ needs.pack.outputs.sha256 }}
+        # A first publish can take well over 10 minutes to reach the tarball download (0.1.4: the version showed after
+        # about 6 minutes, its tarball still answered 404 after 10). Each check is logged when its answer changes, and
+        # every request is bounded by what is left of the 30 minutes, so the run always ends with its own message.
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 40); do
-            shasum=$(npm view "coldharvest@$VERSION" dist.shasum --registry=https://registry.npmjs.org/ 2>/dev/null || true)
-            if [ "$shasum" = "$SHA1" ]; then
-              if url=$(npm view "coldharvest@$VERSION" dist.tarball --registry=https://registry.npmjs.org/) &&
-                curl -fsSL --proto '=https' "$url" -o served.tgz && [ "$(sha256sum served.tgz | cut -d' ' -f1)" = "$SHA256" ]; then
-                echo "The registry serves coldharvest@$VERSION as built: $SHA256."
+          deadline=$((SECONDS + 1800))
+          last='' now=''
+          budget() { left=$((deadline - SECONDS)); [ "$left" -gt 0 ]; }
+          late() {
+            echo "The registry does not serve coldharvest@$VERSION as built after 30 minutes. $now"
+            echo "Once it does, choose Re-run failed jobs: nothing is published again."
+            exit 1
+          }
+          view() { timeout "$left" npm view "coldharvest@$VERSION" "$1" --registry=https://registry.npmjs.org/ 2>view.err; }
+          while budget || late; do
+            tarball='' lookup=0
+            shasum=$(view dist.shasum) || lookup=$?
+            if [ "$lookup" != 0 ] && grep -q E404 view.err; then
+              metadata="the registry does not list coldharvest@$VERSION yet"
+            elif [ "$lookup" != 0 ]; then
+              metadata="the registry lookup failed (npm exit $lookup)"
+            elif [ "$shasum" != "$SHA1" ]; then
+              echo "The registry lists coldharvest@$VERSION with sha1 ${shasum:-none}, not the built $SHA1."
+              exit 1
+            else
+              metadata="the registry lists coldharvest@$VERSION with sha1 $SHA1"
+              url='' rc=0 status=''
+              budget || late
+              url=$(view dist.tarball) || url=''
+              if [ -n "$url" ]; then
+                budget || late
+                status=$(curl -sSL --proto '=https' --max-time $((left < 120 ? left : 120)) -o served.tgz -w '%{http_code}' "$url") || rc=$?
+              fi
+              if [ -z "$url" ]; then
+                tarball='its tarball address could not be read yet'
+              elif [ "$rc" != 0 ] || [ -z "${status:-}" ]; then
+                tarball="its tarball download failed (curl exit $rc)"
+              elif [ "$status" != 200 ]; then
+                tarball="its tarball answers HTTP $status"
+              elif [ "$(sha256sum served.tgz | cut -d' ' -f1)" != "$SHA256" ]; then
+                echo "The registry serves coldharvest@$VERSION with sha256 $(sha256sum served.tgz | cut -d' ' -f1), not the built $SHA256."
+                exit 1
+              else
+                echo "After $((SECONDS / 60)) min the registry serves coldharvest@$VERSION as built: $SHA256."
                 exit 0
               fi
             fi
-            sleep 15
+            now="Metadata: $metadata.${tarball:+ Tarball: $tarball.}"
+            [ "$now" = "$last" ] || echo "After $((SECONDS / 60)) min: $now"
+            last=$now
+            budget || late
+            sleep $((left < 15 ? left : 15))
           done
-          echo "The registry does not serve coldharvest@$VERSION with sha1 $SHA1 after 10 minutes."
-          exit 1
 
   release:
     name: github-release

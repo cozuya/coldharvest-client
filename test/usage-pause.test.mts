@@ -44,7 +44,7 @@ test("U1c: a stop's line names the provider, the reset when it was stated, and c
   );
   assert.equal(
     usageStopLine({ provider: 'openai', mode: 'api_key', resetsAt: '2026-12-09T14:30:00.000Z' }, 'coldharvest', utc),
-    'Your OpenAI API credit ran out. Add credit, then run coldharvest resume.'
+    'Your OpenAI API credit ran out. Add credit, then run coldharvest resume'
   );
 });
 

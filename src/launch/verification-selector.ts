@@ -55,7 +55,7 @@ export function targetSelectorLine(
       ' may now be another problem’s number: not every target’s number could be read from the service. Use the attempt ID, or try again.'
     );
   return numbered.renumbered
-    ? selector + ' is now ' + numbered.renumbered + '. Run ' + command + ' ' + numbered.renumbered + '.'
+    ? selector + ' is now ' + numbered.renumbered + '. Run ' + command + ' ' + numbered.renumbered
     : null;
 }
 

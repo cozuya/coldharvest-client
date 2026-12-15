@@ -74,7 +74,7 @@ test('the standalone archive runs with no Node on PATH and talks only to its ori
   assert.deepEqual(ch('--version'), { status: 0, output: `${RELEASE_VERSION}\n` });
   const help = ch('--help');
   assert.equal(help.status, 0, help.output);
-  assert.match(help.output, new RegExp(`Service: ${origin.replace(/\./g, '\\.')}\\.`));
+  assert.match(help.output, new RegExp(`Service: ${origin.replace(/\./g, '\\.')}$`, 'm'));
   assert.doesNotMatch(help.output, /LOCAL DEVELOPMENT|127\.0\.0\.1:3030/);
   const login = ch('login');
   assert.match(login.output, /Could not connect to ColdHarvest\./);

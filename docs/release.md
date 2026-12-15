@@ -35,7 +35,8 @@ The manual path below remains the fallback.
    moves it, so decide about the inspector first.
    If that version is already on npm with exactly these bytes (the fallback below), it is not published again; with
    other bytes, the run stops.
-7. **It waits until the registry serves exactly those bytes** (sha1 and sha256), then publishes the GitHub release:
+7. **It waits until the registry serves exactly those bytes** (sha1 and sha256), for up to 30 minutes, logging the
+   listing and the tarball download separately; then it publishes the GitHub release:
    the archives, `SHA256SUMS`, the npm tarball, and the notes. A published release for the tag is never changed; a
    draft left by an interrupted run is completed.
 
@@ -166,7 +167,7 @@ export PATH="$scratch/prefix/bin:$PATH" HOME=$scratch XDG_CONFIG_HOME=$scratch/c
   XDG_CACHE_HOME=$scratch/cache npm_config_cache=$scratch/npm-cache
 npm install -g --prefix "$scratch/prefix" ./release-pack/coldharvest-0.1.0.tgz
 "$scratch/prefix/bin/coldharvest" --version        # 0.1.0
-"$scratch/prefix/bin/coldharvest" --help           # ends: Service: https://coldharvest.io. …
+"$scratch/prefix/bin/coldharvest" --help           # ends: Resume reconciles only the latest invocation. Service: https://coldharvest.io
 "$scratch/prefix/bin/coldharvest" alias status     # ready; with another ch on PATH (your own install) it names that one
 ```
 

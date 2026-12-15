@@ -372,7 +372,7 @@ export async function recoverConfirmedPublications(
         await privateDirectory(directory);
         await removeRetiredJournal(directory);
       } catch {
-        await ui.line('Could not remove temporary Git files at ' + directory + '.');
+        await ui.line('Could not remove temporary Git files at ' + directory);
       }
       continue;
     }
@@ -397,13 +397,12 @@ export async function recoverConfirmedPublications(
         if (!markers.some((name) => /^publication-(?:created|indexed|receipt|topics)\.json$/u.test(name))) continue;
         if (identity.success)
           restored = await retainedJournalPush(directory, identity.data.attemptId, signal, history, index);
-        if (!restored)
-          throw new PublicationHandoffError('Reconcile the remaining publication receipts in ' + directory + '.');
+        if (!restored) throw new PublicationHandoffError('Reconcile the remaining publication receipts.');
       }
       const intent = savedIntent ?? intentSchema.strip().parse(restored);
       if (identity.success && identity.data.publication.repo !== intent.repo)
         throw new PublicationHandoffError(
-          'The saved intent and publication history name different repositories. Reconcile ' + directory + '.'
+          'The saved intent and publication history name different repositories. Reconcile them.'
         );
       const draft = history === null ? null : draftSchema.parse(history);
       const { pushed, created, indexed } = await readPushEvidence(
@@ -449,9 +448,9 @@ export async function recoverConfirmedPublications(
         incomplete = true;
         blockedAttempts.add(draft.attemptId);
         await ui.line(
-          'The private repository was created. Its push is still unconfirmed. Recovery files are at ' +
-            directory +
-            '. Move the recovery folder after you reconcile the outcome.'
+          'The private repository was created. Its push is still unconfirmed. Move the recovery folder after you ' +
+            'reconcile the outcome. Recovery files are at ' +
+            directory
         );
         continue;
       }
@@ -475,7 +474,7 @@ export async function recoverConfirmedPublications(
         if (!handoff) {
           if (!publication.email) await ui.line(noPublicationDraft);
           else if (deferDraftHint) deferDraftHint(draft.attemptId);
-          else await ui.line('Open the email draft with coldharvest publish draft ' + (await hintSelector()) + '.');
+          else await ui.line('Open the email draft with coldharvest publish draft ' + (await hintSelector()));
         }
       }
       const delivered =
@@ -512,7 +511,7 @@ export async function recoverConfirmedPublications(
           );
           if (!complete) {
             if (!savedIntent)
-              throw new PublicationHandoffError('Reconcile the incomplete topic acknowledgement in ' + directory + '.');
+              throw new PublicationHandoffError('Reconcile the incomplete topic acknowledgement in ' + directory);
             incomplete = true;
             await ui.line('GitHub topics are pending for ' + created.repo + '. Run coldharvest publish to finish.');
             continue;
@@ -539,8 +538,8 @@ export async function recoverConfirmedPublications(
       if (error instanceof PublicationHandoffError) localFailure = true;
       await ui.line(
         error instanceof PublicationHandoffError
-          ? error.message + ' Recovery files are at ' + directory + '.'
-          : 'Could not reconcile publication recovery files at ' + directory + '.'
+          ? error.message + ' Recovery files are at ' + directory
+          : 'Could not reconcile publication recovery files at ' + directory
       );
     }
   }

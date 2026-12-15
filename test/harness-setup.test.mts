@@ -109,10 +109,10 @@ test('a missing harness whose install is declined is set aside; the other provid
   assert.deepEqual(f.asked, ['install openai: npm install --global @openai/codex@0.177.1']);
   assert.deepEqual(f.ran, []);
   assert.match(f.lines[0]!, /Codex isn't installed or isn't on PATH/);
-  assert.match(
-    f.lines.at(-1)!,
-    /set aside for this setup\. Install it with npm install --global @openai\/codex@0\.177\.1/
-  );
+  assert.deepEqual(f.lines.slice(-2), [
+    'Codex is set aside for this setup. Install it with this command, then run setup again:',
+    'npm install --global @openai/codex@0.177.1',
+  ]);
 });
 
 test('an older harness is offered the supported version; declining keeps the installed one', async () => {
@@ -199,7 +199,7 @@ test('skipping after a failed upgrade sets the provider aside even though the ol
     () => ({ code: 1, error: 'exit status 1' })
   );
   assert.deepEqual(await checkHarnesses(both, f.setup, signal), [both[1]]);
-  assert.match(f.lines.at(-1)!, /Codex is set aside for this setup/);
+  assert.match(f.lines.at(-2)!, /Codex is set aside for this setup/);
 });
 
 test('a failed harness sign-in offers retry, and skip sets the provider aside', async () => {
@@ -222,7 +222,10 @@ test('a failed harness sign-in offers retry, and skip sets the provider aside', 
     f.lines.find((line) => line.includes('sign-in did not finish'))!,
     /To sign in yourself, run: codex login/
   );
-  assert.match(f.lines.at(-1)!, /Codex is set aside for this setup\. Sign in with codex login, then run setup again\./);
+  assert.deepEqual(f.lines.slice(-2), [
+    'Codex is set aside for this setup. Sign in with this command, then run setup again:',
+    'codex login',
+  ]);
   // A retried sign-in that succeeds keeps the provider.
   let tries = 0;
   const g = fixture(

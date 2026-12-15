@@ -180,7 +180,7 @@ export async function selectNoveltyAttempt(
           signal
         );
     if (id === null) {
-      await ui.line('Choose a target or attempt ID with ' + commandName + ' novelty <target or attempt ID> --yes.');
+      await ui.line('Choose a target or attempt ID with ' + commandName + ' novelty <target or attempt ID> --yes');
       return { code: EXIT.usage };
     }
     selected = eligible.find((entry) => entry.attemptId === id)!;
@@ -191,9 +191,7 @@ export async function selectNoveltyAttempt(
     // #92 B4: the question names the routes that will run, instead of a separate line.
     const named = typeof routes === 'function' ? await routes() : routes;
     if (!named) {
-      await ui.line(
-        'Select a provider interactively, or use --formalizer openai or --formalizer anthropic with --yes.'
-      );
+      await ui.line('Select a provider interactively, or use --yes with --formalizer openai or --formalizer anthropic');
       return { code: EXIT.usage };
     }
     const modes = new Set(named.map(({ mode }) => mode));
@@ -433,14 +431,14 @@ export async function syncPendingNovelty(options: Recovery): Promise<void> {
           if (!(error instanceof LaunchServiceError) && !uncertainNoveltyMutation(error)) throw error;
           await reportPendingSpend(options.ui, (await journal.read().catch(() => null)) ?? pending, started);
           await options.ui.line(
-            'Novelty check evidence is still pending for ' + (await numbered(attemptId, pending.target)) + '.'
+            'Novelty check evidence is still pending for ' + (await numbered(attemptId, pending.target))
           );
         }
       });
     } catch {
       options.signal.throwIfAborted();
       await options.ui.line(
-        'Pending novelty check evidence could not be reconciled for attempt ' + attemptId + '. It was kept locally.'
+        'Pending novelty check evidence could not be reconciled. It was kept locally, for attempt ' + attemptId
       );
     }
   }

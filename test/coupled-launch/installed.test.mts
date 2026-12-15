@@ -1205,7 +1205,7 @@ test('installed verify delivers a paid proof with a new project digest after reu
       await client.scenario(scenario);
       assert.match(
         await verify(),
-        /Reusing the statement approved in check[\s\S]*Lean-checked · matches the problem as stated/
+        /it reuses the statement approved in check[\s\S]*Lean-checked · matches the problem as stated/
       );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.reusedApprovalFrom, failed.id);
@@ -5045,7 +5045,8 @@ test('installed guest login creates and reauthenticates the account through rese
           assert.equal(approval.purpose, 'research');
         },
       });
-      assert.match(output, /Terminal code:/);
+      // The code ends its line, so a double-click copies it without punctuation; the instruction follows on its own line.
+      assert.match(output, /Terminal code: [A-Z0-9-]+(?:\x1b\[[0-9;]*m)* *\r?\n/);
       assert.ok(output.includes(firstUrl), 'the complete URL is contiguous in 80-column PTY output');
       assert.equal((await accounts.active())?.accountId, guest.participantId);
       assert.equal((await accounts.active())?.handle, 'new_guest');

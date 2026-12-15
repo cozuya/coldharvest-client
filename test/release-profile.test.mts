@@ -112,7 +112,7 @@ test('the built release CLI names its https origin and carries no development la
   const help = cli('--help');
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /^ColdHarvest\n/);
-  assert.match(help.stdout, new RegExp(`Service: ${origin.replace(/\./g, '\\.')}\\.`));
+  assert.match(help.stdout, new RegExp(`Service: ${origin.replace(/\./g, '\\.')}$`, 'm'));
   assert.doesNotMatch(help.stdout, /LOCAL DEVELOPMENT|local-development|127\.0\.0\.1:3030/);
   // The admin-only helpers command is not listed, in the help or the welcome; it still runs for an admin.
   const welcome = cli();

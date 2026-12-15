@@ -194,11 +194,13 @@ async function checkHarness(
   const harness = harnesses[provider];
   const command = shown(installArgv(provider));
   const setAside = async (step: 'install' | 'sign-in' = 'install') => {
+    // The command has a line of its own, so it is copied whole and never wraps mid-command after a long preamble.
     await setup.line(
       step === 'install'
-        ? `${harness.name} is set aside for this setup. Install it with ${command}, then run setup again.`
-        : `${harness.name} is set aside for this setup. Sign in with ${shown(signInArgv(provider))}${provider === 'anthropic' ? ' (then /login)' : ''}, then run setup again.`
+        ? `${harness.name} is set aside for this setup. Install it with this command, then run setup again:`
+        : `${harness.name} is set aside for this setup. Sign in with this command${provider === 'anthropic' ? ' (then /login inside it)' : ''}, then run setup again:`
     );
+    await setup.line(step === 'install' ? command : shown(signInArgv(provider)));
     return false;
   };
   let found = await setup.status(provider, signal);

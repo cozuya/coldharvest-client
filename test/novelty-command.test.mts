@@ -199,7 +199,7 @@ test('#156: novelty selects a renumbered target by its current number; a former 
   {
     const { shown, ui } = lines();
     assert.deepEqual(await select([renumbered], ui, 'CH-40'), { code: 2 });
-    assert.deepEqual(shown, ['CH-40 is now CH-220193. Run ch novelty CH-220193.']);
+    assert.deepEqual(shown, ['CH-40 is now CH-220193. Run ch novelty CH-220193']);
   }
   // CH-40 now names another target, whose attempt has no supported solve: the renumbered attempt is not checked.
   const holder = {

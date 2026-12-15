@@ -344,7 +344,7 @@ async function chooseCandidate(
   }
   if (yes && selector && matches.length === 1) return { chosen: matches[0]! };
   if (yes) {
-    await ui.line('Select one exact attempt with ' + commandName + ' verify <attempt ID> --yes.');
+    await ui.line('Select one exact attempt with ' + commandName + ' verify <attempt ID> --yes');
     for (const candidate of matches) await ui.line(candidateLabel(candidate) + ' · ' + candidate.attempt.attemptId);
     return { code: EXIT.usage };
   }
@@ -361,7 +361,7 @@ async function chooseCandidate(
     signal
   );
   if (id !== null) return { chosen: matches.find(({ attempt }) => attempt.attemptId === id)! };
-  await ui.line('Use an interactive terminal or ' + commandName + ' verify <target or attempt ID> --yes.');
+  await ui.line('Use an interactive terminal or ' + commandName + ' verify <target or attempt ID> --yes');
   return { code: EXIT.usage };
 }
 
@@ -1202,7 +1202,7 @@ async function prepareStatement(
         );
         if (chosen !== 'openai' && chosen !== 'anthropic') {
           await ui.line(
-            'Select a formalizer interactively, or use --formalizer openai or --formalizer anthropic with --yes.'
+            'Select a formalizer interactively, or use --yes with --formalizer openai or --formalizer anthropic'
           );
           return EXIT.usage;
         }
@@ -1540,7 +1540,7 @@ async function prepareStatement(
         ) {
           await retainVerificationJson(directory, 'reuse-approval.json', { use: true });
           await ui.line(
-            'Reusing the statement approved in check ' + prior.id + '. This check pays only for new proof work.'
+            'This check pays only for new proof work: it reuses the statement approved in check ' + prior.id
           );
           const existingConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
           const cap = existingConsent
@@ -3186,7 +3186,7 @@ async function findOthersResult(
       );
     else if (target.refusal === 'lean_full') await ui.line(named + ' already has a full Lean check on record.');
     else if (target.refusal === 'not_allowed')
-      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login.');
+      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login');
     else await ui.line(named + ' has no candidate proof to verify.');
     return target.refusal === 'lean_full' ? EXIT.ok : target.refusal === 'not_supported' ? EXIT.usage : EXIT.setup;
   } catch (error) {
@@ -3197,13 +3197,11 @@ async function findOthersResult(
       );
       // #156: a bare number is a run number; the participant's own attempt on that catalog number is `CH-N`.
       if (run && verificationCandidates(attemptsForTarget(entries, 'CH-' + selector).entries).length)
-        await ui.line(
-          'To verify your attempt on CH-' + selector + ', run ' + commandName + ' verify CH-' + selector + '.'
-        );
+        await ui.line('To verify your attempt on CH-' + selector + ', run ' + commandName + ' verify CH-' + selector);
       return EXIT.usage;
     }
     if (error.code === 'FORBIDDEN') {
-      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login.');
+      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login');
       return EXIT.setup;
     }
     throw error;
@@ -3620,9 +3618,7 @@ async function runChosen(
             signal
           );
       if (resume === null) {
-        await ui.line(
-          'Use an interactive terminal or ' + options.commandName + ' verify <target or attempt ID> --yes.'
-        );
+        await ui.line('Use an interactive terminal or ' + options.commandName + ' verify <target or attempt ID> --yes');
         return EXIT.usage;
       }
       if (resume === 'cancel') return EXIT.ok;

@@ -1288,7 +1288,7 @@ test('#156: rows kept from before a renumbering follow the service’s number on
   assert.deepEqual(attemptsForTarget(entries, 'CH-40'), { entries: [], renumbered: 'CH-220193', uncertain: false });
   assert.equal(
     targetSelectorLine('CH-40', attemptsForTarget(entries, 'CH-40'), 'ch verify'),
-    'CH-40 is now CH-220193. Run ch verify CH-220193.'
+    'CH-40 is now CH-220193. Run ch verify CH-220193'
   );
   // An unlisted target's number may be another's now: its attempts are named only by their IDs.
   assert.deepEqual(attemptsForTarget(entries, 'CH-5'), { entries: [], renumbered: null, uncertain: false });

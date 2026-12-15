@@ -162,12 +162,9 @@ export async function deliverPublicationHandoff(
     signal.throwIfAborted();
     if (error instanceof PublicationHandoffError) await ui.line(error.message);
     await ui.line(
-      'The push is recorded. Open its email with coldharvest publish draft ' +
-        ((await selector?.()) ?? attemptId) +
-        '. Recovery files are at ' +
-        directory +
-        '.'
+      'The push is recorded. Open its email with coldharvest publish draft ' + ((await selector?.()) ?? attemptId)
     );
+    await ui.line('Recovery files are at ' + directory);
     return false;
   }
 }

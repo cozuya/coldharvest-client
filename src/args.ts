@@ -385,7 +385,7 @@ function commandFor(
               ? ' [CH-number, attempt ID or prefix, run number or result ID] [--yes].'
               : ' [CH-number, attempt ID or prefix] [--yes].')
         );
-      if (first === 'verify' && yes && !selector) return fail('Usage: verify <CH-number or attempt ID> --yes.');
+      if (first === 'verify' && yes && !selector) return fail('Usage: verify <CH-number or attempt ID> --yes');
       return ok({
         kind: first,
         selector: catalog ? selector.toUpperCase() : selector,

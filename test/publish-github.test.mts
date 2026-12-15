@@ -652,7 +652,7 @@ test('cleanup failure preserves the confirmed receipt and reports the local path
     assert.equal(receipt.commit, (await inspect('rev-parse', 'main')).trim());
     await writeFile(join(localGit, 'publication-topics.json'), '{}', { mode: 0o600 });
     const retired = localGit + '.completed';
-    assert.equal(await receipt.acknowledgeRecorded(), 'Could not remove temporary Git files at ' + retired + '.');
+    assert.equal(await receipt.acknowledgeRecorded(), 'Could not remove temporary Git files at ' + retired);
     await assert.rejects(stat(localGit), { code: 'ENOENT' });
     assert.equal((await stat(join(retired, 'publication-receipt.json'))).mode & 0o777, 0o600);
   } finally {

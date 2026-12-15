@@ -1227,9 +1227,7 @@ async function publishAttempt(
     const { repo, createdAt, commit, githubRepositoryId } = pushed;
     const draft = drafts.get(repo);
     if (!draft)
-      throw new Error(
-        'Publication draft is missing for ' + repo + '. Recovery files are at ' + pushed.recoveryPath + '.'
-      );
+      throw new Error('Publication draft is missing for ' + repo + '. Recovery files are at ' + pushed.recoveryPath);
     const publication = { ...draft, createdAt, commit, githubRepositoryId };
     try {
       await options.record(attemptId, publication);
@@ -1240,10 +1238,10 @@ async function publishAttempt(
       const message =
         'Could not record the confirmed push to ' +
         repo +
-        '. Recovery files are at ' +
-        pushed.recoveryPath +
         '.' +
-        receipt;
+        receipt +
+        ' Recovery files are at ' +
+        pushed.recoveryPath;
       if (signal.aborted) {
         await ui.line(message).catch(() => {});
         signal.throwIfAborted();

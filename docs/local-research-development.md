@@ -185,7 +185,7 @@ go-v2.32 or later plan starts nothing new: the other lanes finish and deliver, a
 `usage_exhausted` and gives the lease back as `client_usage_exhausted`; it never sends a pause over the service's own.
 The command prints one line per stopped provider: a subscription "You've hit your <Provider> usage limit (resets
 <time>). Your work is saved: run ch resume then." ("when your usage resets" when the provider did not say), an API key
-"Your <Provider> API credit ran out. Add credit, then run ch resume." The reset is read from Claude Code's
+"Your <Provider> API credit ran out. Add credit, then run ch resume" (no period after a command). The reset is read from Claude Code's
 `rate_limit_event` (`resetsAt`, or the latest rejected window) and Codex's `account/rateLimits/updated` (the latest
 used-up window), kept in the local receipt and journal execution (`usageStop.resetsAt`) and never uploaded. Before
 that reset, `ch resume` delivers what this machine owes, then prints the time left and dispatches nothing, takes no
@@ -2290,6 +2290,12 @@ local log location appear in the terminal.
 During `ch verify`, transient API failures retry the same request with exponential backoff for up to two minutes. Continuing a saved verification reuses completed local checks and retries pending evidence delivery. If a provider storage failure left a bound proof capture and unknown spend, continue the saved verification to check the captured Lean project locally. The check result stays with the paid round while its usage is reconciled. Further dispatch requires known spend.
 
 ### Reading the post-solve CLI output
+
+A value printed to be copied (the login's terminal code, a CH number or attempt ID, a path, a URL, or a command to
+run) never has punctuation touching its end, so a double-click or a drag to the line's end copies only the value.
+The value ends its line with no period, or the sentence is reordered so the value is not its last word. The login
+prints its code alone on the line `Terminal code: <code>`, with the instruction on the next line. Files the client
+writes (results cards, `verify.md`, novelty reports) keep ordinary sentence punctuation.
 
 The novelty summary leads with the stored verdict, highlights relevant paper evidence and exact or stronger Lean candidates, and names important access limits. Direct and provider-reported Lean matches refer to the original target, including when the selected solve covers only part of it. Paper citation relations refer to the result under investigation. A lead still needs an independent check of its statement, proof and relevance to the selected solve. For an inconclusive search, the summary highlights up to two distinct material gaps, prioritizing specific sources, and points to any others in the report. A provider can also explain an inconclusive result in its summary. The full report path printed by the command contains both provider narratives, every source, direct lookup, coverage gap and measured or unknown usage. The run index also retains the complete check and can be rebuilt with `ch sync`.
 

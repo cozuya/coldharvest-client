@@ -62,13 +62,13 @@ export async function retirePublicationJournal(directory: string): Promise<strin
   try {
     await fs.rename(directory, retired);
   } catch {
-    return 'Could not retire temporary Git files at ' + directory + '.';
+    return 'Could not retire temporary Git files at ' + directory;
   }
   try {
     await removeRetiredJournal(retired);
     return null;
   } catch {
-    return 'Could not remove temporary Git files at ' + retired + '.';
+    return 'Could not remove temporary Git files at ' + retired;
   }
 }
 

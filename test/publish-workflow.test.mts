@@ -1473,9 +1473,11 @@ test('terminal draft failure preserves the confirmed push for recovery', async (
     applied = true;
   };
   assert.equal(await runPublication(options), 3);
-  assert.ok(
-    lines.some((line) => line.includes('coldharvest publish draft attempt-a') && line.includes(options.recoveryParent))
-  );
+  // The command and the path each end their own line, with nothing touching either.
+  const at = lines.indexOf('The push is recorded. Open its email with coldharvest publish draft attempt-a');
+  assert.ok(at >= 0, lines.join('\n'));
+  assert.ok(lines[at + 1]!.startsWith('Recovery files are at ' + options.recoveryParent));
+  assert.doesNotMatch(lines[at + 1]!, /\.$/);
   assert.equal(applied, true);
   assert.ok(events.includes('record'));
   assert.ok(!events.includes('acknowledge'));

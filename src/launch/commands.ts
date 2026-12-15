@@ -1051,12 +1051,12 @@ async function launchOnce(
             );
           await ui.line('Open this link to sign in:');
           await ui.copyable(authorization.verificationUriComplete);
+          // The code stands alone on its line, so a double-click copies it without punctuation.
+          await ui.line('Terminal code: ' + authorization.userCode);
           await ui.line(
-            'Terminal code: ' +
-              authorization.userCode +
-              (new URL(authorization.verificationUriComplete).searchParams.get('research') === 'guest'
-                ? '. If creating a new account, enter this code during signup. Signing in to an existing account also attaches this install’s guest research.'
-                : '. Approve research access in the browser.')
+            new URL(authorization.verificationUriComplete).searchParams.get('research') === 'guest'
+              ? 'If creating a new account, enter this code during signup. Signing in to an existing account also attaches this install’s guest research.'
+              : 'Approve research access in the browser.'
           );
           const deadline = Date.now() + authorization.expiresIn * 1000;
           let interval = authorization.interval;
@@ -1317,7 +1317,7 @@ async function launchOnce(
           );
           if (!wsl || (await privateStorageAllowed([directory], true)))
             kept = await saveHelperFailure(directory, key, error).then(
-              (file) => ' Its lessons and the failure details are kept in ' + file + '.',
+              (file) => ' Its lessons and the failure details are kept in ' + file,
               () => ''
             );
         }
@@ -1384,7 +1384,7 @@ async function launchOnce(
         (!(await resultsPathAllowed(recordedResultsPath(latest), recordedFolder(latest))) ||
           !(await derivedFolderAllowed(latest, latest.workflow)))
       ) {
-        await ui.line('Choose a Linux directory with ' + name + ' sync --path.');
+        await ui.line('Choose a Linux directory with ' + name + ' sync --path <directory>');
         return EXIT.setup;
       }
     }
@@ -1659,7 +1659,7 @@ async function launchOnce(
       for (const id of recoveredDrafts) {
         const entry = indexed?.find(({ attemptId }) => attemptId === id);
         const selector = entry ? publicationDraftHintSelector(entry, indexed ?? []) : id;
-        await ui.line('Open the email draft with ' + name + ' publish draft ' + selector + '.');
+        await ui.line('Open the email draft with ' + name + ' publish draft ' + selector);
       }
       if (unreadablePublicationReceipts) {
         indexSetupFailed = true;
@@ -1788,7 +1788,7 @@ async function launchOnce(
         return EXIT.setup;
       }
       try {
-        await ui.line(`Relocating the results folder of attempt ${workflow.id}.`);
+        await ui.line(`Relocating the results folder of attempt ${workflow.id}`);
         // Lean checks keep their evidence in the folder they ran in, so an attempt with any is not relocated.
         if ((await savedVerificationAttempts(verificationRoot)).has(workflow.id)) {
           await ui.line(
@@ -2232,7 +2232,7 @@ async function launchOnce(
       if (unsent && unsent !== entry && !(latest && !entry) && !solveHost) await hostNeeds();
       if (!entry && (latest || unsent)) return latest ? EXIT.setup : EXIT.ok;
       if (!entry) {
-        if (solveHost) await ui.line(`Nothing to resume. Start with ${name} go.`);
+        if (solveHost) await ui.line(`Nothing to resume. Start with ${name} go`);
         else {
           await ui.line('Nothing to resume.');
           await hostNeeds();
@@ -2263,7 +2263,7 @@ async function launchOnce(
     } else {
       const routes = startRoutes(account);
       if (!routes.length) {
-        await ui.line(`No providers are enabled. Run ${name} setup.`);
+        await ui.line(`No providers are enabled. Run ${name} setup`);
         return EXIT.setup;
       }
       // Refused before anything is allocated: a started attempt keeps its routes, and one that cannot run
@@ -2394,7 +2394,7 @@ async function launchOnce(
         // another number: the number it runs under is said first.
         if (typeof command.target === 'number' && preview.targetNo !== command.target)
           await ui.line(
-            `CH-${command.target} is held by CH-${preview.targetNo}; this run is of CH-${preview.targetNo}.`
+            `CH-${command.target} is held by CH-${preview.targetNo}; this run is of CH-${preview.targetNo}`
           );
         // RC1: the warnings that need an answer before a start: every go-v2.50 warning (a proof on record, a
         // resolution, a settled or unlisted entry, a flagged statement, a duplicate, 5 stars). A repeat by the
@@ -3899,7 +3899,7 @@ async function launchOnce(
         return EXIT.setup;
       case 'blocked':
         await ui.line(
-          `A task cannot continue on this machine (${stop.detail ?? stop.reason}). Fix it, then run ${name} resume.`
+          `A task cannot continue on this machine (${stop.detail ?? stop.reason}). Fix it, then run ${name} resume`
         );
         return EXIT.setup;
       case 'decision_refused':
@@ -3950,7 +3950,7 @@ async function launchOnce(
         // start, with its own allowances and the account's current routes.
         if (command.kind === 'resume') {
           await ui.outro(
-            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target} to start CH-${target}.`
+            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target} to start it.`
           );
           return signal.aborted ? EXIT.interrupted : EXIT.ok;
         }
@@ -4630,7 +4630,7 @@ async function launchOnce(
         return null;
       }
       if (!(await resultsPathAllowed(destination))) {
-        await ui.line('Choose a Linux directory with ' + name + ' sync --path.');
+        await ui.line('Choose a Linux directory with ' + name + ' sync --path <directory>');
         return null;
       }
       // go-v2.52: a sign-in from before then is not handed every stored Lean check, so its exports are kept as written.
@@ -5033,17 +5033,19 @@ async function launchOnce(
       if (error.code === 'DEV_MODE_UNAVAILABLE') {
         await ui.line(
           releaseBuild
-            ? `Sign-in is not available at ${context.profile.backendOrigin}. Try ${name} login again later.`
+            ? `Sign-in is not available at ${context.profile.backendOrigin} right now. Try ${name} login again later.`
             : 'The local backend has not enabled development login. Enable its explicit development mode before retrying login.'
         );
         return EXIT.connectivity;
       }
       if (['AUTH_EXPIRED', 'AUTH_REVOKED', 'AUTH_REQUIRED'].includes(error.code)) {
-        await ui.line(
-          attempted
-            ? `Your session has ended. Run ${name} login, then ${name} resume. Retained work is kept.`
-            : `Run ${name} login to begin. The service rejected this ${releaseBuild ? '' : 'development '}session; retained work is kept.`
-        );
+        if (attempted) {
+          await ui.line('Your session has ended. Retained work is kept.');
+          await ui.line(`Run ${name} login, then ${name} resume`);
+        } else
+          await ui.line(
+            `Run ${name} login to begin. The service rejected this ${releaseBuild ? '' : 'development '}session; retained work is kept.`
+          );
         return EXIT.setup;
       }
       // go-v2.54 (#164): a refusal for maintenance says when to come back, in the window's own words.

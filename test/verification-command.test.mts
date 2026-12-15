@@ -1024,14 +1024,14 @@ test('#156: verify selects a renumbered target by its current number; a former o
   // The former number starts nothing; the last line names the number to use.
   f.shown.length = 0;
   assert.equal(await f.run('CH-40', true), EXIT.usage, f.shown.join('\n'));
-  assert.equal(f.shown.at(-1), 'CH-40 is now CH-220193. Run ch verify CH-220193.');
+  assert.equal(f.shown.at(-1), 'CH-40 is now CH-220193. Run ch verify CH-220193');
   // A bare number is a run number; when no public run has it, the participant's own attempt on CH-N is named.
   f.lease.targetMissing = true;
   f.shown.length = 0;
   assert.equal(await f.run('220193'), EXIT.usage);
   assert.deepEqual(f.shown.slice(-2), [
     'No public run 220193 was found.',
-    'To verify your attempt on CH-220193, run ch verify CH-220193.',
+    'To verify your attempt on CH-220193, run ch verify CH-220193',
   ]);
   assert.equal(f.startBodies.length, 0);
   assert.equal(f.requests.length, 0);
@@ -1151,7 +1151,7 @@ test('HW-C2: a result ID finds the result too; refusals, a missing run and the s
   assert.match(f.shown.at(-1)!, /has no candidate proof to verify/);
   f.lease.target.refusal = 'not_allowed';
   assert.equal(await f.run('17'), EXIT.setup);
-  assert.match(f.shown.at(-1)!, /needs a signed-in account\. Run ch login\./);
+  assert.match(f.shown.at(-1)!, /needs a signed-in account\. Run ch login$/);
   f.lease.targetMissing = true;
   assert.equal(await f.run('18'), EXIT.usage);
   assert.equal(f.shown.at(-1), 'No public run 18 was found.');
