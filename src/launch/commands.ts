@@ -53,6 +53,7 @@ import {
   runPreviewText,
   type NoveltyCheck,
   type NoveltyLane,
+  subfieldDiscipline,
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import type { CliContext } from '../context.ts';
@@ -223,7 +224,14 @@ export type LaunchCommand =
   | { kind: 'publish'; all?: boolean; draftAttemptId?: string; formalizer?: ClientProvider }
   | { kind: 'check'; novelty?: true; verify?: true; publish?: true }
   | { kind: 'novelty' | 'verify'; selector: string | null; yes: boolean; formalizer?: ClientProvider }
-  | { kind: 'go'; path: string | null; workTypes?: readonly string[]; fields?: readonly string[]; choose?: true }
+  | {
+      kind: 'go';
+      path: string | null;
+      workTypes?: readonly string[];
+      fields?: readonly string[];
+      subfields?: readonly string[];
+      choose?: true;
+    }
   | {
       kind: 'run';
       target: string | number;
@@ -331,6 +339,28 @@ export const outdatedLine = (profile: Pick<BuildProfile, 'kind'>, name: string, 
   profile.kind === 'release'
     ? `This ${name} is out of date: ${standalone ? `install the latest standalone archive from ${STANDALONE_RELEASES}` : 'run npm i -g coldharvest'}`
     : `This ${name} is out of date: run pnpm install:local in your checkout`;
+/** The one-off selection, as said before the start (#51, #189). */
+export function scoutingLine({
+  workTypes,
+  fields,
+  subfields = [],
+}: {
+  workTypes: string[];
+  fields: string[];
+  subfields?: string[];
+}) {
+  const keys = (list: readonly string[]) => list.map((key) => sanitizeTerminalText(key)).join(', ');
+  const narrowed = new Set(subfields.map(subfieldDiscipline));
+  const whole = fields.filter((key) => !narrowed.has(key));
+  const where = subfields.length
+    ? [
+        `${subfields.length === 1 ? 'subfield' : 'subfields'} ${keys(subfields)}`,
+        ...(whole.length ? [`all of ${whole.length === 1 ? 'field' : 'fields'} ${keys(whole)}`] : []),
+      ].join(', and ')
+    : `${fields.length === 1 ? 'field' : `${fields.length} fields:`} ${keys(fields)}`;
+  return `This attempt scouts in ${workTypes.length === 1 ? 'work type' : 'work types'} ${keys(workTypes)} and ${where}. Your saved work types and fields are unchanged.`;
+}
+
 /** U1b (go-v2.33): why an attempt paused, in plain words; null for a reason this client does not know. */
 export function pauseWords(reason: string | null): string | null {
   switch (reason) {
@@ -551,11 +581,12 @@ async function launchOnce(
     const options = [
       ...(command.workTypes ?? []).map((key) => ['--work-type', key] as const),
       ...(command.fields ?? []).map((key) => ['--field', key] as const),
+      ...(command.subfields ?? []).map((key) => ['--subfield', key] as const),
     ];
     if (!options.length) return choose;
     return options.every(([, key]) => /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(key))
       ? `${choose} ${options.map(([option, key]) => `${option} ${key}`).join(' ')}`
-      : `${choose} with the same --work-type and --field options`;
+      : `${choose} with the same --work-type${command.subfields?.length ? ', --field and --subfield' : ' and --field'} options`;
   };
   const retry = () => {
     switch (command.kind) {
@@ -2527,14 +2558,15 @@ async function launchOnce(
       }
       // A one-off selection (#51) is settled against the registries before anything is allocated: what is
       // named must be available, and the half that is not named is the stored one. Settings are not changed.
-      let scouting: { workTypes: string[]; fields: string[] } | null = null;
-      if (command.kind === 'go' && (command.workTypes?.length || command.fields?.length)) {
+      let scouting: { workTypes: string[]; fields: string[]; subfields?: string[] } | null = null;
+      if (command.kind === 'go' && (command.workTypes?.length || command.fields?.length || command.subfields?.length)) {
         const registries = await ui.request('Reading the registries…', 'Registries read.', () =>
           readRegistries(service, receipt, signal)
         );
         const override = scoutingOverride(registries, account.settings.preferences, {
           workTypes: command.workTypes ?? [],
           fields: command.fields ?? [],
+          subfields: command.subfields ?? [],
         });
         if (!override.ok) {
           await ui.line(
@@ -2547,16 +2579,7 @@ async function launchOnce(
         for (const { kind, key } of override.dropped)
           await ui.line(`No longer available, and not used: ${kind} ${sanitizeTerminalText(key)}.`);
         scouting = override.scouting;
-        await ui.line(
-          `This attempt scouts in ${scouting.workTypes.length === 1 ? 'work type' : 'work types'} ${scouting.workTypes
-            .map((key) => sanitizeTerminalText(key))
-            .join(
-              ', '
-            )} and ${scouting.fields.length === 1 ? 'field' : `${scouting.fields.length} fields:`} ${scouting.fields
-            .map((key) => sanitizeTerminalText(key))
-            .join(', ')}. Your saved work types and fields are unchanged.`,
-          Number.MAX_SAFE_INTEGER
-        );
+        await ui.line(scoutingLine(scouting), Number.MAX_SAFE_INTEGER);
       }
       let text: string | null = null;
       if (command.kind === 'target') {
@@ -3539,6 +3562,21 @@ async function launchOnce(
       if (down) {
         await ui.line(`${down} Nothing was started.`);
         return EXIT.connectivity;
+      }
+      // #189 (go-v2.58): the service is the authority on which subfields exist; one it does not know starts nothing.
+      const unknownSubfields =
+        error.code === 'BAD_REQUEST' &&
+        !!(request as { scouting?: { subfields?: unknown[] } | null }).scouting?.subfields?.length &&
+        /^unknown subfields?:/iu.exec(error.serverMessage ?? '');
+      if (unknownSubfields) {
+        const named = (error.serverMessage ?? '')
+          .slice(unknownSubfields[0].length)
+          .trim()
+          .replace(/[.\s]+$/u, '');
+        await ui.line(
+          `Not an available subfield: ${sanitizeTerminalText(named, { maxLength: 400 })}. Nothing was started. A subfield is spelled <field>.<subfield>, as on the ColdHarvest homepage, for example mathematics.combinatorics.`
+        );
+        return EXIT.usage;
       }
       // go-v2.46: a hint the service cannot keep (past the author's retained storage) is the participant's to change.
       if (error.code === 'BODY_TOO_LARGE' && (request as { hint?: unknown }).hint) {
@@ -4734,7 +4772,18 @@ async function launchOnce(
     const rows: CardRow[] = [];
     // An admin collection (`seed`) attempts nothing: it is reported as what it is, with its cycle count. #67 H02:
     // an attempt that ended without a research result says why, in plain words.
-    const ended = endLine(workflow, name);
+    // #189: an attempt scouted in fields or subfields named for it says its selection, not the saved settings, found
+    // nothing. Under `resume`, the journaled start shows a subfield selection (named fields are filled in like saved).
+    const sent =
+      command.kind !== 'go' && at ? ((await at.session.entry().catch(() => null))?.startRequest ?? null) : null;
+    const ended = endLine(
+      workflow,
+      name,
+      command.kind === 'go'
+        ? !!(command.fields?.length || command.subfields?.length)
+        : workflow.command === 'go' &&
+            !!(sent as { scouting?: { subfields?: unknown[] } } | null)?.scouting?.subfields?.length
+    );
     // R2: a re-critique reports its verdict, never a result headline of its own.
     const researched = !endedWithoutResearch(workflow) && workflow.command !== 'recritique';
     // A target whose standard is a disproof says "Refuted as stated". The card is read for that word only; a read

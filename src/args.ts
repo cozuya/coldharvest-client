@@ -1,6 +1,6 @@
 // Command-line parsing only: no terminal, filesystem, or network access happens here.
 import { parseProblemRef, transportLimits, type problemRefSchema } from '@coldharvest/contracts/go-v1';
-import { idSchema } from '@coldharvest/contracts/go-v2';
+import { idSchema, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
 import { isVerificationPrefix } from './launch/verification-selector.ts';
 import { displayToken } from './text.ts';
@@ -15,13 +15,15 @@ export type Command =
   | { readonly kind: 'version' }
   | { readonly kind: 'login' | 'setup' | 'logout' }
   // `path` is exactly what the user supplied; resolving it against the invocation cwd is separate.
-  // `workTypes` and `fields` are a one-off selection for this attempt (`--work-type KEY`, `--field KEY`,
-  // each repeatable); a list is present only when its option was given.
+  // `workTypes`, `fields` and `subfields` are a one-off selection for this attempt (`--work-type KEY`,
+  // `--field KEY`, `--subfield DISCIPLINE.SLUG`, each repeatable); a list is present only when its option was given.
   | {
       readonly kind: 'go';
       readonly path: string | null;
       readonly workTypes?: readonly string[];
       readonly fields?: readonly string[];
+      // #189 (go-v2.58): a subfield narrows its discipline to the subfields named; other disciplines count whole.
+      readonly subfields?: readonly string[];
       // `--choose`: after the ranking, ask which candidate to start (Start / Show other candidates) instead of
       // starting the top pick at once.
       readonly choose?: true;
@@ -110,6 +112,7 @@ interface Operands {
   readonly formalizer?: CommandProvider;
   readonly workTypes: readonly string[];
   readonly fields: readonly string[];
+  readonly subfields: readonly string[];
   readonly hint: string | null;
   readonly hintFile: string | null;
 }
@@ -128,7 +131,7 @@ function operands(
     acceptsSelection = false,
   }: { acceptsPath: boolean; acceptsFresh: boolean; acceptsSelection?: boolean }
 ) {
-  const selection = { '--work-type': new Set<string>(), '--field': new Set<string>() };
+  const selection = { '--work-type': new Set<string>(), '--field': new Set<string>(), '--subfield': new Set<string>() };
   const positionals: string[] = [];
   let path: string | null = null;
   let help = false;
@@ -202,13 +205,20 @@ function operands(
     } else if (acceptsFresh && arg === '--fresh') {
       if (fresh) return `\`${command}\` accepts --fresh only once.`;
       fresh = true;
-    } else if (acceptsSelection && /^--(?:work-type|field)(?:=|$)/.test(arg)) {
-      const option = arg.startsWith('--field') ? '--field' : '--work-type';
+    } else if (acceptsSelection && /^--(?:work-type|field|subfield)(?:=|$)/.test(arg)) {
+      const option = arg.startsWith('--subfield')
+        ? '--subfield'
+        : arg.startsWith('--field')
+          ? '--field'
+          : '--work-type';
       const value = arg === option ? args[++i] : arg.slice(option.length + 1);
       // The value is a registry key, taken exactly as given; a second mention of one key adds nothing.
       if (value === undefined || value.length === 0) return `\`${command} ${option}\` needs a key.`;
       if (value.length > SELECTION_KEY_LENGTH)
         return `\`${command} ${option}\` accepts a key of at most ${SELECTION_KEY_LENGTH} characters.`;
+      // Whether it exists is the service's to say; only its spelling is checked here.
+      if (option === '--subfield' && !subfieldKeySchema.safeParse(value).success)
+        return `\`${command} --subfield\` takes a key such as mathematics.combinatorics: a discipline, a dot and a subfield, in lowercase letters, digits and hyphens.`;
       selection[option].add(value);
       if (selection[option].size > SELECTION_KEYS)
         return `\`${command}\` accepts ${option} at most ${SELECTION_KEYS} times.`;
@@ -237,6 +247,7 @@ function operands(
     now,
     workTypes: [...selection['--work-type']],
     fields: [...selection['--field']],
+    subfields: [...selection['--subfield']],
     hint,
     hintFile,
   } satisfies Operands;
@@ -304,6 +315,7 @@ function commandFor(
     formalizer,
     workTypes,
     fields,
+    subfields,
     hint,
     hintFile,
   }: Operands
@@ -341,6 +353,7 @@ function commandFor(
         path: supplied,
         ...(workTypes.length ? { workTypes } : {}),
         ...(fields.length ? { fields } : {}),
+        ...(subfields.length ? { subfields } : {}),
         ...(choose ? { choose: true as const } : {}),
       });
     }

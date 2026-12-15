@@ -96,12 +96,15 @@ export const nothingLeftToRank = (workflow: Pick<Ended, 'status' | 'closeReason'
   !scoutFailed(workflow);
 
 /** The line that ends an attempt's report: complete, or why it ended without a research result. */
-export function endLine(workflow: Ended, name = 'coldharvest'): string {
+export function endLine(workflow: Ended, name = 'coldharvest', oneOff = false): string {
   const what =
     workflow.command === 'seed' ? 'Collection' : workflow.command === 'recritique' ? 'Re-critique' : 'Attempt';
   const reason = workflow.closeReason;
   if (scoutFailed(workflow))
     return `${what} ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run \`${name} go\` again to start a new attempt.`;
+  // #189: a one-off selection is never broadened, and its own options, not the settings, are what to change.
+  if (oneOff && workflow.status === 'completed' && reason === 'inventory_exhausted')
+    return `Nothing eligible matches your selection: no open problem in the selected fields and subfields is left in the seed inventory for this attempt. Nothing else was searched. Run \`${name} go\` with a wider selection.`;
   if (workflow.status === 'completed' && reason !== null && Object.hasOwn(nothingLeft, reason))
     return nothingLeft[reason]!(name);
   // go-v2.55: the plan refused the run's model (Mythos 5.2); this client has recorded it, so the same command again is

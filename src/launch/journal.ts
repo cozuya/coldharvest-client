@@ -231,7 +231,9 @@ const workspaceSchema = z.strictObject({
   creationId: idSchema.optional(),
 });
 const startRequestSchema = z.union([
-  goRequestSchema.extend({ client: storedClientSchema }),
+  // go-v2.58 refines the go request, which cannot then be extended. Its fields are kept, the scouting override with
+  // its own refinement among them; the request-level rule (no subfields with an internet search) held when it was sent.
+  z.strictObject({ ...goRequestSchema.shape, client: storedClientSchema }),
   collectionRequestSchema.extend({ client: storedClientSchema }),
   startRunRequestSchema.extend({ client: storedClientSchema }),
   startTargetRequestSchema.extend({ client: storedClientSchema }),

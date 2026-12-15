@@ -118,6 +118,14 @@ scout every field supply every active field, up to the contract's 100 keys for a
 that, the fields have to be named. The effective selection is on the invocation's plan and in every scout
 task's instructions.
 
+`go --subfield FIELD.SUBFIELD` (#189, go-v2.58; repeatable, at most 100) narrows a field to the subfields named,
+spelled as the homepage spells them (`mathematics.combinatorics`). A subfield names its field too, so `--field
+physics --subfield mathematics.combinatorics` is Combinatorics or any of Physics; an extra `--field mathematics` changes
+nothing. The client checks only the spelling and that the field is available; the service is the authority on which
+subfields exist and refuses an unknown one by name, and nothing starts. The selection holds through every scout
+cycle and retry and is never broadened: when nothing eligible is left, the attempt ends saying so ("Nothing eligible
+matches your selection"), with no internet search. Clients before 0.1.8 refuse `--subfield` as an unknown option.
+
 Receipts, expiry, per-account keys, preferences and disclosure versions live in
 `$XDG_CONFIG_HOME/coldharvest/local-development/accounts.json`, falling back to
 `~/.config/coldharvest/local-development/accounts.json` for absent/relative XDG_CONFIG_HOME.
@@ -2185,9 +2193,10 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `b1c9e3e0238fd6c929e35b845291c32ed5561994`, tree
-`8fdd2bb23aa785415a9f3c8c5fff55d6c7cf9c32` (go-v2.57; the post-solve novelty check stages GPT-6.1 Terra, so
-`live-gate serve --novelty` checks Terra). The previous pins were `41378bb88805daaf6e199db8954901ad0ad2842c` (go-v2.57:
+The current launch coupled pin is server `0ca0e92a62cb2bb3f6f8dc4459dda47ca34e5678`, tree
+`8a3c30ee1b5128b04987c4e178c122961e8755b2` (go-v2.58: `go --subfield`, #189). The previous pins were
+`b1c9e3e0238fd6c929e35b845291c32ed5561994` (go-v2.57; the post-solve novelty check stages GPT-6.1 Terra, so
+`live-gate serve --novelty` checks Terra), `41378bb88805daaf6e199db8954901ad0ad2842c` (go-v2.57:
 Lean is the gate; fidelity labels), `abb8fabcc52acb3435e77024bc0c82ec8cb8c728` (go-v2.56: whether Lean can state a novelty attempt's problem), `dd46a415f87655a477ab132de62e8dc07d963ba4` (go-v2.55: maintenance windows and preferred-model access), `b6026524077f9238a2f4ddf1ff016cac3bfe6572` (go-v2.53: stage time estimates), `c10fe00a4bfa1bb335152f496eb4f86c5a403431` (go-v2.52: a stronger Lean statement passes when the catalog problem's
 claim follows), `ff70e5f4633dc7267e5a33ea367bf87a2626ca82` (the MVP gate's server: go-v2.51; its
 migration 0049 registers the catalog's thirty disciplines, which the coupled fixtures reuse),

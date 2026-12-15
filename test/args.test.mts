@@ -277,3 +277,47 @@ test('go-v2.46: run takes one --hint and one --hint-file; no other command takes
   });
   for (const first of ['go', 'target', 'resume']) assert.match(usageError([first, '--hint', 'x']), /Unknown option/);
 });
+
+test('#189: go takes repeatable --subfield keys spelled <field>.<subfield>, and only go does', () => {
+  assert.deepEqual(
+    command([
+      'go',
+      '--field',
+      'mathematics',
+      '--field',
+      'physics',
+      '--subfield',
+      'mathematics.combinatorics',
+      '--subfield=computer-science.graph-algorithms',
+    ]),
+    {
+      kind: 'go',
+      path: null,
+      fields: ['mathematics', 'physics'],
+      subfields: ['mathematics.combinatorics', 'computer-science.graph-algorithms'],
+    }
+  );
+  assert.deepEqual(
+    command(['go', '--subfield', 'mathematics.combinatorics', '--subfield', 'mathematics.combinatorics']),
+    {
+      kind: 'go',
+      path: null,
+      subfields: ['mathematics.combinatorics'],
+    }
+  );
+  assert.match(usageError(['go', '--subfield']), /`go --subfield` needs a key/);
+  for (const key of [
+    'combinatorics',
+    'Mathematics.combinatorics',
+    'mathematics.',
+    '.combinatorics',
+    'math..x',
+    'a.b.c',
+  ])
+    assert.match(usageError(['go', '--subfield', key]), /takes a key such as mathematics\.combinatorics/, key);
+  const many = (count: number) => Array.from({ length: count }, (_, i) => ['--subfield', `mathematics.s${i}`]).flat();
+  assert.equal((command(['go', ...many(100)]) as unknown as { subfields: string[] }).subfields.length, 100);
+  assert.match(usageError(['go', ...many(101)]), /accepts --subfield at most 100 times/);
+  for (const name of ['run', 'target', 'resume', 'seed', 'setup'])
+    assert.match(usageError([name, '--subfield', 'mathematics.combinatorics']), /Unknown option/);
+});

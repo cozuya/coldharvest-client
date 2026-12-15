@@ -1,6 +1,7 @@
 // The server's registries (work types, fields, providers), read for `setup` and for `go` overrides. The
 // client keeps no list of its own: what can be selected is what the service says is active.
 import {
+  subfieldDiscipline,
   jsonArtifactRefSchema,
   parseResearchArtifact,
   registryFieldSchema,
@@ -187,7 +188,7 @@ export interface StoredSelection {
 export type ScoutingOverride =
   | {
       ok: true;
-      scouting: { workTypes: string[]; fields: string[] };
+      scouting: { workTypes: string[]; fields: string[]; subfields?: string[] };
       /** Stored entries that are no longer available, left out of the half the settings supplied. */
       dropped: { kind: 'work type' | 'field'; key: string }[];
     }
@@ -202,7 +203,7 @@ export type ScoutingOverride =
 export function scoutingOverride(
   registries: Registries,
   stored: StoredSelection,
-  named: { workTypes: readonly string[]; fields: readonly string[] }
+  named: { workTypes: readonly string[]; fields: readonly string[]; subfields?: readonly string[] }
 ): ScoutingOverride {
   const active = {
     'work type': workTypeChoices(registries).map((choice) => choice.value),
@@ -242,9 +243,33 @@ export function scoutingOverride(
   };
   const workTypes = half('work type', named.workTypes, stored.workTypes);
   if (!Array.isArray(workTypes)) return workTypes;
-  const fields = half('field', named.fields, stored.fields.selection === 'named' ? stored.fields.keys : null);
+  // #189: a subfield names its discipline too (`mathematics.combinatorics` is in `mathematics`), which the service
+  // then narrows to the subfields named; a discipline named with none of its subfields counts whole.
+  const subfields = [...new Set(named.subfields ?? [])];
+  const disciplines = [...new Set(subfields.map((key) => subfieldDiscipline(key)))];
+  const unplaced = disciplines.filter((key) => !active.field.includes(key));
+  if (unplaced.length)
+    return {
+      ok: false,
+      exit: 'usage',
+      message: `Not an available field for --subfield: ${subfields
+        .filter((key) => unplaced.includes(subfieldDiscipline(key)))
+        .join(', ')}. Nothing was started.`,
+    };
+  const fields = half(
+    'field',
+    [...new Set([...named.fields, ...disciplines])],
+    stored.fields.selection === 'named' ? stored.fields.keys : null
+  );
   if (!Array.isArray(fields)) return fields;
-  return { ok: true, scouting: { workTypes, fields }, dropped };
+  // The fields named and those the subfields name are one list, which the contract caps.
+  if (fields.length > selectionLimit)
+    return {
+      ok: false,
+      exit: 'usage',
+      message: `This selection names ${fields.length} fields with its subfields, and a one-off selection names at most ${selectionLimit}. Nothing was started.`,
+    };
+  return { ok: true, scouting: { workTypes, fields, ...(subfields.length && { subfields }) }, dropped };
 }
 
 /** The provider keys this client can run, and the access modes it has an adapter for. */

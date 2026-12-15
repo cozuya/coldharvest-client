@@ -49,6 +49,7 @@ import { launchMutation } from '../../src/launch/service.ts';
 import {
   addDiscipline,
   addInventory,
+  inventoryPartId,
   inventoryTitle,
   withLaunchCoupled,
   type LaunchFixture,
@@ -846,9 +847,10 @@ test('installed CLI / Fastify / isolated Mongo: go ranks the exported seed inven
       await addDiscipline(f, 'physics', 'Physics');
       await client.scenario(packagedScenario());
       const elsewhere = await client.run(['go', '--field', 'physics']);
+      // #189: a one-off selection is never broadened, and its end says so without the advice to widen the settings.
       assert.match(
         elsewhere,
-        /Nothing left to research: no eligible open problem in your fields is left in the seed inventory for this attempt\./
+        /Nothing eligible matches your selection: no open problem in the selected fields and subfields is left in the seed inventory for this attempt\./
       );
       assert.doesNotMatch(elsewhere, /Searching the internet|Scouting/);
       assert.equal((await scoutPrompts()).length, 2);
@@ -898,6 +900,141 @@ test('installed CLI / Fastify / isolated Mongo: go ranks the exported seed inven
       assert.deepEqual([request.targetSource, request.scouting.workTypes], ['inventory', [refuteClaimWorkType]]);
       assert.equal(last.workflow!.closeReason, 'inventory_work_types');
       assert.equal((await scoutPrompts()).length, 2);
+    },
+    { wallClock: true, inventory: 0 }
+  );
+});
+
+test('#189 installed go keeps to a one-off selection: unfiltered, one field, two fields, a subfield, mixed, empty and unknown', {
+  timeout: 900_000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const { fieldLookupKeys } = await import(
+        pathToFileURL(path.join(f.server.root, 'packages/db/src/launch/catalog.ts')).href
+      );
+      const labels = { mathematics: 'Mathematics', physics: 'Physics', biology: 'Biology' } as const;
+      for (const [key, label] of Object.entries(labels)) {
+        await addDiscipline(f, key, label);
+        await f
+          .collection('fields')
+          .updateOne({ key }, { $set: { lookupKeys: fieldLookupKeys({ key, label, aliases: [] }) } });
+      }
+      // The server's fixture (tests/launch-subfield-selection.integration.mts): a catalog subfield is known from ten
+      // menu entries, so Combinatorics has ten; Algebra and Optics have too few to be known.
+      const rows = (numbers: number[], discipline: keyof typeof labels, subfield: string | null) =>
+        addInventory(f, numbers, labels[discipline], (base) => ({
+          fields: { ...base.fields, original: [labels[discipline]], keys: [discipline], unmapped: [], subfield },
+        }));
+      const combinatorics = [1, 2, 10, 11, 12, 13, 14, 15, 16, 17];
+      await rows(combinatorics, 'mathematics', 'Combinatorics');
+      await rows([3], 'mathematics', 'Algebra');
+      await rows([4], 'mathematics', null);
+      await rows([5], 'physics', 'Optics');
+      await rows([6], 'biology', 'Genetics');
+      const all = [...combinatorics, 3, 4, 5, 6];
+
+      const client = await recoveryClient(f);
+      // The emulator answers each menu with full triage and picks its first part in sorted order (native-provider.mjs).
+      // The menu each attempt's scout was pinned to, as the service built it.
+      const menuOf = async (workflowId: string) => {
+        const scouts = await f
+          .collection('task_operations')
+          .find({ workflowId, 'profile.role': 'scout' })
+          .sort({ createdAt: 1 })
+          .toArray();
+        assert.ok(scouts.length, 'the attempt was given a scout');
+        const instructions = JSON.parse(
+          (
+            await readArtifactBytes(
+              f.service,
+              f.account.receipt,
+              scouts[0].instructions,
+              scouts[0].instructions.byteLength,
+              f.signal
+            )
+          ).toString('utf8')
+        );
+        return (instructions.context.targetSource.menu.entries as { partId: string }[]).map((e) => e.partId).sort();
+      };
+      const promoted = async () =>
+        new Set(
+          (await f.collection('inventory_promotions').find({}).toArray()).map((p: { partId: string }) => p.partId)
+        );
+      // Each selection: the menu holds exactly the selected problems not yet promoted by an earlier attempt, a
+      // problem from it is started, and the start request carries the selection as typed.
+      const selects = async (args: string[], expected: number[], scouting: object | null) => {
+        const before = await promoted();
+        const open = expected.map(inventoryPartId).filter((id) => !before.has(id));
+        const listed = expected.map(inventoryPartId).sort();
+        await client.scenario(packagedScenario());
+        const output = await client.run(['go', ...args]);
+        const last = (await client.invocations()).at(-1)!;
+        assert.deepEqual((last.startRequest as { scouting: unknown }).scouting, scouting, args.join(' '));
+        const menu = await menuOf(last.workflow!.id);
+        assert.ok(
+          menu.every((id) => listed.includes(id)) && open.every((id) => menu.includes(id)),
+          `${args.join(' ')}: menu ${menu.join(', ')}`
+        );
+        const now = [...(await promoted())].filter((id) => !before.has(id));
+        assert.deepEqual(now, [menu[0]], `${args.join(' ')} started the first problem on its menu`);
+        return output;
+      };
+      const stored = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const storedFields = (stored as { settings?: { preferences?: { fields?: { selection: string } } } }).settings
+        ?.preferences?.fields;
+
+      // 1. Unfiltered: the saved selection, exactly as before (setup's default scouts every field).
+      if (storedFields?.selection !== 'named') await selects([], all, null);
+      // 2. One field, counted whole.
+      await selects(['--field', 'physics'], [5], { workTypes: ['open_problem'], fields: ['physics'] });
+      // 3. Two fields.
+      await selects(['--field', 'physics', '--field', 'biology'], [5, 6], {
+        workTypes: ['open_problem'],
+        fields: ['physics', 'biology'],
+      });
+      // 4. A subfield alone names its field, narrowed to it.
+      const narrowed = await selects(['--subfield', 'mathematics.combinatorics'], combinatorics, {
+        workTypes: ['open_problem'],
+        fields: ['mathematics'],
+        subfields: ['mathematics.combinatorics'],
+      });
+      assert.match(narrowed, /This attempt scouts in work type open_problem and subfield mathematics\.combinatorics\./);
+      // 5. Mixed, as the homepage writes it: Combinatorics, or any of Physics. Problem 5 was started above, so a fresh
+      // Physics problem 7 has to be on this menu beside the Combinatorics ones.
+      await rows([7], 'physics', 'Optics');
+      await selects(
+        ['--field', 'mathematics', '--field', 'physics', '--subfield', 'mathematics.combinatorics'],
+        [...combinatorics, 5, 7],
+        { workTypes: ['open_problem'], fields: ['mathematics', 'physics'], subfields: ['mathematics.combinatorics'] }
+      );
+      // 6. A known subfield with nothing in it (a child field record): the attempt ends plainly at its start, with no
+      // scout and no search; nothing is broadened to the rest of Mathematics.
+      const mathematics = await f.collection('fields').findOne({ key: 'mathematics' });
+      const child = { key: 'mathematics.number-theory', label: 'Mathematics / Number theory', aliases: [] };
+      await f.collection('fields').insertOne({
+        ...mathematics,
+        _id: randomUUID(),
+        ...child,
+        lookupKeys: fieldLookupKeys(child),
+        parentIds: [mathematics._id],
+      });
+      const empty = await client.run(['go', '--subfield', 'mathematics.number-theory']);
+      assert.match(
+        empty,
+        /Nothing eligible matches your selection: no open problem in the selected fields and subfields is left in the seed inventory for this attempt\. Nothing else was searched\./
+      );
+      assert.doesNotMatch(empty, /Searching the internet|setup/);
+      const ended = (await client.invocations()).at(-1)!.workflow!;
+      assert.deepEqual([ended.status, ended.closeReason], ['completed', 'inventory_exhausted']);
+      assert.equal(await f.collection('task_operations').countDocuments({ workflowId: ended.id }), 0);
+      // 7. A subfield the service does not know (Algebra has one entry) starts nothing, and says so by name.
+      const attempts = (await client.invocations()).length;
+      const unknown = await client.run(['go', '--subfield', 'mathematics.algebra'], { code: 2 });
+      assert.match(unknown, /Not an available subfield: mathematics\.algebra\. Nothing was started\./);
+      assert.equal(await f.collection('workflows').countDocuments({ status: 'active' }), 0);
+      assert.ok((await client.invocations()).length <= attempts + 1);
     },
     { wallClock: true, inventory: 0 }
   );

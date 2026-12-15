@@ -12,9 +12,12 @@ import type { LaunchFixture } from './launch-coupled.mts';
 
 // The exporter of seed #3 / server #93: the server's inventory rows, refresh lifecycle and CH write guards. Seed
 // 1569ac2 (origin/mvp-math, the code of the real export; 8c8fde9 vendors the server's 0047 inventory validator, which
-// every launch database since 0047 carries); 91d8561 checked only the 0018 validator.
-export const SEED_COMMIT = '1569ac210491762463e6c1f1bb53bbb80b223115';
-export const SEED_TREE = 'e7c50e2af787f2233d1a08d32a999a81c6075648';
+// every launch database since 0047 carries); 91d8561 checked only the 0018 validator. #189 moves it to 7290b7b
+// (origin/mvp-math): server 0ca0e92 carries 0053-inventory-license, which the seed checks against when
+// SEED_CH_MIGRATION names it (seed 4ccea96).
+export const SEED_COMMIT = '7290b7bd7f4eb1a80c211fd23e2b2b76c083b203';
+export const SEED_TREE = 'a73ebf59c8952bb2cc276dd5173aa60474cb4a21';
+const SEED_MIGRATION = '0053-inventory-license';
 
 async function loadSeed() {
   const root = process.env.COLDHARVEST_TEST_SEED_ROOT;
@@ -27,6 +30,8 @@ async function loadSeed() {
     git('status', '--porcelain', '--untracked-files=no')
   )
     throw new Error('Coupled inventory tests require the clean pinned seed commit.');
+  // The exporter reads its target migration once, as its module loads.
+  process.env.SEED_CH_MIGRATION = SEED_MIGRATION;
   const load = (file: string) => import(pathToFileURL(path.join(root, file)).href);
   const [config, db, exporter, mongodb] = await Promise.all([
     load('scripts/config.mts'),

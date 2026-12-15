@@ -267,3 +267,80 @@ test('a one-off selection names available entries, and takes its other half from
     true
   );
 });
+
+test('#189: a subfield names its field, which the service narrows; other fields count whole', () => {
+  const stored = { workTypes: ['open_problem'], fields: { selection: 'named' as const, keys: ['physics'] } };
+  // Combinatorics, or any of Physics: the subfield's field is added, and the settings' fields are not used.
+  assert.deepEqual(
+    scoutingOverride(registries, stored, {
+      workTypes: [],
+      fields: ['physics'],
+      subfields: ['mathematics.combinatorics', 'mathematics.combinatorics'],
+    }),
+    {
+      ok: true,
+      scouting: {
+        workTypes: ['open_problem'],
+        fields: ['physics', 'mathematics'],
+        subfields: ['mathematics.combinatorics'],
+      },
+      dropped: [],
+    }
+  );
+  // Only a subfield: its field alone, not the stored ones.
+  assert.deepEqual(
+    scoutingOverride(registries, stored, { workTypes: [], fields: [], subfields: ['mathematics.combinatorics'] }),
+    {
+      ok: true,
+      scouting: { workTypes: ['open_problem'], fields: ['mathematics'], subfields: ['mathematics.combinatorics'] },
+      dropped: [],
+    }
+  );
+  // No subfield: exactly as before, with no subfields key.
+  assert.deepEqual(scoutingOverride(registries, stored, { workTypes: [], fields: ['physics'], subfields: [] }), {
+    ok: true,
+    scouting: { workTypes: ['open_problem'], fields: ['physics'] },
+    dropped: [],
+  });
+  // A subfield of a field that is not available starts nothing.
+  assert.deepEqual(
+    scoutingOverride(registries, stored, {
+      workTypes: [],
+      fields: [],
+      subfields: ['alchemy.stones', 'physics.optics'],
+    }),
+    {
+      ok: false,
+      exit: 'usage',
+      message: 'Not an available field for --subfield: alchemy.stones. Nothing was started.',
+    }
+  );
+});
+
+test('#189: the fields named and the fields their subfields name are one list, within the contract cap', () => {
+  const many = {
+    ...registries,
+    fields: Array.from({ length: selectionLimit + 1 }, (_, i) => ({
+      ...registries.fields[0]!,
+      id: `f-${i}`,
+      key: `field-${i}`,
+      label: `Field ${i}`,
+      parentIds: [],
+    })),
+  };
+  const stored = { workTypes: ['open_problem'], fields: { selection: 'all_active' as const } };
+  const named = Array.from({ length: selectionLimit }, (_, i) => `field-${i}`);
+  assert.equal(scoutingOverride(many as never, stored, { workTypes: [], fields: named, subfields: [] }).ok, true);
+  assert.deepEqual(
+    scoutingOverride(many as never, stored, {
+      workTypes: [],
+      fields: named,
+      subfields: [`field-${selectionLimit}.optics`],
+    }),
+    {
+      ok: false,
+      exit: 'usage',
+      message: `This selection names ${selectionLimit + 1} fields with its subfields, and a one-off selection names at most ${selectionLimit}. Nothing was started.`,
+    }
+  );
+});

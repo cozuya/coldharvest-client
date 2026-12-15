@@ -204,3 +204,33 @@ test('a related target distinction is shown as written, line breaks included (#6
   assert.ok(at >= 0, lines.join('\n'));
   assert.ok(lines.slice(at).join('\n').includes('  first line\n  second line'), lines.slice(at, at + 4).join('\n'));
 });
+
+test('#189: a one-off selection with nothing eligible says so, without the advice to widen the settings', () => {
+  const line = endLine(end('completed', 'inventory_exhausted', 'go'), 'ch', true);
+  assert.match(
+    line,
+    /^Nothing eligible matches your selection: .+Nothing else was searched\. Run `ch go` with a wider selection\.$/
+  );
+  assert.doesNotMatch(line, /setup/);
+  // A failed scout is still said as the failure, and other ends are unchanged.
+  assert.match(
+    endLine(end('completed', 'inventory_work_types', 'go'), 'ch', true),
+    /selected work type has no seed inventory/
+  );
+});
+
+test('#189: the selection line names subfields and the fields that count whole', async () => {
+  const { scoutingLine } = await import('../src/launch/commands.ts');
+  assert.equal(
+    scoutingLine({
+      workTypes: ['open_problem'],
+      fields: ['physics', 'mathematics'],
+      subfields: ['mathematics.combinatorics'],
+    }),
+    'This attempt scouts in work type open_problem and subfield mathematics.combinatorics, and all of field physics. Your saved work types and fields are unchanged.'
+  );
+  assert.equal(
+    scoutingLine({ workTypes: ['open_problem'], fields: ['physics', 'mathematics'] }),
+    'This attempt scouts in work type open_problem and 2 fields: physics, mathematics. Your saved work types and fields are unchanged.'
+  );
+});

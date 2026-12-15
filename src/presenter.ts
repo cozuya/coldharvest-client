@@ -101,6 +101,8 @@ export function presentHelp(context: CliContext): void {
     '                       Writes its results folder at [path], or coldharvest-<target>-<run> here.',
     '                       --work-type KEY and --field KEY (each repeatable) scout this one attempt',
     '                       within the named work types and fields; your settings are not changed.',
+    '                       --subfield FIELD.SUBFIELD (repeatable, e.g. mathematics.combinatorics)',
+    '                       narrows its field to the subfields named; other fields count whole.',
     '                       It starts the top-ranked candidate at once; --choose asks first when',
     '                       prompts are interactive (Start, or Show other candidates).',
     '  run <CH-number or problem ID> [--fresh] [--yes] [--hint <text>] [--hint-file <path>]',
