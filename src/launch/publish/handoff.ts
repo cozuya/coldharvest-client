@@ -20,13 +20,13 @@ type HandoffUi = Pick<LocalUi, 'line' | 'path'>;
 
 const missingHistory =
   'The saved publication needs its linked check history. Run coldharvest sync and try the draft again.';
-export const noPublicationOutreach = 'No author or poser could be read from the source; no email draft was written.';
+export const noPublicationOutreach =
+  'No author or poser could be read from the source. No draft created or email sent.';
 /**
  * go-v2.57 (owner via main, 2026-12-14): no one is contacted about a result whose statement is in question, so a
  * statement labelled weaker, different or disputed is published without an email draft.
  */
-export const outreachNotOffered =
-  'Outreach is offered for results whose statement matches the problem; no email draft was written.';
+export const outreachNotOffered = 'The statement match is in question. No draft created or email sent.';
 /** Where the reason is not known (a recovered publication), only the fact. */
 export const noPublicationDraft = 'This publication has no email draft.';
 export function outreachOffered(label: string | undefined) {
@@ -221,6 +221,7 @@ export async function savePublicationHandoff(
         ? 'Existing email draft'
         : 'Email draft saved'
   );
+  await ui.line('The draft is local. No email sent.');
   const missing = publication.email.to.filter(({ email }) => !email).length;
   if (!publication.email.to.length) await ui.line('Verify the paper authors and their addresses before sending.');
   else if (missing > 0) {

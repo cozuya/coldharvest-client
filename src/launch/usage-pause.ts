@@ -27,13 +27,13 @@ export function remaining(ms: number): string {
   if (hours) return rest ? `${hours} h ${rest} min` : `${hours} h`;
   return `${rest} min`;
 }
-/** The participant's line for one provider's stop at its usage limit. */
-export function usageStopLine(stop: UsageStop, name: string, timeZone?: string): string {
+/** One line per affected provider. The entire group shares one recovery command. */
+export function usageStopLine(stop: UsageStop, timeZone?: string): string {
   const provider = providerName(stop.provider);
-  if (stop.mode === 'api_key') return `Your ${provider} API credit ran out. Add credit, then run ${name} resume`;
+  if (stop.mode === 'api_key') return `${provider} API credit ran out. Add credit before continuing.`;
   return stop.resetsAt
-    ? `You've hit your ${provider} usage limit (resets ${resetTime(stop.resetsAt, timeZone)}). Your work is saved: run ${name} resume then.`
-    : `You've hit your ${provider} usage limit. Your work is saved: run ${name} resume when your usage resets.`;
+    ? `${provider} usage limit · resets ${resetTime(stop.resetsAt, timeZone)} local time`
+    : `${provider} usage limit · reset time unknown. Wait for the limit to reset.`;
 }
 /**
  * The subscription usage reset an attempt the service paused for its usage limit still waits on: the latest reset
@@ -90,8 +90,7 @@ export function usageWaitLine(
   timeZone?: string
 ): string {
   return (
-    `You've hit your ${providerName(waiting.provider)} usage limit (resets ${resetTime(waiting.resetsAt, timeZone)}, ` +
-    `in ${remaining(Date.parse(waiting.resetsAt) - now)}). Your work is saved: run ${name} resume then, or ` +
-    `${name} resume --now to try sooner. Nothing was started.`
+    `${providerName(waiting.provider)} usage limit · resets ${resetTime(waiting.resetsAt, timeZone)} local time ` +
+    `(in ${remaining(Date.parse(waiting.resetsAt) - now)}). Nothing started. Use ${name} resume --now to try sooner.`
   );
 }

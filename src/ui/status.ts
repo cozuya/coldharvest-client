@@ -36,18 +36,20 @@ type Row = {
   effectiveEffort: string | null;
 };
 /** A lane of a live step: one provider's (or one part's) share of the work, with its own timer. */
+export type LaneEnd = SpinnerEnd | 'skip';
 export type LaneView = {
   readonly name: string;
   readonly state: string;
   /** Null while the lane is untimed (waiting its turn): it shows no symbol and no time. */
   readonly started: number | null;
   readonly ended: number | null;
-  readonly end: SpinnerEnd | null;
+  readonly end: LaneEnd | null;
   /** Client #41: live progress text, cut to the row when drawn instead of wrapping (so any resize still fits). */
   readonly fit?: boolean;
 };
 type Step = {
   label: string;
+  subject: string;
   started: number;
   lanes: Map<string, LaneView>;
   footer: string | null;
@@ -70,10 +72,12 @@ const REDRAW_MS = 250;
 const safe = (text: string) => sanitizeTerminalText(text, { maxLength: 256 });
 /** Pads to `cells` terminal cells (wide characters count twice). */
 const pad = (text: string, cells: number) => text + ' '.repeat(Math.max(0, cells - textCells(text)));
-export function laneSymbol(end: SpinnerEnd): string {
+export function laneSymbol(end: LaneEnd): string {
+  if (end === 'skip') return unicode ? '–' : '-';
   return end === 'success' ? (unicode ? '✓' : '+') : end === 'cancel' ? (unicode ? '■' : 'x') : unicode ? '✗' : 'x';
 }
-export function styledLaneSymbol(end: SpinnerEnd): string {
+export function styledLaneSymbol(end: LaneEnd): string {
+  if (end === 'skip') return styleText('cyan', laneSymbol(end));
   return styleText(end === 'success' ? 'green' : 'red', laneSymbol(end));
 }
 // Provider metadata arrives before evidence can be checked for private prompt echoes.
@@ -191,16 +195,16 @@ export class StatusBoard {
     return event.complete && !previous?.complete ? this.transferLine(event.direction) : null;
   }
   /** Opens a live step; its row shows the label and a growing timer until it is closed. */
-  openStep(label: string): number {
+  openStep(label: string, subject = ''): number {
     const id = this.nextStep++;
-    this.steps.set(id, { label, started: this.now(), lanes: new Map(), footer: null });
+    this.steps.set(id, { label, subject, started: this.now(), lanes: new Map(), footer: null });
     return id;
   }
   /**
    * Adds or updates a lane. Its timer starts when it is first timed (by default on first sight); an end
    * freezes it with the end's symbol. An untimed lane that ends shows its symbol but no time.
    */
-  lane(id: number, name: string, state: string, end: SpinnerEnd | null = null, timed = true, fit = false) {
+  lane(id: number, name: string, state: string, end: LaneEnd | null = null, timed = true, fit = false) {
     const step = this.steps.get(id);
     if (!step) return;
     const previous = step.lanes.get(name);
@@ -361,6 +365,11 @@ export class StatusBoard {
           : bar + ' '.repeat(indent) + (index === 0 ? colour(part, mark) : part)
       )
     );
+    // A solve and its critique can overlap. Pin the selected problem only once. On short terminals
+    // the lanes and their timers take priority over this reminder of the durable target card.
+    const subject = [...this.steps.values()].find((step) => step.subject)?.subject;
+    if (subject && rendered.length + 2 < (this.output.rows ?? 24))
+      rendered.unshift(bar + styleText('cyan', truncateCells(safe(subject), columns - 4)));
     // A guide line separates the region from the durable output above it, as Clack's spinner does.
     rendered.unshift(styleText('gray', unicode ? S_BAR : '|'));
     // Reserve the final blank line. Oversized live regions cannot be erased once

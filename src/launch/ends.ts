@@ -125,18 +125,11 @@ export function endedWithoutResearch(workflow: Pick<LaunchWorkflow, 'status' | '
   );
 }
 
-/**
- * C4: research is public. A release build's origin is the website, where a target's page lists its runs once public
- * reads include them: a run that dispatched a solve, once it has ended and started at least 30 minutes ago (the
- * service's `publicRunFilter`). A development build has no website origin and shows none.
- */
+/** A release build can link the target regardless of the run's current visibility. */
 export function publicPageRows(
   profile: Pick<BuildProfile, 'kind' | 'backendOrigin'>,
   targetNo: number | null
 ): CardRow[] {
   if (profile.kind !== 'release' || targetNo === null) return [];
-  return [
-    { label: 'Public page', value: new URL(`/catalog/${targetNo}`, profile.backendOrigin).href, exact: true },
-    'A run that reaches its solve appears there once it has ended, and no sooner than 30 minutes after it started.',
-  ];
+  return [{ label: 'Public page', value: new URL(`/catalog/${targetNo}`, profile.backendOrigin).href, exact: true }];
 }

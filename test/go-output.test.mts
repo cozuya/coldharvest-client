@@ -5,7 +5,7 @@ import { GoProgress, progressCounts } from '../src/launch/go-progress.ts';
 import {
   continuationStep,
   headlinePartial,
-  nextCommands,
+  runAction,
   outcomeWords,
   resultHeadline,
   solveOutcomeWords,
@@ -111,7 +111,7 @@ test('without a terminal, go progress is one line per phase start, lane end and 
     'Solving · OpenAI: working',
     'Solving · OpenAI: returned',
     'Solving · Anthropic: returned',
-    'Solved',
+    'Solver finished',
     'Critiquing…',
     'Critiquing · OpenAI: working',
     'Critiquing · OpenAI: stopped',
@@ -136,7 +136,7 @@ for (const columns of [60, 100])
     assert.match(lines, /◇ {2}Scouted 3 candidates · Anthropic 6m 40s\n/);
     assert.match(lines, /◇ {2}Selected candidate 2 of 3 · 1m 31s\n/);
     assert.match(lines, /◇ {2}Solve brief prepared · Anthropic 3m 2s\n/);
-    assert.match(lines, /◇ {2}Solved · Anthropic 21m 5s · OpenAI 4m 18s\n/);
+    assert.match(lines, /◇ {2}Solver finished · Anthropic 21m 5s · OpenAI 4m 18s\n/);
     assert.match(lines, /■ {2}Critiquing · stopped · OpenAI 32s\n/);
     // Nothing of the old crawl: no running/returned pairs or token counts.
     assert.doesNotMatch(lines, /running…|returned\.|tokens:/);
@@ -378,10 +378,14 @@ test('the results headline says whether the standard was met, in words', () => {
   const twoKinds = [result('standard_met', 'supports', 'exact'), result('partial', 'supports', null)];
   assert.deepEqual(resultHeadline(twoKinds), {
     tone: 'success',
-    title: 'Solved as stated — the critique supports it (exact target match)',
+    title: 'Solved as stated · supported by critique',
     complete: false,
   });
   assert.equal(resultHeadline([result('standard_met', 'blocking_objection', 'exact')])?.tone, 'warning');
+  assert.equal(
+    resultHeadline([result('standard_met', 'supports', 'implies_target')])?.title,
+    'Solved as stated · supported by critique (implies target)'
+  );
   assert.equal(
     resultHeadline([result('standard_met', 'supports', 'weaker')])?.title,
     'Claimed solved as stated, not confirmed — review: supports, target match: weaker'
@@ -390,11 +394,15 @@ test('the results headline says whether the standard was met, in words', () => {
     resultHeadline([result('partial', 'inconclusive', null)])?.title,
     'Partial progress — review: inconclusive'
   );
+  assert.equal(
+    resultHeadline([result('partial', 'supports', 'weaker')])?.title,
+    'Partial progress — this run left the full problem open'
+  );
   assert.equal(resultHeadline([result('not_met', 'supports', null)])?.title, 'Not solved');
   // The owner's outcome words (2026-12-09): a refute_claim target's met standard is a refutation as stated.
   assert.equal(
     resultHeadline([result('standard_met', 'supports', 'exact')], true)?.title,
-    'Refuted as stated — the critique supports it (exact target match)'
+    'Refuted as stated · supported by critique (exact target match)'
   );
   assert.equal(
     resultHeadline([result('standard_met', 'inconclusive', 'exact')], true)?.title,
@@ -419,14 +427,14 @@ test('the results headline says whether the standard was met, in words', () => {
   assert.equal(resultHeadline(same)?.complete, true);
   assert.deepEqual(resultRows(same, true), []);
   assert.deepEqual(resultRows(twoKinds, resultHeadline(twoKinds)!.complete), [
-    { label: 'Result', value: 'solved as stated; review: supports; target match: exact' },
-    { label: 'Result', value: 'partial progress; review: supports' },
+    { label: 'Result', value: 'solved as stated · supported · exact match' },
+    { label: 'Result', value: 'partial progress · supported' },
   ]);
   // A partial headline does not hide a different target match; a closed attempt (no headline) shows its results.
   const different = [result('partial', 'supports', 'different'), result('partial', 'supports', 'different')];
   assert.equal(resultHeadline(different)?.complete, false);
   assert.deepEqual(resultRows(different, false), [
-    { label: 'Result', value: 'partial progress; review: supports; target match: different (2 results)' },
+    { label: 'Result', value: 'partial progress · supported · different match (2 results)' },
   ]);
 });
 
@@ -437,9 +445,12 @@ test('difficulty and the record show only when there is something to say', () =>
     { label: 'Record', value: '2 attempts on this target; standing outcome: solved as stated' },
   ]);
   // Offered only when the service names an eligible result (its rule differs by work type).
-  assert.equal(nextCommands('ch', 'CH-61', true), 'Next: ch novelty CH-61 · ch verify CH-61 · ch publish');
-  assert.equal(nextCommands('ch', 'CH-61', true, false), 'Next: ch novelty CH-61');
-  assert.equal(nextCommands('ch', '1234abcd', true), 'Next: ch novelty 1234abcd · ch verify 1234abcd · ch publish');
+  assert.deepEqual(runAction('ch', 'CH-61', false, null), {
+    label: 'Search for earlier work on this result',
+    command: 'ch novelty CH-61',
+  });
+  assert.equal(runAction('npx coldharvest', '1234abcd', false, null)?.command, 'npx coldharvest novelty 1234abcd');
+  assert.equal(runAction('coldharvest', 'CH-61', true, null)?.command, 'coldharvest login');
   assert.deepEqual(
     summaryRows({
       ...summary,
@@ -457,8 +468,8 @@ test('difficulty and the record show only when there is something to say', () =>
     }),
     [{ label: 'Difficulty', value: 'Estimated 3.5/5 · Demonstrated: partial · Critique: supports · Lean: conditional' }]
   );
-  assert.equal(nextCommands('ch', 'CH-61', false), null);
-  assert.equal(nextCommands('ch', null, true), null);
+  assert.equal(runAction('ch', null, false, null), null);
+  assert.equal(runAction('ch', null, true, null), null);
 });
 
 test("a critique beside the other provider's solve keeps both steps live until each settles", async () => {
@@ -484,7 +495,7 @@ test("a critique beside the other provider's solve keeps both steps live until e
     // The step is named, so OpenAI's solve is not read as part of the critique printed above it.
     'Solving · OpenAI: stopped',
     'Critiquing · Anthropic: returned',
-    'Solved (OpenAI stopped)',
+    'Solver finished (OpenAI stopped)',
     'Critiqued',
   ]);
 });
@@ -586,7 +597,7 @@ test('a receipt resume recovers without running the task again is still reported
     'Solving · Anthropic: returned (evidence only)',
     'Critiquing…',
     'Critiquing · OpenAI: stopped',
-    'Solved (Anthropic kept as evidence only)',
+    'Solver finished (Anthropic kept as evidence only)',
     'Critiquing · stopped',
   ]);
 });
@@ -597,20 +608,17 @@ test('a result row never shows an unconfirmed claim of the standard as met, even
   const mixed = [result('standard_met', 'supports', 'exact'), result('standard_met', 'blocking_objection', 'exact')];
   assert.equal(resultHeadline(mixed)?.tone, 'success');
   assert.deepEqual(resultRows(mixed, resultHeadline(mixed)!.complete), [
-    { label: 'Result', value: 'solved as stated; review: supports; target match: exact' },
+    { label: 'Result', value: 'solved as stated · supported · exact match' },
     {
       label: 'Result',
-      value: 'claimed solved as stated, not confirmed; review: blocking objection; target match: exact',
+      value: 'claimed solved as stated, not confirmed · review: blocking objection · exact match',
     },
   ]);
 });
 
 test('#156 HW-C1 4: a met result whose target card could not be read is said in neutral words', () => {
   const met = [{ id: 'r', taskId: 't', outcome: 'standard_met', review: 'supports', targetMatch: 'exact' } as never];
-  assert.equal(
-    resultHeadline(met, null)?.title,
-    'Standard met as stated — the critique supports it (exact target match)'
-  );
+  assert.equal(resultHeadline(met, null)?.title, 'Standard met as stated · supported by critique (exact target match)');
   assert.equal(outcomeWords('standard_met', null), 'Standard met as stated');
 });
 
@@ -711,9 +719,9 @@ test('go-v2.14: a scout ranking the seed inventory is named for its menu, a fall
   await progress.finish();
   await ui.close();
   assert.deepEqual(writes.join('').split('\n').slice(1, -1), [
-    'Ranking 3 seed inventory problems…',
-    'Ranking 3 seed inventory problems · OpenAI: working',
-    'Ranking 3 seed inventory problems · OpenAI: returned',
+    'Ranking 3 candidates…',
+    'Ranking 3 candidates · OpenAI: working',
+    'Ranking 3 candidates · OpenAI: returned',
     'Scouted 1 candidate',
     'Screening 1 candidate…',
     'Screening 1 candidate · 1: passed over (prior resolution found)',
@@ -739,10 +747,10 @@ test('go-v2.14: an interrupted inventory ranking keeps its own name in the colla
   await progress.finish();
   await ui.close();
   assert.deepEqual(writes.join('').split('\n').slice(1, -1), [
-    'Ranking 1 seed inventory problem…',
-    'Ranking 1 seed inventory problem · OpenAI: working',
-    'Ranking 1 seed inventory problem · OpenAI: not delivered',
-    'Ranking 1 seed inventory problem · interrupted',
+    'Ranking 1 candidate…',
+    'Ranking 1 candidate · OpenAI: working',
+    'Ranking 1 candidate · OpenAI: not delivered',
+    'Ranking 1 candidate · interrupted',
   ]);
 });
 
@@ -801,7 +809,7 @@ test('without a terminal the counts are a durable line at most every five minute
     'Solving · Anthropic: correcting refused output',
     'Solving · Anthropic: correcting refused output · 2 searches · 12 pages · 10 commands · 410k tokens',
     'Solving · Anthropic: returned',
-    'Solved',
+    'Solver finished',
   ]);
 });
 
@@ -1191,16 +1199,16 @@ test("the owner's CH-1 run: each result names its solver as the site does, the h
     ['b', modelDisplayName('claude-mythos-5-2')],
   ]);
   assert.deepEqual(resultRows(run46, resultHeadline(run46)!.complete, false, solvers), [
-    { label: 'Result · Fable 5.2', value: 'partial progress; review: supports; target match: weaker' },
-    { label: 'Result · Astra 6.3', value: 'not solved; review: blocking objection; target match: weaker' },
+    { label: 'Fable 5.2', value: 'partial progress · supported · weaker claim' },
+    { label: 'Astra 6.3', value: 'not solved · review: blocking objection · weaker claim' },
   ]);
   // A solver that could not be read is labelled as before; two results of one solver are still counted together.
   assert.deepEqual(
     resultRows([...run46, result('c', 'partial', 'supports', 'weaker')], false, false, new Map([['b', 'Fable 5.2']])),
     [
-      { label: 'Result · Fable 5.2', value: 'partial progress; review: supports; target match: weaker' },
-      { label: 'Result', value: 'partial progress; review: supports; target match: weaker' },
-      { label: 'Result', value: 'not solved; review: blocking objection; target match: weaker' },
+      { label: 'Fable 5.2', value: 'partial progress · supported · weaker claim' },
+      { label: 'Result', value: 'partial progress · supported · weaker claim' },
+      { label: 'Result', value: 'not solved · review: blocking objection · weaker claim' },
     ]
   );
   assert.deepEqual(
@@ -1210,7 +1218,7 @@ test("the owner's CH-1 run: each result names its solver as the site does, the h
       false,
       solvers
     ),
-    [{ label: 'Result · Fable 5.2', value: 'partial progress; review: supports (2 results)' }]
+    [{ label: 'Fable 5.2', value: 'partial progress · supported (2 results)' }]
   );
   // The site's names: Mythos is named Fable; GPT models by their name and version; anything else as it is.
   assert.deepEqual(
@@ -1259,7 +1267,7 @@ test("the owner's CH-1 run: a hinted run's unattempted difficulty says why; the 
   assert.equal(selectedTargetCard({ ...(card as object), layExplanation: real } as never)!.rows[0], real);
 });
 
-test("the owner's CH-1 run: a partial result's end card names the novelty check, then the run that starts from it", () => {
+test("the owner's CH-1 run: a partial result offers one way to continue, with guest attachment first", () => {
   const result = (outcome: string, review: string, targetMatch: string | null) =>
     ({ id: 'r', taskId: 't', outcome, review, targetMatch }) as never;
   assert.equal(headlinePartial([result('partial', 'supports', 'weaker'), result('not_met', 'supports', null)]), true);
@@ -1269,35 +1277,14 @@ test("the owner's CH-1 run: a partial result's end card names the novelty check,
   );
   assert.equal(headlinePartial([result('not_met', 'supports', null)]), false);
   assert.equal(headlinePartial([]), false);
-  const run = (findings: { count: number; complete: boolean } | null) => continuationStep('ch', 'CH-1', findings);
-  // The server's rule: a plain run is given the target's earlier unhinted research, this run's among it, as fits.
-  const lead = 'ch run CH-1 starts from the earlier unhinted research on CH-1, ';
-  const tail = ' included where it fits, and the names of its files; a hint can point it at one of them.';
-  assert.equal(run({ count: 3, complete: true }), `${lead}this run's 3 findings${tail}`);
-  assert.equal(run({ count: 1, complete: true }), `${lead}this run's 1 finding${tail}`);
-  assert.equal(run({ count: 1, complete: false }), `${lead}this run's at least 1 findings${tail}`);
-  // A run that added no findings, or whose findings were not read, is named by its work.
-  assert.equal(run({ count: 0, complete: true }), `${lead}this run's work${tail}`);
-  assert.equal(run(null), `${lead}this run's work${tail}`);
-  // After a hinted run: an unhinted run is never given a hinted run's work, so the line names a hinted run.
-  assert.equal(
-    continuationStep('ch', 'CH-1', { count: 2, complete: true }, true),
-    'ch run CH-1 --hint "…" starts from the earlier research on CH-1, this run\'s 2 findings included where it fits, ' +
-      "and the names of its files; a run without a hint leaves out this hinted run's work."
-  );
-  // Where the caller cannot tell whether the run was hinted, both cases are said.
-  assert.equal(
-    continuationStep('ch', 'CH-1', null, null),
-    `${lead}this run's work${tail} If this run was hinted, only a run given a hint (--hint) starts from its work.`
-  );
-  const step = run({ count: 3, complete: true });
-  assert.equal(nextCommands('ch', 'CH-1', true, false, step), `Next: ch novelty CH-1\nThen: ${step}`);
-  assert.equal(
-    nextCommands('ch', 'CH-1', true, true, step),
-    `Next: ch novelty CH-1 · ch verify CH-1 · ch publish\nThen: ${step}`
-  );
-  // No novelty step (the result is not eligible): the run is the next step; nothing to continue says nothing.
-  assert.equal(nextCommands('ch', null, false, false, step), `Next: ${step}`);
-  assert.equal(nextCommands('ch', null, false), null);
-  assert.equal(nextCommands('ch', 'CH-1', true, false), 'Next: ch novelty CH-1');
+  const next = continuationStep('ch', 'CH-1', false);
+  assert.match(next.label, /unhinted findings and file names where they fit/);
+  assert.equal(next.command, 'ch run CH-1');
+  assert.equal(runAction('ch', 'CH-1', false, next), next);
+  assert.equal(runAction('ch', null, false, next), next);
+  assert.equal(runAction('ch', 'CH-1', true, next)?.command, 'ch login');
+  const hinted = continuationStep('ch', 'CH-1', true);
+  assert.match(hinted.label, /new hint.*--hint.*hinted run/);
+  assert.doesNotMatch(hinted.command, /…/);
+  assert.match(continuationStep('ch', 'CH-1', null).label, /unhinted.*hinted run.*--hint/);
 });

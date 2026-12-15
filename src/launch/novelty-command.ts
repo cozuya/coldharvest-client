@@ -94,24 +94,14 @@ type Recovery = Pick<Options, 'root' | 'service' | 'receipt' | 'signal' | 'ui'> 
 };
 
 const date = (value: string) => value.slice(0, 10);
-// A selection label fits on one line: the title is shortened at a word boundary.
-const title = (entry: NoveltyIndexEntry) => sanitizeTerminalText(entry.problem.title, { maxLength: 60 });
 const outcome = (value: string) => value.replaceAll('_', ' ');
 const routeMode = (mode: string) => (mode === 'api_key' ? 'API key' : outcome(mode));
-function attemptLabel(entry: NoveltyIndexEntry): string {
+function attemptDetails(entry: NoveltyIndexEntry) {
   const check = entry.noveltyCheck.at(-1);
   const solve = entry.solves.find(({ resultRevisionId }) => resultRevisionId === entry.eligibleResultId);
-  return (
-    entry.problem.target +
-    ' · ' +
-    title(entry) +
-    ' · ' +
-    (solve ? outcomeWords(solve.outcome, !!entry.problem.refutation) : 'solve outcome unavailable') +
-    ' · ' +
-    date(entry.completedAt) +
-    // The card's words, not the stored contract headline: a check that read no earlier work in full says so.
-    (check ? ' · Last check ' + date(check.checkedAt) + ' — ' + noveltyTitle(check, check.headline) : '')
-  );
+  const result = solve ? outcomeWords(solve.outcome, !!entry.problem.refutation) : 'Outcome unavailable';
+  const history = check ? 'Last check ' + date(check.checkedAt) + ' · ' + noveltyTitle(check, check.headline) : '';
+  return { result, history };
 }
 
 export async function selectNoveltyAttempt(
@@ -162,20 +152,33 @@ export async function selectNoveltyAttempt(
     );
     return { code: EXIT.ok };
   }
-  const labels = new Map(eligible.map((entry) => [entry.attemptId, attemptLabel(entry)]));
+  const labels = new Map(
+    eligible.map((entry) => [
+      entry.attemptId,
+      [
+        entry.problem.target,
+        sanitizeTerminalText(entry.problem.title, { maxLength: 32 }),
+        date(entry.completedAt),
+      ].join(' · '),
+    ])
+  );
   const counts = new Map<string, number>();
   for (const label of labels.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
-  const selectionLabel = (id: string) => {
-    const label = labels.get(id)!;
-    return counts.get(label)! > 1 ? label + ' · ' + id : label;
-  };
+  const suffix = (id: string) => (counts.get(labels.get(id)!)! > 1 ? ' · ' + id : '');
   let selected = named ?? eligible[0]!;
   if (selector === null && eligible.length > 1) {
     const id = yes
       ? null
       : await ui.choose(
-          'Select an attempt to check',
-          eligible.map((entry) => ({ value: entry.attemptId, label: selectionLabel(entry.attemptId) })),
+          'Which result should we search for in earlier work?',
+          eligible.map((entry) => {
+            const { result, history } = attemptDetails(entry);
+            return {
+              value: entry.attemptId,
+              label: labels.get(entry.attemptId)! + suffix(entry.attemptId),
+              hint: [result, history].filter(Boolean).join(' · '),
+            };
+          }),
           selected.attemptId,
           signal
         );
@@ -186,7 +189,19 @@ export async function selectNoveltyAttempt(
     selected = eligible.find((entry) => entry.attemptId === id)!;
   }
   if ((await resultsPathAllowed?.(selected.resultsPath, selected.attemptId)) === false) return { code: EXIT.setup };
-  if (selector !== null || eligible.length === 1) await ui.line(selectionLabel(selected.attemptId));
+  // A collapsed Clack choice has no hint. Keep the full last-check details visible before confirmation.
+  const { result, history } = attemptDetails(selected);
+  await ui.line(
+    [
+      selected.problem.target,
+      sanitizeTerminalText(selected.problem.title, { maxLength: 120 }),
+      result,
+      date(selected.completedAt),
+      history,
+    ]
+      .filter(Boolean)
+      .join(' · ') + suffix(selected.attemptId)
+  );
   if (!yes) {
     // #92 B4: the question names the routes that will run, instead of a separate line.
     const named = typeof routes === 'function' ? await routes() : routes;
@@ -791,7 +806,9 @@ async function reportRecoveredCheck(
     started
   );
   if (ui.card) {
-    await ui.card(noveltyCard(check, { cost, report }));
+    await ui.card(noveltyCard(check, { cost, report, target: currentTarget }));
+    // Only publish knows where the checked evidence lives. A synchronized results folder can
+    // support publication even if the solve is absent from this machine's launch journal.
     if (!signal.aborted && ui.outro) {
       // A problem Lean cannot state (another discipline's) is not offered verification; unknown or absent still is.
       const verifiable =

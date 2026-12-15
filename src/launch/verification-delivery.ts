@@ -1,13 +1,6 @@
 import { sanitizeTerminalText } from '../text.ts';
-import {
-  provesMoreThanAsked,
-  scopeConfirmed,
-  scopedPassLabel,
-  verificationScopeDetails,
-  verificationSpendBasis,
-} from './verify-output.ts';
+import { provesMoreThanAsked, verificationOutcome, verificationSpendBasis } from './verify-output.ts';
 import { elapsedText } from '../ui/stage.ts';
-import type { CardRow } from '../ui/card.ts';
 import { displayPath } from '../text.ts';
 import { publicationNextCommand, solvedElsewhere } from './publish/evidence.ts';
 import * as fs from 'node:fs/promises';
@@ -1057,17 +1050,13 @@ async function publishVerificationResult(
             .then((text) => text.includes('Check ' + check.id + '.'))
             .catch(() => false)
         : false;
-      const rows: CardRow[] = [];
+      const { tone, title, rows } = verificationOutcome(check);
       if (options.foreign)
         rows.push(
           { label: 'Solved by', value: sanitizeTerminalText(options.foreign.solver, { maxLength: 64 }) },
           { label: 'Lean by', value: 'you' }
         );
       if (check.cause) rows.push({ label: 'Cause', value: check.cause });
-      const scope = check.statement?.scope;
-      if (scope) rows.push(...verificationScopeDetails(scope, scopeConfirmed(check)));
-      const fidelity = passedFidelity(check);
-      if (fidelity) rows.push({ label: 'Fidelity', value: fidelity.line });
       // go-v2.52: the Lean statement is stronger than the catalog problem, whose claim follows from it (the reviewer's
       // note says how, beside any label).
       if (provesMoreThanAsked(check))
@@ -1079,7 +1068,7 @@ async function publishVerificationResult(
       rows.push({ label: 'Time', value: elapsedText(check.elapsedMs) });
       rows.push({
         label: 'Attestation',
-        value: 'client-attested: a local Lean check, not an independent certification',
+        value: 'Local check reported by this client. No independent certification.',
       });
       if (check.statement?.origin.kind === 'existing')
         rows.push('The correspondence of the existing statement to the original problem is its authors’ claim.');
@@ -1090,13 +1079,8 @@ async function publishVerificationResult(
         exact: true,
       });
       if (summary && listed) rows.push({ label: 'Summary', value: displayPath(summary), exact: true });
-      await ui.card({
-        tone: check.status === 'passed' ? 'success' : check.status === 'failed' ? 'stop' : 'warning',
-        title:
-          fidelity?.title ??
-          (check.status === 'passed' && scope ? scopedPassLabel(scope) : 'Lean verification ' + check.status),
-        rows,
-      });
+      const subject = options.foreign ? 'Public run ' + options.foreign.runNumber : entry?.problem.target;
+      await ui.card({ compact: true, subject: subject ? 'Verify · ' + subject : 'Verify', tone, title, rows });
       // The hint names publish only when publish can take this attempt; otherwise the novelty check it still needs.
       const name = options.commandName ?? 'coldharvest';
       if (options.foreign && check.status === 'passed')
@@ -1113,8 +1097,19 @@ async function publishVerificationResult(
         if (elsewhere && publicationNextCommand(entry)) await ui.line(solvedElsewhere);
         const next = verifiedNextStep(entry, !!check.inheritedProof || elsewhere);
         if (next === 'novelty')
-          await ui.outro?.('Next: ' + name + ' novelty ' + ((await options.attemptSelector?.()) ?? check.attemptId));
-        else if (next) await ui.outro?.('Next: ' + name + ' ' + next);
+          await ui.outro?.({
+            label: 'Search for earlier work on this result',
+            command: name + ' novelty ' + ((await options.attemptSelector?.()) ?? check.attemptId),
+          });
+        else if (next)
+          await ui.outro?.({
+            label:
+              tone === 'warning'
+                ? 'Review the statement before preparing a private GitHub repository'
+                : 'Prepare a private GitHub repository',
+            command: name + ' ' + next,
+          });
+        else if (tone === 'warning') await ui.outro?.('Review the statement and its assumptions before sharing.');
       }
       // The check is stored either way; an interrupt during the folder refresh still ends the command as one.
       return signal.aborted ? EXIT.interrupted : check.status === 'failed' ? EXIT.setup : EXIT.ok;

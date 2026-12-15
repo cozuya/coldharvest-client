@@ -89,8 +89,8 @@ before(async () => {
 after(() => fs.rm(scratch, { recursive: true, force: true }));
 // #92 B2: an attempt with a result ends on a card titled by its outcome; one without, by how it ended.
 const ended =
-  /(?:Attempt complete\.|(?:Solved|Refuted) as stated — |Partial progress — |Claimed (?:solved|refuted) as stated, not confirmed — |\b(?:Not solved|Inconclusive)\n)/;
-const met = /Solved as stated — the critique supports it \(exact target match\)/;
+  /(?:Attempt complete\.|(?:Solved|Refuted) as stated · |Partial progress — |Claimed (?:solved|refuted) as stated, not confirmed — |\b(?:Not solved|Inconclusive)\n)/;
+const met = /Solved as stated · supported by critique \(exact target match\)/;
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 /**
  * Runs the installed command. With `answers` it runs in a PTY and types each answer when its prompt is
@@ -301,12 +301,12 @@ async function recoveryClient(
     answers: [
       // #157: a signed-out first `go` starts as a guest after the anonymous notice, which is its consent; so does a
       // signed-out `setup` (client-go E: its Continue accepts the Terms of Use). Signed in, setup asks the consent.
-      guest ? ['Continue?', '\r'] : ['Contribute under this policy?', '\x1b[D\r'],
+      guest ? ['Continue as a guest?', '\r'] : ['Contribute under this policy?', '\x1b[D\r'],
       // #157: a first `go` asks every first-run question, as setup does (the only active work type is not asked).
-      ['Provider access to use', guest ? ' \x1b[B\x1b[B \r' : '\r'],
+      ['Which providers do you want to use', guest ? ' \x1b[B\x1b[B \r' : '\r'],
       ...(severalWorkTypes ? ([['Work type to research', '\r']] as [string, string][]) : []),
-      ['Fields to scout in', '\r'],
-      ['Default research provider', '\r'],
+      ['Where should we look by default', '\r'],
+      ['Which provider should be the default', '\r'],
       ...(guestGo
         ? ([
             // #157 D: once ranked, the next candidate is named and started without a question.
@@ -341,10 +341,10 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
       const setup = (answer: string) =>
         client.run(['setup'], {
           answers: [
-            ['Provider access to use', '\r'],
+            ['Which providers do you want to use', '\r'],
             ['Work type to research', answer],
-            ['Fields to scout in', '\r'],
-            ['Default research provider', '\r'],
+            ['Where should we look by default', '\r'],
+            ['Which provider should be the default', '\r'],
           ],
         });
 
@@ -388,9 +388,9 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
       await client.run(['setup'], {
         code: 130,
         answers: [
-          ['Provider access to use', '\r'],
+          ['Which providers do you want to use', '\r'],
           ['Work type to research', '\x1b[A\r'],
-          ['Fields to scout in', '\x03'],
+          ['Where should we look by default', '\x03'],
         ],
       });
       assert.equal((await participant()).settingsRevision, kept.settingsRevision);
@@ -557,7 +557,7 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
       const run = await client.run(['run', `CH-${target.targetNo}`]);
       assert.match(run, ended);
       // A refute_claim target's met standard is a refutation as stated (owner's outcome words, 2026-12-09).
-      assert.match(run, /Refuted as stated — the critique supports it \(exact target match\)/);
+      assert.match(run, /Refuted as stated · supported by critique \(exact target match\)/);
       const selectedRun = (await client.invocations()).at(-1)!.workflow!;
       assert.equal(selectedRun.selection?.targetVersionId, version._id);
       const findings = await f
@@ -586,7 +586,7 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
       // N2b (go-v2.29): one binary answer for every work type. The emulated search reads no earlier work (only the
       // target's own source), so the card says none was read in full (the owner's CH-1 run); the index keeps the
       // contract's words.
-      assert.match(novelty, /No earlier record found \(no earlier work was read in full\)\./);
+      assert.match(novelty, /No earlier record found\nCoverage: No earlier work read in full\./);
       const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
       const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
       const stored = (await index.read())?.find(({ attemptId }) => attemptId === selectedRun.id)?.noveltyCheck.at(-1);
@@ -709,7 +709,7 @@ test('installed CLI / Fastify / isolated Mongo: go ranks the exported seed inven
         },
       });
       assert.ok(interrupted, 'signal the installed command after the scout was dispatched');
-      assert.match(first, /Ranking 2 seed inventory problems…/);
+      assert.match(first, /Ranking 2 candidates…/);
       assert.doesNotMatch(first, /Searching the internet/);
       const started = (await client.invocations()).at(-1)!;
       assert.equal((started.startRequest as { targetSource?: string }).targetSource, 'inventory');
@@ -763,7 +763,7 @@ test('installed CLI / Fastify / isolated Mongo: go ranks the exported seed inven
       await client.scenario(scout(picks(1, 2), [outOfOrder, picks(1, 2)]));
       const resumed = await client.run(['resume']);
       assert.match(resumed, ended);
-      assert.match(resumed, /Ranking 2 seed inventory problems…\n/);
+      assert.match(resumed, /Ranking 2 candidates…\n/);
       assert.match(resumed, /Scouted 1 candidate\nScreening 1 candidate…\n/);
       const prompts = await scoutPrompts();
       assert.equal(prompts.length, 2);
@@ -885,10 +885,10 @@ test('installed CLI / Fastify / isolated Mongo: go ranks the exported seed inven
       // With refutation active too, setup asks for one work type: the stored open problem is kept.
       await client.run(['setup'], {
         answers: [
-          ['Provider access to use', '\r'],
+          ['Which providers do you want to use', '\r'],
           ['Work type to research', '\r'],
-          ['Fields to scout in', '\r'],
-          ['Default research provider', '\r'],
+          ['Where should we look by default', '\r'],
+          ['Which provider should be the default', '\r'],
         ],
       });
       assert.equal((await accounts.active())!.targetSource, 'internet');
@@ -1000,7 +1000,7 @@ test('#189 installed go keeps to a one-off selection: unfiltered, one field, two
         fields: ['mathematics'],
         subfields: ['mathematics.combinatorics'],
       });
-      assert.match(narrowed, /This attempt scouts in work type open_problem and subfield mathematics\.combinatorics\./);
+      assert.match(narrowed, /This run: Open problem · Mathematics › Combinatorics/);
       // 5. Mixed, as the homepage writes it: Combinatorics, or any of Physics. Problem 5 was started above, so a fresh
       // Physics problem 7 has to be on this menu beside the Combinatorics ones.
       await rows([7], 'physics', 'Optics');
@@ -1160,11 +1160,11 @@ test('installed verify backfills candidates and asks for a cap before any provid
           ['Verify which attempt?', '\r'],
           ['Choose the Lean formalizer', '\x1b[B\r'],
           // #92 B5: one question starts, re-caps or declines; declining stops before any provider work.
-          ['Start Lean verification at the', '\x1b[B\x1b[B\r'],
+          ['Start Lean verification?', '\x1b[B\x1b[B\r'],
         ],
       });
       assert.match(result, /none yet: 0 comparable completed checks, 3 needed/);
-      assert.match(result, /Lean checks the proof of the formal statement/);
+      assert.match(result, /Lean checks the formal proof/);
       assert.match(result, /Verification skipped/);
       const dispatches = (await client.audits()).slice(earlier).filter(({ kind }) => kind === 'dispatch');
       assert.equal(dispatches.length, 0);
@@ -1185,7 +1185,7 @@ test('installed verify backfills candidates and asks for a cap before any provid
       const card = result.replace(/[│╮╯]/gu, ' ').replace(/\s+/gu, ' ');
       assert.match(
         card,
-        /Informal proof the saved proof for this result is used; some archived files were unavailable, unreadable, or too large/
+        /Informal proof Saved proof for this result; some archived files were unavailable, unreadable, or too large/
       );
       assert.ok(input.includes(rightProof), 'the selected proof is retained for statement drafting');
       assert.ok(!input.includes(otherProof), 'the other solve proof stays out of verification');
@@ -1271,7 +1271,7 @@ test('HW-C2: installed verify <run> checks another participant’s public candid
         answers: [
           ['Choose the Lean formalizer', '\r'],
           // Declining the cap question stops before any provider work, and gives the result back at once.
-          ['Start Lean verification at the', '\x1b[B\x1b[B\r'],
+          ['Start Lean verification?', '\x1b[B\x1b[B\r'],
         ],
       });
       assert.match(output, new RegExp('Run ' + run.runNumber + ' · CH-\\d+ · solved by lean-solver'));
@@ -1342,7 +1342,7 @@ test('installed verify delivers a paid proof with a new project digest after reu
       await client.scenario(scenario);
       assert.match(
         await verify(),
-        /it reuses the statement approved in check[\s\S]*Lean-checked · matches the problem as stated/
+        /it reuses the statement approved in check[\s\S]*Model review · matches the problem as stated/
       );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.reusedApprovalFrom, failed.id);
@@ -1381,7 +1381,7 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
         })
       );
       const verify = () => client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: 150_000 });
-      assert.match(await verify(), /Lean-checked · matches the problem as stated/);
+      assert.match(await verify(), /Model review · matches the problem as stated/);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.review?.targetVerdict, 'faithful');
       // A publication names a novelty check as well as its pass: one finished through the service, as the publish
@@ -1544,7 +1544,7 @@ test('go-v2.52: installed verify passes a stronger statement whose catalog claim
       // go-v2.57: labelled stronger; the reviewer's note on how the claim follows stays beside the label.
       assert.match(
         output,
-        /Lean-checked · proves more than asked\n[\s\S]*Proves more than asked: Synthetic: the first conjunct/
+        /Model review · proves more than asked; the problem’s claim follows from it\n[\s\S]*Proves more than asked: Synthetic: the first conjunct/
       );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
@@ -1802,7 +1802,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       const resumed = await client.run(['verify', attempt.attemptId], {
         answers: [
           ['Verify which attempt?', '\r'],
-          ['A saved verification of ', '\r'],
+          ['Continue the saved verification of ', '\r'],
           ['Raise the cap', '\x1b[D\r'],
           ['and try attempt 3?', '\x1b[D\r'],
         ],
@@ -1862,7 +1862,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
           answers: [
             ['Verify which attempt?', '\r'],
             // #92 B5: publishing the paused run is its own choice, second after continuing.
-            ['A saved verification of ', '\x1b[B\r'],
+            ['Continue the saved verification of ', '\x1b[B\r'],
           ],
           timeoutMs: 150000,
         }),
@@ -1967,7 +1967,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
           answers: [
             ['Verify which attempt?', '\r'],
             ['Use the statement approved in check', '\x1b[B\r'],
-            ['Start Lean verification at the', '\r'],
+            ['Start Lean verification?', '\r'],
           ],
           code: 130,
           timeoutMs: 150000,
@@ -1980,10 +1980,10 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       const proofCalls = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       const result = await run();
       assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, proofCalls);
-      assert.match(result, /Lean-checked · /);
+      assert.match(result, /Model review · /);
       assert.match(result, /uses native_decide/);
-      assert.match(result, /client-attested/);
-      assert.match(result, /Lean checks the proof of the formal statement/);
+      assert.match(result, /No independent certification/);
+      assert.match(result, /Lean checks the formal proof/);
       const [row] = (await index.read())!;
       const checks = row!.verified!;
       assert.deepEqual(
@@ -2196,7 +2196,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       });
       await client.scenario(verification);
       const printed = await client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: leanCommandTimeout });
-      assert.match(printed, /Lean-checked · /);
+      assert.match(printed, /Model review · /);
       const firstPass = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(firstPass.status, 'passed');
       assert.ok(firstPass.statement);
@@ -2287,7 +2287,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
             ['Choose an attempt to publish', '\r'],
             ['Choose the publication author', '\r'],
             skipPoser,
-            ['Write publication documents with', '\x1b[D\r'],
+            ['Draft the documents and review the README', '\x1b[D\r'],
             ['Name the private GitHub repository', '\x1b'],
           ],
           during: async (child) => {
@@ -2353,7 +2353,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       const retry = await client.run(['verify', '--formalizer', 'openai'], {
         answers: [
           ['Verify which attempt?', '\r'],
-          ['Start Lean verification at the', '\x1b[B\x1b[B\r'],
+          ['Start Lean verification?', '\x1b[B\x1b[B\r'],
         ],
       });
       assert.match(retry, /Last check failed/);
@@ -2361,7 +2361,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       const incomplete = await recordStoppedCheck('incomplete');
       assert.match(
         await client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: leanCommandTimeout }),
-        /Lean-checked · /
+        /Model review · /
       );
       const checks = (await index.read())![0]!.verified!;
       const passed = checks.at(-1)!;
@@ -2406,7 +2406,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       const answers: [string, string][] = [
         ['Choose an attempt to publish', '\r'],
         skipPoser,
-        ['Write publication documents with', '\x1b[D\r'],
+        ['Draft the documents and review the README', '\x1b[D\r'],
         ['Name the private GitHub repository', '\r'],
       ];
       // #143: publish checks its author route after consent and before preparing the proof. These runs count
@@ -2434,7 +2434,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       await client.scenario({ ...packagedScenario(), mode: 'signed_out' });
       const unavailable = await client.run(['publish', '--formalizer', 'openai'], { code: 1, answers: [answers[0]!] });
       assert.match(unavailable, /sign in with your subscription/i);
-      assert.doesNotMatch(unavailable, /Write publication documents with|Install the pinned Lean/);
+      assert.doesNotMatch(unavailable, /Draft the documents and review the README|Install the pinned Lean/);
       await client.scenario(packagedScenario());
       const verificationRoot = path.join(
         path.dirname(launchJournalRoot(client.env)),
@@ -2597,8 +2597,14 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       assert.match(firstRepo.description, /Partial answer/);
       assert.match(firstRepo.description, /native Lean evaluation/);
       const afterPush = await dispatches();
-      assert.match(published, /Pushed https:\/\/github\.com\/publication-fixture\/proof-a/);
-      assert.match(published.replace(/\s+/gu, ' '), /Checking publication package.*Creating private repository/);
+      assert.match(
+        published,
+        /Pushed to a private GitHub repository[\s\S]*https:\/\/github\.com\/publication-fixture\/proof-a/
+      );
+      assert.match(
+        published.replace(/\s+/gu, ' '),
+        /Checking publication package.*Name the private GitHub repository.*Creating private repository/
+      );
       assert.match(published, /Email draft saved/);
       assert.doesNotMatch(published, /Gmail:|Mailto:|^Subject:/m);
       const draftDirectory = path.join(publicationRoot, 'drafts');
@@ -3193,7 +3199,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       await configure('first');
       const output = await client.run(['novelty', attempt.problem.target, '--yes']);
       assert.match(output, /Searching scholarly sources and Lean projects/);
-      assert.match(output, /No earlier record found \(no earlier work was read in full\)\./);
+      assert.match(output, /No earlier record found\nCoverage: No earlier work read in full\./);
       // #92 B4: one card, with the cost in its own row and the readable report in the results folder.
       assert.match(output, /Reviewing the evidence…/);
       assert.match(output, /Cost: (?:≈|at least) \$[\d,.]+ API-equivalent \(subscription\) · \d/);
@@ -3966,13 +3972,13 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
         answers: [
           ['Contribute under this policy?', yes],
           // The registries, each with the stored selection preselected: enter keeps it.
-          ['Provider access to use', '\r'],
-          ['Fields to scout in', '\r'],
-          ['Default research provider', '\r'],
+          ['Which providers do you want to use', '\r'],
+          ['Where should we look by default', '\r'],
+          ['Which provider should be the default', '\r'],
         ],
       });
       assert.match(setup.replace(/\s+/g, ' '), /public by default/);
-      assert.match(setup, /Local preferences and disclosures saved/);
+      assert.match(setup, /Setup saved/);
       const accounts = new LaunchAccounts(launchAccountFile(env));
       const account = (await accounts.active())!;
       assert.equal(account.disclosures.contribution, LAUNCH_CONTRIBUTION_VERSION);
@@ -3988,7 +3994,7 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
       const go = await installed(['go'], cwd, env);
       assert.match(go, /Scouted 1 candidate\nScreening 1 candidate…\n/);
       assert.match(go, /Selected CH-(\d+) · candidate 1 of 1\nCH-\1 · .+\n(?:.+\n)*?Status: /);
-      const solving = /\nSolving…\n((?:Solving · [^\n]+\n)+)Solved\n/u.exec(go);
+      const solving = /\nSolving…\n((?:Solving · [^\n]+\n)+)Solver finished\n/u.exec(go);
       assert.ok(solving, go);
       const lines = solving[1]!.trimEnd().split('\n');
       for (const [provider, activity] of [
@@ -4209,10 +4215,10 @@ test('installed standing-record setup, hard Lean admission, interrupted target r
       const setup = (answer: string) =>
         client.run(['setup'], {
           answers: [
-            ['Provider access to use', '\r'],
+            ['Which providers do you want to use', '\r'],
             ['Work type to research', answer],
-            ['Fields to scout in', '\r'],
-            ['Default research provider', '\r'],
+            ['Where should we look by default', '\r'],
+            ['Which provider should be the default', '\r'],
           ],
         });
       // #157: one work type, Open problem first, then by label (Open, Break, Refute), starting from the stored one.
@@ -4230,9 +4236,9 @@ test('installed standing-record setup, hard Lean admission, interrupted target r
       await client.run(['setup'], {
         code: 130,
         answers: [
-          ['Provider access to use', '\r'],
+          ['Which providers do you want to use', '\r'],
           ['Work type to research', '\x1b[A\r'],
-          ['Fields to scout in', '\x03'],
+          ['Where should we look by default', '\x03'],
         ],
       });
       assert.equal((await participant()).settingsRevision, before.settingsRevision);
@@ -4662,10 +4668,10 @@ test('installed verify checks the exact historical 86-row covering array and str
       // #157: a standing record is described with `ch target`, within the stored work type: setup chooses it.
       await client.run(['setup'], {
         answers: [
-          ['Provider access to use', '\r'],
+          ['Which providers do you want to use', '\r'],
           ['Work type to research', '\x1b[B\r'],
-          ['Fields to scout in', '\r'],
-          ['Default research provider', '\r'],
+          ['Where should we look by default', '\r'],
+          ['Which provider should be the default', '\r'],
         ],
       });
       const checkedAt = '2026-11-01T11:59:00.000Z';
@@ -4751,7 +4757,7 @@ test('installed verify checks the exact historical 86-row covering array and str
         })
       );
       const verified = await runRecordVerification(t, client, account.accountId, attempt.attemptId, 18 * 60_000);
-      assert.match(verified, /Lean-checked · /);
+      assert.match(verified, /Model review · /);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
       assert.equal(passed.resultRevisionId, attempt.eligibleResultId);
@@ -4789,10 +4795,10 @@ test('installed standing-record novelty and publication retain the exact verifie
       // #157: a standing record is described with `ch target`, within the stored work type: setup chooses it.
       await client.run(['setup'], {
         answers: [
-          ['Provider access to use', '\r'],
+          ['Which providers do you want to use', '\r'],
           ['Work type to research', '\x1b[B\r'],
-          ['Fields to scout in', '\r'],
-          ['Default research provider', '\r'],
+          ['Where should we look by default', '\r'],
+          ['Which provider should be the default', '\r'],
         ],
       });
       const checkedAt = new Date().toISOString();
@@ -4842,7 +4848,7 @@ test('installed standing-record novelty and publication retain the exact verifie
       await client.scenario(packagedScenario());
       assert.match(
         await client.run(['novelty', attempt.attemptId, '--yes']),
-        /No earlier record found \(no earlier work was read in full\)\./
+        /No earlier record found\nCoverage: No earlier work read in full\./
       );
       const novelty = (await index.read())![0]!.noveltyCheck.at(-1)!;
       assert.equal(novelty.verdict, 'no_prior_found');
@@ -4881,7 +4887,7 @@ test('installed standing-record novelty and publication retain the exact verifie
       );
       assert.match(
         await runRecordVerification(t, client, account.accountId, attempt.attemptId, 4 * 60_000),
-        /Lean-checked · /
+        /Model review · /
       );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
@@ -4914,7 +4920,7 @@ test('installed standing-record novelty and publication retain the exact verifie
       });
       await client.scenario(authored);
       const select: [string, string] = ['Choose an attempt to publish', '\r'];
-      const author: [string, string] = ['Write publication documents with', '\x1b[D\r'];
+      const author: [string, string] = ['Draft the documents and review the README', '\x1b[D\r'];
       const drafting = await client.run(['publish', '--formalizer', 'openai'], {
         code: 130,
         answers: [select, author, ['Name the private GitHub repository', '\x1b']],
@@ -5060,7 +5066,10 @@ test('installed guest research attaches to the development account on a standalo
       });
       assert.match(login, /Signing in as Synthetic-Participant attaches this install’s completed guest/);
       assert.match(login, /The guest’s fields, work type and provider access are kept for this account\./);
-      assert.doesNotMatch(login, /Fields to scout in|Provider access to use|Work type to research/);
+      assert.doesNotMatch(
+        login,
+        /Where should we look by default|Which providers do you want to use|Work type to research/
+      );
       assert.match(login, /Guest research attached\./);
       assert.doesNotMatch(login, /stays anonymous/);
       const account = (await accounts.active())!;
@@ -5410,9 +5419,12 @@ test('installed guest login attaches runs from two guest installations to an alr
         await client.run(['setup'], {
           answers: [
             ['Contribute under this policy?', '\x1b[D\r'],
-            ['Provider access to use', recipient.settings.preferences.providers.length ? '\r' : ' \x1b[B\x1b[B \r'],
-            ['Fields to scout in', '\r'],
-            ['Default research provider', '\r'],
+            [
+              'Which providers do you want to use',
+              recipient.settings.preferences.providers.length ? '\r' : ' \x1b[B\x1b[B \r',
+            ],
+            ['Where should we look by default', '\r'],
+            ['Which provider should be the default', '\r'],
           ],
         });
         // Preserve the original folder as a fixture, then rebuild its original

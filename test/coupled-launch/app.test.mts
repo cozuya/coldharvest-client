@@ -67,7 +67,7 @@ async function installed(f: LaunchFixture) {
 
 // #92 B2: an attempt with a result ends on a card titled by its outcome; one without, by how it ended.
 const ended =
-  /(?:Attempt complete\.|(?:Solved|Refuted) as stated — |Partial progress — |Claimed (?:solved|refuted) as stated, not confirmed — |\b(?:Not solved|Inconclusive)\n)/;
+  /(?:Attempt complete\.|(?:Solved|Refuted) as stated · |Partial progress — |Claimed (?:solved|refuted) as stated, not confirmed — |\b(?:Not solved|Inconclusive)\n)/;
 test('the installed commands run on go-v2: login, setup, go, run --fresh, resume, and sync', {
   timeout: 240000,
 }, async (t) => {
@@ -79,7 +79,7 @@ test('the installed commands run on go-v2: login, setup, go, run --fresh, resume
     // login leads into setup when a terminal can answer it.
     const login = await c.ch('login');
     assert.equal(login.code, EXIT.ok, login.stdout);
-    assert.match(login.stdout, /Local preferences and disclosures saved\./);
+    assert.match(login.stdout, /Setup saved\./);
     assert.match((await c.ch('login')).stdout, /Stored setup is ready\. Run ch go/);
     const go = await c.ch('go');
     assert.equal(go.code, EXIT.ok, go.stdout);

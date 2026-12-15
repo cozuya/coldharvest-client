@@ -7,7 +7,7 @@ import type { LaunchService } from './service.ts';
 const readDeadlineMs = 5000;
 
 export type StageConfiguration = { provider: string; model: string } | null;
-/** The owner's line for a part ("This part takes on average …, and on the slower end, …."), or null. */
+/** The usual duration of a stage, when there is enough history. */
 export type StageEstimateLine = (part: string, configuration?: StageConfiguration) => Promise<string | null>;
 
 /**
@@ -40,7 +40,7 @@ export function stageEstimateReader(
     estimates,
     async line(part, configuration = null) {
       const estimate = stageEstimateFor(await estimates(), part, configuration);
-      return estimate ? stageEstimateWords.part(estimate) : null;
+      return estimate ? typicalDuration(estimate) : null;
     },
   };
 }
@@ -67,6 +67,7 @@ export function overallEstimate(
 /** The parts every run goes through, in order (a GO scouts first). */
 export const runParts = ['novelty', 'solve_preparation', 'solve', 'critique'] as const;
 
-/** The owner's wording for the whole run. */
+const typicalDuration = ({ medianMs, p80Ms }: { medianMs: number; p80Ms: number }) =>
+  `Typical ${stageEstimateWords.duration(medianMs)} · slower runs ${stageEstimateWords.duration(p80Ms)}`;
 export const overallEstimateWords = (overall: { medianMs: number; p80Ms: number }) =>
-  `The whole run takes on average ${stageEstimateWords.duration(overall.medianMs)}, and on the slower end, ${stageEstimateWords.duration(overall.p80Ms)}.`;
+  `Whole run · ${typicalDuration(overall)}`;

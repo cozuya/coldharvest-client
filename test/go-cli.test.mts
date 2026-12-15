@@ -394,12 +394,15 @@ test('interactive setup masks keys, records both modes/default, and repeats neit
   }
   await answer('Contribute under this policy?', '\u001b[D\r');
   // #156 (B2): provider access is asked first. Anthropic subscription on; OpenAI subscription off; OpenAI API key on.
-  await answer('Provider access to use', ' \u001b[B\u001b[B \u001b[B \r');
+  await answer('Which providers do you want to use', ' \u001b[B\u001b[B \u001b[B \r');
   // #157: the only active work type is chosen without a question.
-  await answer('Fields to scout in', '\r');
-  await answer('Default research provider', '\u001b[B\r'); // OpenAI -> Anthropic
+  await answer('Where should we look by default', '\r');
+  await answer('Which provider should be the default?', '\u001b[B\r'); // OpenAI -> Anthropic
   // #156 (H8): the prompt names the command this run was invoked by, not a `ch` it may not have.
-  assert.match(raw, /Default research provider \(coldharvest go solves/);
+  assert.match(raw, /This provider solves problems for coldharvest go/);
+  assert.match(raw, /Claude Code · Anthropic subscription/);
+  assert.match(raw, /Codex · OpenAI subscription/);
+  assert.match(raw, /OpenAI API key · billed per use/);
   const key = 'synthetic-terminal-secret';
   await answer('Enter your OpenAI API key.', `${key}\r`);
   await answer('Acknowledge this advisory?', '\u001b[D\r');
@@ -500,7 +503,7 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   };
   // Cancel: nothing is sent and nothing is saved.
   const cancelled = start('go');
-  await cancelled.answer('Continue?', '\u001b[C\r');
+  await cancelled.answer('Continue as a guest?', '\u001b[C\r');
   assert.equal(await cancelled.io.exit, 3, cancelled.io.raw);
   assert.match(
     visible(cancelled.io.raw),
@@ -523,7 +526,7 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   // the next accepted notice sends a new request instead of repeating the refused one.
   server.control.refuseGuests = 1;
   const refused = start('setup');
-  await refused.answer('Continue?', '\r');
+  await refused.answer('Continue as a guest?', '\r');
   assert.notEqual(await refused.io.exit, 0, refused.io.raw);
   // C2: in the service's own words, then how to update.
   assert.match(
@@ -535,7 +538,7 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   // C2: a refused new-guest budget says what the service said (a stop is added), and when to try again.
   server.control.throttleGuests = 1;
   const throttled = start('setup');
-  await throttled.answer('Continue?', '\r');
+  await throttled.answer('Continue as a guest?', '\r');
   assert.notEqual(await throttled.io.exit, 0, throttled.io.raw);
   assert.match(
     visible(throttled.io.raw),
@@ -546,7 +549,7 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   const guestPosts = () => server.requests.filter((request) => request.startsWith('POST /v2/dev/guest ')).length;
   const before = guestPosts();
   const held = start('setup');
-  await held.answer('Continue?', '\r');
+  await held.answer('Continue as a guest?', '\r');
   assert.notEqual(await held.io.exit, 0, held.io.raw);
   assert.match(
     visible(held.io.raw),
@@ -562,11 +565,11 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   // Client-go E: an explicit setup that starts a new guest shows the notice too, since its Continue accepts the
   // Terms of Use; that also gives the contribution consent, which setup then does not ask again.
   const accepted = start('setup');
-  await accepted.answer('Continue?', '\r');
+  await accepted.answer('Continue as a guest?', '\r');
   // The stored OpenAI subscription stays selected; Anthropic's subscription is added.
-  await accepted.answer('Provider access to use', ' \r');
-  await accepted.answer('Fields to scout in', '\r');
-  await accepted.answer('Default research provider', '\r');
+  await accepted.answer('Which providers do you want to use', ' \r');
+  await accepted.answer('Where should we look by default', '\r');
+  await accepted.answer('Which provider should be the default?', '\r');
   assert.equal(await accepted.io.exit, 0, accepted.io.raw);
   assert.match(
     visible(accepted.io.raw),
@@ -638,7 +641,7 @@ test("server PG1: before launch, a new guest and a login are refused in the serv
   const words = new RegExp(prelaunchWords.replace(/[.?()]/g, '\\$&'));
   for (const command of ['go', 'run CH-1', 'login']) {
     const refused = start(command);
-    if (command !== 'login') await refused.answer('Continue?', '\r');
+    if (command !== 'login') await refused.answer('Continue as a guest?', '\r');
     assert.notEqual(await refused.io.exit, 0, refused.io.raw);
     const shown = visible(refused.io.raw);
     assert.match(shown, words, command);
@@ -696,14 +699,14 @@ test('#156 (B2): a new guest that cancels its first setup gets every first-run q
   };
   // The first go creates the guest; its setup asks provider access first, and is cancelled there.
   const first = start('go');
-  await first.answer('Continue?', '\r');
-  await first.answer('Provider access to use', '\u0003');
+  await first.answer('Continue as a guest?', '\r');
+  await first.answer('Which providers do you want to use', '\u0003');
   assert.notEqual(await first.io.exit, 0, first.io.raw);
-  assert.doesNotMatch(first.io.raw, /Fields to scout in/);
+  assert.doesNotMatch(first.io.raw, /Where should we look by default/);
   // The retained guest was never set up: the next go asks access and then fields again, not only what is missing.
   const second = start('go');
-  await second.answer('Provider access to use', ' \r');
-  await second.answer('Fields to scout in', '\u0003');
+  await second.answer('Which providers do you want to use', ' \r');
+  await second.answer('Where should we look by default', '\u0003');
   assert.notEqual(await second.io.exit, 0, second.io.raw);
   assert.doesNotMatch(second.io.raw, /Continue\?/);
   assert.equal(server.requests.filter((request) => request.startsWith('POST /v2/settings ')).length, 0);

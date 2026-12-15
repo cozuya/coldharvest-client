@@ -355,6 +355,8 @@ export function publicationAttempts(entries: readonly NoveltyIndexEntry[]): Publ
         target: entry.problem.target,
         title: entry.problem.title,
         result,
+        // An older revision's search cannot cover this result. A report that failed to qualify is still a check.
+        missingSearch: !entry.noveltyCheck.some((check) => check.resultRevisionId === entry.eligibleResultId),
         latestVerification: verification && {
           id: verification.id,
           checkedAt: verification.checkedAt,

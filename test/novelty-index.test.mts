@@ -464,26 +464,29 @@ test('only the recorded arXiv version is source context and its follow-up can es
   const card = noveltyCard(parsed, { cost: null, report: null });
   // N2b: the target's own source is never a record of earlier work, so the headline is not found; it is the only
   // source here, so no earlier work was read.
-  assert.equal(card.title, unreadHeadline);
-  assert.equal(card.tone, 'success');
+  assert.equal(card.title, 'No earlier record found');
+  assert.equal(card.tone, 'warning');
   assert.ok(!JSON.stringify(card).includes('HTML v1'));
   const markdown = noveltyMarkdown([parsed]);
   assert.match(markdown, /Target paper \(HTML v1\).*target source/u);
   assert.match(markdown, /Target source citations are shown separately from earlier work/u);
   const completed = { ...parsed, verdict: 'no_prior_found' as const };
   const indexedAttempt = { ...attempt, verified: [] };
-  assert.equal(
-    noveltyNext(completed, 'ch', verificationHintSelector(attempt, [indexedAttempt]), null),
-    'Next: ch verify CH-133'
-  );
+  assert.deepEqual(noveltyNext(completed, 'ch', verificationHintSelector(attempt, [indexedAttempt]), null), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-133',
+  });
   const prefix = verificationHintSelector(attempt, [indexedAttempt, { ...makeAttempt(2, 133), verified: [] }]);
-  assert.equal(noveltyNext(completed, 'ch', prefix, null), 'Next: ch verify 9ef0e008');
+  assert.deepEqual(noveltyNext(completed, 'ch', prefix, null), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify 9ef0e008',
+  });
   // N2b: a verdict label never decides the next step; nothing found leads to verification.
   const inconclusive = { ...parsed, verdict: 'inconclusive' as const };
-  assert.equal(
-    noveltyNext(inconclusive, 'ch', verificationHintSelector(attempt, [indexedAttempt]), null),
-    'Next: ch verify CH-133'
-  );
+  assert.deepEqual(noveltyNext(inconclusive, 'ch', verificationHintSelector(attempt, [indexedAttempt]), null), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-133',
+  });
 
   const followUp = {
     ...original,
@@ -531,7 +534,7 @@ test('only the recorded arXiv version is source context and its follow-up can es
   assert.equal(second.delivery.output?.findings?.[0]?.status, 'unclear');
   assert.deepEqual(second.delivery.output?.findings?.[0]?.sourceIndices, [0, 1]);
   // N2b: the follow-up is an earlier record; the target's own source never is.
-  assert.equal(followed.title, 'Found a record of someone else doing this proof/solution:');
+  assert.equal(followed.title, 'Earlier work found');
   assert.match(String(followed.rows[0]), /^- .*The follow-up\. https:\/\/arxiv\.org\/abs\/2611\.12345$/);
   const contextualCitation = await deliver('other-provider', {
     ...report,
@@ -745,7 +748,7 @@ test('only the recorded arXiv version is source context and its follow-up can es
   };
   assert.deepEqual(noveltyGapCounts(editionGap), ['1 source unreachable']);
   // N2b: one answer for every work type, in the owner's words; the erratum is the record.
-  assert.equal(refutationCard.title, 'Found a record of someone else doing this proof/solution:');
+  assert.equal(refutationCard.title, 'Earlier work found');
   assert.match(String(refutationCard.rows[0]), /^- .*Erratum/u);
 });
 
@@ -2213,9 +2216,10 @@ test('#92 B4: the novelty card says the verdict and gaps in fixed words, never a
   ]);
   const card = noveltyCard(parsed, { cost: '≈ $1.04 API-equivalent (subscription) · 2m 33s', report: '/x/novelty.md' });
   // N2b (go-v2.29): the card is the contract's headline, in the owner's words, never a verdict label.
-  assert.equal(card.tone, 'success');
-  assert.equal(card.title, snippetsOnlyHeadline);
+  assert.equal(card.tone, 'warning');
+  assert.equal(card.title, 'No earlier record found');
   const rows = card.rows.map((row) => (typeof row === 'string' ? row : `${row.label}: ${row.value}`));
+  assert.match(rows.shift()!, /^Coverage: Only search results, abstracts or summaries/);
   assert.equal(rows[0], 'Related work:');
   assert.equal(rows[1], '- Enumerations of some pattern-avoiding Fishburn permutations. https://example.org/related');
   assert.equal(rows[2], '- Blocked. https://example.org/blocked');
@@ -2223,21 +2227,33 @@ test('#92 B4: the novelty card says the verdict and gaps in fixed words, never a
   assert(rows.includes('Report: /x/novelty.md'));
   assert.doesNotMatch(JSON.stringify(card), /inconclusive|Long model prose/i);
   assert.deepEqual(noveltyReportLines(parsed).slice(0, 3), [snippetsOnlyHeadline, '', 'Related work:']);
-  assert.equal(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md'), 'Next: ch verify CH-40');
+  assert.deepEqual(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md'), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-40',
+  });
   // #92: an attempt publish can already take is pointed at publish.
-  assert.equal(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish'), 'Next: ch publish');
-  assert.equal(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish --all'), 'Next: ch publish --all');
+  assert.deepEqual(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish'), {
+    label: 'Prepare a private GitHub repository',
+    command: 'ch publish',
+  });
+  assert.deepEqual(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish --all'), {
+    label: 'Prepare a private GitHub repository',
+    command: 'ch publish --all',
+  });
   // Only a cited readable proof of the same result is a record. The other labels change nothing; prior_found still
   // refuses publication (as the server does), so it warns and never leads to verify.
   for (const verdict of ['no_prior_found', 'prior_partial'] as const) {
     const other = { ...parsed, verdict };
-    assert.equal(noveltyCard(other, { cost: null, report: null }).tone, 'success');
-    assert.equal(noveltyNext(other, 'ch', 'CH-40', null), 'Next: ch verify CH-40');
+    assert.equal(noveltyCard(other, { cost: null, report: null }).tone, 'warning');
+    assert.deepEqual(noveltyNext(other, 'ch', 'CH-40', null), {
+      label: 'Check the proof in Lean',
+      command: 'ch verify CH-40',
+    });
   }
   const labelled = { ...parsed, verdict: 'prior_found' as const };
   assert.equal(noveltyCard(labelled, { cost: null, report: null }).title, card.title);
   assert.equal(noveltyCard(labelled, { cost: null, report: null }).tone, 'warning');
-  assert.doesNotMatch(noveltyNext(labelled, 'ch', 'CH-40', null), /verify/);
+  assert.equal(noveltyNext(labelled, 'ch', 'CH-40', null), 'Review the earlier work flagged in the report');
   const record = structuredClone(check);
   record.providers[0]!.delivery.output!.sources[0] = {
     ...record.providers[0]!.delivery.output!.sources[0]!,
@@ -2249,15 +2265,15 @@ test('#92 B4: the novelty card says the verdict and gaps in fixed words, never a
   };
   const found = noveltyCheckSchema.parse(record);
   const foundCard = noveltyCard(found, { cost: null, report: null });
-  assert.equal(foundCard.tone, 'stop');
-  assert.equal(foundCard.title, 'Found a record of someone else doing this proof/solution:');
+  assert.equal(foundCard.tone, 'warning');
+  assert.equal(foundCard.title, 'Earlier work found');
   assert.equal(
     foundCard.rows[0],
     '- A. Author, B. Author (2024). Enumerations of some pattern-avoiding Fishburn permutations. https://example.org/related'
   );
   assert.equal(
     noveltyNext(found, 'ch', 'CH-40', null),
-    'Next: read the earlier work in the report before attempting this target again'
+    'Read the earlier work in the report before trying this problem again.'
   );
   // The full report puts the headline first, then the client's reading and the providers' own words.
   const markdown = noveltyMarkdown([parsed]);
@@ -2294,10 +2310,7 @@ test('#92 B4: a source one provider read in full is no gap, and two inconclusive
   check.providers.push(second);
   const parsed = noveltyCheckSchema.parse(check);
   assert.deepEqual(noveltyGapCounts(parsed), []);
-  assert.equal(
-    noveltyCard(parsed, { cost: null, report: null }).title,
-    "Couldn't find any record of someone else doing this proof/solution on the internet."
-  );
+  assert.equal(noveltyCard(parsed, { cost: null, report: null }).title, 'No earlier record found');
   // The full report keeps the direct lookups, the searches and each provider's cost.
   check.input.lookups[0]!.limitation = 'rate-limited';
   const markdown = noveltyMarkdown([noveltyCheckSchema.parse(check)]);
@@ -2478,9 +2491,11 @@ test('#92 B4, N2b: a remark about the supplied claim is no search gap; the headl
   assert.deepEqual(noveltyGapCounts(parsed), []);
   const card = noveltyCard(parsed, { cost: null, report: null });
   // N2b (go-v2.29): a coverage gap never changes the headline; the contract shows each as "Couldn't check: …".
-  assert.equal(card.title, unreadHeadline);
+  assert.equal(card.title, 'No earlier record found');
   assert.deepEqual(card.rows, [
+    { label: 'Coverage', value: 'No earlier work read in full.' },
     "Couldn't check: The supplied claim points to a finding and proof/proof.md but gives no URL.",
+    'The search cannot establish novelty.',
   ]);
   // The full report's gap count still leaves it out of the search's gaps.
   assert.doesNotMatch(noveltyMarkdown([parsed]), /Search gaps ·/);
@@ -2489,8 +2504,11 @@ test('#92 B4, N2b: a remark about the supplied claim is no search gap; the headl
 test('N2b: a prior_found label without a readable record, and a check with no report, never lead on to verify', () => {
   const attempt = makeAttempt(1, 40);
   const clear = noveltyCheckSchema.parse(makeCheck(attempt, 74, fixtureTime));
-  assert.equal(noveltyCard(clear, { cost: null, report: null }).tone, 'success');
-  assert.equal(noveltyNext(clear, 'ch', 'CH-1', null), 'Next: ch verify CH-1');
+  assert.equal(noveltyCard(clear, { cost: null, report: null }).tone, 'warning');
+  assert.deepEqual(noveltyNext(clear, 'ch', 'CH-1', null), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-1',
+  });
 
   // Labelled prior_found, but the only same-result proof it cites is blocked: the headline is not found, and
   // publication still refuses the label (as the server does), so verification would be wasted.
@@ -2514,10 +2532,7 @@ test('N2b: a prior_found label without a readable record, and a check with no re
   const card = noveltyCard(parsed, { cost: null, report: null });
   assert.equal(card.tone, 'warning');
   assert.ok(card.rows.some((row) => typeof row === 'string' && /cannot be published/.test(row)));
-  assert.equal(
-    noveltyNext(parsed, 'ch', 'CH-1', 'novelty.md'),
-    'Next: read the earlier work the reviewers labelled in novelty.md'
-  );
+  assert.equal(noveltyNext(parsed, 'ch', 'CH-1', 'novelty.md'), 'Review the earlier work flagged in novelty.md');
 
   // Every lane failed: the answer is the contract's, but the card warns and the next step is a fresh check.
   const failed = makeCheck(attempt, 76, fixtureTime);
@@ -2526,10 +2541,10 @@ test('N2b: a prior_found label without a readable record, and a check with no re
   failed.providers[0]!.delivery.failure = 'Provider timed out';
   const none = noveltyCheckSchema.parse(failed);
   assert.equal(noveltyCard(none, { cost: null, report: null }).tone, 'warning');
-  assert.equal(
-    noveltyNext(none, 'ch', attempt.attemptId, null, 'publish'),
-    `Next: ch novelty ${attempt.attemptId} to check again`
-  );
+  assert.deepEqual(noveltyNext(none, 'ch', attempt.attemptId, null, 'publish'), {
+    label: 'Search again for earlier work',
+    command: `ch novelty ${attempt.attemptId}`,
+  });
 });
 
 test('taking in adopted attempts never replaces a damaged run index, which an automatic backfill otherwise would', async (t) => {
@@ -2580,10 +2595,10 @@ test("the owner's CH-1 run: a check that read no earlier work in full says so; o
   assert.equal(title([source('https://example.org/paper', 'full_text')]), contract);
   output.coverage = [];
   const read = noveltyCheckSchema.parse(check);
-  assert.equal(noveltyCard(read, { cost: null, report: null }).title, contract);
+  assert.equal(noveltyCard(read, { cost: null, report: null }).title, 'No earlier record found');
   output.sources = [source('https://example.org/snippet', 'snippet')];
   const snippets = noveltyCheckSchema.parse(check);
-  assert.equal(noveltyCard(snippets, { cost: null, report: null }).title, snippetsOnlyHeadline);
+  assert.equal(noveltyCard(snippets, { cost: null, report: null }).title, 'No earlier record found');
   assert.equal(noveltyReportLines(snippets)[0], snippetsOnlyHeadline);
   assert.match(noveltyMarkdown([snippets]), new RegExp(`\\n## ${snippetsOnlyHeadline.replace(/[().]/g, '\\$&')} — `));
 });
@@ -2605,21 +2620,24 @@ test("the owner's CH-1 run: a partial result's novelty check ends with the run t
     { findingId: randomUUID(), statement: 'A bound.' },
   ];
   check.providers[0]!.delivery.output!.findings = [];
-  // The claim's findings are one result's, and whether the run was hinted is not known here: no count, both cases said.
-  const run =
-    "ch run CH-40 starts from the earlier unhinted research on CH-40, this run's work included where it fits, and the names of its files; a hint can point it at one of them. If this run was hinted, only a run given a hint (--hint) starts from its work.";
-  // Not verifiable, and the providers assessed no findings: the report is named, not assessments it does not have.
-  assert.equal(
-    noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, false, 'CH-40'),
-    `Next: read the report in /x/novelty.md\nThen: ${run}`
-  );
-  assert.equal(
-    noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, true, 'CH-40'),
-    `Next: ch verify CH-40\nThen: ${run}`
-  );
+  // A partial result without an eligible proof can be continued, with a reminder about hinted work.
+  const partial = noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, false, 'CH-40');
+  assert(typeof partial !== 'string');
+  assert.equal(partial.command, 'ch run CH-40');
+  assert.match(partial.label, /unhinted.*hinted run.*--hint/);
+  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, true, 'CH-40'), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-40',
+  });
   // A result that met the standard, or no target number to name, is said as before.
   check.input.claim.outcome = 'standard_met';
-  assert.equal(noveltyNext(check as never, 'ch', 'CH-40', null, null, true, 'CH-40'), 'Next: ch verify CH-40');
+  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', null, null, true, 'CH-40'), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-40',
+  });
   check.input.claim.outcome = 'partial';
-  assert.equal(noveltyNext(check as never, 'ch', 'CH-40', null, null, true), 'Next: ch verify CH-40');
+  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', null, null, true), {
+    label: 'Check the proof in Lean',
+    command: 'ch verify CH-40',
+  });
 });

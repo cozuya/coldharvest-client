@@ -13,7 +13,7 @@ import {
   verificationStatementReusable,
 } from '../src/launch/verification-fidelity.ts';
 import { missingBackTranslationEvidence } from '../src/launch/verification-delivery.ts';
-import { scopeConfirmed, verificationScopeDetails } from '../src/launch/verify-output.ts';
+import { scopeConfirmed, verificationOutcome, verificationScopeDetails } from '../src/launch/verify-output.ts';
 
 const typeSha256 = 'a'.repeat(64);
 const citation = {
@@ -63,6 +63,36 @@ const judged = (verdict: string | null, translated = true) =>
     translation: { statement: translated ? 'A translation.' : null },
     judge: verdict ? { verdict, reason: 'Judged.' } : null,
   }) as never;
+
+test('terminal results separate local proof checking from the model’s judgment of scope', () => {
+  for (const label of ['matches', 'stronger', 'weaker', 'disputed', 'different'] as const) {
+    const checked = label === 'matches' || label === 'stronger';
+    const result = verificationOutcome({
+      status: 'passed',
+      statement: statement(true),
+      review: review({ verdict: 'matches', target: 'faithful' }),
+      backTranslation: judged('faithful'),
+      fidelity: { label, unread: [], redraft: null },
+    });
+    assert.equal(result.tone, checked ? 'success' : 'warning');
+    assert.match(result.title, checked ? /Lean checked the proof locally/ : /Weaker|Different|disputed/);
+    if (!checked) assert.deepEqual(result.rows[0], { label: 'Proof', value: 'Passed local Lean check' });
+    const lines = result.rows.map((row) => (typeof row === 'string' ? row : row.label + ' ' + row.value)).join('\n');
+    assert.match(lines, /Statement Model review · /);
+    assert.match(lines, checked ? /Checked conclusion/ : /Proposed conclusion/);
+    assert.match(lines, checked ? /Assuming The published statement/ : /Proposed hypothesis The published statement/);
+    if (!checked) assert.doesNotMatch(lines, /Checked conclusion|Assuming /);
+  }
+  const failed = verificationOutcome({
+    status: 'failed',
+    statement: statement(true),
+    review: null,
+    backTranslation: null,
+  });
+  assert.equal(failed.tone, 'stop');
+  assert.equal(failed.title, 'Lean verification failed');
+  assert.deepEqual(failed.rows, verificationScopeDetails(scope as never, false));
+});
 
 const verdicts = ['matches', 'matches_scoped', 'weaker', 'stronger', 'differs'];
 const targets = ['faithful', 'weaker', 'stronger', 'different'];

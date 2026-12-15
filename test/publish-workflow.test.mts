@@ -191,7 +191,7 @@ async function fixture(t: TestContext) {
   const lines: string[] = [];
   const drafts: string[] = [];
   const records: { attemptId: string; record: PublicationRecord }[] = [];
-  const picks: { value: string; label: string }[][] = [];
+  const picks: { value: string; label: string; hint?: string }[][] = [];
   const requests: PublicationModelRequest[] = [];
   const staged = new Map<string, string>();
   const input = evidence();
@@ -432,14 +432,16 @@ test('runs the independent workflow through clean replay, private push, history 
     'acknowledge',
   ]);
   assert.equal(picks[0]?.length, 1);
-  assert.match(
-    picks[0]?.[0]?.label ?? '',
-    /CH-40.*A scoped question.*Verified 2026-11-19.*Novelty checked 2026-11-18.*earlier/
-  );
+  assert.match(picks[0]?.[0]?.label ?? '', /CH-40.*A scoped question.*earlier/);
+  assert.equal(picks[0]?.[0]?.hint, 'Verified 2026-11-19 · Novelty checked 2026-11-18');
   assert.match(lines.at(-1)!, /^Pushed https:\/\/github\.com\/synthetic-author\/.* · private · (?:\d+m )?\d+s$/);
   assert.deepEqual(lines.slice(0, -1), [
     publicationWarning,
-    'Subscription usage is shown at equivalent API prices. Usage can exceed $15 in one session. The allowance covers drafting and README scope review. The ledger is checked before repository creation.',
+    'Provider · OpenAI · fixture-frontier · subscription',
+    'Allowance · $15 API-equivalent for drafting and README scope review.',
+    'A single session can exceed this amount. We check spend before creating the repository.',
+    'Subscription use is valued at API prices.',
+    'If this route hasn’t passed a check in the last hour, we run a small check first. Its usage is shown separately, outside this allowance.',
     'Preparing the checked proof…',
     'Writing publication documents…',
     'Publication documents written · $2.25 API-equivalent',
@@ -670,6 +672,110 @@ test('presents only the eligible latest verification and novelty combinations', 
     ['inconclusive', 'no-prior', 'standard']
   );
   assert.deepEqual(events, ['pick']);
+});
+
+test('one recorded Lean pass with a known missing search offers its exact selector without guessing', async (t) => {
+  const { options, events } = await fixture(t);
+  const rows: string[] = [];
+  const commands: unknown[] = [];
+  const attempt = {
+    ...publicationAttempt(),
+    latestNovelty: null,
+    localEvidenceAvailable: true,
+    missingSearch: true,
+  };
+  options.ui.card = async (card) => {
+    rows.push(card.title);
+  };
+  options.ui.outro = async (next) => {
+    commands.push(next);
+  };
+  const reads: (string | undefined)[] = [];
+  options.attemptSelector = async (id) => {
+    assert.equal(id, attempt.id);
+    return '1234abcd';
+  };
+  options.readAttempts = async (_, id) => {
+    reads.push(id);
+    // Older publications should not displace the one action that can unblock this result.
+    return id
+      ? [attempt]
+      : [attempt, { ...publicationAttempt(), id: 'published', earlierRepos: ['https://github.com/example/earlier'] }];
+  };
+  assert.equal(await runPublication(options), EXIT.ok);
+  assert.deepEqual(reads, [undefined, attempt.id]);
+  assert.deepEqual(rows, ['CH-40 needs an earlier-work search']);
+  assert.deepEqual(commands, [{ label: 'Search for earlier work on this result', command: 'ch novelty 1234abcd' }]);
+  for (const attempts of [
+    [attempt, { ...attempt, id: 'other' }],
+    [{ ...attempt, localEvidenceAvailable: false }],
+    [{ ...attempt, latestVerification: { ...attempt.latestVerification!, needsRecheck: true } }],
+    [{ ...attempt, latestVerification: null }],
+    [{ ...attempt, publicationBlock: 'Cannot publish here.' }],
+    [{ ...attempt, missingSearch: false }],
+    [{ ...attempt, latestNovelty: { id: 'prior', checkedAt: date, verdict: 'prior_found' as const } }],
+  ]) {
+    options.readAttempts = async () => attempts;
+    assert.equal(await runPublication(options), EXIT.ok);
+  }
+  assert.equal(commands.length, 1);
+  assert.deepEqual(events, []);
+});
+
+test('publish refreshes stale search history before suggesting another check', async (t) => {
+  const { options, lines, events } = await fixture(t);
+  const stale = { ...publicationAttempt(), latestNovelty: null, missingSearch: true, localEvidenceAvailable: true };
+  const read: (string | undefined)[] = [];
+  let picked = '';
+  options.ui.card = async () => {
+    assert.fail('No search should be suggested');
+  };
+  options.ui.outro = async () => {
+    assert.fail('No further provider work should be offered');
+  };
+  options.ui.choose = async (_message, choices) => {
+    picked = choices[0]!.value;
+    return null;
+  };
+  options.readAttempts = async (_, id) => {
+    read.push(id);
+    return [id ? { ...publicationAttempt(), localEvidenceAvailable: true, missingSearch: false } : stale];
+  };
+  assert.equal(await runPublication(options), EXIT.usage);
+  assert.deepEqual(read, [undefined, stale.id]);
+  assert.equal(picked, stale.id);
+  options.readAttempts = async (_, id) => {
+    if (id) throw new Error('offline');
+    return [stale];
+  };
+  assert.equal(await runPublication(options), EXIT.ok);
+  assert.match(lines.at(-1)!, /Could not confirm.*ch sync/);
+  assert.deepEqual(events, []);
+});
+
+test('a private push names the GitHub owner before confirmation and offers the draft after handoff', async (t) => {
+  const { options, events, lines } = await fixture(t);
+  const cards: string[] = [];
+  options.ui.card = async (card) => {
+    cards.push(JSON.stringify(card));
+  };
+  options.attemptSelector = async (id) => {
+    assert.equal(id, 'attempt-a');
+    return 'CH-40';
+  };
+  options.promptSlug = async ({ initialValue }) => {
+    assert.match(cards.at(-1)!, /Documents ready.*GitHub owner.*synthetic-author.*Private/);
+    assert.ok(!lines.includes('Creating private repository…'));
+    return initialValue;
+  };
+  options.ui.outro = async (action) => {
+    assert.equal(events.at(-1), 'acknowledge');
+    events.push('reopen');
+    assert.deepEqual(action, { label: 'Reopen the email draft', command: 'ch publish draft CH-40' });
+  };
+  assert.equal(await runPublication(options), EXIT.ok);
+  assert.match(cards.at(-1)!, /Pushed to a private GitHub repository.*https:\/\/github.com\/synthetic-author/);
+  assert.deepEqual(events.slice(-3), ['draft', 'acknowledge', 'reopen']);
 });
 
 test('no candidate explains both reasons without selection, login, evidence or a provider call', async (t) => {
@@ -1033,7 +1139,7 @@ test('an underfunded saved draft is skipped before the proof is certified', asyn
     yield { spendMicrousd: 14_750_000, author: async () => assert.fail('underfunded draft') };
   };
   options.ui.confirm = async (prompt) => {
-    assert.match(prompt, /^Write publication documents/);
+    assert.equal(prompt, 'Draft the documents and review the README?');
     return false;
   };
   options.certifyProof = async () => assert.fail('proof certification ran for an unusable draft');
@@ -1061,7 +1167,7 @@ test('a saved review for different prose cannot bypass the exact quote before ce
   };
   options.certifyProof = async () => assert.fail('ineligible draft cannot certify the proof');
   options.ui.confirm = async (prompt) => {
-    assert.match(prompt, /^Write publication documents/);
+    assert.equal(prompt, 'Draft the documents and review the README?');
     return false;
   };
   assert.equal(await runPublication(options), 0);
@@ -1534,6 +1640,7 @@ test('an interrupted replay or cancelled slug exits before create', async (t) =>
   second.options.promptSlug = async () => null;
   assert.equal(await runPublication(second.options), 2);
   assert.ok(!second.events.includes('create'));
+  assert.ok(!second.lines.includes('Creating private repository…'));
   assert.ok(second.lines.includes('Choose a repository name in an interactive terminal.'));
   assert.equal(second.lines.at(-1), 'Choose a repository name in an interactive terminal.');
 });
@@ -2187,13 +2294,20 @@ test('both access modes require explicit route and spend consent before writing 
     const route = await options.resolveRoute(t.signal);
     options.resolveRoute = async () => ({ ...route, mode });
     options.ui.confirm = async (message) => {
-      assert.match(message, /OpenAI \S+ \((subscription|API key)\)/);
-      assert.ok(message.includes(route.model));
+      assert.equal(message, 'Draft the documents and review the README?');
+      const shown = lines.join('\n');
+      assert.ok(
+        shown.includes('OpenAI · ' + route.model + ' · ' + (mode === 'subscription' ? 'subscription' : 'API key'))
+      );
       assert.doesNotMatch(publicationWarning, /\bActions\b|incur charges/iu);
       assert.ok(publicationWarnings.every((warning) => !/GitHub Actions|incur charges/i.test(warning)));
-      assert.match(message, mode === 'subscription' ? /\(subscription\)/ : /\(API key\)/);
-      assert.match(message, mode === 'subscription' ? /\$15 API-equivalent allowance/ : /\$15 API spend allowance/);
-      if (mode === 'subscription') assert.ok(lines.some((line) => line.includes('Usage can exceed')));
+      assert.match(shown, mode === 'subscription' ? /\$15 API-equivalent/ : /\$15 estimated API spend/);
+      assert.match(
+        shown,
+        mode === 'subscription' ? /Subscription use is valued at API prices/ : /billed to your account/
+      );
+      assert.match(shown, /single session can exceed/);
+      assert.match(shown, /last hour.*small check.*outside this allowance/);
       return false;
     };
     assert.equal(await runPublication(options), 0);
@@ -2818,7 +2932,7 @@ test('a terminal with cards: the select counts earlier repositories, one card wa
   assert.equal(intro?.tone, 'info');
   const rows = JSON.stringify(intro?.rows);
   assert.doesNotMatch(rows, /\bActions\b|incur charges/iu);
-  for (const warning of publicationWarnings) assert.ok(rows.includes('• ' + warning), warning);
+  for (const warning of publicationWarnings) assert.ok(rows.includes(warning), warning);
   assert.match(rows, /"label":"Earlier repository","value":"https:\/\/github.com\/synthetic-author\/earlier"/);
   assert.match(rows, /"label":"Byline not read","value":"https:\/\/example.org\/unread-paper/);
   assert.doesNotMatch(rows, /\(s\)/);
@@ -4531,7 +4645,8 @@ for (const mode of ['skip', 'typed', 'recorded', 'no-terminal', 'no-byline', 'un
     input.outreach.question.location = 'Problem 11.3';
     if (mode === 'typed' || mode === 'unreadable-byline')
       input.outreach.papers = [{ text: 'An unusable byline\u200F', authors: [{ name: { start: 0, end: 19 } }] }];
-    options.ui.card = async ({ rows }) => {
+    options.ui.card = async ({ subject, rows }) => {
+      if (subject !== 'Publish · CH-40') return;
       if (mode === 'typed') assert.match(JSON.stringify(rows), /A name you enter will appear in the repository/);
       if (mode === 'no-byline') assert.match(JSON.stringify(rows), /If you skip, no email draft will be written/);
       if (mode === 'typed' || mode === 'unreadable-byline')
@@ -4653,7 +4768,7 @@ test('publishing without a readable name records the push and writes no outreach
   assert.equal(records.length, 1);
   assert.equal(records[0]!.record.email, null);
   assert.deepEqual(drafts, []);
-  assert.match(lines.join('\n'), /No author or poser could be read from the source; no email draft was written/);
+  assert.match(lines.join('\n'), /No author or poser could be read from the source\. No draft created or email sent/);
 });
 
 test('panel b1-r2: with no outreach draft, an unreadable source byline does not stop publication', async (t) => {
@@ -4689,15 +4804,12 @@ test('go-v2.57: a statement whose fidelity is in question is published with its 
       // A statement that proves more than asked still counts: its draft is written as before.
       assert.ok(records[0]!.record.email, label);
       assert.match(claimBox, /The Lean statement proves more than the problem asks\./u);
-      assert.doesNotMatch(lines.join('\n'), /Outreach is offered for results/u);
+      assert.doesNotMatch(lines.join('\n'), /The statement match is in question/u);
       continue;
     }
     assert.equal(records[0]!.record.email, null, label);
     assert.deepEqual(drafts, []);
-    assert.match(
-      lines.join('\n'),
-      /Outreach is offered for results whose statement matches the problem; no email draft was written\./u
-    );
+    assert.match(lines.join('\n'), /The statement match is in question\. No draft created or email sent\./u);
     assert.doesNotMatch(lines.join('\n'), /No author or poser could be read/u);
     assert.match(claimBox, /The Lean statement (?:is weaker than|differs from)|is disputed/u);
   }

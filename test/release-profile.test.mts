@@ -119,6 +119,9 @@ test('the built release CLI names its https origin and carries no development la
   assert.equal(welcome.status, 0, welcome.stderr);
   for (const text of [help.stdout, welcome.stdout]) assert.doesNotMatch(text, /helpers/);
   assert.match(welcome.stdout, /run CH-N/);
+  assert.match(welcome.stdout, /start as a guest.*public/);
+  assert.match(welcome.stdout, / go` to begin/);
+  assert.doesNotMatch(welcome.stdout, / login` to begin/);
   const login = cli('login');
   const output = login.stdout + login.stderr;
   assert.doesNotMatch(output, /LOCAL DEVELOPMENT|local backend|127\.0\.0\.1:3030/);

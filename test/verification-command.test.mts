@@ -111,7 +111,7 @@ import { publicationPhase } from './helpers/installed-publication.mts';
 import { nativeBinaries, writeUsageReport } from './helpers/launch-native.mts';
 
 const warning =
-  'Lean checks the proof of the formal statement. A model judges whether that statement matches the selected solve’s claim about the original problem.';
+  'Lean checks the formal proof. A model compares the statement with the solve’s claim about the original problem.';
 const source = 'module\nimport Mathlib.Data.Nat.Basic\npublic theorem exactClaim (n : Nat) : n = n := by sorry\n';
 const toolchainRoot = process.env.COLDHARVEST_TEST_LEAN_ROOT;
 type Options = Parameters<typeof runVerificationCommand>[1];
@@ -681,7 +681,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
         picks.push([...choices]);
         // #92 B5: the start question reads the scripted cap reply: none declines (as the old confirmation did by
         // default), '' starts at the default cap, and an amount is typed into the cap prompt that follows.
-        if (message.startsWith('Start Lean verification at the ')) {
+        if (message === 'Start Lean verification?') {
           prompts.push(message);
           const reply = budgetReplies[0] ?? null;
           if (reply === null) {
@@ -699,7 +699,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
             chooseReplies[0] === 'anthropic' || chooseReplies[0] === 'openai' ? chooseReplies.shift() : initial
           ) as typeof initial;
         if (
-          !message.startsWith('A saved verification of ') &&
+          !message.startsWith('Continue the saved verification of ') &&
           !message.startsWith('Use the statement approved in check ')
         )
           return initial;
@@ -915,7 +915,7 @@ async function legacyFixture(t: TestContext, options: FixtureOptions = {}, revie
   // Before the first start, the saved run is continued.
   const choose = f.options.ui.choose;
   f.options.ui.choose = (message, choices, initial, signal) =>
-    message.startsWith('A saved verification of ') && !f.startBodies.length
+    message.startsWith('Continue the saved verification of ') && !f.startBodies.length
       ? Promise.resolve(initial)
       : choose(message, choices, initial, signal);
   return f;
@@ -1316,7 +1316,7 @@ test('HW-C2: a lease another verifier took stops the check and closes its saved 
   f.shown.length = 0;
   assert.equal(await f.run('17', true), EXIT.ok, f.shown.join('\n'));
   assert.equal(f.startBodies.length, 2);
-  assert.ok(!f.prompts.some((prompt) => prompt.startsWith('A saved verification of ')));
+  assert.ok(!f.prompts.some((prompt) => prompt.startsWith('Continue the saved verification of ')));
 });
 
 test('HW-C2: a delivered check of another participant’s result names the solver and credits the verifier', async (t) => {
@@ -1361,7 +1361,8 @@ test('HW-C2 (hardening): a saved finish of a result that now refuses a new check
   const offered: string[][] = [];
   const choose = f.options.ui.choose;
   f.options.ui.choose = async (message, options, ...rest) => {
-    if (message.startsWith('A saved verification of ')) offered.push(options.map(({ value }) => String(value)));
+    if (message.startsWith('Continue the saved verification of '))
+      offered.push(options.map(({ value }) => String(value)));
     return choose(message, options, ...rest);
   };
   assert.equal(await f.run('17'), EXIT.ok, f.shown.join('\n'));
@@ -2702,9 +2703,10 @@ test('an unresolved proof offers a separate verification under the current provi
   const freshProofPrompts = f.prompts.length;
   assert.equal(await f.run('CH-40'), EXIT.setup);
   assert.equal(f.prompts.slice(freshProofPrompts).length, 1);
+  assert.equal(f.prompts.at(-1), 'Continue the saved verification of CH-40?');
   assert.match(
-    f.prompts.at(-1)!,
-    /^A saved verification of CH-40 stopped after its back-translation judge · \$[0-9.]+ API-equivalent spent\. Continuing keeps the routes/
+    f.shown.join('\n'),
+    /Verification saved after the back-translation judge\n\$[0-9.]+ API-equivalent spent\nContinuing keeps the original providers/
   );
   assert.match(f.shown.join('\n'), /Provider spend is unavailable\. Run verify again to read this attempt’s spend/);
   assert.deepEqual(proofProviders, ['anthropic']);
@@ -2718,7 +2720,10 @@ test('an unresolved proof offers a separate verification under the current provi
   f.state.lanes = lanesFor('openai', false);
   f.confirmReplies.push(false);
   assert.equal(await f.run('CH-40'), EXIT.setup);
-  assert.ok(f.prompts.some((message) => /back-translation judge · spend unavailable/.test(message)));
+  assert.match(
+    f.shown.join('\n'),
+    /Verification saved after the back-translation judge\nspend unavailable\nContinuing keeps the original providers/
+  );
   assert.match(f.shown.join('\n'), /saved proof dispatch still has no final usage receipt/);
   assert.match(f.prompts.at(-1)!, /separate verification.*current provider settings.*new cap/);
   await assert.rejects(fs.stat(path.join(saved, 'closed.json')), { code: 'ENOENT' });
@@ -2751,7 +2756,7 @@ test('an unresolved proof offers a separate verification under the current provi
     JSON.parse(await fs.readFile(path.join(saved, 'closed.json'), 'utf8')).reason,
     'participant started a separate run'
   );
-  assert.match(f.prompts.at(-1)!, /Start Lean verification at the/);
+  assert.match(f.prompts.at(-1)!, /Start Lean verification\?/);
 });
 
 test('declining a new verification shows the cap and sparse history before any provider work', async (t) => {
@@ -2764,7 +2769,7 @@ test('declining a new verification shows the cap and sparse history before any p
     f.picks.flat().map(({ value }) => value),
     [f.index.attemptId, 'anthropic', 'openai', 'start', 'custom', 'skip']
   );
-  assert.match(f.picks[0]![0]!.label, /CH-40 · A synthetic equality · Solved as stated · 2026-01-01/);
+  assert.match(f.picks[0]![0]!.label, /CH-40 · A synthetic equality · 2026-01-01/);
   assert.equal(verificationWarning, warning);
   assert.ok(f.shown.includes(warning));
   assert.match(f.shown.join('\n'), /Estimate: none yet: 0 comparable completed checks, 3 needed/);
@@ -4201,10 +4206,9 @@ test('a staged delivery can be set aside explicitly while its immutable evidence
   f.budgetReplies.push(null);
   assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
   // #92 B5: a staged delivery is said to wait only for publishing.
-  assert.ok(
-    f.prompts.some((prompt) =>
-      /is saved and waiting to be published.*Continuing publishes it without more provider work/.test(prompt)
-    )
+  assert.match(
+    f.shown.join('\n'),
+    /Saved check ready to send\n(?:[^\n]*\n)?Continuing sends the saved check to ColdHarvest without more provider work/
   );
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(prior, 'delivery.json'), 'utf8')), saved);
   assert.match(await fs.readFile(path.join(prior, 'closed.json'), 'utf8'), /participant started a separate run/);
@@ -4240,7 +4244,8 @@ test('#112: a staged delivery for a Windows-backed results folder is published f
     ui: {
       ...f.options.ui,
       choose: ((message, choices, initial, signal) => {
-        if (message.startsWith('A saved verification of ')) offered.push(choices.map(({ value }) => String(value)));
+        if (message.startsWith('Continue the saved verification of '))
+          offered.push(choices.map(({ value }) => String(value)));
         return f.options.ui.choose(message, choices, initial, signal);
       }) as typeof f.options.ui.choose,
     },
@@ -4993,7 +4998,7 @@ test('an estimate above the default still requires consent for the chosen cap', 
   assert.equal(await f.run('CH-40'), EXIT.ok);
   assert.deepEqual(f.phases(), ['verify_estimate']);
   // #92 B5: one question, which starts, re-caps or declines.
-  assert.deepEqual(f.prompts, ['Start Lean verification at the $50.00 cap?']);
+  assert.deepEqual(f.prompts, ['Start Lean verification?']);
   assert.equal((await f.saved('consent.json')).capMicrousd, null);
   assert.match((await f.saved('closed.json')).reason, /declined/);
 });

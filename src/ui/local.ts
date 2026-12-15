@@ -6,9 +6,9 @@ import { usesClack } from '../presenter.ts';
 import { styleText } from 'node:util';
 import { wrapText, wrapExact, displayPath, sanitizeTerminalText, textCells } from '../text.ts';
 import type { SpinnerEnd } from '../spinner.ts';
-import { StatusBoard, providerNames, roleNames } from './status.ts';
+import { StatusBoard, providerNames, roleNames, type LaneEnd } from './status.ts';
 import { elapsedText, type StageOutcome } from './stage.ts';
-import { renderCard, type Card } from './card.ts';
+import { renderCard, renderOutro, type Card, type NextAction } from './card.ts';
 import { profileObservation } from './profile-observation.ts';
 import { readUsageReport, spendLines } from '../providers/usage-report.ts';
 import type { ExecutionRequest, ExecutionOutcome, ProviderEvent, ModelPlan } from '../providers/types.ts';
@@ -43,7 +43,7 @@ export interface LiveStep {
   lane(
     name: string,
     state: string,
-    end?: SpinnerEnd,
+    end?: LaneEnd,
     options?: { readonly timed?: boolean; readonly fit?: boolean }
   ): Promise<void>;
   /** One line under the lanes, such as a spend meter; null removes it. Terminal only. */
@@ -67,6 +67,8 @@ export interface StepDoneOptions {
   readonly lanes?: readonly string[];
   /** The step leaves no line; where its label was already printed, one line says it was restored. */
   readonly hidden?: boolean;
+  /** Remove a routine success only when its live label never became a durable line. */
+  readonly transient?: boolean;
 }
 const cancellation = (error: unknown) =>
   (error instanceof TransportError && error.failure === 'aborted') ||
@@ -272,12 +274,12 @@ export class LocalUi {
     this.stepLine = true;
   }
   /** Starts a live step (see LiveStep). */
-  async step(label: string): Promise<LiveStep> {
+  async step(label: string, subject = ''): Promise<LiveStep> {
     let id = 0;
     let labelled = false;
     await this.own(async () => {
       await this.start();
-      id = this.status.openStep(label);
+      id = this.status.openStep(label, subject);
       // Client #41: optional footers of other steps give way before this step is printed as a line.
       if (usesClack(this.context) && !this.status.canRender()) this.status.dropOptionalFooters();
       // Without room for the live region the label is printed, as it is without a terminal.
@@ -336,7 +338,7 @@ export class LocalUi {
       done: (text, end = 'success', options = {}) =>
         this.own(async () => {
           const result = this.status.closeStep(id);
-          if (!result) return;
+          if (!result || (options.transient && !labelled && !fellBack)) return;
           if (options.hidden) {
             // A printed label is not left looking like work that started and never ended.
             if (labelled) await this.writeLine(`${label.replace(/(?:…|\.\.\.)$/u, '')} · restored from the saved run`);
@@ -392,11 +394,19 @@ export class LocalUi {
       throw error;
     }
   }
-  async request<T>(label: string, success: string | ((value: T) => string), work: () => Promise<T>): Promise<T> {
+  async request<T>(
+    label: string,
+    success: string | ((value: T) => string),
+    work: () => Promise<T>,
+    options: { transient?: boolean } = {}
+  ): Promise<T> {
     const step = await this.step(label);
     try {
       const value = await work();
-      await step.done(typeof success === 'function' ? success(value) : success, 'success', { elapsed: false });
+      await step.done(typeof success === 'function' ? success(value) : success, 'success', {
+        elapsed: false,
+        ...options,
+      });
       return value;
     } catch (error) {
       const cancelled = cancellation(error);
@@ -420,27 +430,16 @@ export class LocalUi {
         `${renderCard(card, usesClack(this.context) ? (this.context.stdout.columns ?? 80) : null).join('\n')}\n`
       );
       // The card's closed bottom is the separation: the next step line adds no empty rail line of its own.
-      this.stepLine = true;
+      this.stepLine = !card.compact;
     });
   }
   /** The closing line, usually the next command. Nothing else should be written after it. */
-  outro(text: string): Promise<void> {
+  outro(next: string | NextAction): Promise<void> {
     return this.own(async () => {
       await this.start();
       this.stepLine = false;
-      // Each line of a several-step outro ("Next: …", "Then: …") is kept on its own line; each is made terminal-safe.
-      const parts = text.split('\n').map((part) => sanitizeTerminalText(part, { maxLength: 2000 }));
-      if (!usesClack(this.context)) {
-        this.context.stdout.write(`${parts.join('\n')}\n`);
-        return;
-      }
-      const prompts = await import('@clack/prompts');
-      const width = (this.context.stdout.columns ?? 80) - 4;
-      const [first = '', ...rest] = parts.flatMap((part) => wrapText(part, width));
       this.context.stdout.write(
-        `${styleText('gray', prompts.S_BAR)}\n${styleText('gray', prompts.S_BAR_END)}  ${first}\n` +
-          rest.map((line) => `   ${line}\n`).join('') +
-          '\n'
+        renderOutro(next, usesClack(this.context) ? (this.context.stdout.columns ?? 80) : null)
       );
     });
   }
@@ -478,15 +477,19 @@ export class LocalUi {
             })),
           })
         ),
-      defaultProvider: async (enabled, initial) =>
-        result(
+      defaultProvider: async (enabled, initial) => {
+        await this.line(
+          `This provider solves problems for ${this.context.commandName} go and is preselected for verify, novelty and publish.`
+        );
+        return result(
           await p.select({
             ...opts,
-            message: `Default research provider (${this.context.commandName} go solves and the preselected provider for verify, novelty and publish)`,
+            message: 'Which provider should be the default?',
             ...(initial && enabled.includes(initial) ? { initialValue: initial } : {}),
             options: enabled.map((value) => ({ value, label: providerNames[value] })),
           })
-        ),
+        );
+      },
       key: async (provider, hasStoredKey) => {
         if (
           hasStoredKey &&
@@ -532,13 +535,13 @@ export class LocalUi {
             return question === 'access'
               ? accessPrompt({
                   ...opts,
-                  message: 'Provider access to use (space selects, enter confirms)',
+                  message: 'Which providers do you want to use?',
                   options,
                   initial,
                 })
               : fieldsPrompt({
                   ...opts,
-                  message: 'Fields to scout in (space selects, enter confirms)',
+                  message: 'Where should we look by default?',
                   options,
                   initial,
                 });
@@ -597,25 +600,36 @@ export class LocalUi {
    */
   async choose<T extends string>(
     message: string,
-    options: readonly { value: T; label: string }[],
+    options: readonly { value: T; label: string; hint?: string }[],
     initialValue: T,
     signal: AbortSignal
   ): Promise<T | null> {
     signal.throwIfAborted();
     if (!usesClack(this.context) || !this.context.stdin?.isTTY) return null;
     const prompts = await import('@clack/prompts');
-    const result = await this.prompt(() =>
-      prompts.select<T>({
-        input: this.context.stdin as Readable,
-        output: this.context.stdout as Writable,
-        signal,
-        message,
-        initialValue,
-        options: options.map((option) => ({ value: option.value, label: option.label })) as Parameters<
-          typeof prompts.select<T>
-        >[0]['options'],
-      })
-    );
+    const io = {
+      input: this.context.stdin as Readable,
+      output: this.context.stdout as Writable,
+      signal,
+      message,
+      initialValue,
+      options: options.map(({ value, label, hint }) => ({
+        value,
+        label,
+        ...(hint ? { hint: sanitizeTerminalText(hint) } : {}),
+      })),
+    };
+    const result = await this.prompt(async () => {
+      if (io.options.some((row) => row.hint)) {
+        const { isAccessible, getRows, getColumns } = await import('@clack/core');
+        // On very small screens or in screen-reader mode keep Clack's built-in select with inline hints.
+        if (!isAccessible() && getRows(io.output) >= 10 && getColumns(io.output) >= 40) {
+          const { attemptPrompt } = await import('./choice-prompts.ts');
+          return attemptPrompt(io);
+        }
+      }
+      return prompts.select<T>({ ...io, options: io.options as Parameters<typeof prompts.select<T>>[0]['options'] });
+    });
     if (typeof result === 'symbol') throw new PromptCancelled();
     signal.throwIfAborted();
     return result;
@@ -683,17 +697,17 @@ export class LocalUi {
    * #157: a notice to read and accept before anything is done: enter continues and choosing Cancel declines;
    * escape or Ctrl+C interrupts. Null when this is not an interactive terminal.
    */
-  async acknowledge(notice: string, signal: AbortSignal): Promise<boolean | null> {
+  async acknowledge(notice: string, signal: AbortSignal, message = 'Continue?'): Promise<boolean | null> {
     signal.throwIfAborted();
     if (!usesClack(this.context) || !this.context.stdin?.isTTY) return null;
-    await this.line(notice);
+    await this.line(notice, Number.MAX_SAFE_INTEGER, true);
     const prompts = await import('@clack/prompts');
     const result = await this.prompt(() =>
       prompts.confirm({
         input: this.context.stdin as Readable,
         output: this.context.stdout as Writable,
         signal,
-        message: 'Continue?',
+        message,
         active: 'Continue',
         inactive: 'Cancel',
         initialValue: true,

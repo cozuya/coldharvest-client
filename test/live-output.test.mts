@@ -8,7 +8,8 @@ import { StatusBoard } from '../src/ui/status.ts';
 import { renderCard } from '../src/ui/card.ts';
 import { providerName } from '../src/ui/names.ts';
 import { elapsedText, spendMeter } from '../src/ui/stage.ts';
-import { LOCAL_DEVELOPMENT } from '../src/profile.ts';
+import { LOCAL_DEVELOPMENT, releaseProfile, RELEASE_ORIGIN } from '../src/profile.ts';
+import { presentWelcome } from '../src/presenter.ts';
 import { sanitizeTerminalText, textCells, wrapExact } from '../src/text.ts';
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -269,6 +270,127 @@ test('card symbols follow the tone, and a narrow card moves values under their l
     narrow.map((line) => line.replace(/^│ {2}| +│$/g, '')),
     ['Results path', 'abc def']
   );
+});
+
+test('the welcome aligns all four commands for each launcher and stacks them together when narrow', async () => {
+  for (const commandName of ['ch', 'coldharvest', 'npx coldharvest'] as const) {
+    for (const columns of [40, 60, 80]) {
+      const { stream, writes } = terminal(columns);
+      await presentWelcome({
+        invocationCwd: '/tmp',
+        commandName,
+        version: 'test',
+        profile: releaseProfile(RELEASE_ORIGIN),
+        env: { TERM: 'xterm' },
+        stdout: stream,
+        stderr: stream,
+      });
+      const lines = visible(writes.join('')).split('\n');
+      const commands = lines.filter((line) => line.startsWith('│  ' + commandName + ' '));
+      assert.equal(commands.length, 4);
+      const descriptions = ['Let ColdHarvest', 'Work on', 'Change', 'See all'];
+      const offsets = commands.map((line, i) => line.indexOf(descriptions[i]!));
+      assert.equal(new Set(offsets).size, 1, lines.join('\n'));
+      if (columns === 40 && commandName !== 'ch') {
+        assert.equal(offsets[0], -1);
+        for (const description of descriptions) assert.ok(lines.some((line) => line.startsWith('│  ' + description)));
+      } else assert.ok(offsets[0]! > 0);
+      assert.ok(lines.every((line) => textCells(line) <= columns));
+      assert.ok(lines.includes('   ' + commandName + ' go'));
+    }
+  }
+});
+
+test('compact results preserve the title, Unicode and exact paths at common terminal widths', () => {
+  const folder = '/home/participant/research/' + '数学-a long path/'.repeat(8) + 'result.md';
+  const card = {
+    compact: true,
+    tone: 'success' as const,
+    subject: 'CH-23 · Groups',
+    title: 'Solved as stated',
+    rows: [
+      { label: 'Proof', value: 'The order of 界 is infinite.\x1b[2J', highlight: true },
+      { label: 'Outside the Lean statement', value: 'No simplicity claim.' },
+      { label: 'Folder', value: folder, exact: true },
+    ],
+  };
+  for (const columns of [40, 60, 80, 120]) {
+    const rendered = renderCard(card, columns);
+    const lines = rendered.map(visible);
+    assert.ok(
+      lines.every((line) => textCells(line) < columns),
+      lines.join('\n')
+    );
+    assert.ok(!rendered.join('').includes('\x1b[2J'));
+    assert.ok(lines.includes('│  CH-23 · Groups'));
+    assert.ok(lines.some((line) => line.startsWith(S_STEP_ACTIVE + '  Solved as stated')));
+    assert.ok(lines.some((line) => /Proof +The order of 界/.test(line)));
+    assert.ok(lines.includes('│  Outside the Lean statement'));
+    assert.equal(
+      lines
+        .slice(lines.indexOf('│  Folder') + 1)
+        .map((line) => line.slice(3))
+        .join(''),
+      folder
+    );
+  }
+  assert.equal(renderCard(card, null).at(-1), 'Folder: ' + folder);
+});
+
+test('an action leaves one copyable command, even when longer than the terminal width', async () => {
+  const command = 'npx coldharvest publish draft 12345678-aaaa-bbbb-cccc-123456789012';
+  for (const isTTY of [true, false]) {
+    const t = terminal(40, isTTY);
+    const view = ui(t.stream, () => 0);
+    await view.outro({ label: 'Reopen the draft', command });
+    await view.close();
+    const output = visible(t.writes.join(''));
+    assert.equal(output.split(command).length, 2);
+    assert.ok(output.includes((isTTY ? '\n   ' : 'Next: ') + command + '\n'));
+    if (!isTTY) assert.equal(t.writes.join(''), output);
+  }
+});
+
+test('overlapping steps pin one target, dropping only the reminder when space runs short', () => {
+  for (const rows of [4, 5, 24]) {
+    const t = terminal(60, true, rows);
+    const board = new StatusBoard(t.stream, () => 0);
+    try {
+      board.openStep('Solving…', 'CH-60 · Target');
+      board.openStep('Critiquing…', 'CH-60 · Target');
+      board.resume();
+      const frame = visible(t.writes.at(-1)!);
+      assert.equal(frame.split('CH-60 · Target').length, rows === 4 ? 1 : 2);
+      assert.match(frame, /Solving…[\s\S]+Critiquing…/);
+    } finally {
+      board.close();
+    }
+  }
+});
+
+test('a transient request hides only its successful live step and preserves plain and failed output', async () => {
+  for (const isTTY of [true, false]) {
+    const t = terminal(60, isTTY);
+    const view = ui(t.stream, () => 0);
+    try {
+      await view.request('Fetching…', 'Fetched', async () => 1, { transient: true });
+      assert.equal(durable(t.writes).includes('Fetched'), !isTTY);
+      await assert.rejects(
+        view.request(
+          'Checking…',
+          'Checked',
+          async () => {
+            throw new Error('offline');
+          },
+          { transient: true }
+        ),
+        /offline/
+      );
+      assert.match(durable(t.writes), /request did not finish/i);
+    } finally {
+      await view.close();
+    }
+  }
 });
 
 test('without a terminal a card is plain lines and the outro is one line', async () => {

@@ -115,8 +115,23 @@ test('a finished attempt counts the findings of its own run by standing, with it
     { kind: 'proof', status: 'critic_supported', statement: 'THEOREM. For every n, the count is C(n+1,3)+1.' },
     { kind: 'lemma', status: 'critic_supported', statement: 'A lemma.' },
   ];
+  assert.deepEqual(findingRows(proofs.slice(0, 1), true)[0], {
+    label: 'Claimed proof',
+    value: 'A claimed proof.',
+    highlight: false,
+  });
+  assert.deepEqual(findingRows([{ ...proofs[0]!, status: 'critic_objected' }], true)[0], {
+    label: 'Proof contested by critic',
+    value: 'A claimed proof.',
+    highlight: false,
+  });
+  assert.deepEqual(findingRows(proofs.slice(2), true)[0], {
+    label: 'Supported lemma',
+    value: 'A lemma.',
+    highlight: true,
+  });
   assert.deepEqual(findingRows(proofs, true), [
-    { label: 'Proof', value: 'THEOREM. For every n, the count is C(n+1,3)+1. · supported' },
+    { label: 'Supported proof', value: 'THEOREM. For every n, the count is C(n+1,3)+1.', highlight: true },
     { label: 'Findings', value: '1 proof claimed · 1 proof supported · 1 lemma supported — full list in README.md' },
   ]);
 });

@@ -163,7 +163,7 @@ export function fieldChoices(registries: Registries): Choice[] {
     const parent = parentOf(field)?.id ?? null;
     children.set(parent, [...(children.get(parent) ?? []), field]);
   }
-  const choices: Choice[] = [{ value: ALL_FIELDS, label: 'All fields' }];
+  const choices: Choice[] = [{ value: ALL_FIELDS, label: 'All fields, including new ones' }];
   const seen = new Set<string>();
   const walk = (parent: string | null, path: string[]) => {
     for (const field of (children.get(parent) ?? []).sort(byLabel)) {
@@ -277,10 +277,7 @@ export const clientProviders = ['openai', 'anthropic'] as const;
 export const clientModes = ['subscription', 'api_key'] as const;
 export type ClientProvider = (typeof clientProviders)[number];
 export type ClientMode = (typeof clientModes)[number];
-const modeLabels: Record<ClientMode, string> = {
-  subscription: 'subscription',
-  api_key: 'API key',
-};
+const subscriptionNames: Record<ClientProvider, string> = { openai: 'Codex', anthropic: 'Claude Code' };
 export const accessValue = (provider: string, mode: string) => `${provider}:${mode}`;
 /**
  * The provider access a participant can select: each active provider with each of its access modes that this
@@ -298,7 +295,10 @@ export const accessChoices = (registries: Registries): (Choice & { provider: Cli
         .filter((mode) => provider.accessModes.includes(mode))
         .map((mode) => ({
           value: accessValue(provider.key, mode),
-          label: `${provider.label} ${modeLabels[mode]}`,
+          label:
+            mode === 'subscription'
+              ? `${subscriptionNames[provider.key]} · ${provider.label} subscription`
+              : `${provider.label} API key · billed per use`,
           provider: provider.key,
           mode,
         }))

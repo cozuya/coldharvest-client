@@ -175,7 +175,7 @@ const routeText = (model: { provider: string; mode: string }) =>
   providerName(model.provider) + ' (' + (model.mode === 'api_key' ? 'API key' : model.mode.replaceAll('_', ' ')) + ')';
 
 export const verificationWarning =
-  'Lean checks the proof of the formal statement. A model judges whether that statement matches the selected solve’s claim about the original problem.';
+  'Lean checks the formal proof. A model compares the statement with the solve’s claim about the original problem.';
 
 export type VerificationFrozenCheckpoint = z.infer<typeof verificationStatementCheckpoint>;
 export type OnFrozenVerificationStatement = (
@@ -258,17 +258,10 @@ type ForeignVerification = {
   deliveryOnly?: true;
 };
 
-function candidateLabel({ attempt, lastCheck }: Candidate) {
+function candidateDetail({ attempt, lastCheck }: Candidate) {
   const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
-  const { title } = attempt.problem;
   return (
-    attempt.problem.target +
-    ' · ' +
-    sanitizeTerminalText(title, { maxLength: 120 }) +
-    ' · ' +
     outcomeWords(supported.outcome, !!attempt.problem.refutation) +
-    ' · ' +
-    attempt.completedAt.slice(0, 10) +
     (lastCheck ? ' · Last check ' + lastCheck.status : '') +
     (lastCheck?.status === 'passed' && needsNativeVerificationInventory(lastCheck.checker)
       ? ' · Recheck needed for publication'
@@ -276,6 +269,14 @@ function candidateLabel({ attempt, lastCheck }: Candidate) {
         ? ' · Fidelity review needed'
         : '')
   );
+}
+
+function candidateLabel({ attempt }: Candidate, maxLength = 120) {
+  return [
+    attempt.problem.target,
+    sanitizeTerminalText(attempt.problem.title, { maxLength }),
+    attempt.completedAt.slice(0, 10),
+  ].join(' · ');
 }
 
 async function candidatesForVerification(
@@ -397,10 +398,13 @@ async function chooseCandidate(
   if (yes && selector && matches.length === 1) return { chosen: matches[0]! };
   if (yes) {
     await ui.line('Select one exact attempt with ' + commandName + ' verify <attempt ID> --yes');
-    for (const candidate of matches) await ui.line(candidateLabel(candidate) + ' · ' + candidate.attempt.attemptId);
+    for (const candidate of matches)
+      await ui.line(
+        candidateLabel(candidate) + ' · ' + candidateDetail(candidate) + ' · ' + candidate.attempt.attemptId
+      );
     return { code: EXIT.usage };
   }
-  const labels = matches.map(candidateLabel);
+  const labels = matches.map((candidate) => candidateLabel(candidate, 32));
   const counts = new Map<string, number>();
   for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
   const id = await ui.choose(
@@ -408,6 +412,7 @@ async function chooseCandidate(
     matches.map((candidate, index) => ({
       label: labels[index]! + (counts.get(labels[index]!)! > 1 ? ' · ' + candidate.attempt.attemptId : ''),
       value: candidate.attempt.attemptId,
+      hint: candidateDetail(candidate),
     })),
     matches[0]!.attempt.attemptId,
     signal
@@ -493,16 +498,19 @@ async function consent(
     return defaultAmount;
   }
   const minimum = settled + Math.max(routeReserveMicrousd, settled);
-  if (output) await ui.line('The estimate used ' + usdText(settled) + ' ' + basis + '.');
+  if (output && !ui.card) await ui.line('The estimate used ' + usdText(settled) + ' ' + basis + '.');
   let typed = false;
   for (;;) {
     // #92 B5: one question starts, re-caps or declines the run; Enter starts at the default cap. Declining records
     // the decision, so the next run does not offer this one as unfinished work.
     if (!typed) {
       const start = await ui.choose(
-        'Start Lean verification at the ' + defaultCap + ' cap?',
+        'Start Lean verification?',
         [
-          { value: 'start', label: 'Start at the ' + defaultCap + ' cap' },
+          {
+            value: 'start',
+            label: 'Start with a ' + defaultCap + (basis === 'API-equivalent' ? ' API-equivalent' : '') + ' cap',
+          },
           { value: 'custom', label: 'Enter a different cap' },
           { value: 'skip', label: 'Decline this verification' },
         ],
@@ -2083,15 +2091,12 @@ async function prepareStatement(
     if (ui.card) pre.push(row);
     else await ui.line(typeof row === 'string' ? row : row.label + ': ' + row.value, 320);
   };
-  const flushPre = async (estimateText: string | null) => {
+  const flushPre = async (estimateText: string | null, estimateSpend: number | null) => {
     if (!ui.card) {
       if (estimateText) await ui.line('Estimate: ' + estimateText + '.');
       return;
     }
     const rows: CardRow[] = [
-      basis === 'API-equivalent'
-        ? 'Costs are API-equivalent: subscription usage is shown at equivalent API prices.'
-        : 'API-key usage is billed to your account. Costs are estimated at API list rates.',
       ...(options.foreign
         ? [
             {
@@ -2103,18 +2108,28 @@ async function prepareStatement(
         : []),
       { label: 'Formalizer', value: routeText(proof.profile.model) },
       { label: 'Reviewer', value: routeText(reviewerModel) },
-      ...(estimateText ? [{ label: 'Estimate', value: estimateText }] : []),
       ...pre,
+      ...(estimateText ? [{ label: 'Estimate', value: estimateText, highlight: true }] : []),
+      ...(estimateSpend !== null ? [{ label: 'Estimate used', value: usdText(estimateSpend) + ' ' + basis }] : []),
+      basis === 'API-equivalent'
+        ? 'Subscription use is valued at API prices.'
+        : 'API-key usage is billed to your account. Costs are estimated at API list rates.',
     ];
     pre.length = 0;
-    await ui.card({ tone: 'info', title: 'Lean verification of ' + chosen.attempt.problem.target, rows });
+    await ui.card({
+      compact: true,
+      tone: 'info',
+      subject: 'Lean verification · ' + chosen.attempt.problem.target,
+      title: sanitizeTerminalText(chosen.attempt.problem.title, { maxLength: 120 }),
+      rows,
+    });
   };
   const flushAsLines = async () => {
     for (const row of pre.splice(0)) await ui.line(typeof row === 'string' ? row : row.label + ': ' + row.value, 320);
   };
   // #92 B5: one row says what the informal proof is and whether any archived file was left out.
   const proofFacts = [
-    ...(informalProof.length ? ['the saved proof for this result is used'] : []),
+    ...(informalProof.length ? ['Saved proof for this result'] : []),
     ...(archive && !informalProof.length && !omitted ? ['none archived for this result'] : []),
     ...(omitted ? ['some archived files were unavailable, unreadable, or too large'] : []),
   ];
@@ -2279,7 +2294,7 @@ async function prepareStatement(
       ' ' +
       basis
     : historyEstimate;
-  await flushPre(estimateText);
+  await flushPre(estimateText, forecast?.spendMicrousd ?? null);
   let capMicrousd = retainedConsent
     ? retainedConsent.capMicrousd
     : await consent(forecast?.output ?? null, selection.yes, options, forecast?.spendMicrousd ?? 0, basis);
@@ -3576,7 +3591,7 @@ async function runChosen(
       ? async () => String(foreign.runNumber)
       : async () => verificationHintSelector(attempt, (await index.read?.().catch(() => null)) ?? []),
   };
-  if (selection.yes) await ui.line(candidateLabel(chosen));
+  if (selection.yes) await ui.line(candidateLabel(chosen) + ' · ' + candidateDetail(chosen));
   // #92 B5: what verification does is said on every path, including a resumed run that skips the pre-run card; the
   // routes, estimate and history are that card, shown before the cap question.
   await ui.line(verificationWarning);
@@ -3642,28 +3657,43 @@ async function runChosen(
       const partial = selection.yes ? null : await retainedVerificationCapPause(retained.directory);
       // A saved finish of another participant's result that refuses a new check can only be delivered (HW-C2).
       const deliveryOnly = options.retainedOnly || !!options.foreign?.deliveryOnly;
+      if (!selection.yes) {
+        const title = delivery
+          ? 'Saved check ready to send'
+          : last
+            ? 'Verification saved after the ' + last
+            : 'Verification saved before the first phase finished';
+        const rows: string[] = [];
+        if (progress.restored || progress.unknownSpend) rows.push(savedSpendText(progress, usdText));
+        rows.push(
+          delivery
+            ? 'Continuing sends the saved check to ColdHarvest without more provider work.'
+            : 'Continuing keeps the original providers' + (saved ? ' · ' + saved : '.')
+        );
+        if (ui.card)
+          await ui.card({
+            compact: true,
+            tone: 'info',
+            subject: 'Verify · ' + chosen.attempt.problem.target,
+            title,
+            rows,
+          });
+        else {
+          await ui.line(title);
+          for (const row of rows) await ui.line(row);
+        }
+      }
       const resume = selection.yes
         ? 'continue'
         : await ui.choose(
-            'A saved verification of ' +
-              chosen.attempt.problem.target +
-              (delivery
-                ? ' is saved and waiting to be published'
-                : last
-                  ? ' stopped after its ' + last
-                  : ' stopped before finishing a phase') +
-              (progress.restored || progress.unknownSpend ? ' · ' + savedSpendText(progress, usdText) : '') +
-              '.' +
-              (delivery
-                ? ' Continuing publishes it without more provider work.'
-                : ' Continuing keeps the routes it started with' + (saved ? ': ' + saved : '') + '.'),
+            'Continue the saved verification of ' + chosen.attempt.problem.target + '?',
             [
-              { value: 'continue', label: 'Continue the saved verification' },
+              { value: 'continue', label: delivery ? 'Send the saved check' : 'Continue where you left off' },
               // #112: from a Windows-backed folder only the saved check can be published; nothing new starts.
               ...(partial && !deliveryOnly
-                ? [{ value: 'publish', label: 'Publish the saved work as an incomplete check' }]
+                ? [{ value: 'publish', label: 'Send the saved work as an incomplete check' }]
                 : []),
-              ...(deliveryOnly ? [] : [{ value: 'aside', label: 'Set it aside and start a new verification' }]),
+              ...(deliveryOnly ? [] : [{ value: 'aside', label: 'Set this check aside and start a new one' }]),
               { value: 'cancel', label: 'Cancel' },
             ],
             'continue',

@@ -10,7 +10,7 @@ import {
 } from './novelty-index.ts';
 import { providerName } from '../ui/names.ts';
 import { continuationStep } from './go-output.ts';
-import type { Card, CardRow } from '../ui/card.ts';
+import type { Card, CardRow, NextAction } from '../ui/card.ts';
 
 const short = (text: string) => sanitizeTerminalText(text, { maxLength: 140 });
 function evidenceExcerpt(text: string) {
@@ -412,19 +412,38 @@ export function noveltyTitle(check: Pick<NoveltyCheck, 'input' | 'providers'>, c
 
 export function noveltyCard(
   check: NoveltyCheck,
-  extras: { readonly cost: string | null; readonly report: string | null }
+  extras: { readonly cost: string | null; readonly report: string | null; readonly target?: string | null }
 ): Card {
   const headline = checkNoveltyHeadline(check);
   const [contractTitle, ...lines] = noveltyHeadlineLines(headline);
-  const title = noveltyTitle(check, contractTitle!);
+  const full = noveltyTitle(check, contractTitle!);
   const rows: CardRow[] = lines.filter(Boolean);
   const outcome = noveltyOutcome(check);
+  const limited = full === snippetsOnlyHeadline || full === unreadHeadline;
+  // Keep the durable report's exact headline. The terminal separates access limits from the verdict.
+  const title =
+    outcome === 'found'
+      ? 'Earlier work found'
+      : outcome === 'unchecked'
+        ? 'Search incomplete'
+        : 'No earlier record found';
+  if (limited)
+    rows.unshift({
+      label: 'Coverage',
+      value:
+        full === snippetsOnlyHeadline
+          ? 'Only search results, abstracts or summaries. No earlier work read in full.'
+          : 'No earlier work read in full.',
+    });
+  if (outcome === 'found') rows.push('This check blocks publication through ColdHarvest.');
+  else if (outcome === 'clear') rows.push('The search cannot establish novelty.');
   if (outcome === 'labelled') rows.push(labelledRow(check));
   for (const value of findingSummaries(check)) rows.push({ label: 'Findings', value });
   if (extras.cost) rows.push({ label: 'Cost', value: extras.cost });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
-  const tone = outcome === 'found' ? 'stop' : outcome === 'clear' ? 'success' : 'warning';
-  return { tone, title: title!, rows };
+  const tone = outcome === 'clear' && !limited ? 'info' : 'warning';
+  const subject = extras.target ? 'Novelty · ' + extras.target : 'Novelty';
+  return { compact: true, subject, tone, title, rows };
 }
 
 /** #92 B4: what to do next after a check: read the earlier work it found, else verify the result. */
@@ -436,26 +455,19 @@ export function noveltyNext(
   publish: 'publish' | 'publish --all' | null = null,
   verifiable = true,
   target: string | null = null
-): string {
+): string | NextAction {
   const outcome = noveltyOutcome(check);
-  if (outcome === 'found') return 'Next: read the earlier work in the report before attempting this target again';
-  if (outcome === 'labelled')
-    return check.verdict === 'prior_found'
-      ? 'Next: read the earlier work the reviewers labelled in ' + (report ?? 'the report')
-      : `Next: ${command} novelty ${selector} to check again`;
-  if (outcome === 'unchecked') return `Next: ${command} novelty ${selector} to check again`;
-  // #92: an attempt whose verification already passed goes on to publish, not to another verification.
-  const next = publish
-    ? `Next: ${command} ${publish}`
-    : verifiable
-      ? `Next: ${command} verify ${selector}`
-      : findingSummaries(check).length
-        ? 'Next: read the finding assessments in ' + (report ?? 'the run index')
-        : 'Next: read the report in ' + (report ?? 'the run index');
-  // The owner's CH-1 run: partial progress also says how to go on from it. The claim's findings are one result's, not
-  // the run's, and whether the run was hinted is not known here: no count, and both cases are said.
-  if (check.input.claim.outcome !== 'partial' || target === null) return next;
-  return `${next}\nThen: ${continuationStep(command, target, null, null)}`;
+  if (outcome === 'found') return 'Read the earlier work in the report before trying this problem again.';
+  if (outcome === 'labelled' && check.verdict === 'prior_found')
+    return 'Review the earlier work flagged in ' + (report ?? 'the report');
+  if (outcome !== 'clear') return { label: 'Search again for earlier work', command: `${command} novelty ${selector}` };
+  if (publish) return { label: 'Prepare a private GitHub repository', command: `${command} ${publish}` };
+  if (verifiable) return { label: 'Check the proof in Lean', command: `${command} verify ${selector}` };
+  if (check.input.claim.outcome === 'partial' && target) return continuationStep(command, target, null);
+  return (
+    (findingSummaries(check).length ? 'Read the finding assessments in ' : 'Read the report in ') +
+    (report ?? 'the run index')
+  );
 }
 
 /** #92 B4: every check of an attempt, newest first, as the results folder's novelty.md: the reports' own words. */

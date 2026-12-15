@@ -37,7 +37,6 @@ import {
   proposalSchema,
   researchContractRevision,
   guestLoginRequestSchema,
-  eligibleVerificationSolve,
   invocationPlanSchema,
   supportsSubfieldHelpers,
   supportsInterruptResume,
@@ -73,16 +72,17 @@ import { overallEstimate, overallEstimateWords, runParts, stageEstimateReader } 
 import { GoProgress } from './go-progress.ts';
 import {
   findingRows,
-  nextCommands,
+  runAction,
   continuationStep,
   headlinePartial,
   resultHeadline,
   resultRows,
   selectedTargetCard,
+  targetSubject,
   summaryRows,
   verdictRows,
 } from './go-output.ts';
-import type { CardRow, CardTone } from '../ui/card.ts';
+import type { CardRow, CardTone, NextAction } from '../ui/card.ts';
 import { elapsedText } from '../ui/stage.ts';
 import {
   changedSince,
@@ -339,26 +339,42 @@ export const outdatedLine = (profile: Pick<BuildProfile, 'kind'>, name: string, 
   profile.kind === 'release'
     ? `This ${name} is out of date: ${standalone ? `install the latest standalone archive from ${STANDALONE_RELEASES}` : 'run npm i -g coldharvest'}`
     : `This ${name} is out of date: run pnpm install:local in your checkout`;
-/** The one-off selection, as said before the start (#51, #189). */
-export function scoutingLine({
-  workTypes,
-  fields,
-  subfields = [],
-}: {
-  workTypes: string[];
-  fields: string[];
-  subfields?: string[];
-}) {
-  const keys = (list: readonly string[]) => list.map((key) => sanitizeTerminalText(key)).join(', ');
+/** A one-run filter never changes the saved selection. Explicit subfields narrow their parent only. */
+function selectionLabel(key: string) {
+  return sanitizeTerminalText(key)
+    .split('.')
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).replaceAll('_', ' '))
+    .join(' › ');
+}
+export function scoutingLine(
+  {
+    workTypes = [],
+    fields = [],
+    subfields = [],
+  }: {
+    workTypes?: readonly string[];
+    fields?: readonly string[];
+    subfields?: readonly string[];
+  },
+  allFields = false
+) {
   const narrowed = new Set(subfields.map(subfieldDiscipline));
   const whole = fields.filter((key) => !narrowed.has(key));
-  const where = subfields.length
-    ? [
-        `${subfields.length === 1 ? 'subfield' : 'subfields'} ${keys(subfields)}`,
-        ...(whole.length ? [`all of ${whole.length === 1 ? 'field' : 'fields'} ${keys(whole)}`] : []),
-      ].join(', and ')
-    : `${fields.length === 1 ? 'field' : `${fields.length} fields:`} ${keys(fields)}`;
-  return `This attempt scouts in ${workTypes.length === 1 ? 'work type' : 'work types'} ${keys(workTypes)} and ${where}. Your saved work types and fields are unchanged.`;
+  const types = workTypes.map(selectionLabel).join(', ');
+  const where = [
+    ...subfields.map(selectionLabel),
+    ...whole.map((key) => (subfields.length ? 'All of ' : '') + selectionLabel(key)),
+  ];
+  return [types, allFields ? 'All fields' : where.join(', ')].filter(Boolean).join(' · ');
+}
+
+/** A valid list of subfields can be longer than the normal card excerpt. Keep every named filter. */
+export function scoutingRow(
+  label: 'This run' | 'Default',
+  selection: Parameters<typeof scoutingLine>[0],
+  allFields: boolean
+) {
+  return { label, value: scoutingLine(selection, allFields), exact: true } as const;
 }
 
 /** U1b (go-v2.33): why an attempt paused, in plain words; null for a reason this client does not know. */
@@ -1231,14 +1247,20 @@ async function launchOnce(
       // A retained guest that is activated again was set up before: only a newly created one is a first run.
       const created = !(await accounts.retainedGuest());
       const noticed = !explicitSetup || created;
-      const proceed = noticed ? await ui.acknowledge(ANONYMOUS_NOTICE, signal) : ui.interactive() ? true : null;
+      const proceed = noticed
+        ? await ui.acknowledge(ANONYMOUS_NOTICE, signal, 'Continue as a guest?')
+        : ui.interactive()
+          ? true
+          : null;
       if (proceed === false) {
         await ui.line('Cancelled. Nothing was started.');
         return EXIT.setup;
       }
       if (proceed) {
-        account = await ui.request('Connecting as a guest…', 'Guest receipt saved.', () =>
-          signInGuest(false, noticed ? termsVersion(context.profile) : undefined)
+        account = await ui.request(
+          'Connecting as a guest…',
+          (account) => (account ? 'Running as a guest' : 'Could not start a guest session.'),
+          () => signInGuest(false, noticed ? termsVersion(context.profile) : undefined)
         );
         if (!account) return EXIT.setup;
         guest = await accounts.guestState();
@@ -1477,7 +1499,16 @@ async function launchOnce(
       !ready(account) &&
       (options.setupPrompts ?? (await ui.setupPrompts(signal)))
     ) {
-      await ui.line('Setup is not complete on this machine. Finishing it here before the research starts.');
+      await ui.line('Let’s set up ColdHarvest on this machine.');
+      if (command.kind === 'go') {
+        const requested = scoutingLine(command);
+        if (requested)
+          await ui.line(
+            `Requested for this run only · ${requested}\nSetup saves defaults for future runs.`,
+            Number.MAX_SAFE_INTEGER,
+            true
+          );
+      }
       // #156 (B2): a first run follows durable setup completion, not guest creation: a guest whose settings were
       // never saved gets the full first-run questions again, as when it cancelled part way through. Never saved: the
       // service's first revision with the solver seed unanswered (every save makes a new revision; an older client's
@@ -2560,8 +2591,11 @@ async function launchOnce(
       // named must be available, and the half that is not named is the stored one. Settings are not changed.
       let scouting: { workTypes: string[]; fields: string[]; subfields?: string[] } | null = null;
       if (command.kind === 'go' && (command.workTypes?.length || command.fields?.length || command.subfields?.length)) {
-        const registries = await ui.request('Reading the registries…', 'Registries read.', () =>
-          readRegistries(service, receipt, signal)
+        const registries = await ui.request(
+          'Checking your filters…',
+          'Filters loaded.',
+          () => readRegistries(service, receipt, signal),
+          { transient: true }
         );
         const override = scoutingOverride(registries, account.settings.preferences, {
           workTypes: command.workTypes ?? [],
@@ -2579,7 +2613,21 @@ async function launchOnce(
         for (const { kind, key } of override.dropped)
           await ui.line(`No longer available, and not used: ${kind} ${sanitizeTerminalText(key)}.`);
         scouting = override.scouting;
-        await ui.line(scoutingLine(scouting), Number.MAX_SAFE_INTEGER);
+        const saved = account.settings.preferences;
+        const allFields = saved.fields.selection === 'all_active';
+        await ui.card({
+          compact: true,
+          tone: 'info',
+          title: 'Run filters · saved defaults unchanged',
+          rows: [
+            scoutingRow('This run', scouting, allFields && !command.fields?.length && !command.subfields?.length),
+            scoutingRow(
+              'Default',
+              { workTypes: saved.workTypes, fields: saved.fields.selection === 'named' ? saved.fields.keys : [] },
+              allFields
+            ),
+          ],
+        });
       }
       let text: string | null = null;
       if (command.kind === 'target') {
@@ -2758,10 +2806,12 @@ async function launchOnce(
       }
     };
     reveal = async (workflow) => {
+      progress.subject = '';
       await helpersFor(workflow).catch(() => {});
       try {
         const card = await transfer.json(workflow.targetCard!, targetCardSchema, signal);
         // #92 B2: an open-problem target is shown as a short card; its full statement goes to target.md.
+        progress.subject = targetSubject(card);
         const short = selectedTargetCard(card);
         if (short) {
           await ui.card(short);
@@ -2816,7 +2866,7 @@ async function launchOnce(
     // #157 D: the one startup hint for picking a candidate, for a GO that will rank, in a terminal where a question
     // could be asked.
     if (command.kind === 'go' && !command.choose && !endedAtStart && (options.nextCandidate || ui.interactive()))
-      await ui.line(`The top-ranked candidate starts without a question; ${name} go --choose lets you pick one.`);
+      await ui.line(`The top pick starts automatically. To choose next time, use ${name} go --choose`);
     // A selected attempt is shown what is on record for its target before any model works on it: earlier
     // attempts and findings, and whether this attempt is given them. #67 H02: an attempt the service already
     // ended at its start (a target that cannot be solved) is not shown a preview of work it will not do; its
@@ -3150,8 +3200,11 @@ async function launchOnce(
       // Kept as stored.
     } else if (ask.select) {
       const select = ask.select.bind(ask);
-      const registries = await ui.request('Reading the registries…', 'Registries read.', () =>
-        readRegistries(service, account.receipt, signal)
+      const registries = await ui.request(
+        'Loading providers and fields…',
+        'Options loaded.',
+        () => readRegistries(service, account.receipt, signal),
+        { transient: true }
       );
       const dropped = async (kind: string, keys: readonly string[]) => {
         if (keys.length)
@@ -3170,6 +3223,8 @@ async function launchOnce(
         'provider access',
         storedAccess.filter((value) => !knownAccess.includes(value))
       );
+      if (access.length > 1)
+        await ui.line('Choose one way to connect per provider. You can use more than one provider.');
       const chosenAccess = access.length ? await select('access', shown(access), knownAccess) : [];
       // No access at all is not a selection to save: research could not run, and the stored one would be lost.
       if (!chosenAccess.length) {
@@ -3377,29 +3432,32 @@ async function launchOnce(
     // participant just changed are still the old ones.
     await accounts.update(account.accountId, { keys });
     try {
-      const reply = await ui.request('Saving settings…', 'Settings saved.', () =>
-        service.call(
-          'settings',
-          {},
-          {
-            ...launchMutation(randomUUID()),
-            settings: {
-              baseRevision: account.settings.revision,
-              change: { workTypes, fields, providers, defaultProvider, solverSeed },
+      const reply = await ui.request(
+        'Saving settings…',
+        'Settings saved.',
+        () =>
+          service.call(
+            'settings',
+            {},
+            {
+              ...launchMutation(randomUUID()),
+              settings: {
+                baseRevision: account.settings.revision,
+                change: { workTypes, fields, providers, defaultProvider, solverSeed },
+              },
             },
-          },
-          account.receipt,
-          signal
-        )
+            account.receipt,
+            signal
+          ),
+        { transient: true }
       );
       const saved = await accounts.update(account.accountId, {
         settings: reply.settings,
         disclosures,
       });
-      await ui.line(
-        'Local preferences and disclosures saved. Provider readiness is checked when its assigned task starts.'
-      );
+      await ui.line('Setup saved. We’ll check provider access as each task starts.');
       await probeModelAccess(saved, service, signal);
+      if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
       return EXIT.ok;
     } catch (error) {
       // The service names a stale settings base `SETTINGS_CONFLICT`.
@@ -3910,20 +3968,28 @@ async function launchOnce(
         await ui.line(`Nothing is runnable here and the service has not moved. Run ${name} resume later.`);
         return EXIT.ok;
       case 'usage_exhausted':
-        // U1c: the service paused the attempt with the stopped tasks held for `resume`; nothing else was started.
-        for (const usage of stop.stops) await ui.line(usageStopLine(usage, name), Number.MAX_SAFE_INTEGER);
-        // #156 E2-2: a solve that reached its time limit in the same pause is said too; `resume` continues both.
-        // Its extra session waits for the same `resume` as the usage limit, so no separate instruction is given.
-        for (const limit of stop.time ?? [])
-          await ui.line(
-            `A solve also reached its time limit after ${remaining(limit.elapsedMs)}. Its work is saved, and it gets one more session (up to ${remaining(limit.deadlineMs)}) when the attempt resumes.`,
-            Number.MAX_SAFE_INTEGER
-          );
-        return EXIT.setup;
-      case 'usage_wait':
-        // U1c: owed receipts were delivered; nothing is started before the provider's stated reset.
-        await ui.line(usageWaitLine(stop.waiting, name, Date.now()), Number.MAX_SAFE_INTEGER);
-        return EXIT.ok;
+      case 'usage_wait': {
+        // A simultaneous time limit gets an extra session on the same resume. Do not repeat the command per lane.
+        const rows =
+          stop.kind === 'usage_wait'
+            ? [usageWaitLine(stop.waiting, name, Date.now())]
+            : [
+                ...stop.stops.map((usage) => usageStopLine(usage)),
+                ...(stop.time ?? []).map(
+                  (limit) =>
+                    `A solve also reached its time limit after ${remaining(limit.elapsedMs)}. It gets one more session (up to ${remaining(limit.deadlineMs)}) when the attempt resumes.`
+                ),
+              ];
+        await ui.card({ compact: true, title: 'Paused · Work saved', tone: 'warning', rows });
+        await ui.outro({
+          label:
+            stop.kind === 'usage_exhausted' && stop.stops.some((usage) => usage.mode === 'api_key')
+              ? 'Continue when all providers have access again'
+              : 'Continue after the usage limit resets',
+          command: `${name} resume`,
+        });
+        return stop.kind === 'usage_wait' ? EXIT.ok : EXIT.setup;
+      }
       case 'time_limit':
         // U1b (go-v2.33): another session is held for `resume`; what the stopped one kept is carried into it.
         for (const limit of stop.stops) await ui.line(timeLimitLine(limit, name), Number.MAX_SAFE_INTEGER);
@@ -4761,15 +4827,16 @@ async function launchOnce(
     }
   };
   /**
-   * #92 B2: how an attempt ended, as one card: the outcome as its title, then the prior resolution, the
-   * results folder, the cost, the headline proof and finding counts, the difficulty change and the time this
-   * command ran. Returns the next commands to offer, if any.
+   * Put the supported finding before the individual verdicts. Keep the public link even if the export fails.
+   * Only suggest a command after gathering the attempt's current selector.
    */
   const results = async (
     workflow: LaunchWorkflow,
     at?: { session: LaunchSession; transfer: LaunchTransfer; signal: AbortSignal }
-  ): Promise<string | null> => {
+  ): Promise<NextAction | null> => {
     const rows: CardRow[] = [];
+    const locations: CardRow[] = [];
+    let resultTarget: Parameters<typeof targetSubject>[0] | null = null;
     // An admin collection (`seed`) attempts nothing: it is reported as what it is, with its cycle count. #67 H02:
     // an attempt that ended without a research result says why, in plain words.
     // #189: an attempt scouted in fields or subfields named for it says its selection, not the saved settings, found
@@ -4812,14 +4879,8 @@ async function launchOnce(
     // #92 B2: the card is printed whatever happens while its rows are gathered: an interrupt or an error part way
     // through still shows the outcome and what was gathered, and says that the rest is missing.
     let selector: string | null = null;
-    // The service's own answer to whether novelty and verify accept this attempt (its eligible result).
-    let eligible = false;
-    let verifiable = false;
-    // Partial progress: the target's current number and this run's findings, for the next-run line. Whether this run
-    // was hinted names the run that continues it (a GO is never hinted): an unhinted run never starts from a hinted
-    // one. Null where a run's plan could not be read: no line is said.
+    // Use the current catalog number for a repeat, and only when we know how the run was hinted.
     let continueTarget: string | null = null;
-    let runFindings: { count: number; complete: boolean } | null = null;
     let runHinted: boolean | null = workflow.command === 'go' ? false : null;
     let gathered = false;
     try {
@@ -4903,8 +4964,8 @@ async function launchOnce(
       if (at && workflow.targetCard && workflow.runId)
         try {
           const card = await at.transfer.json(workflow.targetCard, targetCardSchema, at.signal);
-          // C4: shown at once, so an interrupted results export still leaves the link.
-          rows.push(...publicPageRows(context.profile, card.targetNo));
+          // Keep the card for the final summary even if gathering findings or exporting files is interrupted.
+          resultTarget = card;
           const record = await readTargetRecord(at.session, at.transfer, card.targetId, at.signal, {
             // Two solves may add 100 findings each; the newest are this attempt's.
             findings: 200,
@@ -4912,11 +4973,14 @@ async function launchOnce(
             run: workflow.runId,
           });
           const mine = record.findings.filter((finding) => finding.runId === workflow.runId);
-          runFindings = { count: mine.length, complete: !record.more };
-          rows.push(
-            ...findingRows(mine, !record.more),
-            ...summaryRows(record.summary, card.workType === refuteClaimWorkType, hinted)
-          );
+          const findings = findingRows(mine, !record.more);
+          const lead = findings[0];
+          if (lead && typeof lead !== 'string' && lead.highlight) {
+            rows.unshift(lead, '');
+            findings.shift();
+          }
+          rows.push(...summaryRows(record.summary, card.workType === refuteClaimWorkType, hinted));
+          locations.unshift(...findings);
         } catch {
           // The display never decides anything: the attempt has ended either way.
           if (!at.signal.aborted) rows.push("The target's record could not be read for display.");
@@ -4931,8 +4995,10 @@ async function launchOnce(
           : null;
         if (shown.folder) {
           const { path: where, written: count, kept, conflicts } = shown.folder;
-          rows.push({ label: 'Results', value: displayPath(where), exact: true });
-          rows.push({ label: 'Files', value: `${count + kept + conflicts.length}` });
+          locations.unshift(
+            { label: 'Results', value: displayPath(where), exact: true },
+            { label: 'Files', value: String(count + kept + conflicts.length) }
+          );
           if (conflicts.length)
             rows.push({
               label: 'Kept',
@@ -4944,26 +5010,24 @@ async function launchOnce(
         }
         folderWritten = shown.folder !== undefined;
         const attempt = await recordAttempt(workflow, at.session, written, at.signal);
-        eligible = attempt?.eligibleResultId != null;
         // The number the service names the target by now, read with the attempt (a run kept from before a renumbering
         // carries its old one in its card).
-        if (attempt) continueTarget = attempt.problem.target;
-        if (attempt && eligible)
+        if (attempt) {
+          continueTarget = attempt.unlistedAt ? null : attempt.problem.target;
+          if (resultTarget) {
+            const number = continueTarget?.match(/^CH-([1-9][0-9]*)$/u)?.[1];
+            resultTarget = { ...resultTarget, targetNo: number ? Number(number) : null };
+          }
+        }
+        if (attempt?.eligibleResultId != null)
           selector = verificationHintSelector(
             attempt,
             (await attemptIndex(at.session)
               .read()
               .catch(() => null)) ?? []
           );
-        // go-v2.56 (#148): a problem Lean cannot state (another discipline's) offers no verification or publication.
-        // Unknown or unclassified (the field absent) offers them as before.
-        verifiable =
-          attempt?.leanDiscipline !== 'other' &&
-          (attempt?.solves.some(
-            (s) => s.resultRevisionId === attempt.eligibleResultId && eligibleVerificationSolve(s)
-          ) ??
-            false);
       }
+      if (rows.length) rows.push('');
       // #67 H07: what this attempt's executions cost, as they delivered it: a subscription API-equivalent estimate.
       if (at && workflow.command !== 'seed') {
         const spent = await attemptEstimate(at).catch((error) => {
@@ -4989,7 +5053,7 @@ async function launchOnce(
             label: 'Cost',
             // No execution priced: unavailable, never a zero.
             value: spent.priced
-              ? `${spent.complete === spent.executions ? '' : 'at least '}≈ ${usdText(spent.microusd)} ${spent.basis} (estimate, ${spent.claudeEstimate ? 'includes Claude Code list-price estimate' : 'Standard list rates'}; ${spent.priced} of ${spent.executions} calls priced)`
+              ? `${spent.complete === spent.executions ? '' : 'at least '}≈ ${usdText(spent.microusd)} ${spent.basis} · ${spent.priced} of ${spent.executions} calls priced · ${spent.claudeEstimate ? 'includes Claude Code list-price estimate' : 'standard list rates'}`
               : `${spent.basis} estimate unavailable (0 of ${spent.executions} calls priced)`,
           });
           if (spent.paidCalls)
@@ -5017,18 +5081,16 @@ async function launchOnce(
         );
       // A target shown only as a short card has its statement in target.md; with no results folder it is shown here.
       await showStatement();
-      await ui.card({ tone, title, rows });
+      const subject = resultTarget ? targetSubject(resultTarget) : '';
+      if (resultTarget) locations.push(...publicPageRows(context.profile, resultTarget.targetNo));
+      await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }
     if (runless(workflow.command)) return null;
-    if (guestResearch && selector !== null && eligible)
-      return `Next: ${name} login — sign in or create an account to attach this guest research before novelty, verification or publication.`;
-    // The owner's CH-1 run: partial progress also says how to go on from it: a plain run after a plain run, a hinted run
-    // after a hinted one.
     const continuation =
       researched && runHinted !== null && continueTarget && headlinePartial(workflow.results)
-        ? continuationStep(name, continueTarget, runFindings, runHinted)
+        ? continuationStep(name, continueTarget, runHinted)
         : null;
-    return nextCommands(name, selector, eligible, verifiable, continuation);
+    return runAction(name, selector, guestResearch, continuation);
   };
   // Prompts: scripted in tests, the terminal otherwise. Outside an interactive terminal every answer is null.
   const prompts: LaunchPrompts = options.prompts ?? terminalPrompts(ui);

@@ -38,17 +38,36 @@ test('help is truthful about this LOCAL DEVELOPMENT build', () => {
     'alias actions are listed separately'
   );
 });
-test('bare CLI and --help list the same user-facing commands', () => {
+test('the short welcome points to the full command list in --help', () => {
   const bare = run([]);
   const help = run(['--help']);
   assert.equal(bare.status, 0);
   assert.equal(help.status, 0);
   const commands = (text) => new Set([...text.matchAll(/^  ([a-z]+)(?: |$)/gm)].map((match) => match[1]));
   const helpCommands = help.stdout.split('Commands:\n')[1].split('\nOptions:')[0];
-  assert.deepEqual(commands(bare.stdout), commands(helpCommands));
-  for (const group of ['Start', 'Continue/stop', 'Checks', 'Results', 'Account'])
-    assert.ok(bare.stdout.split('\n').includes(group), group);
-  assert.match(bare.stdout, /^  close +Discard the latest open attempt \(asks first\)$/m);
+  assert.deepEqual(
+    commands(helpCommands),
+    new Set([
+      'login',
+      'setup',
+      'logout',
+      'go',
+      'run',
+      'close',
+      'helpers',
+      'resume',
+      'check',
+      'novelty',
+      'verify',
+      'publish',
+      'sync',
+      'alias',
+    ])
+  );
+  assert.match(helpCommands, /^  close +Discard the latest open attempt after confirmation\.$/m);
+  assert.match(bare.stdout, /coldharvest go: Let ColdHarvest choose a problem/);
+  assert.match(bare.stdout, /coldharvest --help: See all commands/);
+  assert.doesNotMatch(bare.stdout, /Discard the latest open attempt|Continue\/stop/);
 });
 
 test('version is available without auth or network', () => {

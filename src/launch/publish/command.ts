@@ -95,6 +95,7 @@ export function publicationWorkflowUi(
     line: ui.line.bind(ui),
     ...(ui.stage && { stage: ui.stage.bind(ui) }),
     ...(ui.card && { card: ui.card.bind(ui) }),
+    ...(ui.outro && { outro: ui.outro.bind(ui) }),
     ...(ui.path && { path: ui.path.bind(ui) }),
     ...(ui.inputText && usesClack(context) && context.stdin?.isTTY && { inputText: ui.inputText.bind(ui) }),
   };
@@ -441,8 +442,8 @@ async function runLockedPublication(options: PublicationOptions, workParent: str
     promptSlug: ({ initialValue, taken }) =>
       ui.inputText(
         taken
-          ? 'That GitHub name is taken. Choose another name (Enter confirms private creation).'
-          : 'Name the private GitHub repository (Enter confirms creation)',
+          ? 'Name taken. Choose another name · Enter creates a private repository'
+          : 'Name the private GitHub repository · Enter creates it',
         initialValue,
         publicationSlugError,
         signal

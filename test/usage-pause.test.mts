@@ -33,18 +33,18 @@ test('#164: the usage stops a journal recorded are each provider’s latest disp
 });
 const at = (iso: string) => Date.parse(iso) / 1000;
 
-test("U1c: a stop's line names the provider, the reset when it was stated, and ch resume", () => {
+test("U1c: a stop's line names the provider, the reset when it was stated", () => {
   assert.equal(
-    usageStopLine({ provider: 'anthropic', mode: 'subscription', resetsAt: '2026-12-09T14:30:00.000Z' }, 'ch', utc),
-    "You've hit your Anthropic usage limit (resets Wed, Dec 9, 2:30 PM). Your work is saved: run ch resume then."
+    usageStopLine({ provider: 'anthropic', mode: 'subscription', resetsAt: '2026-12-09T14:30:00.000Z' }, utc),
+    'Anthropic usage limit · resets Wed, Dec 9, 2:30 PM local time'
   );
   assert.equal(
-    usageStopLine({ provider: 'openai', mode: 'subscription', resetsAt: null }, 'ch', utc),
-    "You've hit your OpenAI usage limit. Your work is saved: run ch resume when your usage resets."
+    usageStopLine({ provider: 'openai', mode: 'subscription', resetsAt: null }, utc),
+    'OpenAI usage limit · reset time unknown. Wait for the limit to reset.'
   );
   assert.equal(
-    usageStopLine({ provider: 'openai', mode: 'api_key', resetsAt: '2026-12-09T14:30:00.000Z' }, 'coldharvest', utc),
-    'Your OpenAI API credit ran out. Add credit, then run coldharvest resume'
+    usageStopLine({ provider: 'openai', mode: 'api_key', resetsAt: '2026-12-09T14:30:00.000Z' }, utc),
+    'OpenAI API credit ran out. Add credit before continuing.'
   );
 });
 
@@ -92,8 +92,7 @@ test('U1c: resume waits only on a subscription reset still ahead, for an attempt
   assert.equal(knownUsageReset(executions, Date.parse('2026-12-09T14:00:00.000Z')), null);
   assert.equal(
     usageWaitLine({ provider: 'anthropic', resetsAt: '2026-12-09T12:00:00.000Z' }, 'ch', now, utc),
-    "You've hit your Anthropic usage limit (resets Wed, Dec 9, 12:00 PM, in 2 h). Your work is saved: run ch resume " +
-      'then, or ch resume --now to try sooner. Nothing was started.'
+    'Anthropic usage limit · resets Wed, Dec 9, 12:00 PM local time (in 2 h). Nothing started. Use ch resume --now to try sooner.'
   );
 });
 

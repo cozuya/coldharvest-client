@@ -3,7 +3,8 @@
 // clack's cancel symbol, as from every other prompt).
 import type { Readable, Writable } from 'node:stream';
 import { styleText } from 'node:util';
-import { Prompt } from '@clack/core';
+import { CANCEL_SYMBOL, getColumns, getRows, Prompt, SelectPrompt } from '@clack/core';
+import { truncateCells, wrapText } from '../text.ts';
 import {
   limitOptions,
   S_BAR,
@@ -11,6 +12,8 @@ import {
   S_CHECKBOX_ACTIVE,
   S_CHECKBOX_INACTIVE,
   S_CHECKBOX_SELECTED,
+  S_RADIO_ACTIVE,
+  S_RADIO_INACTIVE,
   symbol,
 } from '@clack/prompts';
 
@@ -23,6 +26,60 @@ interface Io {
   readonly output: Writable;
   readonly signal: AbortSignal;
   readonly message: string;
+}
+
+/** Keep dates and titles in a stable list. Show only the highlighted attempt's history beneath it.
+ * Clack owns the cursor, scrolling, input, cancellation and focus colours as it does in setup. */
+export function attemptPrompt<T extends string>(
+  io: Io & { initialValue: T; options: { value: T; label: string; hint?: string }[] }
+): Promise<T | symbol> {
+  return new SelectPrompt({
+    ...io,
+    render() {
+      const row = this.options[this.cursor]!;
+      const grayBar = styleText('gray', S_BAR);
+      const width = Math.max(10, getColumns(io.output) - 4);
+      const height = getRows(io.output);
+      const [question = '', ...more] = wrapText(io.message, width);
+      const bar = styleText('cyan', S_BAR);
+      const head =
+        [grayBar, symbol(this.state) + '  ' + question, ...more.map((line) => bar + '  ' + line)].join('\n') + '\n';
+      if (this.state === 'submit') return head + grayBar + '  ' + styleText('dim', row.label);
+      if (this.state === 'cancel') return head + grayBar;
+      // Reserve the guide, all question lines, the controls and a spare last row. Clack always
+      // keeps the cursor row even when a long disambiguating ID wraps past its nominal budget.
+      const reserved = 4 + more.length;
+      const detail = wrapText(row.hint ?? '', width);
+      const desired = Math.min(4, detail.length, Math.max(1, height - reserved - 5));
+      const choices = limitOptions({
+        options: this.options,
+        cursor: this.cursor,
+        output: io.output,
+        columnPadding: 4,
+        rowPadding: reserved + desired + 1,
+        style: (entry, active) =>
+          active
+            ? styleText('green', S_RADIO_ACTIVE) + ' ' + entry.label
+            : styleText('dim', S_RADIO_INACTIVE + ' ' + entry.label),
+      });
+      const space = height - reserved - choices.length;
+      const maxLines = Math.min(4, space > 1 ? space - 1 : space);
+      if (maxLines < 1) detail.length = 0;
+      else if (detail.length > maxLines)
+        detail.splice(maxLines - 1, Infinity, truncateCells(detail.slice(maxLines - 1).join(' '), width));
+      const lines = [...choices, ...(space > 1 ? [''] : []), ...detail].map((line) => bar + (line ? '  ' + line : ''));
+      return (
+        head +
+        lines.join('\n') +
+        '\n' +
+        styleText('cyan', S_BAR_END) +
+        '  ' +
+        styleText('dim', '↑↓ Move   Enter Confirm')
+      );
+    },
+  })
+    .prompt()
+    .then((value) => value ?? CANCEL_SYMBOL);
 }
 
 const box = (selected: boolean, active: boolean) =>
@@ -41,7 +98,8 @@ function draw(
   io: Io,
   rows: readonly (Row & { selected: boolean })[],
   cursor: number,
-  answer: () => string
+  answer: () => string,
+  instructions = '↑↓ Move   Space Select   Enter Confirm'
 ) {
   const message = io.message;
   const head = `${styleText('gray', S_BAR)}\n${symbol(prompt.state)}  ${message}\n`;
@@ -57,10 +115,7 @@ function draw(
     style: (row, active) => `${box(row.selected, active)} ${active ? row.label : styleText('dim', row.label)}`,
   }).map((line) => `${bar}  ${line}`);
   const end = styleText(prompt.state === 'error' ? 'yellow' : 'cyan', S_BAR_END);
-  const footer =
-    prompt.state === 'error'
-      ? styleText('yellow', prompt.error)
-      : styleText('dim', '↑/↓ to navigate • Space: select • Enter: confirm');
+  const footer = prompt.state === 'error' ? styleText('yellow', prompt.error) : styleText('dim', instructions);
   return `${head}${lines.join('\n')}\n${end}  ${footer}`;
 }
 
@@ -144,13 +199,19 @@ export function fieldsPrompt(
       signal: io.signal,
       validate: (value) => (value?.length ? undefined : 'Select at least one field, or All fields (space selects).'),
       render: () =>
-        draw(prompt, io, rows(), cursor, () =>
-          everything
-            ? allRow.label
-            : fields
-                .filter((row) => selected.includes(row.value))
-                .map((row) => row.label)
-                .join(', ')
+        draw(
+          prompt,
+          io,
+          rows(),
+          cursor,
+          () =>
+            everything
+              ? allRow.label
+              : fields
+                  .filter((row) => selected.includes(row.value))
+                  .map((row) => row.label)
+                  .join(', '),
+          listed ? undefined : 'Space Choose individual fields   Enter Keep all'
         ),
     },
     false

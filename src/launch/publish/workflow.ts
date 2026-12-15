@@ -74,16 +74,16 @@ import { publicationRestatement } from './restatement.ts';
 import type { ReviewedProofCitation } from './reviewed-proof.ts';
 export type { PublicationRecord } from './record.ts';
 
-/** #92 B6: the same warnings, one short bullet each, for the pre-run card. */
+/** #92 B6: make the two decisions distinct, including when resuming a saved draft. */
 export const publicationWarnings = [
-  'Creates a private GitHub repository.',
-  'Review the model-written documents and the statement match before sharing.',
+  'Prepare the documents and review the README’s scope.',
+  'You’ll confirm creation of a private GitHub repository separately.',
+  'Only you decide whether to make it public or send email.',
+  'Review the model-written documents and statement match before sharing.',
   'The search cannot establish novelty.',
-  'You decide whether to make the repository public and whether to send any outreach email.',
 ];
 
-export const publicationWarning =
-  'This creates a private GitHub repository. Review the model-written documents and statement match before sharing. The search cannot establish novelty. You decide whether to make the repository public and send any outreach email.';
+export const publicationWarning = publicationWarnings.join(' ');
 
 type NoveltyCheck = { id: string } & (PublicationNovelty | { verdict: 'prior_found'; checkedAt: string });
 type VerificationCheck = { id: string; checkedAt: string; passed: boolean; needsRecheck?: boolean };
@@ -103,6 +103,8 @@ export interface PublicationAttempt {
   earlierRepos: readonly string[];
   localEvidenceAvailable?: boolean;
   publicationBlock?: string;
+  /** No check on this revision, distinct from a search with no qualifying report. */
+  missingSearch?: boolean;
   /**
    * An attempt solved on another machine whose check is here: the folders that machine needs to publish it (the
    * check's `verify-*` folder and its evidence workspace), and this machine's ColdHarvest state folder they sit under.
@@ -159,7 +161,7 @@ export interface PublicationWorkflow {
   workParent: string;
   /** Private participant storage that survives cleanup of the disposable work directory. */
   recoveryParent: string;
-  ui: StageUi & Pick<LocalUi, 'choose' | 'confirm'> & Partial<Pick<LocalUi, 'card' | 'inputText' | 'path'>>;
+  ui: StageUi & Pick<LocalUi, 'choose' | 'confirm'> & Partial<Pick<LocalUi, 'card' | 'inputText' | 'path' | 'outro'>>;
   /** #92 B6: the original sources whose byline could not be read, once the evidence is read. */
   unreadBylines?: () => readonly string[];
   handoff(attemptId: string, publication: PublicationRecord): Promise<void>;
@@ -234,15 +236,8 @@ function publicationCandidates(attempts: readonly PublicationAttempt[]) {
     return [{ attempt, ...eligible }];
   });
   return selectable.map(({ attempt, verify, novelty }) => {
-    const label = sanitizeTerminalText(
-      [
-        attempt.target,
-        attempt.title,
-        'Verified ' + verify.checkedAt.slice(0, 10),
-        'Novelty checked ' + novelty.checkedAt.slice(0, 10),
-      ].join(' · '),
-      { maxLength: 800 }
-    );
+    const label = sanitizeTerminalText(attempt.target) + ' · ' + sanitizeTerminalText(attempt.title, { maxLength: 32 });
+    const hint = 'Verified ' + verify.checkedAt.slice(0, 10) + ' · Novelty checked ' + novelty.checkedAt.slice(0, 10);
     const identified =
       targetCounts.get(attempt.target)! > 1 ? label + ' · Attempt ' + sanitizeTerminalText(attempt.id) : label;
     // #92 B6: the select names how many earlier repositories there are; the card lists them.
@@ -253,6 +248,7 @@ function publicationCandidates(attempts: readonly PublicationAttempt[]) {
       target: attempt.target,
       verifiedAt: verify.checkedAt,
       novelty: { ...novelty },
+      hint,
       label: earlier.length
         ? identified + ' · ' + earlier.length + ' earlier repositor' + (earlier.length === 1 ? 'y' : 'ies')
         : identified,
@@ -261,12 +257,60 @@ function publicationCandidates(attempts: readonly PublicationAttempt[]) {
   });
 }
 
+const needsSearch = (attempt: PublicationAttempt) =>
+  attempt.missingSearch === true &&
+  !attempt.latestNovelty &&
+  attempt.latestVerification?.passed &&
+  !attempt.latestVerification.needsRecheck &&
+  !attempt.publicationBlock &&
+  attempt.localEvidenceAvailable === true;
+
 export async function runPublication(options: PublicationWorkflow): Promise<ExitCode> {
   const { ui, signal } = options;
   signal.throwIfAborted();
-  const attempts = await options.readAttempts(signal);
+  const attempts = [...(await options.readAttempts(signal))];
   signal.throwIfAborted();
-  const visible = options.showPublished ? attempts : attempts.filter((attempt) => !attempt.earlierRepos.length);
+  const isVisible = (attempt: PublicationAttempt) => options.showPublished || !attempt.earlierRepos.length;
+  const pending = attempts.filter((attempt) => isVisible(attempt) && needsSearch(attempt));
+  // The listing may predate a search on another machine. Confirm this one gap through the same
+  // per-attempt refresh used before creation. A newly eligible result goes through the normal picker.
+  if (
+    ui.card &&
+    ui.outro &&
+    pending.length === 1 &&
+    !attempts.some((attempt) => isVisible(attempt) && eligibleChecks(attempt))
+  ) {
+    const stale = pending[0]!;
+    const fresh = await options.readAttempts(signal, stale.id).catch(() => null);
+    signal.throwIfAborted();
+    if (!fresh) {
+      await ui.line(
+        'Could not confirm the latest checks. Run ' + options.commandName + ' sync to refresh the history.'
+      );
+      return EXIT.ok;
+    }
+    const current = fresh.find((attempt) => attempt.id === stale.id);
+    if (current && isVisible(current) && needsSearch(current)) {
+      const selector = (await options.attemptSelector?.(current.id).catch(() => current.id)) ?? current.id;
+      signal.throwIfAborted();
+      await ui.card({
+        compact: true,
+        tone: 'warning',
+        title: current.target + ' needs an earlier-work search',
+        rows: [
+          { label: 'Lean', value: 'Passed' },
+          { label: 'Novelty', value: 'No check on record for this result' },
+        ],
+      });
+      await ui.outro({
+        label: 'Search for earlier work on this result',
+        command: options.commandName + ' novelty ' + selector,
+      });
+      return EXIT.ok;
+    }
+    attempts.splice(attempts.indexOf(stale), 1, ...(current ? [current] : []));
+  }
+  const visible = attempts.filter(isVisible);
   const candidates = publicationCandidates(visible);
   if (options.showPublished)
     candidates.sort((a, b) => Number(Boolean(a.earlier.length)) - Number(Boolean(b.earlier.length)));
@@ -329,7 +373,7 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
   if (choices.size !== candidates.length) throw new Error('The publication index contains duplicate attempt IDs.');
   const picked = await ui.choose(
     'Choose an attempt to publish',
-    candidates.map(({ selection, label }) => ({ value: selection.attemptId, label })),
+    candidates.map(({ selection, label, hint }) => ({ value: selection.attemptId, label, hint })),
     candidates[0]!.selection.attemptId,
     signal
   );
@@ -358,6 +402,7 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
     if (!(error instanceof PublicationStopError) || !ui.card || signal.aborted) throw error;
     await ui.card({
       tone: 'stop',
+      compact: true,
       title: 'Publication stopped',
       rows: [
         { label: 'What happened', value: error.message },
@@ -379,7 +424,7 @@ function withoutQuoteFingerprint(input: ReadmeScopeInput): ReadmeScopeInput {
 
 // #143: the author route check is consented to with the paid work it guards.
 const publicationRouteCheckNotice =
-  'Without a passing check of this route in the last hour, one small route check runs first; its spend is shown and is not part of this allowance.';
+  'If this route hasn’t passed a check in the last hour, we run a small check first. Its usage is shown separately, outside this allowance.';
 
 /** N3: the service would not record this publication; its message is printed as is and nothing more is done. */
 export class PublicationIneligibleError extends Error {
@@ -566,13 +611,16 @@ async function publishAttempt(
       await readFile(join(sources.root, 'Verification.lean'), { signal })
     );
     const { readableStatement, ...proof } = packageInput.proof;
-    // #92 B6: what publishing does and what it will spend, as one card before any question.
-    const allowance =
-      route.mode === 'subscription'
-        ? '$15 API-equivalent. Subscription usage is shown at equivalent API prices and can exceed $15 in one session. The allowance covers drafting and README scope review. The ledger is checked before repository creation.'
-        : '$15 in estimated API usage at published list rates, billed to your API account. A native session can exceed this amount. The allowance covers drafting and README scope review. The ledger is checked before repository creation.';
+    const subscription = route.mode === 'subscription';
+    const provider =
+      providerName(route.provider) + ' · ' + route.model + ' · ' + (subscription ? 'subscription' : 'API key');
+    const billing = subscription
+      ? 'Subscription use is valued at API prices.'
+      : 'API usage is billed to your account. Costs are estimated at published list rates.';
+    const allowance = subscription ? '$15 API-equivalent' : '$15 estimated API spend';
     // go-v2.57: a statement whose fidelity is in question is published, but no one is written to about it.
     const offersOutreach = outreachOffered(evidence.fidelity?.label);
+    const noDraftNotice = 'The statement match is in question. No email draft will be prepared.';
     let hasRecipient = !!outreach.poserNames?.length;
     let unreadableFallback = false;
     // With no draft to address, a source byline is never read for recipients, so an unreadable one cannot stop it.
@@ -597,9 +645,11 @@ async function publishAttempt(
     if (ui.card)
       await ui.card({
         tone: 'info',
-        title: 'Publish ' + target,
+        compact: true,
+        subject: 'Publish · ' + target,
+        title,
         rows: [
-          ...publicationWarnings.map((warning) => '• ' + warning),
+          ...publicationWarnings,
           ...earlier.map((repo) => ({ label: 'Earlier repository', value: repo, exact: true })),
           ...(options.unreadBylines?.() ?? []).map((url) => ({
             label: 'Byline not read',
@@ -609,7 +659,7 @@ async function publishAttempt(
                 ? ' (using recipients from readable sources)'
                 : ''),
           })),
-          ...(!offersOutreach ? [{ label: 'Outreach', value: outreachNotOffered }] : []),
+          ...(!offersOutreach ? [{ label: 'Outreach', value: noDraftNotice }] : []),
           ...(promptForPoser
             ? [{ label: 'Poser credit', value: poserDisclosure }]
             : !hasRecipient && offersOutreach
@@ -620,11 +670,14 @@ async function publishAttempt(
                   },
                 ]
               : []),
-          { label: 'Allowance', value: allowance },
+          { label: 'Provider', value: provider },
+          { label: 'Allowance', value: allowance + ' for drafting and README scope review', highlight: true },
+          'A single session can exceed this amount. We check spend before creating the repository.',
+          billing,
         ],
       });
     else {
-      if (!offersOutreach) await ui.line(outreachNotOffered);
+      if (!offersOutreach) await ui.line(noDraftNotice);
       if (promptForPoser) await ui.line(poserDisclosure);
       else if (!hasRecipient && offersOutreach)
         await ui.line('No recipient was identified. This publication will have no email draft.');
@@ -965,25 +1018,14 @@ async function publishAttempt(
         return EXIT.ok;
       }
       await options.checkAuthorAccess?.();
-      if (route.mode === 'subscription' && !ui.card)
-        await ui.line(
-          'Subscription usage is shown at equivalent API prices. Usage can exceed $15 in one session. The allowance covers drafting and README scope review. The ledger is checked before repository creation.'
-        );
-      const access = route.mode === 'subscription' ? 'subscription' : 'API key';
-      // #92 B6: the provider and model by their display names, the allowance once.
-      const approved = await ui.confirm(
-        'Write publication documents with ' +
-          providerName(route.provider) +
-          ' ' +
-          route.model +
-          ' (' +
-          access +
-          ') under a $15 ' +
-          (route.mode === 'api_key' ? 'API spend' : 'API-equivalent') +
-          ' allowance for drafting and README scope review? ' +
-          publicationRouteCheckNotice,
-        signal
-      );
+      if (!ui.card) {
+        await ui.line('Provider · ' + provider);
+        await ui.line('Allowance · ' + allowance + ' for drafting and README scope review.');
+        await ui.line('A single session can exceed this amount. We check spend before creating the repository.');
+        await ui.line(billing);
+      }
+      await ui.line(publicationRouteCheckNotice);
+      const approved = await ui.confirm('Draft the documents and review the README?', signal);
       signal.throwIfAborted();
       if (!approved) {
         await ui.line('Publication skipped.');
@@ -1250,7 +1292,16 @@ async function publishAttempt(
 
     const { verifyCheckId, noveltyCheckId, attemptId } = selection;
     const drafts = new Map<string, Omit<PublicationRecord, 'createdAt' | 'commit' | 'githubRepositoryId'>>();
-    await ui.line('Creating private repository…');
+    if (ui.card)
+      await ui.card({
+        compact: true,
+        tone: 'info',
+        title: 'Documents ready',
+        rows: [
+          { label: 'GitHub owner', value: github.account.login },
+          { label: 'Visibility', value: 'Private' },
+        ],
+      });
     const pushed = await github.publish(options.recoveryParent, checked, suggestedSlug, options.promptSlug, {
       signal,
       about,
@@ -1261,6 +1312,7 @@ async function publishAttempt(
       checkCurrent: async () => {
         await requireCurrentSelection(options, selection);
         await requireEligible(options, selection);
+        await ui.line('Creating private repository…');
       },
       validate(repo) {
         githubPublicationRepoSchema.parse(repo);
@@ -1313,7 +1365,15 @@ async function publishAttempt(
       }
       throw new Error(message);
     }
-    await ui.line('Pushed ' + repo + ' · private · ' + elapsedText(performance.now() - started));
+    const elapsed = elapsedText(performance.now() - started - waiting.total());
+    if (ui.card)
+      await ui.card({
+        compact: true,
+        tone: 'success',
+        title: 'Pushed to a private GitHub repository · ' + elapsed,
+        rows: [{ label: 'Repository', value: repo, exact: true }],
+      });
+    else await ui.line('Pushed ' + repo + ' · private · ' + elapsed);
     const delivered = await deliverPublicationHandoff(
       attemptId,
       pushed.recoveryPath,
@@ -1340,6 +1400,10 @@ async function publishAttempt(
     if (!delivered) return EXIT.setup;
     const cleanupWarning = await pushed.acknowledgeRecorded();
     if (cleanupWarning) await ui.line(cleanupWarning);
+    if (publication.email && ui.outro) {
+      const selector = (await options.attemptSelector?.(attemptId).catch(() => attemptId)) ?? attemptId;
+      await ui.outro({ label: 'Reopen the email draft', command: options.commandName + ' publish draft ' + selector });
+    }
     return EXIT.ok;
   } finally {
     try {

@@ -3,7 +3,8 @@
 import type { VerificationCheck } from '@coldharvest/contracts/go-v2';
 import { expandedStatementLink, leanSourceBlock, resultStatementFile } from './verification-statement-text.ts';
 import { providerName } from '../ui/names.ts';
-import { passedFidelity } from './verification-fidelity.ts';
+import type { CardRow, CardTone } from '../ui/card.ts';
+import { passedFidelity, fidelityLine } from './verification-fidelity.ts';
 
 import { spendBasis } from './spend-label.ts';
 
@@ -53,7 +54,44 @@ export function scopedPassLabel(scope: ClaimScope) {
   return scope.hypotheses.length ? 'Lean-checked under cited hypotheses' : 'Lean-checked (core claim)';
 }
 
-/** go-v2.52: a passed check whose Lean type is stronger than the catalog problem proved more than it asks. */
+/** A mechanical pass and agreement about the statement are independent facts. Leave the report unchanged. */
+export function verificationOutcome(
+  check: Pick<VerificationCheck, 'status' | 'statement' | 'review' | 'backTranslation' | 'fidelity'>
+) {
+  const rows: CardRow[] = [];
+  const { status, statement, fidelity } = check;
+  const scope = statement?.scope;
+  let tone: CardTone = status === 'passed' ? 'success' : status === 'failed' ? 'stop' : 'warning';
+  let title = status === 'passed' && scope ? scopedPassLabel(scope) : 'Lean verification ' + status;
+  if (status === 'passed' && fidelity && statement) {
+    const limitation = {
+      matches: null,
+      stronger: null,
+      weaker: 'Weaker than the original claim',
+      different: 'Different from the original claim',
+      disputed: 'Statement match disputed',
+    }[fidelity.label];
+    title = limitation ?? 'Lean checked the proof locally';
+    if (limitation) {
+      tone = 'warning';
+      rows.push({ label: 'Proof', value: 'Passed local Lean check' });
+    }
+    rows.push({
+      label: 'Statement',
+      value: fidelityLine(
+        fidelity.label,
+        check.review,
+        check.backTranslation,
+        fidelity.unread,
+        statement,
+        'Model review'
+      ),
+    });
+  }
+  if (scope) rows.push(...verificationScopeDetails(scope, scopeConfirmed(check)));
+  return { tone, title, rows };
+}
+
 /**
  * A pass whose review found the statement stronger with the catalog problem's claim following from it. go-v2.57: such a
  * statement may carry another label (the judge disagreed), and one whose claim does not follow can pass too; neither

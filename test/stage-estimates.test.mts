@@ -37,16 +37,16 @@ test('the estimates are read at most once, and a configuration’s own figure co
     },
   };
   const reader = stageEstimateReader(service as never, receipt, new AbortController().signal);
-  assert.equal(await reader.line('solve'), 'This part takes on average 28 min, and on the slower end, 50 min.');
+  assert.equal(await reader.line('solve'), 'Typical 28 min · slower runs 50 min');
   assert.equal(
     await reader.line('solve', { provider: 'anthropic', model: 'claude-opus-5-5' }),
-    'This part takes on average 53 min, and on the slower end, 1 h 30 min.'
+    'Typical 53 min · slower runs 1 h 30 min'
   );
   assert.equal(
     await reader.line('solve', { provider: 'openai', model: 'gpt-6.3-astra' }),
-    'This part takes on average 28 min, and on the slower end, 50 min.'
+    'Typical 28 min · slower runs 50 min'
   );
-  assert.equal(await reader.line('verify'), 'This part takes on average 30 s, and on the slower end, 2 min.');
+  assert.equal(await reader.line('verify'), 'Typical 30 s · slower runs 2 min');
   // A part the service does not list (too few samples) is not mentioned.
   assert.equal(await reader.line('publish'), null);
   assert.equal(calls.length, 1);
@@ -91,7 +91,7 @@ test('the whole run’s range is the sum of its parts, and nothing when any part
     runParts.map((part) => ({ part }))
   );
   assert.deepEqual(run, { medianMs: 47 * minute, p80Ms: 86 * minute });
-  assert.equal(overallEstimateWords(run!), 'The whole run takes on average 47 min, and on the slower end, 1 h 26 min.');
+  assert.equal(overallEstimateWords(run!), 'Whole run · Typical 47 min · slower runs 1 h 26 min');
   const go = overallEstimate(
     all,
     ['scout', ...runParts].map((part) => ({ part }))

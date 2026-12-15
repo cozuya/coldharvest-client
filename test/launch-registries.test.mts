@@ -72,7 +72,7 @@ test('Open problem is offered first, then the other active work types by label',
 
 test('fields are offered with every field first and each subfield under its parent', () => {
   assert.deepEqual(fieldChoices(registries), [
-    { value: ALL_FIELDS, label: 'All fields' },
+    { value: ALL_FIELDS, label: 'All fields, including new ones' },
     { value: 'mathematics', label: 'Mathematics' },
     { value: 'combinatorics', label: 'Mathematics › Combinatorics' },
     { value: 'graph-theory', label: 'Mathematics › Combinatorics › Graph theory' },
@@ -91,9 +91,9 @@ test('provider access is offered per active provider and mode this client can ru
   assert.deepEqual(
     accessChoices(registries).map(({ value, label }) => [value, label]),
     [
-      ['anthropic:api_key', 'Anthropic API key'],
-      ['openai:subscription', 'OpenAI subscription'],
-      ['openai:api_key', 'OpenAI API key'],
+      ['anthropic:api_key', 'Anthropic API key · billed per use'],
+      ['openai:subscription', 'Codex · OpenAI subscription'],
+      ['openai:api_key', 'OpenAI API key · billed per use'],
     ]
   );
 });
@@ -171,7 +171,7 @@ test('the registries are read page by page, each record held to its reference an
 
 test('an answer the contract could not store is refused where it is given', () => {
   const offered = [
-    { value: ALL_FIELDS, label: 'All fields' },
+    { value: ALL_FIELDS, label: 'All fields, including new ones' },
     ...Array.from({ length: selectionLimit + 1 }, (_, i) => ({ value: `field-${i}`, label: `Field ${i}` })),
   ];
   const named = offered.slice(1).map((choice) => choice.value);

@@ -100,10 +100,9 @@ test('C3: an empty menu after the scout failed says the scout failed, not that t
   );
 });
 
-test('C4: a release end card links the target’s public page and says when the run appears there', () => {
+test('C4: a release end card links the target’s public page without promising a delay', () => {
   assert.deepEqual(publicPageRows(releaseProfile('https://coldharvest.example'), 137), [
     { label: 'Public page', value: 'https://coldharvest.example/catalog/137', exact: true },
-    'A run that reaches its solve appears there once it has ended, and no sooner than 30 minutes after it started.',
   ]);
   // A development build has no website origin; an attempt without a target has no page.
   assert.deepEqual(publicPageRows(LOCAL_DEVELOPMENT, 137), []);
@@ -219,6 +218,22 @@ test('#189: a one-off selection with nothing eligible says so, without the advic
   );
 });
 
+test('a long filter selection survives the card renderer in full', async () => {
+  const { scoutingRow } = await import('../src/launch/commands.ts');
+  const { renderCard } = await import('../src/ui/card.ts');
+  const subfields = Array.from({ length: 100 }, (_, i) => 'mathematics.combinatorics_' + i);
+  const rows = [scoutingRow('This run', { subfields }, false), scoutingRow('Default', { fields: subfields }, false)];
+  const card = { title: 'Filters', compact: true, tone: 'info' as const, rows };
+  for (const columns of [null, 60]) {
+    const rendered = renderCard(card, columns)
+      .join('\n')
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+      .replace(/\n│  /gu, '');
+    assert.equal(rendered.split('Combinatorics 99').length, 3);
+    assert.doesNotMatch(rendered, /…/);
+  }
+});
+
 test('#189: the selection line names subfields and the fields that count whole', async () => {
   const { scoutingLine } = await import('../src/launch/commands.ts');
   assert.equal(
@@ -227,10 +242,10 @@ test('#189: the selection line names subfields and the fields that count whole',
       fields: ['physics', 'mathematics'],
       subfields: ['mathematics.combinatorics'],
     }),
-    'This attempt scouts in work type open_problem and subfield mathematics.combinatorics, and all of field physics. Your saved work types and fields are unchanged.'
+    'Open problem · Mathematics › Combinatorics, All of Physics'
   );
   assert.equal(
     scoutingLine({ workTypes: ['open_problem'], fields: ['physics', 'mathematics'] }),
-    'This attempt scouts in work type open_problem and 2 fields: physics, mathematics. Your saved work types and fields are unchanged.'
+    'Open problem · Physics, Mathematics'
   );
 });

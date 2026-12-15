@@ -762,6 +762,13 @@ test('the picker uses only the latest checks bound to the eligible exact result'
     publicationAttempts([{ ...entry, ...overrides } as unknown as NoveltyIndexEntry])[0]!;
   assert.equal(project().latestVerification?.id, verification.id);
   assert.equal(project().latestNovelty?.id, novelty.id);
+  assert.equal(project().missingSearch, false);
+  assert.equal(project({ noveltyCheck: [] }).missingSearch, true);
+  assert.equal(project({ noveltyCheck: [{ ...novelty, resultRevisionId: otherResult }] }).missingSearch, true);
+  assert.equal(
+    project({ noveltyCheck: [novelty, { ...novelty, resultRevisionId: otherResult }] }).missingSearch,
+    false
+  );
   assert.equal(
     project({ verified: [verification, { ...verification, resultRevisionId: otherResult }] }).latestVerification,
     null
@@ -771,6 +778,7 @@ test('the picker uses only the latest checks bound to the eligible exact result'
   // Hardening: a check where no search returned a report cannot say that no record was found.
   const unsearched = [{ delivery: { provider: 'openai', output: null } }] as unknown as typeof novelty.providers;
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: unsearched }] }).latestNovelty, null);
+  assert.equal(project({ noveltyCheck: [{ ...novelty, providers: unsearched }] }).missingSearch, false);
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: [] }] }).latestNovelty, null);
 });
 

@@ -7,12 +7,19 @@ import {
   type targetCardSchema,
 } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
-import type { Card, CardRow, CardTone } from '../ui/card.ts';
+import type { Card, CardRow, CardTone, NextAction } from '../ui/card.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import type { LaunchWorkflow } from './session.ts';
 import { displaySourceText, isOeisRecord } from './source-text.ts';
 
 type TargetCard = z.infer<typeof targetCardSchema>;
+export const targetSubject = (card: { title: string; targetNo: number | null }) =>
+  [
+    card.targetNo === null ? '' : `CH-${card.targetNo}`,
+    sanitizeTerminalText(displaySourceText(card.title), { maxLength: 76 }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 type Result = LaunchWorkflow['results'][number];
 const words = (value: string) => value.replaceAll('_', ' ');
 const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? '' : 's'}`;
@@ -178,7 +185,7 @@ export function resultHeadline(
   if (met)
     return {
       tone: 'success',
-      title: `${outcomeWords('standard_met', refutes)} — the critique supports it (${words(met.targetMatch ?? 'exact')} target match)`,
+      title: `${outcomeWords('standard_met', refutes)} · supported by critique${kinds === 1 ? (met.targetMatch === 'implies_target' ? ' (implies target)' : ' (exact target match)') : ''}`,
       complete: kinds === 1,
     };
   const claimed = results.find((result) => result.outcome === 'standard_met');
@@ -193,7 +200,14 @@ export function resultHeadline(
     };
   const partial = results.find((result) => result.outcome === 'partial');
   if (partial)
-    return { tone: 'info', title: `${outcomeWords('partial')} — review: ${words(partial.review)}`, complete: false };
+    return {
+      tone: 'info',
+      title:
+        partial.review === 'supports'
+          ? 'Partial progress — this run left the full problem open'
+          : `${outcomeWords('partial')} — review: ${words(partial.review)}`,
+      complete: false,
+    };
   // Neither solved nor partial: not solved when any result says so, otherwise inconclusive.
   const notMet = results.some((result) => result.outcome === 'not_met');
   return { tone: 'warning', title: outcomeWords(notMet ? 'not_met' : results[0]!.outcome), complete: false };
@@ -204,39 +218,22 @@ const resultText = (result: Result, refutes: boolean | null) =>
   (result.outcome === 'standard_met' && !resultMet(result)
     ? `claimed ${lower(outcomeWords(result.outcome, refutes))}, not confirmed`
     : lower(outcomeWords(result.outcome, refutes))) +
-  `; review: ${words(result.review)}` +
-  (result.targetMatch ? `; target match: ${words(result.targetMatch)}` : '');
+  ` · ${result.review === 'supports' ? 'supported' : 'review: ' + words(result.review)}` +
+  (result.targetMatch
+    ? ` · ${result.targetMatch === 'implies_target' ? 'implies target' : result.targetMatch === 'weaker' ? 'weaker claim' : words(result.targetMatch) + ' match'}`
+    : '');
 
 /** Whether the result a headline describes (the best ranked) is partial progress: no result met or claimed the standard. */
 export const headlinePartial = (results: readonly Result[]) =>
   results.length > 0 && Math.min(...results.map(headlineRank)) === 2;
 
-/**
- * The owner's next-run line for partial progress. A `run` (not `--fresh`) is given the target's earlier research, as
- * much as fits its input, with the names (not the contents) of its files. An unhinted run is never given a hinted run's
- * work; a hinted run is given all of it. So after a hinted run, the line names a hinted run. `findings` is this run's
- * own count when it was read (`complete` false when the record had more than were read); `hinted` is null where the
- * caller cannot tell whether this run was hinted, and the line then says both cases.
- */
-export function continuationStep(
-  command: string,
-  target: string,
-  findings: { count: number; complete: boolean } | null,
-  hinted: boolean | null = false
-): string {
-  const own = findings?.count
-    ? `this run's ${findings.complete ? '' : 'at least '}${findings.count} finding${findings.count === 1 && findings.complete ? '' : 's'}`
-    : "this run's work";
-  if (hinted)
-    return (
-      `${command} run ${target} --hint "…" starts from the earlier research on ${target}, ${own} included where it ` +
-      `fits, and the names of its files; a run without a hint leaves out this hinted run's work.`
-    );
-  return (
-    `${command} run ${target} starts from the earlier unhinted research on ${target}, ${own} included where it fits, ` +
-    `and the names of its files; a hint can point it at one of them.` +
-    (hinted === null ? ` If this run was hinted, only a run given a hint (--hint) starts from its work.` : '')
-  );
+/** A repeat can carry earlier findings and file names, but only a hinted run can use a previous hint's work. */
+export function continuationStep(command: string, target: string, hinted: boolean | null): NextAction {
+  const label = hinted
+    ? 'Give a new hint at the prompt or with --hint to include this hinted run’s work where it fits.'
+    : 'Try again with earlier unhinted findings and file names where they fit.' +
+      (hinted === null ? ' To include a hinted run, give a hint at the prompt or with --hint.' : '');
+  return { label, command: `${command} run ${target}` };
 }
 
 /** The order the headline picks a result in: met, claimed, partial, not solved, then the rest. */
@@ -269,7 +266,7 @@ export function resultRows(
   // (or implying) review is never shown as solved.
   for (const result of [...results].sort((a, b) => headlineRank(a) - headlineRank(b))) {
     const solver = solvers.get(result.taskId);
-    const label = solver ? `Result · ${sanitizeTerminalText(solver, { maxLength: 60 })}` : 'Result';
+    const label = solver ? sanitizeTerminalText(solver, { maxLength: 60 }) : 'Result';
     const text = resultText(result, refutes);
     const key = label + '\u0000' + text;
     const row = rows.get(key);
@@ -317,14 +314,25 @@ export function findingRows(findings: readonly FindingView[], complete: boolean)
       ? []
       : [{ label: 'Findings', value: 'none among the most recent read; the target has more on record than were read' }];
   const rows: CardRow[] = [];
-  const proof =
-    findings.find((finding) => finding.kind === 'proof' && finding.status === 'critic_supported') ??
-    findings.find((finding) => finding.kind === 'proof');
-  if (proof)
+  const supported = (finding: FindingView) =>
+    finding.status === 'critic_supported' || finding.status === 'formally_checked';
+  const lead =
+    findings.find((item) => item.kind === 'proof' && supported(item)) ??
+    findings.find(supported) ??
+    findings.find((item) => item.kind === 'proof');
+  if (lead) {
+    const kind = words(lead.kind);
+    const status = standing[lead.status] ?? words(lead.status);
     rows.push({
-      label: 'Proof',
-      value: `${sanitizeTerminalText(proof.statement, { maxLength: 140 })} · ${standing[proof.status] ?? words(proof.status)}`,
+      label:
+        lead.status === 'critic_objected'
+          ? 'Proof contested by critic'
+          : status.charAt(0).toUpperCase() + status.slice(1) + ' ' + kind,
+      value: sanitizeTerminalText(lead.statement, { maxLength: 200 }),
+      // Keep disputed or unconfirmed claims with the findings list, out of the headline.
+      highlight: supported(lead),
     });
+  }
   const counts = new Map<string, number>();
   for (const finding of findings) {
     const key = `${words(finding.kind)} ${standing[finding.status] ?? words(finding.status)}`;
@@ -391,21 +399,21 @@ export function summaryRows(summary: SummaryView, refutes = false, hinted = fals
   return rows;
 }
 
-/**
- * The next commands after an attempt, offered only when the service names an eligible result for it: the result
- * `novelty` and `verify` will accept (its rule differs by work type, so the client does not restate it).
- */
-export function nextCommands(
+/** A single recommendation, based on what is known about the attempt, never a promise of publication. */
+export function runAction(
   command: string,
   selector: string | null,
-  eligible: boolean,
-  verifiable = eligible,
-  continuation: string | null = null
-): string | null {
-  // Partial progress (the owner's CH-1 run): the novelty check first, then a run that starts from this one's work.
-  if (selector === null || !eligible) return continuation && `Next: ${continuation}`;
-  const first = !verifiable
-    ? `Next: ${command} novelty ${selector}`
-    : `Next: ${command} novelty ${selector} · ${command} verify ${selector} · ${command} publish`;
-  return continuation ? `${first}\nThen: ${continuation}` : first;
+  guest: boolean,
+  continuation: NextAction | null
+): NextAction | null {
+  if (selector && guest)
+    return {
+      label:
+        'Sign in or create an account here and choose to attach this guest research before checking or publishing it.',
+      command: `${command} login`,
+    };
+  if (continuation) return continuation;
+  return selector
+    ? { label: 'Search for earlier work on this result', command: `${command} novelty ${selector}` }
+    : null;
 }

@@ -45,7 +45,7 @@ import { providerNatives, rankedScout, roleScenario, writeUsageReport } from '..
 
 // #92 B2: an attempt with a result ends on a card titled by its outcome; one without, by how it ended.
 const ended =
-  /(?:Attempt complete\.|(?:Solved|Refuted) as stated — |Partial progress — |Claimed (?:solved|refuted) as stated, not confirmed — |\b(?:Not solved|Inconclusive)\n)/;
+  /(?:Attempt complete\.|(?:Solved|Refuted) as stated · |Partial progress — |Claimed (?:solved|refuted) as stated, not confirmed — |\b(?:Not solved|Inconclusive)\n)/;
 const later: LaunchPrompts = {
   targetText: async () => null,
   confirmTarget: async () => null,
@@ -304,7 +304,7 @@ test('RC1 (go-v2.50): ch run CH-N starts a numbered catalog problem never put on
   });
 });
 
-test('go-v2.56 (#148): a run on a problem Lean cannot state offers novelty only; a mathematics run still offers verify and publish', {
+test('go-v2.56 (#148): the immediate recommendation for mathematics and other disciplines is an earlier-work search', {
   timeout: 300000,
 }, async (t) => {
   await withLaunchCoupled(t, async (f) => {
@@ -337,7 +337,7 @@ test('go-v2.56 (#148): a run on a problem Lean cannot state offers novelty only;
     const next = (output: string) => /\nNext: ([^\n]*)\n/.exec(output)?.[1];
     const lean = await c.run({ kind: 'run', target: 910, fresh: false });
     assert.equal(lean.code, EXIT.ok, lean.output);
-    assert.equal(next(lean.output), 'ch novelty CH-910 · ch verify CH-910 · ch publish');
+    assert.equal(next(lean.output), 'ch novelty CH-910');
     const other = await c.run({ kind: 'run', target: 911, fresh: false });
     assert.equal(other.code, EXIT.ok, other.output);
     assert.equal(next(other.output), 'ch novelty CH-911');
@@ -600,7 +600,7 @@ test('login, setup and go: the attempt runs to completion and reports what happe
     // A tool-count update can arrive between the initial working line and the return.
     assert.match(
       go.output,
-      /Ranking 4 seed inventory problems…\nRanking 4 seed inventory problems · OpenAI: working\n(?:Ranking 4 seed inventory problems · OpenAI: working · (?:1 search|(?:[2-9]|[1-9]\d+) searches)\n)*Ranking 4 seed inventory problems · OpenAI: returned\nScouted 2 candidates\nScreening 2 candidates…\nScreening 2 candidates · 1 {2}CH-\d+ {2}.+: screening\n/
+      /Ranking 4 candidates…\nRanking 4 candidates · OpenAI: working\n(?:Ranking 4 candidates · OpenAI: working · (?:1 search|(?:[2-9]|[1-9]\d+) searches)\n)*Ranking 4 candidates · OpenAI: returned\nScouted 2 candidates\nScreening 2 candidates…\nScreening 2 candidates · 1 {2}CH-\d+ {2}.+: screening\n/
     );
     assert.equal((go.output.match(/Scouted 2 candidates/g) ?? []).length, 1, go.output);
     // The selected target is shown once the screen passed, before the solves start, as a short card.
@@ -611,7 +611,7 @@ test('login, setup and go: the attempt runs to completion and reports what happe
     );
     assert.doesNotMatch(go.output, /Exact statement:/);
     assert(go.output.indexOf('Selected CH-') < go.output.indexOf('Solving…'), go.output);
-    const solving = /\nSolving…\n((?:Solving · [^\n]+\n)+)Solved\n/u.exec(go.output);
+    const solving = /\nSolving…\n((?:Solving · [^\n]+\n)+)Solver finished\n/u.exec(go.output);
     assert.ok(solving, go.output);
     const lanes = { OpenAI: [] as string[], Anthropic: [] as string[] };
     for (const line of solving[1]!.trimEnd().split('\n')) {
@@ -869,7 +869,7 @@ test('#134: an interactive go finishes missing setup inline, asking only for wha
       solverSeed: async () => (asked.push('solverSeed'), false),
     };
     const go = await c.run({ kind: 'go', path: null }, { setupPrompts: spy });
-    assert.match(go.output, /Setup is not complete on this machine\. Finishing it here before the research starts\./);
+    assert.match(go.output, /Let’s set up ColdHarvest on this machine\./);
     assert.deepEqual(asked, ['key anthropic false']);
     const after = (await c.accounts.active())!;
     assert.equal(after.keys.anthropic, 'sk-synthetic-not-a-real-key-111111111111');
@@ -1329,8 +1329,10 @@ test('#164 hosted: limits reached on both sides of an outage are both said, afte
       const result = await run;
       // The kept receipt was delivered first, and nothing new started; both stops are said, each once.
       assert.equal(result.code, EXIT.setup, result.output);
-      assert.match(result.output, /Anthropic usage limit \(resets [^)]+\)\. Your work is saved: run \S+ resume then\./);
-      assert.match(result.output, /OpenAI usage limit\. Your work is saved: run \S+ resume when your usage resets\./);
+      assert.match(result.output, /Paused · Work saved/);
+      assert.match(result.output, /Anthropic usage limit · resets [^\n]+ local time/);
+      assert.match(result.output, /OpenAI usage limit · reset time unknown/);
+      assert.equal(result.output.match(/Next: \S+ resume\n/g)?.length, 1);
       assert.equal(result.output.match(/Anthropic usage limit/g)?.length, 1, result.output);
       assert.equal(solves.length, 2, JSON.stringify(solves));
       const paused = (await c.latest()).workflow!;
@@ -2609,7 +2611,7 @@ test('#157 D: after ranking, go names the next candidate on one line and starts 
     assert.equal(go.code, EXIT.ok, go.output);
     assert.equal(asked, 0, 'no question without --choose');
     // The startup names --choose once; the ranking's top pick is named and started.
-    assert.equal(go.output.match(/go --choose lets you pick one\./g)?.length, 1, go.output);
+    assert.equal(go.output.match(/To choose next time, use ch go --choose/g)?.length, 1, go.output);
     const workflow = (await c.latest()).workflow!;
     assert.equal(workflow.command, 'go');
     const target = await f.collection('targets').findOne({ _id: workflow.selection!.targetId });
@@ -2651,7 +2653,7 @@ test('#157: go --choose asks about the next candidate after ranking; another one
     );
     assert.equal(go.code, EXIT.ok, go.output);
     // The scout ranked the fixture's seed inventory (#157: every GO does), and its two picks were promoted.
-    assert.match(go.output, /Ranking 4 seed inventory problems…\n/);
+    assert.match(go.output, /Ranking 4 candidates…\n/);
     const promotions = await f.collection('inventory_promotions').find({}).toArray();
     assert.equal(promotions.length, 2);
     for (const promotion of promotions)
@@ -2676,7 +2678,7 @@ test('#157: go --choose asks about the next candidate after ranking; another one
     const goEntry = (await c.journal()).invocations.find((entry) => entry.command === 'go')!;
     assert.deepEqual([goEntry.switchTo, goEntry.asksNext], [other, true]);
     // With --choose the startup does not repeat the hint.
-    assert.doesNotMatch(go.output, /go --choose lets you pick one/);
+    assert.doesNotMatch(go.output, /To choose next time, use ch go --choose/);
     // The GO attempt closed before any work after its ranking; the run worked on the chosen target.
     const workflows = await f.collection('workflows').find({}).sort({ createdAt: 1 }).toArray();
     assert.deepEqual(
@@ -2999,7 +3001,7 @@ test('go scouts within the stored selection, names what it no longer can use, an
     // The stored selection is what the scout is given.
     const plain = await go({});
     assert.equal(plain.code, EXIT.ok, plain.output);
-    assert.doesNotMatch(plain.output, /not used in this attempt|This attempt scouts in/);
+    assert.doesNotMatch(plain.output, /not used in this attempt|Run filters/);
     assert.deepEqual(await scouted(), [{ workTypes: ['open_problem'], fields: ['mathematics', 'physics'] }, 1]);
 
     // A stored field the registry retired: the attempt runs within the rest, and says so at its start.
@@ -3015,10 +3017,7 @@ test('go scouts within the stored selection, names what it no longer can use, an
     // A one-off selection: a field the settings do not name, for this attempt only.
     const once = await go({ fields: ['chemistry'] });
     assert.equal(once.code, EXIT.ok, once.output);
-    assert.match(
-      once.output,
-      /This attempt scouts in work type open_problem and field chemistry\. Your saved work types and fields are unchanged\./
-    );
+    assert.match(once.output, /This run: Open problem · Chemistry\nDefault: /);
     assert.deepEqual(await scouted(), [{ workTypes: ['open_problem'], fields: ['chemistry'] }, 3]);
     // Only the work type named: the fields are the stored ones that remain, and the one that is gone is named.
     const typed = await go({ workTypes: ['open_problem'] });
@@ -3493,7 +3492,7 @@ test('each execution delivers its API-equivalent estimate to the server, and the
       const exact = estimates.every((estimate: { completeness: string }) => estimate.completeness === 'complete');
       assert(
         go.output.includes(
-          `Cost: ${exact ? '' : 'at least '}≈ ${usdText(sum)} API-equivalent (estimate, Standard list rates; ${estimates.length} of ${estimates.length} calls priced)`
+          `Cost: ${exact ? '' : 'at least '}≈ ${usdText(sum)} API-equivalent · ${estimates.length} of ${estimates.length} calls priced · standard list rates`
         ),
         go.output
       );

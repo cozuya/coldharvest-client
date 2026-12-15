@@ -9,6 +9,7 @@ import { EXIT } from './exit-codes.ts';
 import { requestSpinner, type SpinnerEnd } from './spinner.ts';
 import { displayPath, wrapExact, wrapText } from './text.ts';
 import { profileTitle } from './profile.ts';
+import { renderCard, renderOutro } from './ui/card.ts';
 
 export function usesClack(context: Pick<CliContext, 'stdout' | 'env'>): boolean {
   return context.stdout.isTTY === true && !context.env.CI && context.env.TERM !== 'dumb';
@@ -36,51 +37,38 @@ async function clack(context: CliContext) {
   return { prompts, opts, message, exact };
 }
 
-// The commands this build actually offers, with their honest current behaviour.
-function capabilities(context: CliContext): string[] {
-  return [
-    'Start',
-    '  go [path]   Scout, screen and solve with your configured providers.',
-    '  run CH-N    Solve one catalog problem you choose.',
-    '',
-    'Continue/stop',
-    '  resume      Continue the latest invocation.',
-    '  close       Discard the latest open attempt (asks first)',
-    '',
-    'Checks',
-    '  check       Call providers on subscription routes in the latest local plan.',
-    '  novelty     Search for earlier work on a completed solve.',
-    '  verify      Check an eligible solve in Lean.',
-    '',
-    'Results',
-    '  publish     Package a checked result in a new private GitHub repository.',
-    '  sync        Write or rebuild the latest attempt’s results folder.',
-    // The admin-only helpers command, like `target`, is left out of a release build's lists (#156 docs pass).
-    ...(context.profile.kind === 'release'
-      ? []
-      : ['  helpers ... Refresh due subfield helpers (admin): helpers refresh.']),
-    '',
-    'Account',
-    context.profile.kind === 'release'
-      ? '  login       Sign in with your ColdHarvest account in the browser.'
-      : '  login       Connect to the local development account.',
-    '  setup       Choose providers, default and local credentials.',
-    '  logout      Remove the local login receipt.',
-    '  alias ...   Check, install, or remove the optional ch shortcut.',
-  ];
-}
-
+// Bare invocation stays offline. Guests can start in a release build without signing in first.
 export async function presentWelcome(context: CliContext): Promise<void> {
   const name = context.commandName;
-  const next = `Run \`${name} login\` to begin.`;
-  if (!usesClack(context)) {
-    write(context.stdout, [title(context), '', ...capabilities(context), '', next]);
+  const release = context.profile.kind === 'release';
+  const terminal = usesClack(context);
+  const start = release ? 'go' : 'login';
+  const lines = renderCard(
+    {
+      compact: true,
+      alignLabels: true,
+      tone: 'info',
+      title: release
+        ? 'Try to solve an open problem with your AI providers.'
+        : 'Connect to the local development account.',
+      rows: [
+        ...(release ? ['You can start as a guest. Your runs will be public.', ''] : []),
+        { label: name + ' go', value: 'Let ColdHarvest choose a problem' },
+        { label: name + ' run CH-N', value: 'Work on a catalog problem by number' },
+        { label: name + ' setup', value: 'Change providers and fields' },
+        { label: name + ' --help', value: 'See all commands' },
+      ],
+    },
+    terminal ? (context.stdout.columns ?? 80) : null
+  );
+  if (!terminal) {
+    write(context.stdout, [title(context), '', ...lines, '', `Run \`${name} ${start}\` to begin.`]);
     return;
   }
   const { prompts, opts } = await clack(context);
   prompts.intro(title(context), opts);
-  prompts.note(capabilities(context).join('\n'), 'Available in this build', opts);
-  prompts.outro(next, opts);
+  write(context.stdout, lines);
+  context.stdout.write(renderOutro({ label: 'Start here', command: name + ' ' + start }, context.stdout.columns ?? 80));
 }
 
 export function presentHelp(context: CliContext): void {

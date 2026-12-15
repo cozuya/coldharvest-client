@@ -12,7 +12,7 @@ import { fallbackLine, type ScoutSource } from './target-source.ts';
 import type { LiveProgress } from '../providers/live-progress.ts';
 
 export interface ProgressUi {
-  step(label: string): Promise<LiveStep>;
+  step(label: string, subject?: string): Promise<LiveStep>;
   line(text: string): Promise<void>;
   /** Client #41: whether lanes redraw in place; otherwise every lane change is a durable line. */
   animates?(): boolean;
@@ -69,7 +69,7 @@ const phases: Record<string, { readonly live: string; readonly done: string }> =
   novelty: { live: 'Screening for earlier resolution', done: 'Screened for earlier resolution' },
   target_resolution: { live: 'Resolving the target', done: 'Target resolved' },
   solve_preparation: { live: 'Preparing the solve brief', done: 'Solve brief prepared' },
-  solve: { live: 'Solving', done: 'Solved' },
+  solve: { live: 'Solving', done: 'Solver finished' },
   critique: { live: 'Critiquing', done: 'Critiqued' },
 };
 // The ranked candidates' screens show in their list instead of a step of their own.
@@ -125,6 +125,8 @@ interface List {
 }
 
 export class GoProgress {
+  /** The catalog label already shown by the controller when this target was revealed. */
+  subject = '';
   private readonly phases = new Map<string, Phase>();
   private list: List | null = null;
   // The number of candidates the latest scout returned, for its collapsed line.
@@ -479,12 +481,13 @@ export class GoProgress {
     if (role === 'scout') {
       await this.closeList('No candidate passed the screen', 'error');
       this.scouted = null;
+      this.subject = '';
       const source = this.nextSource;
       this.nextSource = null;
       const fallback = source && fallbackLine(source);
       if (fallback) await this.ui.line(fallback);
       if (source?.mode === 'inventory')
-        labels = { live: `Ranking ${plural(source.entries, 'seed inventory problem')}`, done: labels.done };
+        labels = { live: `Ranking ${plural(source.entries, 'candidate')}`, done: labels.done };
     }
     if (estimate && !this.estimated.has(role)) {
       this.estimated.add(role);
@@ -493,7 +496,7 @@ export class GoProgress {
     const phase = {
       role,
       live: labels.live,
-      step: await this.ui.step(`${labels.live}…`),
+      step: await this.ui.step(`${labels.live}…`, this.subject),
       lanes: new Map<string, boolean | null>(),
       evidenceOnly: new Set<string>(),
       base: new Map<string, string>(),
@@ -520,7 +523,7 @@ export class GoProgress {
       case 'passed':
         return step.lane(name, 'selected', 'success');
       case 'used':
-        return step.lane(name, `passed over (${words(candidate.reason ?? 'screened')})`, 'error');
+        return step.lane(name, `passed over (${words(candidate.reason ?? 'screened')})`, 'skip');
       case 'unscreened':
         return step.lane(name, 'not screened', undefined, { timed: false });
     }

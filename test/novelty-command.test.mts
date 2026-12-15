@@ -142,8 +142,9 @@ test('novelty asks to confirm one attempt and offers selection for several', asy
   const shown: string[] = [];
   const ui = {
     ...silent,
-    async choose<T extends string>(_message: string, options: readonly { value: T; label: string }[]) {
-      assert.match(options[0]!.label, /CH-40.*Synthetic target.*Solved as stated.*2026-01-02/);
+    async choose<T extends string>(_message: string, options: readonly { value: T; label: string; hint?: string }[]) {
+      assert.match(options[0]!.label, /CH-40.*Synthetic target.*2026-01-02/);
+      assert.equal(options[0]!.hint, 'Solved as stated');
       assert.deepEqual(
         options.map(({ value }) => value),
         [later.attemptId, early.attemptId]
