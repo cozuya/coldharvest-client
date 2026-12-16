@@ -304,7 +304,7 @@ test('RC1 (go-v2.50): ch run CH-N starts a numbered catalog problem never put on
   });
 });
 
-test('go-v2.56 (#148): the immediate recommendation for mathematics and other disciplines is an earlier-work search', {
+test('go-v2.56 (#148): a partial run of mathematics or another discipline recommends one next step, continuing it', {
   timeout: 300000,
 }, async (t) => {
   await withLaunchCoupled(t, async (f) => {
@@ -337,10 +337,11 @@ test('go-v2.56 (#148): the immediate recommendation for mathematics and other di
     const next = (output: string) => /\nNext: ([^\n]*)\n/.exec(output)?.[1];
     const lean = await c.run({ kind: 'run', target: 910, fresh: false });
     assert.equal(lean.code, EXIT.ok, lean.output);
-    assert.equal(next(lean.output), 'ch novelty CH-910');
+    // 0.1.9 (the owner's c-cli-ux): one recommendation; a partial result's is to continue it (go-output.ts runAction).
+    assert.equal(next(lean.output), 'ch run CH-910');
     const other = await c.run({ kind: 'run', target: 911, fresh: false });
     assert.equal(other.code, EXIT.ok, other.output);
-    assert.equal(next(other.output), 'ch novelty CH-911');
+    assert.equal(next(other.output), 'ch run CH-911');
     // The run index does not keep the hint, so a go-v2.55 client sharing it can still read every row.
     const rows = await c.indexRows();
     assert.deepEqual(rows.map((row) => row.problem.target).sort(), ['CH-910', 'CH-911']);

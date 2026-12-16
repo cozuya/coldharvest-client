@@ -2214,7 +2214,11 @@ async function installedPublish(t: TestContext, reuse: boolean) {
 
       const dispatches = async () => (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       const providerCalls = await dispatches();
-      assert.match(await client.run(['publish']), /Nothing to publish/);
+      // A passing Lean check with no earlier-work search: publish says what is missing and the one next step.
+      assert.match(
+        await client.run(['publish']),
+        /CH-1 needs an earlier-work search\nLean: Passed\nNovelty: No check on record for this result\n[\s\S]*Next: ch novelty CH-1\n/
+      );
       assert.equal(await dispatches(), providerCalls);
 
       const receipt = account.receipt!;
@@ -5012,7 +5016,7 @@ test('installed standing-record novelty and publication retain the exact verifie
       assert.match(
         await client.run(['novelty', attempt.attemptId, '--yes']),
         // N2b (go-v2.29): the binary found headline, then the record it found.
-        /Found a record of someone else doing this proof\/solution:\n.*A prior exhaustive finite bound\. https:\/\/example\.org\/synthetic-equivalent-bound/
+        /Earlier work found\n- .*A prior exhaustive finite bound\. https:\/\/example\.org\/synthetic-equivalent-bound/
       );
       const prior = (await index.read())![0]!.noveltyCheck.at(-1)!;
       assert.equal(prior.verdict, 'prior_found');
