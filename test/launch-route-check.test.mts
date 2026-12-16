@@ -916,7 +916,7 @@ const recordedRoutes = [
   ['0.177.1', 'gpt-6.3-astra', 'solve_preparation', 'max'] as const,
 ];
 for (const [version, model, role, effort] of recordedRoutes)
-  test(`Codex ${version} ${model} delivers the accepted route check after its recorded completion`, async () => {
+  test(`Codex ${version} ${model} delivers the accepted route check after its recorded completion`, async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-route-check-'));
     roots.push(root);
     const native = await providerNatives(root);
@@ -940,13 +940,32 @@ for (const [version, model, role, effort] of recordedRoutes)
       completionFrames: frames.slice(final + 1),
       holdAfterCompletion: version === '0.173.0',
     };
+    // macOS CI (#148): Codex 0.173.0 ignores SIGTERM after its completed turn, so teardown kills the group and then
+    // allows a second for its pipes to reach end of file before it calls the drain cut off. A slow runner can take
+    // longer, and the process is then rightly not confirmed stopped. Here that drain waits for the real end of file,
+    // which the record must then confirm. The bound is armed at most once: the supervisor's own one-second kill can
+    // close the pipes before the parent arms it at all (panel macci-r1).
+    let drainBounds = 0;
+    if (executor.scenario.holdAfterCompletion) {
+      const schedule = globalThis.setTimeout;
+      t.mock.method(globalThis, 'setTimeout', (callback: (...args: any[]) => void, ms: number, ...args: any[]) => {
+        if (callback.name !== 'cutOff') return schedule(callback, ms, ...args);
+        drainBounds++;
+        return schedule(callback, 60_000, ...args);
+      });
+    }
     const [route] = checkRoutes([profile(role, 'openai', model, effort)]);
     const result = await checkRoute(route!, executor, new AbortController().signal);
     assert.deepEqual([result.passed, result.failure, result.harnessVersion], [true, null, version]);
+    assert(drainBounds <= (executor.scenario.holdAfterCompletion ? 1 : 0), String(drainBounds));
     const [id] = await fs.readdir(executions);
     const { outcome } = JSON.parse(await fs.readFile(path.join(executions, id!, 'outcome.json'), 'utf8'));
     assert.equal(outcome.launch.submitted, true);
-    assert.equal(outcome.profile.control.localProcess, 'stopped');
+    assert.equal(
+      outcome.profile.control.localProcess,
+      'stopped',
+      JSON.stringify([outcome.failure, outcome.profile.control.localStop])
+    );
     assert.deepEqual([outcome.state, outcome.failure], ['returned', null]);
   });
 

@@ -1,5 +1,5 @@
 import { supportsNativeComputation } from '../src/providers/computation-platform.ts';
-import { afterEach } from 'node:test';
+import { afterEach, type TestContext } from 'node:test';
 // #156 HF: run as shards (subscription-N.test.mts), each registering its share of these tests. `shard()` is the
 // real `test` for this shard's cases (called here, so each keeps its own location) and a no-op for the others.
 import { shard } from './helpers/shard.mts';
@@ -30,6 +30,7 @@ import {
   archivalUsage,
   type ExecutionOutcome,
   type ExecutionRequest,
+  type PreparedExecution,
   type ProviderEvent,
   type ReturnedResearch,
   type ResearchResult,
@@ -3716,6 +3717,72 @@ const solveHost = { skip: !supportsNativeComputation() && 'native computation un
 // deadline run beside them could see that load overrun their deadline before the first command (macOS, 3 cores). One
 // shard runs them apart.
 const burstApart = 'inventory burst and short deadlines';
+/**
+ * macOS CI (#148): a fixture's whole budget, armed as its native task deadline and held there (see `heldDeadline`).
+ * A short real deadline raced a slow runner's start-up: it could expire before the fixture's command ran, which the
+ * product correctly reports as rejected before execution.
+ */
+const heldTimeoutMs = 60_000;
+/**
+ * Holds every timer armed for what remains of the fixture's budget, the native task deadline among them, until the test
+ * fires it with `expire()` once the fixture's command is running. The adapters arm the deadline with the budget left
+ * after readiness, so any delay above the 15-second probe and drain bounds counts (panel macci-r1). The real timers
+ * stay armed and are cleared as the product clears them; every other timer runs as it would.
+ */
+function heldDeadline(t: TestContext, timeoutMs = heldTimeoutMs) {
+  const schedule = globalThis.setTimeout;
+  const unschedule = globalThis.clearTimeout;
+  const held = new Map<unknown, () => void>();
+  t.mock.method(globalThis, 'setTimeout', (callback: (...args: any[]) => void, ms: number, ...args: any[]) => {
+    const timer = schedule(callback, ms, ...args);
+    if (ms > 15_000 && ms <= timeoutMs) held.set(timer, () => callback(...args));
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (timer: Parameters<typeof clearTimeout>[0]) => {
+    held.delete(timer);
+    unschedule(timer);
+  });
+  return {
+    get armed() {
+      return held.size;
+    },
+    expire() {
+      assert(held.size, 'the native task deadline is armed');
+      for (const [timer, fire] of [...held]) {
+        held.delete(timer);
+        unschedule(timer as Parameters<typeof clearTimeout>[0]);
+        fire();
+      }
+    },
+  };
+}
+/**
+ * A dispatch whose live progress says when the adapter has counted a started command: the count is taken in the same
+ * synchronous step that records the command, so the command is in the computation record from then on.
+ */
+function dispatchUntilCommand(f: { executor: SubscriptionExecutor }, prepared: PreparedExecution) {
+  const started = Promise.withResolvers<void>();
+  const caller = new AbortController();
+  const run = f.executor.dispatch(prepared, caller.signal, async (event: ProviderEvent) => {
+    if (event.kind === 'progress' && event.progress.commands > 0) started.resolve();
+  });
+  return {
+    run,
+    /** A test that stops early still ends its dispatch before the fixture's folders are removed (panel macci-r1). */
+    async settle() {
+      caller.abort();
+      await run.catch(() => {});
+    },
+    started: Promise.race([
+      started.promise,
+      run.then((outcome) => {
+        throw new Error(
+          `The dispatch ended before its command started: ${JSON.stringify([outcome.state, outcome.failure])}`
+        );
+      }),
+    ]),
+  };
+}
 async function computationFixture(provider: 'openai' | 'anthropic' = 'openai', mode = 'success', timeoutMs = 10000) {
   const f = await profiledFixture(provider, mode, timeoutMs);
   const next = await researchNextFixtures('on');
@@ -4032,16 +4099,25 @@ shard()(
 shard(burstApart)(
   'Codex computation: a deadline during a running command stops the native group and keeps scratch',
   solveHost,
-  async () => {
-    const f = await computationFixture('openai', 'exec_hang', 2500);
+  async (t) => {
+    const f = await computationFixture('openai', 'exec_hang', heldTimeoutMs);
     const prepared = await f.executor.prepare(f.request, signal());
-    const outcome = await f.executor.dispatch(prepared, signal());
-    assert.equal(outcome.state, 'unknown');
-    assert.equal(outcome.failure, 'timeout');
-    assert.equal(await fs.readFile(path.join(f.scratch, 'result.txt'), 'utf8'), 'synthetic 1\n');
-    const launch = (await f.audit()).filter((row) => row.kind === 'launch' && row.args[0] === 'app-server').at(-1);
-    await eventually(async () => (await processInfo(launch.pid)) === null);
-    assert.deepEqual(await new SubscriptionExecutor(f.options).dispatch(prepared, signal()), outcome);
+    const deadline = heldDeadline(t);
+    const { run, started, settle } = dispatchUntilCommand(f, prepared);
+    try {
+      // The fixture writes its file, reports the command, then hangs: the deadline arrives while the command runs.
+      await started;
+      deadline.expire();
+      const outcome = await run;
+      assert.equal(outcome.state, 'unknown');
+      assert.equal(outcome.failure, 'timeout');
+      assert.equal(await fs.readFile(path.join(f.scratch, 'result.txt'), 'utf8'), 'synthetic 1\n');
+      const launch = (await f.audit()).filter((row) => row.kind === 'launch' && row.args[0] === 'app-server').at(-1);
+      await eventually(async () => (await processInfo(launch.pid)) === null);
+      assert.deepEqual(await new SubscriptionExecutor(f.options).dispatch(prepared, signal()), outcome);
+    } finally {
+      await settle();
+    }
   }
 );
 
@@ -4182,27 +4258,41 @@ shard()(
 shard(burstApart)(
   'Claude Code computation: a deadline during a running command stops the group and keeps scratch',
   solveHost,
-  async () => {
-    const f = await claudeComputationFixture('bash_hang', 2500);
+  async (t) => {
+    const f = await claudeComputationFixture('bash_hang', heldTimeoutMs);
     const prepared = await f.executor.prepare(f.request, signal());
-    const outcome = await f.executor.dispatch(prepared, signal());
-    assert.equal(outcome.state, 'unknown');
-    assert.equal(outcome.failure, 'timeout');
-    assert.equal(await fs.readFile(path.join(f.scratch, 'result.txt'), 'utf8'), 'synthetic 1\n');
-    const launch = (await f.audit())
-      .filter((row) => row.kind === 'launch' && row.args.includes('--system-prompt-file'))
-      .at(-1);
-    await eventually(async () => (await processInfo(launch.pid)) === null);
-    // The runtime (the interrupted command's spool and the commands' own temporaries) is copied into the
-    // private evidence before it is removed; a link out of the runtime is copied as a link, never followed.
-    const kept = path.join(prepared.directory, 'runtime', `claude-${process.getuid!()}`);
-    assert.equal(
-      await fs.readFile(path.join(kept, 'synthetic-project', 'synthetic-session', 'tasks', 'bash-1.output'), 'utf8'),
-      'partial synthetic output\n'
-    );
-    assert.equal(await fs.readFile(path.join(kept, 'checkpoint.txt'), 'utf8'), 'checkpoint\n');
-    assert((await fs.lstat(path.join(kept, 'escape-link'))).isSymbolicLink());
-    await assert.rejects(fs.stat(launch.tmpdir), { code: 'ENOENT' });
+    const deadline = heldDeadline(t);
+    const { run, started, settle } = dispatchUntilCommand(f, prepared);
+    try {
+      await started;
+      const launch = (await f.audit())
+        .filter((row) => row.kind === 'launch' && row.args.includes('--system-prompt-file'))
+        .at(-1);
+      // The fixture's last step before it hangs: its command's spool, its own temporary and an outward link are written.
+      await eventually(
+        async () =>
+          !!(await fs.lstat(path.join(launch.tmpdir, `claude-${process.getuid!()}`, 'escape-link')).catch(() => null)),
+        60_000
+      );
+      deadline.expire();
+      const outcome = await run;
+      assert.equal(outcome.state, 'unknown');
+      assert.equal(outcome.failure, 'timeout');
+      assert.equal(await fs.readFile(path.join(f.scratch, 'result.txt'), 'utf8'), 'synthetic 1\n');
+      await eventually(async () => (await processInfo(launch.pid)) === null);
+      // The runtime (the interrupted command's spool and the commands' own temporaries) is copied into the
+      // private evidence before it is removed; a link out of the runtime is copied as a link, never followed.
+      const kept = path.join(prepared.directory, 'runtime', `claude-${process.getuid!()}`);
+      assert.equal(
+        await fs.readFile(path.join(kept, 'synthetic-project', 'synthetic-session', 'tasks', 'bash-1.output'), 'utf8'),
+        'partial synthetic output\n'
+      );
+      assert.equal(await fs.readFile(path.join(kept, 'checkpoint.txt'), 'utf8'), 'checkpoint\n');
+      assert((await fs.lstat(path.join(kept, 'escape-link'))).isSymbolicLink());
+      await assert.rejects(fs.stat(launch.tmpdir), { code: 'ENOENT' });
+    } finally {
+      await settle();
+    }
   }
 );
 
@@ -4483,8 +4573,8 @@ for (const provider of ['openai', 'anthropic'] as const)
     shard(burstApart)(`${provider} computation live inventory past its bound stops on ${fill}`, solveHost, async () => {
       const f =
         provider === 'openai'
-          ? await computationFixture('openai', 'exec_hang', 15000)
-          : await claudeComputationFixture('bash_hang', 15000);
+          ? await computationFixture('openai', 'exec_hang', heldTimeoutMs)
+          : await claudeComputationFixture('bash_hang', heldTimeoutMs);
       // Thousands of entries first, then a file that keeps growing beyond the walk's 4,096-entry bound. The entries
       // appear in one rename after submission: made one by one, they race the live monitor, which may correctly
       // stop the process above its file bound before the inventory passes the walk's bound.
@@ -4497,9 +4587,11 @@ for (const provider of ['openai', 'anthropic'] as const)
       (f.request.task.profile as any).computation.limits.scratchBytes = 1024 * 1024 * 1024;
       await f.setScenario();
       const prepared = await f.executor.prepare(f.request, signal());
-      const started = Date.now();
       const outcome = await f.executor.dispatch(prepared, signal());
-      assert(Date.now() - started < 12000, 'stopped by the monitor, not the task deadline');
+      // macOS CI (#148): said by the outcome, not by a wall clock a slow runner can overrun. The task deadline is a
+      // minute out; had it stopped the run, the failure would be `timeout` and the termination `task_timeout`.
+      assert.notEqual(outcome.failure, 'timeout', 'stopped by the monitor, not the task deadline');
+      assert.notEqual(outcome.profile!.termination, 'task_timeout', 'stopped by the monitor, not the task deadline');
       assert.equal(outcome.state, 'unknown');
       assert.equal(outcome.profile!.providerSubmission, 'submitted');
       if (fill === 'files') {
@@ -4731,22 +4823,31 @@ shard()('Codex cancellation during sandbox probe cleanup retains an unsubmitted 
 shard(burstApart)(
   'Codex computation: a cutoff during a running command keeps the partial record and produced files',
   solveHost,
-  async () => {
-    const f = await computationFixture('openai', 'exec_hang', 2500);
+  async (t) => {
+    const f = await computationFixture('openai', 'exec_hang', heldTimeoutMs);
     f.scenario.execCommands = [{ write: 'result.txt' }];
     await f.setScenario();
     const prepared = await f.executor.prepare(f.request, signal());
-    const outcome = await f.executor.dispatch(prepared, signal());
-    assert.equal(outcome.failure, 'timeout');
-    const saved = await record(prepared.directory);
-    assert.deepEqual(
-      saved.commands.map((command: any) => [command.exitCode, command.durationMs, command.output]),
-      [[null, null, '']]
-    );
-    assert.deepEqual(
-      saved.files.map((file: any) => file.path),
-      ['result.txt']
-    );
+    const deadline = heldDeadline(t);
+    const { run, started, settle } = dispatchUntilCommand(f, prepared);
+    try {
+      // The cutoff comes once the adapter has recorded the running command, so the record must keep it.
+      await started;
+      deadline.expire();
+      const outcome = await run;
+      assert.equal(outcome.failure, 'timeout');
+      const saved = await record(prepared.directory);
+      assert.deepEqual(
+        saved.commands.map((command: any) => [command.exitCode, command.durationMs, command.output]),
+        [[null, null, '']]
+      );
+      assert.deepEqual(
+        saved.files.map((file: any) => file.path),
+        ['result.txt']
+      );
+    } finally {
+      await settle();
+    }
   }
 );
 
