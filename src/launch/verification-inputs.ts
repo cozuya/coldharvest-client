@@ -290,6 +290,8 @@ export async function verificationObservations(
   const history = entries.flatMap((entry) =>
     (entry.verified ?? []).filter(
       (check) =>
+        // go-v2.61: a supplied formalization was drafted by no model, so it is no model's history.
+        check.formalizer !== null &&
         check.formalizer.provider === model.provider &&
         check.formalizer.mode === model.mode &&
         check.formalizer.modelId === model.modelId &&

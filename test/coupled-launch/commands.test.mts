@@ -15,6 +15,7 @@ import { TransportError } from '../../src/http.ts';
 import { LaunchAccounts, launchAccountFile } from '../../src/launch/accounts.ts';
 import { routeCheckFile } from '../../src/launch/route-check.ts';
 import {
+  LAUNCH_CONTRIBUTION_VERSION,
   launchCommand,
   type LaunchCommand,
   type LaunchOptions,
@@ -1800,10 +1801,12 @@ for (const codexMode of ['managed_approval_forced', 'signed_out', 'signed_out_af
             if (task.profile.role !== 'solve') return native;
             return {
               ...native,
-              async prepareLaunch(...args) {
+              // #192: a solve's first readiness check is its sandbox check, run with its own request: both lanes
+              // reach it before either goes on.
+              async solveSandbox(...args) {
                 if (++ready === 2) gate.emit('ready');
                 else await once(gate, 'ready', { signal: args[1] });
-                return native.prepareLaunch(...args);
+                return native.solveSandbox(...args);
               },
               async dispatchLaunch(...args) {
                 const provider = task.profile.model.provider;
@@ -1834,8 +1837,222 @@ for (const codexMode of ['managed_approval_forced', 'signed_out', 'signed_out_af
           ? /OpenAI solve · [^\n]+config control approval_policy/
           : /OpenAI solve · [^\n]+ · authentication/
       );
+      // #192: a capability refusal from the emulator's Codex (older than the supported version) names the update
+      // once; a sign-out says nothing about the version.
+      assert.equal(
+        (
+          result.output.match(
+            /Codex 0\.164\.0 is older than the supported version, 0\.177\.1, which may be why\. To update it: npm install --global @openai\/codex@0\.177\.1\n/g
+          ) ?? []
+        ).length,
+        codexMode === 'managed_approval_forced' ? 1 : 0,
+        result.output
+      );
     });
   });
+
+test('#192: go --yes without a terminal stops for a person: an account’s new contribution policy, and providers it is not set up to use', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    // Set up in a terminal with both providers; a new contribution policy has been published since.
+    assert.equal((await c.run({ kind: 'setup' })).code, EXIT.ok);
+    const account = (await c.accounts.active())!;
+    await c.accounts.update(account.accountId, { disclosures: { ...account.disclosures, contribution: null } });
+    const summarized = async (command: LaunchCommand) => {
+      const run = await c.run(command, {}, { terminal: false });
+      return { ...run, summary: JSON.parse(run.output.trimEnd().split('\n').at(-1)!) };
+    };
+    const audited = (await c.native.audits()).length;
+    const terms = await summarized({ kind: 'go', path: null, yes: true, json: true });
+    assert.equal(terms.code, EXIT.setup, terms.output);
+    // `--yes` never accepts: the summary asks for a person and offers no command that accepts for them.
+    assert.deepEqual(
+      [terms.summary.outcome, terms.summary.action, terms.summary.next, terms.summary.identity],
+      ['needs_terms', 'ask_human', null, 'account']
+    );
+    assert.equal(terms.summary.terms.contributionPolicy, LAUNCH_CONTRIBUTION_VERSION);
+    assert.doesNotMatch(terms.output, /accept-terms/);
+    // Accepted, but naming one provider where this machine is set up with both: nothing is changed or started.
+    const differs = await summarized({
+      kind: 'go',
+      path: null,
+      yes: true,
+      json: true,
+      acceptTerms: true,
+      providers: ['anthropic'],
+    });
+    assert.equal(differs.code, EXIT.setup, differs.output);
+    assert.match(
+      differs.output,
+      /This machine is set up to use (?:OpenAI and Anthropic|Anthropic and OpenAI)\. Run ch setup to change which providers ColdHarvest uses\. Nothing was started\./
+    );
+    assert.deepEqual([differs.summary.outcome, differs.summary.action], ['needs_provider', 'ask_human']);
+    assert.deepEqual(differs.summary.providers.map((entry: { provider: string }) => entry.provider).sort(), [
+      'anthropic',
+      'openai',
+    ]);
+    assert.equal((await c.accounts.active())!.disclosures.contribution, null);
+    // No provider process ran and nothing was journaled before the person's answers.
+    assert.equal((await c.native.audits()).length, audited);
+    assert.equal(await c.newest(), undefined);
+    // The person accepted, and named the providers this machine uses: the go runs.
+    const ran = await summarized({
+      kind: 'go',
+      path: null,
+      yes: true,
+      json: true,
+      acceptTerms: true,
+      providers: ['openai', 'anthropic'],
+    });
+    assert.equal(ran.code, EXIT.ok, ran.output);
+    assert.equal((await c.accounts.active())!.disclosures.contribution, LAUNCH_CONTRIBUTION_VERSION);
+    assert.match(ran.summary.outcome, /^(?:completed|closed|open)$/);
+  });
+});
+
+test('#192: go --yes never drops a provider the person named: one not installed stops setup with nothing saved', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' }, {}, { terminal: false });
+    const before = (await c.accounts.active())!.settings;
+    // Codex is not installed here; Claude Code is.
+    const native = (root: string) =>
+      Object.assign(Object.create(c.native.native(root)), {
+        harnessStatus: async (provider: 'openai' | 'anthropic') =>
+          provider === 'openai' ? { installed: false } : { installed: true, version: '2.1.314' },
+      });
+    const ran: string[][] = [];
+    const runner = async (argv: readonly string[]) => (ran.push([...argv]), { code: 0, error: null });
+    const both = {
+      kind: 'go',
+      path: null,
+      yes: true,
+      json: true,
+      acceptTerms: true,
+      providers: ['openai', 'anthropic'],
+    } as const;
+    for (const attempt of [1, 2]) {
+      const stopped = await c.run(both, { native, harnessRunner: runner }, { terminal: false });
+      assert.equal(stopped.code, EXIT.setup, stopped.output);
+      assert.match(
+        stopped.output,
+        /OpenAI is chosen, but its harness is not installed on this machine \(installed here: Anthropic\)\. Install it, or run ch setup to choose again\. Nothing was started\./
+      );
+      const summary = JSON.parse(stopped.output.trimEnd().split('\n').at(-1)!);
+      assert.deepEqual(
+        [summary.outcome, summary.action, summary.next],
+        ['needs_provider', 'ask_human', null],
+        `${attempt}`
+      );
+      assert.deepEqual(summary.providers, [{ provider: 'anthropic', label: 'Anthropic' }]);
+      // The acceptance this command carried was not kept either, and nothing offers to give it for the person.
+      assert.match(summary.message, /Their acceptance of the terms was not saved either/);
+      assert.doesNotMatch(stopped.output, /accept-terms/);
+      // Nothing was installed, saved or started: the same command stops the same way again.
+      const account = (await c.accounts.active())!;
+      assert.deepEqual([ran, account.settings, account.disclosures.contribution], [[], before, null]);
+      assert.equal(await c.newest(), undefined);
+    }
+  });
+});
+
+test('#192 (go-v2.61): a start without a terminal says so, and while the operator closes those it is refused in the service’s words', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    assert.equal((await c.run({ kind: 'setup' })).code, EXIT.ok);
+    const store = f.store as {
+      access?: { prelaunch: boolean; signupsPaused: boolean; nonInteractiveClosed?: boolean };
+    };
+    store.access = { prelaunch: false, signupsPaused: false, nonInteractiveClosed: true };
+    // The API reads its site access when it is served, as a hosted one reads its configuration.
+    await f.restart();
+    const refused = await c.run({ kind: 'go', path: null, json: true });
+    assert.equal(refused.code, EXIT.setup, refused.output);
+    assert.match(
+      refused.output,
+      /isn't accepting runs started without a terminal right now\. Run ch in a terminal\. Nothing was started\.\n/
+    );
+    // `--json`: the summary, the last line, names the refusal.
+    const summary = JSON.parse(refused.output.trimEnd().split('\n').at(-1)!);
+    assert.deepEqual(
+      [summary.outcome, summary.refusal, summary.identity],
+      [
+        'refused',
+        {
+          code: 'NONINTERACTIVE_CLOSED',
+          message: "ColdHarvest isn't accepting runs started without a terminal right now. Run ch in a terminal.",
+        },
+        'account',
+      ]
+    );
+    // The start was sent marked as one without a terminal, was refused, and allocated nothing.
+    const rejected = await c.newest();
+    assert.deepEqual(
+      [rejected.startRejected, (rejected.startRequest as { interaction?: string }).interaction, rejected.workflow],
+      [true, 'non_interactive', null]
+    );
+    assert.equal(await f.collection('runs').countDocuments({ ownerParticipantId: f.account.participant.id }), 0);
+  });
+});
+
+test('#192: a machine that cannot start the Codex sandbox runs that solve without computation and says so', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    assert.equal((await c.run({ kind: 'setup' })).code, EXIT.ok);
+    // Bubblewrap cannot build its network namespace here, as in a Docker container; Claude Code's sandbox starts.
+    c.native.state.scenario = (task) => {
+      const scenario = roleScenario(task);
+      if (task.profile.role !== 'solve' || task.profile.model.provider !== 'openai') return scenario;
+      // Without the sandbox the solve is an inline solve: it answers with the result itself, and with no files to
+      // cite, its findings name none.
+      const captured = scenario.research as { result: { findings: Record<string, unknown>[] } };
+      const research = {
+        ...captured.result,
+        findings: captured.result.findings.map((finding) => ({ ...finding, evidencePaths: [] })),
+      };
+      return { ...scenario, sandboxMode: 'namespace_refused', execCommands: [], research, submissions: [research] };
+    };
+    const go = await c.run({ kind: 'go', path: null });
+    assert.equal(go.code, EXIT.ok, go.output);
+    assert.match(
+      go.output,
+      /OpenAI solve · runs without computation: this machine cannot start the computation sandbox \(Codex [^\n]+: missing or mismatched native sandbox startup \(codex sandbox\)\)\. The sandbox is never skipped; the run records no computation\./
+    );
+    assert.equal((go.output.match(/runs without computation/g) ?? []).length, 1, go.output);
+    assert.match(go.output, /Solving · OpenAI: returned\n/);
+    assert.doesNotMatch(go.output, /OpenAI solve: stopped/);
+    assert.match(go.output, /Computation:? +none for the OpenAI solve \(sandbox unavailable on this machine\)/);
+    // The OpenAI solve is delivered with no computation record; the Claude solve computed as usual.
+    const observations = await f.server
+      .launchCollection(f.store, 'execution_observations')
+      .find({ role: 'solve' })
+      .toArray();
+    assert.deepEqual(observations.map((o: any) => [o.provider, o.counts.commands === null]).sort(), [
+      ['anthropic', false],
+      ['openai', true],
+    ]);
+    // go-v2.60: the delivered observation says why, and the service marks that one execution for the run page.
+    const marked = await f.server.launchCollection(f.store, 'run_events').find({ kind: 'computation_off' }).toArray();
+    assert.deepEqual(
+      marked.map((event: any) => event.executionId),
+      observations.filter((o: any) => o.provider === 'openai').map((o: any) => o.executionId)
+    );
+    // The bwrap refusal was found by one readiness check, never by the solve itself: no computation sandbox ran.
+    const sandboxes = (await c.native.audits()).filter((row) => row.kind === 'sandbox' && row.profile);
+    assert.equal(sandboxes.length, 1);
+  });
+});
 
 test('an interrupt whose delivery fails reports the retained receipt, and resume delivers it', {
   timeout: 240000,

@@ -14,7 +14,8 @@ research produces is published at [coldharvest.io](https://coldharvest.io).
 - **Linux, macOS (Apple silicon) or WSL2 on Windows.** WSL1 and Intel Macs cannot run the sandboxed solves. On
   Linux and WSL2, the sandbox needs Bubblewrap and `prlimit` (Debian and Ubuntu:
   `sudo apt install bubblewrap util-linux`), and installing Lean needs Git and GNU tar. On macOS, solves also need the
-  system Python 3 from the developer tools (`xcode-select --install`).
+  system Python 3 from the developer tools (`xcode-select --install`). Where the sandbox cannot start, solves still run,
+  without computation, and the run says so.
 - **Node.js 24.12 or later**, for the npm install.
 - **For `verify` only, the Lean toolchain**, which `coldharvest verify` installs itself on first use, after asking:
   about a 5 GB download and 11 GiB on disk (a fresh install on macOS needs 21 GiB free). Lean runs on Linux x86_64

@@ -2041,11 +2041,11 @@ test('estimate calibration uses observed comparable passes from the same formali
   f.addVerification(outdated);
   const entries = await f.makeIndex().readForVerification(new Map(), f.signal);
   const context = { attempt: f.first, claim: f.newer.input.claim, noveltyCheckId: null, lean: [], priorLean: [] };
-  assert.deepEqual((await verificationObservations(entries, context, check.formalizer)).samples, [
+  assert.deepEqual((await verificationObservations(entries, context, check.formalizer!)).samples, [
     { sameTarget: true, elapsedMs: check.elapsedMs, spendMicrousd: check.spendMicrousd },
   ]);
   assert.deepEqual(
-    (await verificationObservations(entries, context, { ...check.formalizer, effort: 'low' })).samples,
+    (await verificationObservations(entries, context, { ...check.formalizer!, effort: 'low' })).samples,
     []
   );
   const base = entries.find((entry) => entry.attemptId === f.first.attemptId)!;
@@ -2099,7 +2099,7 @@ test('estimate calibration uses observed comparable passes from the same formali
       },
     ],
     context,
-    check.formalizer,
+    check.formalizer!,
     planning
   );
   assert.equal(history.examined, 12);
@@ -2109,11 +2109,11 @@ test('estimate calibration uses observed comparable passes from the same formali
   const row = { ...base, verified: [measured] };
   const wrong = { ...measured, toolchain: { ...measured.toolchain, toolchainSha256: '0'.repeat(64) } };
   assert.equal(
-    (await verificationObservations([{ ...row, verified: [wrong] }], context, check.formalizer, planning)).samples
+    (await verificationObservations([{ ...row, verified: [wrong] }], context, check.formalizer!, planning)).samples
       .length,
     0
   );
-  const unavailable = await verificationObservations([row], context, check.formalizer, {
+  const unavailable = await verificationObservations([row], context, check.formalizer!, {
     ...planning,
     readManifest: async () => null,
   });
@@ -2123,19 +2123,19 @@ test('estimate calibration uses observed comparable passes from the same formali
   const untimed = await verificationObservations(
     [{ ...row, verified: [missing] }],
     context,
-    check.formalizer,
+    check.formalizer!,
     planning
   );
   assert.deepEqual(untimed.samples[0], { sameTarget: true, elapsedMs: null, spendMicrousd: 3 });
   assert.equal(
-    (await verificationObservations([row], context, check.formalizer, { ...planning, origin: 'existing' })).samples
+    (await verificationObservations([row], context, check.formalizer!, { ...planning, origin: 'existing' })).samples
       .length,
     0
   );
   assert.deepEqual([history.failed, history.incomplete, history.unknownSpend, history.unknownToolchain], [1, 2, 2, 1]);
   assert.equal(
     (
-      await verificationObservations([row], context, check.formalizer, {
+      await verificationObservations([row], context, check.formalizer!, {
         ...planning,
         reviewer: { ...planning.reviewer, modelId: 'other' },
       })

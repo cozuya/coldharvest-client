@@ -91,6 +91,7 @@ import {
 import {
   LaunchOutputError,
   ProviderError,
+  SandboxUnavailableError,
   capabilityError,
   launchOf,
   outputSchema,
@@ -371,6 +372,46 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
       }
     } finally {
       if (!macBinding.unconfirmed) await fs.rm(directory, { recursive: true, force: true });
+    }
+  }
+  /** #192: one answer per provider for this executor's lifetime; a thrown readiness failure is not remembered. */
+  private readonly sandboxes = new Map<string, Promise<{ available: true } | { available: false; detail: string }>>();
+  solveSandbox(
+    request: LaunchRequest,
+    signal: AbortSignal
+  ): Promise<{ available: true } | { available: false; detail: string }> {
+    const key = request.task.model.provider;
+    const known = this.sandboxes.get(key);
+    if (known) return known;
+    const checked = this.checkSolveSandbox(request, signal);
+    this.sandboxes.set(key, checked);
+    checked.catch(() => this.sandboxes.delete(key));
+    return checked;
+  }
+  // The solve's own readiness, exactly as its preparation runs it (harness, account, configuration and the sandbox
+  // under the real permission profile), in a disposable directory. Only a sandbox that cannot start is an answer.
+  private async checkSolveSandbox(
+    request: LaunchRequest,
+    signal: AbortSignal
+  ): Promise<{ available: true } | { available: false; detail: string }> {
+    // Any other failure is reported as preparation reports it: a ProviderError, never a raw one.
+    const fail = (error: unknown) =>
+      error instanceof ProviderError ? error : new ProviderError(signal.aborted ? 'cancelled' : 'storage');
+    if (signal.aborted) throw new ProviderError('cancelled');
+    const directory = await privateDirectory(this.root, true)
+      .then(() => fs.mkdtemp(path.join(this.root, '.sandbox-check-')))
+      .catch((error) => {
+        throw fail(error);
+      });
+    const macBinding = { unconfirmed: false };
+    try {
+      await this.prepareHarness(request, directory, signal, undefined, macBinding);
+      return { available: true };
+    } catch (error) {
+      if (error instanceof SandboxUnavailableError) return { available: false, detail: error.detail ?? 'sandbox' };
+      throw fail(error);
+    } finally {
+      if (!macBinding.unconfirmed) await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
     }
   }
   prepare(value: ExecutionRequest, signal: AbortSignal): Promise<PreparedExecution> {

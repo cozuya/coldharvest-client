@@ -306,6 +306,10 @@ export function packagedScenario(): Record<string, unknown> {
   return {
     mode: 'success',
     toolCalls: 1,
+    // #192: what the Codex catalog lists to a solve's sandbox probe, which has no request yet: the packaged server's
+    // frontier names its models `synthetic-<provider>`; the installed tests' own policies select the others.
+    probeModel: 'synthetic-openai',
+    probeModels: ['gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.1-terra'],
     launchRoles: {
       scout: roleScenario(task('scout')),
       novelty: roleScenario(task('novelty')),
@@ -592,6 +596,10 @@ export async function providerNatives(
         },
         adoptLaunch: async (...args: Parameters<SubscriptionExecutor['adoptLaunch']>) => (
           await ready, inner.adoptLaunch(...args)
+        ),
+        // #192: the solve sandbox check runs the same synthetic executables, under this task's scenario.
+        solveSandbox: async (...args: Parameters<SubscriptionExecutor['solveSandbox']>) => (
+          await ready, inner.solveSandbox(...args)
         ),
         dispatchLaunch: async (...args: Parameters<SubscriptionExecutor['dispatchLaunch']>) => (
           await ready, inner.dispatchLaunch(...args)

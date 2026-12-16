@@ -102,7 +102,7 @@ test('a scout is prepared, dispatched, run and delivered; its screen follows and
       const [stored, ...others] = await telemetry.find().toArray();
       assert.deepEqual(others, []);
       assert.equal(stored.taskId, scout.id);
-      assert.equal(stored.contractRevision, 'go-v2.59');
+      assert.equal(stored.contractRevision, 'go-v2.61');
       assert.equal(stored.harness.name, 'codex');
       assert.equal(stored.toolCalls.observed, 3);
       const calls = await f.collection('telemetry_tool_calls').find({ executionId: stored.executionId }).toArray();

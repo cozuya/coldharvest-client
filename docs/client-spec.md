@@ -61,6 +61,17 @@ The Codex and Claude Code adapters run a computation-enabled solve inside each C
 fresh scratch directory separate from private evidence, after non-inference sandbox readiness checks
 (C03, C04). Their commands, outputs and produced files are captured, bounded by the pinned limits and
 uploaded as the go-v1.4 computation log; critiques receive that evidence in contract order (C05).
+#192: before a solve whose profile authorizes computation is prepared, the client runs that solve's own readiness
+(harness, sign-in, configuration and the sandbox under the real permission profile) in a disposable directory, once
+per provider and command. When the sandbox cannot start at all (Codex's `codex sandbox` exits at startup, as bubblewrap
+does where user or network namespaces are refused, for example under Ubuntu 24.04's AppArmor restriction; or Claude
+Code reports its sandbox prerequisites missing), the solve runs without computation: its request profile authorizes
+none, it is an inline solve with no computation instructions, and its preparation records
+`computationOff: sandbox_unavailable`, so a resume or retry keeps the choice. The pinned profile and the digest the
+service binds are unchanged, and the delivered observation carries no computation record; on a go-v2.60 plan or later
+it carries `computationOff: sandbox_unavailable`, which the service records for the run page. A sandbox that starts but
+does not confine (network or filesystem) still fails closed, and the sandbox is never bypassed. The command says so
+when the solve starts, and the end card shows `Computation: none … (sandbox unavailable on this machine)`.
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and
 synced it at the next start (C06); never-answered stayed off. `go` does not prompt. The

@@ -19,7 +19,8 @@ What you need:
 
 - Claude Code or Codex, or both, which ColdHarvest works through (`coldharvest setup` offers a guided install);
 - Linux or WSL2 with Bubblewrap and `prlimit` (Debian and Ubuntu: `sudo apt install bubblewrap util-linux`), or
-  Apple silicon macOS with the developer tools (`xcode-select --install`);
+  Apple silicon macOS with the developer tools (`xcode-select --install`). Where the sandbox cannot start, solves still
+  run, without computation, and the run says so;
 - Node.js 24.12 or later, for the npm install;
 - for `verify` only, the Lean toolchain, which `coldharvest verify` installs itself after asking (about a 5 GB
   download, 11 GiB on disk; a fresh macOS install needs 21 GiB free), on Linux x86_64 (including WSL2) or Apple

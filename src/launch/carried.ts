@@ -86,6 +86,17 @@ async function carriedSnapshot(transfer: LaunchTransfer, context: unknown, signa
   if (!parsed.data.snapshot) return null;
   return transfer.json(parsed.data.snapshot, snapshotManifestSchema, signal);
 }
+/**
+ * #192: whether a solve's instructions carry files its stopped session kept (read from the declaration, nothing is
+ * downloaded). A declaration this client does not read counts as carrying them.
+ */
+export function carriesFiles(context: unknown): boolean {
+  const interrupted =
+    context !== null && typeof context === 'object' ? (context as { interrupted?: unknown }).interrupted : undefined;
+  if (interrupted === undefined) return false;
+  const parsed = interruptedContextSchema.safeParse(interrupted);
+  return !parsed.success || !!parsed.data.snapshot;
+}
 /** The artifact ids of a carried snapshot's entries, which a resumed solve's findings may cite (go-v2.35). */
 export async function carriedArtifactIds(
   transfer: LaunchTransfer,

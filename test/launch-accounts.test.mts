@@ -50,8 +50,10 @@ test('guest enrollment, restart and existing-account separation and local creden
     expiresIn: 600,
   };
   await store.saveAuthorization(staleGrant, null, staleAttempt.idempotencyKey);
-  const first = await store.guestAttempt(client('1.0.0'));
-  assert.deepEqual(await new LaunchAccounts(file).guestAttempt(client('1.0.1')), first);
+  // go-v2.61: the first request's interaction is kept with it, so a replay sends the same bytes, whatever starts it.
+  const first = await store.guestAttempt(client('1.0.0'), undefined, 'non_interactive');
+  assert.equal(first.interaction, 'non_interactive');
+  assert.deepEqual(await new LaunchAccounts(file).guestAttempt(client('1.0.1'), undefined, 'terminal'), first);
   const guestId = randomUUID(),
     accountId = randomUUID();
   const reply = {

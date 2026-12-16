@@ -13,7 +13,15 @@ import { modelDisplayName } from './model-names.ts';
 /** How long the end card waits, in all, to name the solvers of its results: the names are only a label. */
 const solverNameBoundMs = 10_000;
 import { maintenanceRefusal, maintenanceUnderWay } from './maintenance.ts';
-import { checkHarnesses, terminalRunner, type HarnessRunner } from './harness-setup.ts';
+import {
+  checkHarnesses,
+  harnesses,
+  installArgv,
+  olderThan,
+  shown,
+  terminalRunner,
+  type HarnessRunner,
+} from './harness-setup.ts';
 import { spendBasis } from './spend-label.ts';
 // The go-v2 commands of the LOCAL DEVELOPMENT build. This controller connects the terminal, the local
 // account and journal, and the workflow driver; it decides nothing about research itself.
@@ -55,7 +63,7 @@ import {
   subfieldDiscipline,
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
-import type { CliContext } from '../context.ts';
+import type { CliContext, OutputStream } from '../context.ts';
 import { EXIT } from '../exit-codes.ts';
 import { LOCAL_DEVELOPMENT, termsVersion, type BuildProfile } from '../profile.ts';
 import { FileServiceHolds, type ServiceHolds } from './service-holds.ts';
@@ -111,6 +119,7 @@ import { ImmutableFileError } from '../persistence/atomic-file.ts';
 import { PublicationHandoffError } from './publish/record.ts';
 import { displayPath, sanitizeTerminalText } from '../text.ts';
 import { ANONYMOUS_NOTICE, LAUNCH_CONTRIBUTION_NOTICE } from './anonymous.ts';
+import { finalSummary, workflowOutcome, type RunLane, type RunSummaryPart } from './run-summary.ts';
 import { LocalUi, PromptCancelled } from '../ui/local.ts';
 import { exactLine, submittedLines } from '../ui/target.ts';
 import { providerKeySchema } from '../persistence/accounts.ts';
@@ -202,7 +211,12 @@ import {
 import { launchMutation, LaunchService, LaunchServiceError, serviceWords } from './service.ts';
 import { LaunchSession, settlingRefusals, type LaunchWorkflow } from './session.ts';
 import { repairExecutionId } from './repair.ts';
-import { findInCaptureFromEnd, privateDirectory, unreplaceableAncestors } from '../providers/storage.ts';
+import {
+  findInCaptureFromEnd,
+  loadLaunchPrepared,
+  privateDirectory,
+  unreplaceableAncestors,
+} from '../providers/storage.ts';
 import {
   weeklyReading,
   weeklyUsageShares,
@@ -232,6 +246,11 @@ export type LaunchCommand =
       fields?: readonly string[];
       subfields?: readonly string[];
       choose?: true;
+      /** #192 (W5): see `Command` in src/args.ts. */
+      yes?: true;
+      acceptTerms?: true;
+      json?: true;
+      providers?: readonly ClientProvider[];
     }
   | {
       kind: 'run';
@@ -271,6 +290,8 @@ export interface LaunchPrompts {
   runAnyway?(signal: AbortSignal): Promise<boolean | null>;
 }
 export interface LaunchOptions {
+  /** #192 (W5): receives the parts of `go --json`'s summary as the command reaches them. */
+  readonly summary?: (part: RunSummaryPart) => void;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
   /** #58: the kernel release (`os.release()`), which tells WSL1 from WSL2 and native Linux. */
@@ -458,11 +479,43 @@ export async function launchCommand(
 ): Promise<number> {
   // #156 (B4): one interrupt scope spans a GO and the run that replaces it, so Ctrl+C between them stops both.
   if (!options.signal) return withInterrupt((signal) => launchCommand(command, context, { ...options, signal }));
+  // #192 (W5): `go --json` writes its human progress to stderr and ends with one summary line on stdout, whatever the
+  // outcome. A failure that escapes the command is summarized as failed before it is reported as usual.
+  if (command.kind === 'go' && command.json && !options.summary) {
+    const parts: RunSummaryPart = {};
+    const write = (code: number) =>
+      context.stdout.write(`${JSON.stringify(finalSummary(parts, code, `${context.commandName} login`))}\n`);
+    // Interactive only when stdout is a terminal too: with it redirected (`| jq`, `> summary.json`) nothing prompts,
+    // and no confirmed install or sign-in can write into the summary's stream.
+    const progress: OutputStream = context.stdout.isTTY
+      ? context.stderr
+      : {
+          write: (text) => context.stderr.write(text),
+          isTTY: false,
+          ...(context.stderr.columns === undefined ? {} : { columns: context.stderr.columns }),
+          ...(context.stderr.rows === undefined ? {} : { rows: context.stderr.rows }),
+        };
+    let code: number;
+    try {
+      code = await launchCommand(
+        command,
+        { ...context, stdout: progress },
+        { ...options, summary: (part) => Object.assign(parts, part) }
+      );
+    } catch (error) {
+      write(EXIT.internal);
+      throw error;
+    }
+    write(code);
+    return code;
+  }
   // #157: a GO whose participant chose another ranked candidate is closed, and an attempt starts on that one, for
   // the same account and into the results folder the GO was given.
   const next: Handoff = {};
   const code = await launchOnce(command, context, options, next);
   if (next.run === undefined || code !== EXIT.ok) return code;
+  // #192 (W5): the GO is closed; until the run reports its own end, the next step is that run.
+  options.summary?.({ next: `${context.commandName} run CH-${next.run}` });
   if (options.signal.aborted) {
     await new LocalUi(context).line(
       `Interrupted: CH-${next.run} was not started. Run ${context.commandName} run CH-${next.run} to start it.`
@@ -532,6 +585,8 @@ interface Handoff {
   working?: true;
   accountId?: string;
   destination?: string | null;
+  /** go-v2.61 (#192): how the GO was started; the run it hands off to was started the same way. */
+  interaction?: 'terminal' | 'non_interactive';
 }
 
 async function launchOnce(
@@ -559,6 +614,28 @@ async function launchOnce(
       accounts.claimedIndexReady(participantId, claimedGuests)
     );
   const name = context.commandName;
+  // #192 (W5): the parts of `go --json`'s summary; nothing is collected without it.
+  const summary = options.summary ?? (() => {});
+  // go-v2.61 (#192): how this command was started, sent with a new guest and with every new attempt's start. Without
+  // a terminal to ask in, or with go's options for a run without one, it is non-interactive: an operator can close those.
+  const interaction: 'terminal' | 'non_interactive' =
+    handoff?.interaction === 'non_interactive' ||
+    (command.kind === 'go' && (command.yes || command.acceptTerms || command.json)) ||
+    !ui.interactive()
+      ? 'non_interactive'
+      : 'terminal';
+  next.interaction = interaction;
+  /** go-v2.61: the service declined a start because runs without a terminal are closed. Nothing was started. */
+  const nonInteractiveClosed = (error: unknown): boolean =>
+    error instanceof LaunchServiceError && error.code === 'NONINTERACTIVE_CLOSED';
+  const closedToNonInteractive = async (error: LaunchServiceError) => {
+    const said = serviceWords(error);
+    await ui.line(
+      `${said ?? 'Runs started without a terminal are not being accepted right now.'} Nothing was started.`
+    );
+    summary({ outcome: 'refused', refusal: { code: error.code, message: said } });
+    return EXIT.setup;
+  };
   let stageEstimates: ReturnType<typeof stageEstimateReader> | null = null;
   // go-v2.46: a hint given as options is read before anything else (session, setup or service); a bad one starts
   // nothing. It is screened for credentials once the account's keys and receipt are known.
@@ -648,6 +725,146 @@ async function launchOnce(
         return `${command.kind}${selected()}`;
     }
   };
+  /**
+   * #192 (W5): this `go` typed again with `extra` options added, keeping its own `--yes`, `--json` and one-off
+   * selection. It never carries `--accept-terms`: only a person accepts the terms.
+   */
+  const goAgain = (...extra: string[]) => {
+    if (command.kind !== 'go') return `${name} ${retry()}`;
+    const flags = new Set([...(command.yes ? ['--yes'] : []), ...(command.json ? ['--json'] : []), ...extra]);
+    return `${name} go${[...flags].map((flag) => ' ' + flag).join('')}${selected()}`;
+  };
+  /**
+   * #192: terms not yet accepted stop the command for a person to read and accept them. The summary says what they
+   * accept and what becomes public, never a command that accepts for them.
+   */
+  const needsTerms = () =>
+    summary({
+      outcome: 'needs_terms',
+      action: 'ask_human',
+      message:
+        'A person must read and accept the ColdHarvest Terms of Use and contribution policy before anything runs. Ask them; do not accept on their behalf.',
+      terms: {
+        url: 'https://coldharvest.io/terms',
+        version: termsVersion(context.profile),
+        contributionPolicy: LAUNCH_CONTRIBUTION_VERSION,
+        public:
+          'Everything a run uses and produces is archived and public: its exact prompts and model inputs, any hint or target description, findings, ratings, and partial or failed results with their files. Provider credentials stay on this machine.',
+      },
+      next: null,
+    });
+  /** #192: the providers a person named for this `go` (`--provider`); `--yes` never chooses one itself. */
+  const namedProviders = command.kind === 'go' && command.providers?.length ? command.providers : null;
+  /** Set when `--yes` setup found no saved provider choice and none named: setup stops before saving anything. */
+  let providerChoiceNeeded = false;
+  /** Set when `--yes` setup took this command's `--accept-terms` as the contribution consent (saved only with setup). */
+  let consentAccepted = false;
+  const providerList = (providers: readonly ClientProvider[]) =>
+    providers.map((provider) => providerNames[provider] ?? provider).join(' and ') || 'none';
+  /**
+   * #192: a provider choice only a person makes. `available` are the providers to choose from: those whose harness is
+   * installed here, or (`saved`) the ones this machine is set up to use, which the named ones do not match. `missing`
+   * are chosen ones (named or saved) whose harness is not installed: they are never dropped silently.
+   */
+  const providerChoice = async (
+    available: readonly ClientProvider[],
+    reason: 'none' | 'saved' | 'missing' = 'none',
+    missing: readonly ClientProvider[] = []
+  ) => {
+    const names = providerList(available);
+    await ui.line(
+      reason === 'saved'
+        ? `This machine is set up to use ${names}. Run ${name} setup to change which providers ColdHarvest uses. Nothing was started.`
+        : reason === 'missing'
+          ? `${providerList(missing)} ${missing.length > 1 ? 'are chosen, but their harnesses are' : 'is chosen, but its harness is'} not installed on this machine (installed here: ${names}). Install it, or run ${name} setup to choose again. Nothing was started.`
+          : `No provider is chosen for ColdHarvest on this machine (installed here: ${names}). Run ${name} setup to choose. Nothing was started.`
+    );
+    const asked =
+      reason === 'saved'
+        ? 'The providers named are not the ones this machine is set up to use. Ask the person which to use; changing them is theirs to do in setup.'
+        : reason === 'missing'
+          ? 'A provider the person chose is not installed on this machine. Ask them to install it or to choose again; do not choose for them.'
+          : 'A person must choose which provider subscriptions ColdHarvest may use on this machine. Ask them which of these to use; do not choose for them.';
+    summary({
+      outcome: 'needs_provider',
+      action: 'ask_human',
+      // Nothing from this setup was saved, the contribution consent included: the person gives it again with their
+      // choice (this summary never offers a command that gives it for them).
+      message: consentAccepted
+        ? `${asked} Their acceptance of the terms was not saved either: they accept again when they choose.`
+        : asked,
+      providers: available.map((provider) => ({ provider, label: providerNames[provider] ?? provider })),
+      // A template for the person's answer: one `--provider` for each provider they choose.
+      choose: goAgain(
+        ...(available.length > 1 ? ['--provider <provider>', '[--provider <provider>]'] : ['--provider <provider>'])
+      ),
+      // Nothing this setup answered was saved.
+      setupDefaults: [],
+      next: null,
+    });
+    return EXIT.setup;
+  };
+  /**
+   * #192 (W5): `go --yes` outside a terminal answers the setup it finds missing, each answer said on its own line:
+   * provider access is the saved choice or the providers named with `--provider` (never one `--yes` picks; with
+   * neither, or a chosen one not installed, setup stops for a person); the launch default work type and every field
+   * are stated defaults. Nothing is installed or signed in. The contribution consent is the terms' (`--accept-terms`),
+   * never `--yes`'s. A terminal still asks.
+   */
+  const setupDefaults: string[] = [];
+  const stateDefault = async (text: string) => {
+    setupDefaults.push(text);
+    summary({ setupDefaults: [...setupDefaults] });
+    await ui.line(text);
+  };
+  const yesSetup: SetupPrompts | null =
+    command.kind === 'go' && command.yes
+      ? {
+          notice: async (text) => void (await ui.line(text, Number.MAX_SAFE_INTEGER, true)),
+          consent: async () => {
+            if (command.acceptTerms) return (consentAccepted = true);
+            needsTerms();
+            return false;
+          },
+          mode: async () => 'disabled',
+          defaultProvider: async (enabled, initial) => {
+            const chosen = initial && enabled.includes(initial) ? initial : enabled[0]!;
+            await stateDefault(`Default provider (setup default): ${providerNames[chosen] ?? chosen}.`);
+            return chosen;
+          },
+          key: async () => null,
+          acknowledgeByok: async () => false,
+          solverSeed: async () => true,
+          select: async (question, choices, initial) => {
+            let chosen = [...initial];
+            let how = 'setup default';
+            if (question === 'access') {
+              // Provider access is a person's choice: the saved one, or the providers they named, each through its
+              // subscription. With neither, every subscription offered is checked for an installed harness (a local
+              // version check, no provider call), then setup stops for a person to choose; nothing is saved.
+              const offered = choices.filter((choice) => choice.value.endsWith(':subscription'));
+              const named = (namedProviders ?? []).map((provider) => accessValue(provider, 'subscription'));
+              if (initial.length) how = 'saved choice';
+              else if (named.length && named.every((value) => offered.some((choice) => choice.value === value))) {
+                chosen = named;
+                how = 'your choice';
+              } else {
+                providerChoiceNeeded = true;
+                return offered.map((choice) => choice.value);
+              }
+            }
+            const labels = chosen.map((value) => choices.find((choice) => choice.value === value)?.label ?? value);
+            const what = question === 'access' ? 'Provider access' : question === 'workTypes' ? 'Work type' : 'Fields';
+            await stateDefault(`${what} (${how}): ${labels.join(', ') || 'none'}.`);
+            return chosen;
+          },
+          harness: {
+            install: async () => false,
+            afterFailure: async () => 'skip',
+            signIn: async () => false,
+          },
+        }
+      : null;
   const commandStarted = performance.now();
   const platform = options.platform ?? os.platform();
   const release = options.release ?? os.release();
@@ -800,13 +1017,15 @@ async function launchOnce(
       const existing = await accounts.activateGuest();
       if (existing) return existing;
       for (let start = 0; start < 2; start++) {
-        const attempt = await accounts.guestAttempt(client, acceptedTermsVersion);
+        const attempt = await accounts.guestAttempt(client, acceptedTermsVersion, interaction);
         const request = guestLoginRequestSchema.safeParse({ protocol: 'go-v2', ...attempt });
         try {
           if (!request.success) throw new LaunchServiceError('IDEMPOTENCY_CONFLICT');
           return await accounts.loggedGuestIn(await service.call('guestLogin', {}, request.data, null, signal));
         } catch (error) {
-          if (termsRefused(error)) {
+          // go-v2.61: a guest refused because non-interactive runs are closed is not kept either, so a later command in a
+          // terminal asks for its own.
+          if (termsRefused(error) || nonInteractiveClosed(error)) {
             await accounts.forgetGuestAttempt(attempt.idempotencyKey);
             // Recovering a pending guest before an account login is best effort: the login itself goes on.
             if (recoverOnly) return null;
@@ -851,7 +1070,10 @@ async function launchOnce(
           // a lost reply can still be recovered later.
           await signInGuest(true).catch((error: unknown) => {
             if (
-              !(error instanceof LaunchServiceError && ['RATE_LIMITED', 'FORBIDDEN'].includes(error.code)) ||
+              !(
+                error instanceof LaunchServiceError &&
+                ['RATE_LIMITED', 'FORBIDDEN', 'NONINTERACTIVE_CLOSED'].includes(error.code)
+              ) ||
               signal.aborted
             )
               throw error;
@@ -1254,21 +1476,37 @@ async function launchOnce(
       // A retained guest that is activated again was set up before: only a newly created one is a first run.
       const created = !(await accounts.retainedGuest());
       const noticed = !explicitSetup || created;
-      const proceed = noticed
-        ? await ui.acknowledge(ANONYMOUS_NOTICE, signal, 'Continue as a guest?')
-        : ui.interactive()
-          ? true
-          : null;
+      // #192 (W5): `go --accept-terms` accepts the notice, printed in full, as its Continue would, in a terminal or
+      // outside one. `--yes` never does.
+      const accepted = noticed && command.kind === 'go' && command.acceptTerms === true;
+      if (accepted) {
+        await ui.line(ANONYMOUS_NOTICE, Number.MAX_SAFE_INTEGER, true);
+        await ui.line('Accepted with --accept-terms.');
+      }
+      const proceed = accepted
+        ? true
+        : noticed
+          ? await ui.acknowledge(ANONYMOUS_NOTICE, signal, 'Continue as a guest?')
+          : ui.interactive()
+            ? true
+            : null;
+      // Outside a terminal a GO says to sign in, as before; its summary (`--json`) says a person must accept the terms.
+      if (proceed === null && noticed && command.kind === 'go') needsTerms();
       if (proceed === false) {
         await ui.line('Cancelled. Nothing was started.');
         return EXIT.setup;
       }
       if (proceed) {
-        account = await ui.request(
-          'Connecting as a guest…',
-          (account) => (account ? 'Running as a guest' : 'Could not start a guest session.'),
-          () => signInGuest(false, noticed ? termsVersion(context.profile) : undefined)
-        );
+        try {
+          account = await ui.request(
+            'Connecting as a guest…',
+            (account) => (account ? 'Running as a guest' : 'Could not start a guest session.'),
+            () => signInGuest(false, noticed ? termsVersion(context.profile) : undefined)
+          );
+        } catch (error) {
+          if (nonInteractiveClosed(error)) return closedToNonInteractive(error as LaunchServiceError);
+          throw error;
+        }
         if (!account) return EXIT.setup;
         guest = await accounts.guestState();
         firstRun = !explicitSetup && created;
@@ -1294,6 +1532,7 @@ async function launchOnce(
       return EXIT.setup;
     }
     guestResearch = guest?.participantId === account.accountId;
+    summary({ identity: guestResearch ? 'guest' : 'account' });
     if (guest?.participantId === account.accountId && !ordinary) {
       await ui.line(`Run ${name} login to use this command.`);
       return EXIT.setup;
@@ -1497,6 +1736,15 @@ async function launchOnce(
       return EXIT.setup;
     }
     if (command.kind === 'setup') return setup(accounts, service, account, signal, 'setup');
+    // #192: providers a person named must be exactly the ones this machine is set up to use, checked before setup can
+    // reach any of them; none is added or dropped here. With none set up yet, setup takes the named ones.
+    if (namedProviders && startRoutes(account).length) {
+      const saved = [...new Set(startRoutes(account).map((route) => route.provider))].filter(
+        (provider): provider is ClientProvider => provider === 'openai' || provider === 'anthropic'
+      );
+      if (saved.length !== namedProviders.length || !namedProviders.every((provider) => saved.includes(provider)))
+        return providerChoice(saved, 'saved');
+    }
     // #134: a research command that finds setup incomplete (the contribution notice not accepted, no provider
     // enabled, or an API-key route without its key here) finishes it inline in an interactive terminal, asking
     // only for what is missing (#157: everything, for a guest it just started), and then goes on. Outside one it
@@ -1504,7 +1752,7 @@ async function launchOnce(
     if (
       ['go', 'run', 'target'].includes(command.kind) &&
       !ready(account) &&
-      (options.setupPrompts ?? (await ui.setupPrompts(signal)))
+      (options.setupPrompts ?? (await ui.setupPrompts(signal)) ?? yesSetup)
     ) {
       await ui.line('Let’s set up ColdHarvest on this machine.');
       if (command.kind === 'go') {
@@ -1525,6 +1773,7 @@ async function launchOnce(
         (guestResearch && account.settings.revision === 1 && account.settings.preferences.solverSeed === 'unset');
       const code = await setup(accounts, service, account, signal, 'setup', !firstSetup);
       if (code !== EXIT.ok) return code;
+      if (setupDefaults.length) await ui.line(`${name} setup changes these.`);
       const refreshed = await accounts.active();
       if (refreshed?.accountId !== account.accountId || refreshed.receipt !== account.receipt) {
         await ui.line('The active account changed during setup. Retry the research command with the intended account.');
@@ -2709,6 +2958,8 @@ async function launchOnce(
         routes,
         // go-v2.55: what this machine's probe found, so the service stages Mythos 5.2 only for a plan that has it.
         ...modelAccessBody(account.modelAccess, account.sessionRevision),
+        // go-v2.61 (#192): journaled with the start, so a replay says what the first send said.
+        interaction,
       };
       entry.startRequest = (
         command.kind === 'go'
@@ -3180,7 +3431,7 @@ async function launchOnce(
     from: 'login' | 'setup',
     inline = false
   ): Promise<number> => {
-    const ask = options.setupPrompts ?? (await ui.setupPrompts(signal));
+    const ask = options.setupPrompts ?? (await ui.setupPrompts(signal)) ?? yesSetup;
     if (!ask) {
       await ui.line(`Run ${name} setup in an interactive terminal to configure providers and disclosures.`);
       return from === 'login' ? EXIT.ok : EXIT.setup;
@@ -3385,22 +3636,36 @@ async function launchOnce(
         return EXIT.setup;
       }
       const probe = nativeFor(probeFolder);
+      const chosenProviders = providers.map((choice) => choice.provider);
       providers = await checkHarnesses(
         providers,
         {
           env: context.env,
           status: (provider, current) => probe.harnessStatus(provider, current),
           prompts: ask.harness,
-          run: options.harnessRunner ?? terminalRunner(context.env, probeFolder),
+          run:
+            options.harnessRunner ??
+            terminalRunner(context.env, probeFolder, command.kind === 'go' && command.json ? 'stderr' : 'inherit'),
           line: (text) => ui.line(text),
         },
         signal
       );
+      // #192: `--yes` installs nothing, so a provider the person named or saved without an installed harness stops
+      // setup for them (when none is installed, too); the rest is never saved in its place.
+      const missing = chosenProviders.filter((provider) => !providers.some((choice) => choice.provider === provider));
+      if (ask === yesSetup && !providerChoiceNeeded && missing.length)
+        return providerChoice(
+          providers.map((choice) => choice.provider),
+          'missing',
+          missing
+        );
       if (!providers.length) {
         await ui.line(`No enabled provider has a usable harness. Run ${name} setup again after installing one.`);
         return EXIT.setup;
       }
     }
+    // #192: `--yes` with no provider chosen: the installed ones are named for a person to choose from.
+    if (providerChoiceNeeded) return providerChoice(providers.map((choice) => choice.provider));
     const enabled = providers.map((choice) => choice.provider);
     const keptDefault =
       storedAccess && enabled.some((provider) => provider === stored.defaultProvider)
@@ -3598,6 +3863,7 @@ async function launchOnce(
         );
         return EXIT.setup;
       }
+      if (nonInteractiveClosed(error)) return closedToNonInteractive(error);
       if (command.kind === 'recritique' && error.code === 'FORBIDDEN' && error.retryAfterSeconds == null) {
         await ui.line('Re-critique is for admins, and this account is not one. Nothing was started.');
         return EXIT.setup;
@@ -3687,6 +3953,8 @@ async function launchOnce(
   /** Provider receipts this command could not deliver, by task: they are retained on this machine. */
   const undelivered = new Map<string, string>();
   const reported = new Set<string>();
+  /** #192: the providers whose solve ran without computation in this command, for the end card. */
+  const computationOff = new Set<string>();
   const progress = new GoProgress(ui);
   // go-v2.53 (#162): each part's usual duration, said once as its step opens (the reader is set once the session is
   // known; a screen shown in the candidates' list opens no step and says nothing). A role every enabled provider runs
@@ -3760,6 +4028,36 @@ async function launchOnce(
           reported.add(key);
           const mode = model.mode === 'api_key' ? 'API key' : model.mode;
           say(`${who} · ${sanitizeTerminalText(model.modelId)} (${mode}) · ${detail}`);
+          // #192: there is no version gate, but a refusal from a harness older than the supported version names the
+          // update, once per harness.
+          const provider = model.provider === 'openai' || model.provider === 'anthropic' ? model.provider : null;
+          const ran = provider && new RegExp(`^${harnesses[provider].name} (\\S+): `, 'u').exec(detail)?.[1];
+          if (
+            provider &&
+            ran &&
+            olderThan(ran, harnesses[provider].minimum) &&
+            !reported.has(`outdated\0${provider}`)
+          ) {
+            reported.add(`outdated\0${provider}`);
+            say(
+              `${harnesses[provider].name} ${ran} is older than the supported version, ${harnesses[provider].minimum}, which may be why. To update it: ${shown(installArgv(provider))}`
+            );
+          }
+        }
+        return;
+      }
+      // #192: a solve the host cannot sandbox runs without computation, said once per task.
+      if (event.event.kind === 'computation') {
+        const key = `${event.task.id}\0computation`;
+        if (!reported.has(key)) {
+          reported.add(key);
+          computationOff.add(model.provider);
+          const detail = event.event.detail ? sanitizeTerminalText(event.event.detail, { maxLength: 200 }) : '';
+          say(
+            `${who} · runs without computation: this machine cannot start the computation sandbox` +
+              (detail ? ` (${detail})` : '') +
+              '. The sandbox is never skipped; the run records no computation.'
+          );
         }
         return;
       }
@@ -3845,6 +4143,8 @@ async function launchOnce(
     waited = false
   ): Promise<number | null> => {
     const later = async (what: string) => {
+      // #192 (W5): an answer only a person gives (continue an exhausted search, or settle uncertain work).
+      summary({ outcome: 'waiting_for_decision', next: `${name} resume` });
       await ui.line(`${what} Run ${name} resume in an interactive terminal to decide.`);
       return EXIT.ok;
     };
@@ -3971,14 +4271,18 @@ async function launchOnce(
             'An earlier choice was not applied because this work is active elsewhere. You will be asked again.'
           );
         return busy();
-      case 'archive':
+      case 'archive': {
         await results(stop.workflow, { session: decide.session, transfer, signal });
-        await ui.line(
-          `Some retained evidence is still undelivered. Restore any unreadable retained files, then run ${name} resume where the original uploads are held.`
-        );
+        const undelivered = `Some retained evidence is still undelivered. Restore any unreadable retained files, then run ${name} resume where the original uploads are held.`;
+        await ui.line(undelivered);
+        // #192 (W5): delivering the evidence comes before anything the end card suggests.
+        summary({ message: undelivered, next: `${name} resume` });
         return EXIT.setup;
+      }
       case 'waiting':
         await ui.line(`Nothing is runnable here and the service has not moved. Run ${name} resume later.`);
+        // #192 (W5): the attempt is still open, however the command exits.
+        summary({ outcome: 'open', next: `${name} resume` });
         return EXIT.ok;
       case 'usage_exhausted':
       case 'usage_wait': {
@@ -3994,6 +4298,7 @@ async function launchOnce(
                 ),
               ];
         await ui.card({ compact: true, title: 'Paused · Work saved', tone: 'warning', rows });
+        summary({ outcome: 'open', next: `${name} resume` });
         await ui.outro({
           label:
             stop.kind === 'usage_exhausted' && stop.stops.some((usage) => usage.mode === 'api_key')
@@ -4006,6 +4311,7 @@ async function launchOnce(
       case 'time_limit':
         // U1b (go-v2.33): another session is held for `resume`; what the stopped one kept is carried into it.
         for (const limit of stop.stops) await ui.line(timeLimitLine(limit, name), Number.MAX_SAFE_INTEGER);
+        summary({ outcome: 'open', next: `${name} resume` });
         return EXIT.setup;
       case 'limit_paused':
         // #164: what was kept is delivered; the limit reached before the service went away is the participant's.
@@ -4013,12 +4319,15 @@ async function launchOnce(
           `This attempt paused while the service was away: ${pauseWords(stop.reason)} Your work is saved: run ${name} resume to continue.`,
           Number.MAX_SAFE_INTEGER
         );
+        summary({ outcome: 'open', next: `${name} resume` });
         return EXIT.setup;
-      case 'blocked':
-        await ui.line(
-          `A task cannot continue on this machine (${stop.detail ?? stop.reason}). Fix it, then run ${name} resume`
-        );
+      case 'blocked': {
+        const blocked = `A task cannot continue on this machine (${stop.detail ?? stop.reason}). Fix it, then run ${name} resume`;
+        await ui.line(blocked);
+        // #192 (W5): the attempt was started and stays open; the summary says what to fix.
+        summary({ outcome: 'open', message: blocked, next: `${name} resume` });
         return EXIT.setup;
+      }
       case 'decision_refused':
         await ui.line('An earlier choice could not be applied because the attempt had moved on. Please choose again.');
         return null;
@@ -4850,6 +5159,7 @@ async function launchOnce(
     const rows: CardRow[] = [];
     const locations: CardRow[] = [];
     let resultTarget: Parameters<typeof targetSubject>[0] | null = null;
+    let summaryFolder: string | null = null;
     // An admin collection (`seed`) attempts nothing: it is reported as what it is, with its cycle count. #67 H02:
     // an attempt that ended without a research result says why, in plain words.
     // #189: an attempt scouted in fields or subfields named for it says its selection, not the saved settings, found
@@ -4950,6 +5260,15 @@ async function launchOnce(
         rows.push(...resultRows(workflow.results, headline?.complete ?? false, refutes, solvers));
         at?.signal.throwIfAborted();
       }
+      // #192: a solve this machine could not sandbox ran without computation; the run records none. A solve an earlier
+      // command ran (before `resume`) is read from its saved preparation, as the summary's lanes are.
+      const withoutComputation = new Set(computationOff);
+      if (at) for (const provider of await savedComputationOff(workflow, at.session)) withoutComputation.add(provider);
+      if (withoutComputation.size)
+        rows.push({
+          label: 'Computation',
+          value: `none for the ${[...withoutComputation].map((provider) => providerNames[provider] ?? provider).join(' and ')} solve (sandbox unavailable on this machine)`,
+        });
       // go-v2.46 (#148): a hinted run says so; its hint is published with it. A re-critique's plan carries its run's hint.
       let hinted = false;
       if (at && (workflow.command === 'run' || workflow.command === 'recritique')) {
@@ -5006,6 +5325,7 @@ async function launchOnce(
           : null;
         if (shown.folder) {
           const { path: where, written: count, kept, conflicts } = shown.folder;
+          summaryFolder = where;
           locations.unshift(
             { label: 'Results', value: displayPath(where), exact: true },
             { label: 'Files', value: String(count + kept + conflicts.length) }
@@ -5093,7 +5413,29 @@ async function launchOnce(
       // A target shown only as a short card has its statement in target.md; with no results folder it is shown here.
       await showStatement();
       const subject = resultTarget ? targetSubject(resultTarget) : '';
-      if (resultTarget) locations.push(...publicPageRows(context.profile, resultTarget.targetNo));
+      const pages = resultTarget ? publicPageRows(context.profile, resultTarget.targetNo) : [];
+      locations.push(...pages);
+      // #192 (W5): the same end, for `go --json`'s summary; nothing more is read without one.
+      if (options.summary)
+        summary({
+          outcome: workflowOutcome(workflow.status),
+          closeReason: workflow.closeReason ?? null,
+          headline: title,
+          target: resultTarget
+            ? { id: resultTarget.targetNo ? `CH-${resultTarget.targetNo}` : null, title: resultTarget.title }
+            : null,
+          stages: [...new Set(workflow.tasks.map((task) => task.role))],
+          lanes: at ? await summaryLanes(workflow, at) : [],
+          results: workflow.results.map((result) => ({
+            outcome: result.outcome,
+            review: result.review ?? null,
+            targetMatch: result.targetMatch ?? null,
+          })),
+          targetUrl:
+            pages.flatMap((row) => (typeof row !== 'string' && row.label === 'Public page' ? [row.value] : []))[0] ??
+            null,
+          resultsFolder: summaryFolder,
+        });
       await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }
     if (runless(workflow.command)) return null;
@@ -5104,7 +5446,74 @@ async function launchOnce(
       headlinePartial(workflow.results)
         ? continuationStep(name, continueTarget)
         : null;
-    return runAction(name, selector, guestResearch, continuation);
+    const action = runAction(name, selector, guestResearch, continuation);
+    summary({ next: action?.command ?? null });
+    return action;
+  };
+  /**
+   * #192 (W5): each task of the attempt with the model and route it ran on, read within the same short bound as the
+   * solver names; a task that cannot be read is left out. A solve's computation is read from its saved preparation,
+   * so a resumed run reports a solve an earlier command ran without the sandbox.
+   */
+  /** #192: the providers whose solves in `workflow` were prepared on this machine without computation. */
+  const savedComputationOff = async (workflow: LaunchWorkflow, session: LaunchSession): Promise<Set<string>> => {
+    const off = new Set<string>();
+    const executions = await session.entry().then(
+      (entry) => entry.executions,
+      () => []
+    );
+    const executionsRoot = path.join(workRoot(context, session.accountId, session.invocationId), 'executions');
+    for (const header of workflow.tasks) {
+      if (header.role !== 'solve') continue;
+      const execution = executions.findLast((value) => value.taskId === header.id);
+      const prepared = execution
+        ? await loadLaunchPrepared(executionsRoot, execution.clientExecutionId).catch(() => null)
+        : null;
+      if (prepared?.request.task.launch.computationOff) off.add(prepared.request.task.model.provider);
+    }
+    return off;
+  };
+  const summaryLanes = async (
+    workflow: LaunchWorkflow,
+    at: { session: LaunchSession; signal: AbortSignal }
+  ): Promise<RunLane[]> => {
+    const lookup = AbortSignal.any([at.signal, AbortSignal.timeout(solverNameBoundMs)]);
+    const executions = await at.session.entry().then(
+      (entry) => entry.executions,
+      () => []
+    );
+    const executionsRoot = path.join(workRoot(context, at.session.accountId, at.session.invocationId), 'executions');
+    const lanes: RunLane[] = [];
+    for (const header of workflow.tasks) {
+      if (lookup.aborted) break;
+      const task = await at.session.task(header.id, lookup).catch(() => null);
+      if (!task) continue;
+      const { provider, modelId, mode } = task.profile.model;
+      let computation: RunLane['computation'];
+      if (header.role === 'solve') {
+        const authorized = !!(task.profile as { computation?: unknown }).computation;
+        const execution = executions.findLast((value) => value.taskId === header.id);
+        const prepared = execution
+          ? await loadLaunchPrepared(executionsRoot, execution.clientExecutionId).catch(() => null)
+          : null;
+        computation = !authorized
+          ? 'none'
+          : prepared
+            ? prepared.request.task.launch.computationOff
+              ? 'none:sandbox_unavailable'
+              : 'sandboxed'
+            : undefined;
+      }
+      lanes.push({
+        role: header.role,
+        state: header.state,
+        provider,
+        model: modelId,
+        route: mode,
+        ...(computation ? { computation } : {}),
+      });
+    }
+    return lanes;
   };
   // Prompts: scripted in tests, the terminal otherwise. Outside an interactive terminal every answer is null.
   const prompts: LaunchPrompts = options.prompts ?? terminalPrompts(ui);

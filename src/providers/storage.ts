@@ -8,6 +8,7 @@ import { canonicalTransportJson, idSchema, runtimeCapabilityHeading } from '@col
 import {
   ProviderError,
   providerLimits,
+  launchOf,
   launchRequestSchema,
   requestSchema,
   type AnyRequest,
@@ -320,6 +321,32 @@ export function validateRequest<R extends AnyRequest>(value: R): R {
 export const executionScratchDirectory = (executionsRoot: string, executionId: string): string =>
   path.join(path.dirname(executionsRoot), 'scratch', executionId);
 
+/**
+ * #192: whether the unprepared request in `directory` is this launch task's, for the same execution, with the other
+ * computation choice.
+ */
+async function computationChoiceChanged(directory: string, request: AnyRequest): Promise<boolean> {
+  const launch = launchOf(request);
+  if (!launch) return false;
+  let existing: {
+    executionId?: unknown;
+    task?: { id?: unknown; kind?: unknown; launch?: { computationOff?: unknown } };
+  } | null;
+  try {
+    existing = JSON.parse(await readPrivate(directory, 'request.pending.json'));
+  } catch {
+    return false;
+  }
+  const before = existing?.task?.launch;
+  return (
+    existing?.executionId === request.executionId &&
+    existing.task?.id === request.task.id &&
+    existing.task?.kind === request.task.kind &&
+    !!before &&
+    typeof before === 'object' &&
+    !before.computationOff !== !launch.computationOff
+  );
+}
 export async function prepareDirectory(
   root: string,
   request: AnyRequest
@@ -359,11 +386,18 @@ export async function prepareDirectory(
       });
       if (existing) throw new ProviderError('unknown');
     }
-    // An identical failed setup may retry. Do not replace bytes from a changed or corrupt request.
-    for (const [name, value] of [
+    // An identical failed setup may retry. Do not replace bytes from a changed or corrupt request, except (#192) a
+    // solve's change between computing and not: a host whose sandbox cannot start (or no longer can) prepares the same
+    // solve without computation, or with it again. Such a request was never prepared, so never registered or
+    // dispatched (the checks above); an earlier client wrote it before it found that the sandbox could not start.
+    const fallback = await computationChoiceChanged(directory, request);
+    const files = [
       ['request.pending.json', canonicalTransportJson(request)],
       ['system.txt', request.system],
-    ]) {
+    ];
+    // The request, which says which choice it holds, is replaced last: a replacement cut off part-way is finished by
+    // the next preparation.
+    for (const [name, value] of fallback ? files.reverse() : files) {
       let existing: string | null;
       try {
         existing = await readPrivate(directory, name!);
@@ -372,7 +406,11 @@ export async function prepareDirectory(
         else throw error;
       }
       if (existing === null) await publishImmutable(directory, name!, Buffer.from(value!));
-      else if (existing !== value) throw new ProviderError('storage');
+      else if (existing !== value) {
+        if (!fallback) throw new ProviderError('storage');
+        await fs.unlink(path.join(directory, name!));
+        await publishImmutable(directory, name!, Buffer.from(value!));
+      }
     }
     return { directory, release };
   } catch (error) {

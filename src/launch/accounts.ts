@@ -12,6 +12,7 @@ import {
   instantSchema,
   loginResponseSchema,
   accountAuthorizationResponseSchema,
+  interactionSchema,
 } from '@coldharvest/contracts/go-v2';
 import { accountFile, providerKeySchema } from '../persistence/accounts.ts';
 import { PrivateStore, PrivateStoreError } from '../persistence/private-store.ts';
@@ -75,6 +76,8 @@ const stateSchema = z
               .string()
               .regex(/^[A-Za-z0-9._-]{1,100}$/)
               .optional(),
+            // go-v2.61 (#192): whether the command that first requested this guest ran in a terminal.
+            interaction: interactionSchema.optional(),
           })
           .nullable(),
         claim: z.strictObject({ idempotencyKey: idSchema, accountId: idSchema }).optional(),
@@ -373,8 +376,17 @@ export class LaunchAccounts {
    * The guest login to send: a pending one exactly as it was first sent, or a new one that records the Terms
    * version the participant accepted, if any.
    */
-  async guestAttempt(client: SentClient, acceptedTermsVersion?: string) {
-    let attempt!: { idempotencyKey: string; client: SentClient; acceptedTermsVersion?: string | undefined };
+  async guestAttempt(
+    client: SentClient,
+    acceptedTermsVersion?: string,
+    interaction?: z.infer<typeof interactionSchema>
+  ) {
+    let attempt!: {
+      idempotencyKey: string;
+      client: SentClient;
+      acceptedTermsVersion?: string | undefined;
+      interaction?: z.infer<typeof interactionSchema> | undefined;
+    };
     await this.store.update((state) => {
       state.guest ??= { participantId: null, pending: null };
       if (state.guest.participantId) throw new PrivateStoreError('conflict');
@@ -382,6 +394,7 @@ export class LaunchAccounts {
         idempotencyKey: randomUUID(),
         client,
         ...(acceptedTermsVersion === undefined ? {} : { acceptedTermsVersion }),
+        ...(interaction === undefined ? {} : { interaction }),
       };
       attempt = structuredClone(state.guest.pending);
     });

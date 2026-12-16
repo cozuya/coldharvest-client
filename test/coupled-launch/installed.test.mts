@@ -1,4 +1,5 @@
 import { DEVELOPMENT_TERMS_VERSION as TERMS_VERSION } from '../../src/profile.ts';
+import { EXIT } from '../../src/exit-codes.ts';
 import { backTranslationReceipts } from '../../src/launch/verification-backtranslation.ts';
 import { PrivateStoreError } from '../../src/persistence/private-store.ts';
 // The packaged gate for go-v2: the actual npm-installed CLI, the pinned go-v2.1 Fastify server and isolated
@@ -107,11 +108,14 @@ async function installed(
     code = 0,
     timeoutMs = 120000,
     during,
+    streams,
   }: {
     answers?: [string, string][];
     code?: number | null;
     timeoutMs?: number;
     during?: (child: ReturnType<typeof spawn>, signal: AbortSignal) => Promise<void>;
+    /** #192: also collects each stream on its own (outside a PTY), for a command whose stdout is data. */
+    streams?: { stdout: string; stderr: string };
   } = {}
 ) {
   const interactive = answers.length > 0;
@@ -173,6 +177,10 @@ async function installed(
   };
   child.stdout.on('data', receive);
   child.stderr.on('data', receive);
+  if (streams) {
+    child.stdout.on('data', (bytes: Buffer) => void (streams.stdout += String(bytes)));
+    child.stderr.on('data', (bytes: Buffer) => void (streams.stderr += String(bytes)));
+  }
   const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
   const controller = new AbortController();
   let controlError: unknown;
@@ -249,7 +257,9 @@ async function recoveryClient(
   guestGo = false,
   suffix = '',
   /** #157: several work types are active, so setup asks for one (Enter keeps the stored one). */
-  severalWorkTypes = false
+  severalWorkTypes = false,
+  /** #192: the home only, signed out and never set up; the test runs the first command itself. */
+  bare = false
 ) {
   const home = path.join(f.scratch, 'home' + suffix),
     cwd = path.join(f.scratch, 'workspace' + suffix),
@@ -297,27 +307,31 @@ async function recoveryClient(
       await f.service.call('devLogin', {}, { ...launchMutation(attempt.idempotencyKey), client }, null, f.signal)
     );
   } else if (!guest) await run(['login']);
-  const setupOutput = await run(guestGo ? ['go'] : ['setup'], {
-    answers: [
-      // #157: a signed-out first `go` starts as a guest after the anonymous notice, which is its consent; so does a
-      // signed-out `setup` (client-go E: its Continue accepts the Terms of Use). Signed in, setup asks the consent.
-      guest ? ['Continue as a guest?', '\r'] : ['Contribute under this policy?', '\x1b[D\r'],
-      // #157: a first `go` asks every first-run question, as setup does (the only active work type is not asked).
-      ['Which providers do you want to use', guest ? ' \x1b[B\x1b[B \r' : '\r'],
-      ...(severalWorkTypes ? ([['Work type to research', '\r']] as [string, string][]) : []),
-      ['Where should we look by default', '\r'],
-      ['Which provider should be the default', '\r'],
-      ...(guestGo
-        ? ([
-            // #157 D: once ranked, the next candidate is named and started without a question.
-            ['Run the route check before this attempt works?', '\r'],
-          ] as [string, string][])
-        : []),
-    ],
-  });
+  const setupOutput = bare
+    ? ''
+    : await run(guestGo ? ['go'] : ['setup'], {
+        answers: [
+          // #157: a signed-out first `go` starts as a guest after the anonymous notice, which is its consent; so does a
+          // signed-out `setup` (client-go E: its Continue accepts the Terms of Use). Signed in, setup asks the consent.
+          guest ? ['Continue as a guest?', '\r'] : ['Contribute under this policy?', '\x1b[D\r'],
+          // #157: a first `go` asks every first-run question, as setup does (the only active work type is not asked).
+          ['Which providers do you want to use', guest ? ' \x1b[B\x1b[B \r' : '\r'],
+          ...(severalWorkTypes ? ([['Work type to research', '\r']] as [string, string][]) : []),
+          ['Where should we look by default', '\r'],
+          ['Which provider should be the default', '\r'],
+          ...(guestGo
+            ? ([
+                // #157 D: once ranked, the next candidate is named and started without a question.
+                ['Run the route check before this attempt works?', '\r'],
+              ] as [string, string][])
+            : []),
+        ],
+      });
   const accounts = new LaunchAccounts(launchAccountFile(env));
-  const account = (await accounts.active())!;
-  const invocations = async () => (await new LaunchJournal(launchJournalRoot(env)).load(account.accountId)).invocations;
+  const account = bare ? null : (await accounts.active())!;
+  const invocations = async () =>
+    (await new LaunchJournal(launchJournalRoot(env)).load((account ?? (await accounts.active())!).accountId))
+      .invocations;
   const audits = async () => auditEntries(await fs.readFile(path.join(bin, 'audit.ndjson'), 'utf8').catch(() => ''));
   return { run, scenario, invocations, audits, env, setupOutput, cwd };
 }
@@ -2830,6 +2844,8 @@ async function installedPublish(t: TestContext, reuse: boolean) {
         'scripts/tree-digest.py',
         'SOURCE_SHA256SUMS',
         'PACKAGE_SHA256SUMS',
+        // #179: the novelty search's own notes.
+        'evidence/novelty.txt',
       ]);
       assert.deepEqual(new Set(archiveNames.stdout.trimEnd().split('\n')), expectedPaths);
       const certificatePath = 'evidence/proof-export.json';
@@ -5276,6 +5292,209 @@ test('installed guest login creates and reauthenticates the account through rese
       });
       assert.equal((await freshAccounts.active())?.accountId, guest.participantId);
       assert.equal(await freshAccounts.guestState(), null);
+    },
+    { website: true, websiteResearch: true, wallClock: true }
+  );
+});
+
+test('#192: with no terminal, go stops for a person to accept the terms and choose a provider, runs only on the chosen one, ends with one JSON summary, and a headless login keeps the research', {
+  timeout: 240_000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      // A fresh machine with no terminal (a container, a CI job or an agent's shell): every command runs on pipes.
+      const client = await recoveryClient(f, undefined, 0, true, false, '', false, true);
+      const accounts = new LaunchAccounts(launchAccountFile(client.env));
+      const summarized = async (args: string[], code: number) => {
+        const streams = { stdout: '', stderr: '' };
+        await client.run(args, { code, streams });
+        // Exactly one JSON object, on one line, is all of stdout; the progress a person would read is on stderr.
+        assert.match(streams.stdout, /^\{[^\n]*\}\n$/, streams.stdout);
+        return { stderr: streams.stderr, summary: JSON.parse(streams.stdout), stdout: streams.stdout };
+      };
+      /** A harness's `--version`: a local check, not a provider call. */
+      const versionCheck = (row: { kind?: string; args?: unknown }) =>
+        row.kind === 'launch' && Array.isArray(row.args) && row.args.length === 1 && row.args[0] === '--version';
+      /** What the harnesses did besides their version checks: provider calls and research. */
+      const providerWork = async () =>
+        (await client.audits()).filter((row: { kind?: string; args?: unknown }) => !versionCheck(row));
+      const refused = await summarized(['go', '--yes', '--json'], EXIT.setup);
+      // Without a person's acceptance no guest is created and the human text is today's: it never names the flag.
+      assert.match(refused.stderr, /Run ch login to begin\./);
+      assert.doesNotMatch(refused.stderr, /accept-terms|--yes|--json/);
+      assert.deepEqual(
+        [refused.summary.format, refused.summary.outcome, refused.summary.exitCode, refused.summary.identity],
+        ['coldharvest-run-summary-v1', 'needs_terms', EXIT.setup, null]
+      );
+      // The summary says what a person accepts and asks for them; it never offers a command that accepts.
+      assert.deepEqual(
+        [refused.summary.action, refused.summary.next, refused.summary.terms.url, refused.summary.terms.version],
+        ['ask_human', null, 'https://coldharvest.io/terms', TERMS_VERSION]
+      );
+      assert.equal(refused.summary.terms.contributionPolicy, LAUNCH_CONTRIBUTION_VERSION);
+      assert.match(refused.summary.terms.public, /exact prompts and model inputs/);
+      assert.doesNotMatch(refused.stdout, /accept-terms/);
+      assert.deepEqual(await client.audits(), []);
+      assert.equal(await accounts.guestState(), null);
+      assert.equal(await f.collection('participants').countDocuments({ identityKind: 'guest' }), 0);
+
+      // go-v2.61: while the operator closes runs started without a terminal, the guest itself is refused in the
+      // service's words; nothing is kept for it, so a later command asks again.
+      const store = f.store as {
+        access?: { prelaunch: boolean; signupsPaused: boolean; nonInteractiveClosed?: boolean };
+      };
+      store.access = { prelaunch: false, signupsPaused: false, nonInteractiveClosed: true };
+      // The API reads its site access when it is served, as a hosted one reads its configuration; it moves port.
+      const reserve = async () => {
+        await f.restart();
+        client.env.CH_TEST_BACKEND_PORT = String(f.port);
+      };
+      await reserve();
+      const closed = await summarized(['go', '--accept-terms', '--yes', '--json'], EXIT.setup);
+      assert.match(
+        closed.stderr,
+        /isn't accepting runs started without a terminal right now\.[^\n]* Nothing was started\./
+      );
+      assert.deepEqual(
+        [closed.summary.outcome, closed.summary.refusal?.code, closed.summary.identity],
+        ['refused', 'NONINTERACTIVE_CLOSED', null]
+      );
+      assert.equal(await accounts.guestState(), null);
+      assert.equal(await f.collection('participants').countDocuments({ identityKind: 'guest' }), 0);
+      delete store.access;
+      await reserve();
+
+      // The person accepted: the notice is shown in full and accepted as its Continue accepts it (the server records the
+      // terms version). Both harnesses are installed and no provider is chosen: `--yes` never chooses one, so setup
+      // stops with nothing saved, naming the installed ones.
+      const choose = await summarized(['go', '--accept-terms', '--yes', '--json'], EXIT.setup);
+      assert.match(
+        choose.stderr.replace(/\s+/g, ' '),
+        /By continuing, you accept the Terms of Use at coldharvest\.io\/terms and the Privacy Policy at coldharvest\.io\/privacy\./
+      );
+      assert.match(choose.stderr, /Accepted with --accept-terms\./);
+      const guest = (await accounts.guestState())!;
+      assert.ok(guest?.participantId);
+      const recorded = await f.collection('participants').findOne({ _id: guest.participantId });
+      assert.equal(recorded.termsVersion, TERMS_VERSION);
+      assert.match(
+        choose.stderr,
+        /No provider is chosen for ColdHarvest on this machine \(installed here: [^)]+\)\. Run ch setup to choose\. Nothing was started\./
+      );
+      assert.doesNotMatch(choose.stderr, /--provider/);
+      assert.deepEqual(
+        [choose.summary.outcome, choose.summary.action, choose.summary.identity, choose.summary.next],
+        ['needs_provider', 'ask_human', 'guest', null]
+      );
+      assert.deepEqual(choose.summary.providers.map((entry: { provider: string }) => entry.provider).sort(), [
+        'anthropic',
+        'openai',
+      ]);
+      assert.equal(choose.summary.choose, 'ch go --yes --json --provider <provider> [--provider <provider>]');
+      // Nothing this setup answered was saved, so no default is reported as if it were.
+      assert.equal(choose.summary.setupDefaults, undefined);
+      assert.deepEqual((await accounts.active())!.settings.preferences.providers, []);
+      // Nothing but version checks ran: no provider call and no research before the person's choice.
+      assert.deepEqual(await providerWork(), []);
+      assert.equal((await client.invocations()).length, 0);
+
+      // The person chose Claude Code: only it is set up and used.
+      const done = await summarized(['go', '--yes', '--json', '--provider', 'anthropic'], EXIT.ok);
+      assert.match(done.stderr, /Provider access \(your choice\): Claude Code · Anthropic subscription\./);
+      assert.match(done.stderr, /ch setup changes these\./);
+      assert.doesNotMatch(done.stderr, /npm install --global|Run the route check/);
+      assert.deepEqual(
+        (await accounts.active())!.settings.preferences.providers.map((choice) => choice.provider),
+        ['anthropic']
+      );
+      const launched = (await providerWork()).filter((row: { kind?: string }) => row.kind === 'launch');
+      assert.ok(launched.length > 0);
+      // Each row names the harness that ran: only Claude Code did.
+      assert.deepEqual([...new Set(launched.map((row: { provider?: string }) => row.provider))], ['claude']);
+      assert.match(done.stderr, ended);
+      const { summary } = done;
+      assert.deepEqual([summary.exitCode, summary.identity], [EXIT.ok, 'guest']);
+      assert.match(summary.outcome, /^(completed|closed|open)$/);
+      assert.match(summary.target.id, /^CH-\d+$/);
+      assert.equal(typeof summary.target.title, 'string');
+      assert.equal(typeof summary.headline, 'string');
+      assert.ok(summary.stages.includes('solve'), summary.stages);
+      const solves = summary.lanes.filter((lane: { role: string }) => lane.role === 'solve');
+      assert.ok(solves.length > 0, JSON.stringify(summary.lanes));
+      for (const lane of summary.lanes) {
+        assert.equal(lane.provider, 'anthropic');
+        assert.equal(lane.route, 'subscription');
+        assert.equal(typeof lane.model, 'string');
+      }
+      for (const lane of solves) assert.match(lane.computation, /^(sandboxed|none|none:sandbox_unavailable)$/);
+      assert.ok(summary.results.length > 0);
+      assert.equal(typeof summary.resultsFolder, 'string');
+      assert.equal(summary.targetUrl, null, 'a development build has no public target page');
+      assert.match(summary.next ?? '', /^ch /);
+      assert.equal(summary.keepCredit.command, 'ch login');
+      // The summary is public research and a hint, never a credential.
+      const receipt = (await accounts.active())!.receipt!;
+      assert.equal(done.stdout.includes(receipt), false);
+      const run = await f.collection('runs').findOne({ ownerParticipantId: guest.participantId });
+      assert.ok(run);
+
+      // W2: `ch login` on the same pipes prints the link and code (no browser is opened) and waits; signing up on the
+      // website with the code, then approving, keeps the guest's research.
+      let link = '';
+      const login = await client.run(['login'], {
+        during: async (_child, signal) => {
+          let grant;
+          while (
+            !(grant = await accounts
+              .browserAuthorization()
+              .then((state) => state.pending)
+              .catch((error: unknown) => {
+                if (error instanceof PrivateStoreError && error.reason === 'busy') return null;
+                throw error;
+              }))
+          )
+            await delay(20, undefined, { signal });
+          link = grant.verificationUriComplete;
+          const url = new URL(link);
+          assert.equal(url.searchParams.get('research'), 'guest');
+          const { token } = await f.server.createOnboarding(
+            f.store,
+            {
+              provider: 'google',
+              issuer: 'https://accounts.google.com',
+              subject: randomUUID(),
+              providerLogin: null,
+              email: 'headless@example.test',
+              emailVerified: true,
+              avatarUrl: null,
+            },
+            null,
+            url.pathname + url.search,
+            { expiresAt: new Date(Date.now() + 60_000) }
+          );
+          const created = await f.server.completeOnboarding(f.store, {
+            token,
+            username: 'headless_guest',
+            termsVersion: 'synthetic',
+            guestCode: grant.userCode,
+          });
+          // Signing up pins the grant to the new account; the person then approves it on the website.
+          const webAuth = await f.server.authenticateWebSession(f.store, created.token);
+          assert.ok(webAuth);
+          await f.server.reviewCliAuthorization(f.store, webAuth, {
+            action: 'approve',
+            userCode: grant.userCode,
+            authorizationId: url.searchParams.get('request'),
+          });
+        },
+      });
+      assert.ok(link && login.includes(link), login);
+      assert.match(login, /Terminal code: [A-Z0-9-]+\n/);
+      const account = (await accounts.active())!;
+      assert.deepEqual([account.accountId, account.handle], [guest.participantId, 'headless_guest']);
+      assert.equal(await accounts.guestState(), null);
+      assert.equal((await f.collection('runs').findOne({ _id: run._id })).ownerParticipantId, guest.participantId);
     },
     { website: true, websiteResearch: true, wallClock: true }
   );

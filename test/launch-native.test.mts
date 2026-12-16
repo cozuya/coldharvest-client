@@ -11,8 +11,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { fixtureId, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures';
 import {
+  budgetInstructions,
   canonicalTransportJson,
   executionObservationSchema,
+  executionProfileSchema,
   modelOutputGrammar,
   settlementSchema,
 } from '@coldharvest/contracts/go-v2';
@@ -26,7 +28,8 @@ import { executionMayHaveStarted, loadLaunchPrepared } from '../src/providers/st
 import { NativeProcess } from '../src/providers/process.ts';
 import { ProfileBudget } from '../src/providers/profile-budget.ts';
 import { SubscriptionExecutor } from '../src/providers/subscription.ts';
-import { launchRequestSchema, ProviderError } from '../src/providers/types.ts';
+import { launchRequestSchema, ProviderError, SandboxUnavailableError } from '../src/providers/types.ts';
+import { diagnosticInstruction } from '../src/providers/diagnostic.ts';
 import { ClaudePolicyCheck } from '../src/providers/claude-sandbox.ts';
 import { claudeLaunchFlags } from '../src/providers/claude.ts';
 import {
@@ -1318,6 +1321,148 @@ test('Codex checks the final prompt deadline after serializing the turn', async 
   assert.equal(outcome.profile?.providerSubmission, 'not_submitted');
   assert.ok(!(await f.audit()).some((row) => row.method === 'turn/start'));
   assert.deepEqual(await f.executor.recoverLaunch(prepared), outcome);
+});
+
+// #192: a host that cannot start the computation sandbox (one that refuses bubblewrap's network namespace, such as a
+// Docker container or a hosted agent's) runs the solve without computation. The service's pinned profile, and its digest, stay as they were.
+test('a solve built without computation keeps the pinned profile digest and drops only the computation', async () => {
+  const f = await computingFixture(roots, 'openai');
+  const instructions = launchInstructions(f.profile);
+  const build = (resolved = {}, contractRevision?: 'go-v2.59' | 'go-v2.60') =>
+    launchRequest(
+      f.task,
+      instructions,
+      f.request.executionId,
+      { selectedFieldKeys: ['synthetic-field'], ...(contractRevision && { contractRevision }) },
+      resolved
+    );
+  const on = await build();
+  const off = await build({ computationOff: 'sandbox_unavailable' });
+  assert.ok(on.task.profile.computation);
+  assert.equal(off.task.profile.computation, null);
+  assert.equal(off.task.launch.computationOff, 'sandbox_unavailable');
+  assert.equal(on.task.launch.computationOff, undefined);
+  assert.equal(off.task.launch.profileSha256, on.task.launch.profileSha256);
+  assert.deepEqual([on.task.launch.outputRole, off.task.launch.outputRole], ['compact_solve', 'inline_solve']);
+  assert.ok(on.system.includes(diagnosticInstruction));
+  assert.ok(!off.system.includes(diagnosticInstruction));
+  // The budget it is told is its own, without the sandbox's commands, scratch space or files.
+  const inline = budgetInstructions({ ...executionProfileSchema.parse(f.task.profile), computation: null });
+  assert.notEqual(inline, instructions.budget);
+  assert.deepEqual(
+    [on.system.includes(instructions.budget), off.system.includes(instructions.budget), off.system.includes(inline)],
+    [true, false, true]
+  );
+  assert.equal(off.user, on.user);
+  assert.deepEqual({ ...off.task.profile, computation: on.task.profile.computation }, on.task.profile);
+  launchRequestSchema.parse(off);
+  // go-v2.60: only a plan at that revision or later lets the observation report it; an older one still runs without.
+  const [older, newer] = await Promise.all([
+    build({ computationOff: 'sandbox_unavailable' }, 'go-v2.59'),
+    build({ computationOff: 'sandbox_unavailable' }, 'go-v2.60'),
+  ]);
+  assert.deepEqual(
+    [older.task.launch.computationOff, older.task.launch.reportComputationOff, older.task.profile.computation],
+    ['sandbox_unavailable', undefined, null]
+  );
+  assert.deepEqual(
+    [newer.task.launch.computationOff, newer.task.launch.reportComputationOff],
+    ['sandbox_unavailable', true]
+  );
+  assert.equal((await build({}, 'go-v2.60')).task.launch.reportComputationOff, undefined);
+  // Nothing else can be built without computation: a profile with none is unchanged.
+  const g = await nativeFixture(roots, 'openai', 'novelty');
+  const plain = await launchRequest(g.task, launchInstructions(g.profile), g.request.executionId, {
+    selectedFieldKeys: ['synthetic-field'],
+  });
+  assert.deepEqual(
+    await launchRequest(
+      g.task,
+      launchInstructions(g.profile),
+      g.request.executionId,
+      { selectedFieldKeys: ['synthetic-field'] },
+      { computationOff: 'sandbox_unavailable' }
+    ),
+    plain
+  );
+});
+
+test('Codex: a refused network namespace makes the solve sandbox unavailable; the solve then prepares without it', {
+  skip: !supportsNativeComputation(),
+}, async () => {
+  const f = await emptyCommandFixture();
+  f.scenario.sandboxMode = 'namespace_refused';
+  await f.setScenario();
+  // The solve's own preparation fails on such a host.
+  await assert.rejects(f.executor.prepareLaunch(f.request, signal()), /native sandbox startup \(codex sandbox\)/);
+  const answer = await f.executor.solveSandbox(f.request, signal());
+  assert.deepEqual(answer, {
+    available: false,
+    detail: 'Codex 0.164.0: missing or mismatched native sandbox startup (codex sandbox)',
+  });
+  const probes = (await f.audit()).filter((row) => row.kind === 'sandbox').length;
+  // One answer per provider: a second solve lane does not probe again.
+  assert.deepEqual(await f.executor.solveSandbox(f.request, signal()), answer);
+  assert.equal((await f.audit()).filter((row) => row.kind === 'sandbox').length, probes);
+  // The failed preparation above left its computing request, as an earlier client's did on such a host before it
+  // checked the sandbox. Resumed, the same execution prepares without computation in its place; another task's request
+  // never replaces it.
+  const pending = path.join(f.root, 'executions', f.request.executionId, 'request.pending.json');
+  assert.equal(JSON.parse(await fs.readFile(pending, 'utf8')).task.launch.computationOff, undefined);
+  const fallback = (task: typeof f.task) =>
+    launchRequest(
+      task,
+      launchInstructions(f.profile),
+      f.request.executionId,
+      { selectedFieldKeys: ['synthetic-field'] },
+      { computationOff: 'sandbox_unavailable' }
+    );
+  await assert.rejects(
+    f.executor.prepareLaunch(await fallback({ ...f.task, id: randomUUID() }), signal()),
+    (error: unknown) => error instanceof ProviderError && error.kind === 'storage'
+  );
+  const off = await fallback(f.task);
+  // A replacement cut off part-way (the instructions replaced, the request not yet) is finished.
+  const system = path.join(path.dirname(pending), 'system.txt');
+  await fs.unlink(system);
+  await fs.writeFile(system, off.system, { mode: 0o600 });
+  const prepared = await f.executor.prepareLaunch(off, signal());
+  assert.equal(JSON.parse(await fs.readFile(pending, 'utf8')).task.launch.computationOff, 'sandbox_unavailable');
+  assert.equal(prepared.request.task.launch.computationOff, 'sandbox_unavailable');
+  assert.equal(prepared.request.task.profile.computation, null);
+  // The solve keeps Codex's own read-only sandbox; nothing names the computation permission profile.
+  assert.doesNotMatch(prepared.input, /coldharvest_solve|danger-full-access/);
+  assert.equal((await f.audit()).filter((row) => row.kind === 'sandbox').length, probes);
+  const saved = await loadLaunchPrepared(path.dirname(prepared.directory), off.executionId);
+  assert.equal(saved?.request.task.launch.computationOff, 'sandbox_unavailable');
+});
+
+for (const mode of ['network', 'unconfined'] as const)
+  test(`Codex: a sandbox that starts but does not confine (${mode}) still fails closed`, {
+    skip: !supportsNativeComputation(),
+  }, async () => {
+    const f = await emptyCommandFixture();
+    f.scenario.sandboxMode = mode;
+    await f.setScenario();
+    await assert.rejects(
+      f.executor.solveSandbox(f.request, signal()),
+      (error: unknown) => error instanceof ProviderError && !(error instanceof SandboxUnavailableError)
+    );
+    // A thrown readiness failure is not remembered: the next lane checks again.
+    f.scenario.sandboxMode = undefined;
+    await f.setScenario();
+    assert.deepEqual(await f.executor.solveSandbox(f.request, signal()), { available: true });
+  });
+
+test('Claude: missing sandbox prerequisites make the solve sandbox unavailable', {
+  skip: !supportsNativeComputation(),
+}, async () => {
+  const f = await emptyCommandFixture(undefined, 'anthropic');
+  f.scenario.sandboxMode = 'unavailable';
+  await f.setScenario();
+  const answer = await f.executor.solveSandbox(f.request, signal());
+  assert.equal(answer.available, false);
+  assert.match(answer.available ? '' : answer.detail, /native sandbox prerequisites \(sandbox\.failIfUnavailable\)$/);
 });
 
 test('a Claude solve whose binary disappears after the sandbox check saves a pre-spawn rejection', {

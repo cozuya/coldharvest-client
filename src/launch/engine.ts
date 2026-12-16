@@ -16,6 +16,8 @@ import {
   supportsVerificationFidelity,
   supportsCatalogClaim,
   supportsScoutTriage,
+  supportsComputationOff,
+  budgetInstructions,
   executionObservationSchema,
   executionProfileSchema,
   publicationTurns,
@@ -242,6 +244,11 @@ export interface ResolvedInputs {
   continuation?: unknown;
   /** Earlier human ideas stay separate from the findings, helper notes and this participant's own hint. */
   priorHints?: readonly unknown[];
+  /**
+   * #192: this host cannot start the computation sandbox the solve's profile authorizes. The request's profile then
+   * authorizes none and says why; the pinned profile, and the digest the service binds, are unchanged.
+   */
+  computationOff?: 'sandbox_unavailable';
   reviewFiles?: unknown;
   preparedPrompt?: string;
 }
@@ -299,7 +306,9 @@ export async function launchRequest(
 ): Promise<LaunchRequest> {
   const profile = executionProfileSchema.parse(task.profile),
     provider = adapterOf(profile),
-    role = resolved.outputRole ?? modelRole(profile);
+    // #192: only a solve whose profile authorizes computation can run without it. It is then an inline solve.
+    computationOff = profile.role === 'solve' && profile.computation ? resolved.computationOff : undefined,
+    role = resolved.outputRole ?? modelRole(computationOff ? { ...profile, computation: null } : profile);
   const local = modelGrammar(
     role,
     provider,
@@ -364,8 +373,9 @@ export async function launchRequest(
       : undefined;
   const system = [
     instructions.instructions,
-    instructions.budget,
-    ...(profile.role === 'solve' && submit && profile.computation ? [diagnosticInstruction] : []),
+    // #192: a solve without computation is told only the budget it has, without the sandbox's commands and files.
+    computationOff ? budgetInstructions({ ...profile, computation: null }) : instructions.budget,
+    ...(profile.role === 'solve' && submit && profile.computation && !computationOff ? [diagnosticInstruction] : []),
     ...(role === 'novelty_check' && submit
       ? [
           'Subscription web tools expose search snippets and fetch summaries. Classify a fetch summary as snippet access, even when the tool processed a whole page. Describe limits on the evidence in coverage and avoid claims of full-paper access.',
@@ -453,7 +463,7 @@ export async function launchRequest(
           ? { capabilities: profile.model.capabilities.filter((capability) => capability !== 'retrieval') }
           : {}),
       },
-      profile: engineProfile(profile),
+      profile: computationOff ? { ...engineProfile(profile), computation: null } : engineProfile(profile),
       problemVersionId: task.targetVersionId,
       critiqueTarget: null,
       acceptedInput: null,
@@ -475,6 +485,10 @@ export async function launchRequest(
           : {}),
         ...(submit && role === 'verify_statement' && resolved.statementCheck ? { statementCheck: true as const } : {}),
         ...(allowance === undefined ? {} : { retrievalAllowance: allowance }),
+        ...(computationOff ? { computationOff } : {}),
+        ...(computationOff && bindings.contractRevision && supportsComputationOff(bindings.contractRevision)
+          ? { reportComputationOff: true as const }
+          : {}),
         ...(!submit ? { request: firstRequest(profile) } : {}),
       },
     },
@@ -697,6 +711,10 @@ export async function launchObservation(
           : unavailableCost(),
     usageLedger: observed?.usageLedger ?? null,
     computation: observed?.computation ?? null,
+    // go-v2.60 (#192): a solve authorized to compute that ran without it, because this host cannot start the sandbox.
+    ...(prepared.request.task.launch?.reportComputationOff && prepared.request.task.launch.computationOff
+      ? { computationOff: prepared.request.task.launch.computationOff }
+      : {}),
     control: observed?.control ?? null,
     requests: issuedRequests,
     toolCalls: Math.max(observed?.toolCalls ?? 0, searchCalls + fetchCalls),

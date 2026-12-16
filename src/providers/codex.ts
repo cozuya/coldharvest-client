@@ -765,6 +765,36 @@ async function checkProfileSurface(
 }
 // Metadata-only behaviour checks: no thread, turn or inference. Profile retrieval needs the
 // raw-item/direct-web observation surface; a harness lacking it fails here or at thread/start.
+/**
+ * #192: Codex keeps its sessions and logs in its home (CODEX_HOME, else ~/.codex). Where that cannot be written (a
+ * read-only home directory), say what to set before Codex starts rather than let it
+ * fail inside a run. A home that does not exist yet passes when its nearest existing parent can be written (Codex
+ * creates it); any other problem is left to Codex's own checks.
+ */
+export const codexHomeCapability =
+  'writable Codex home (set CODEX_HOME to a writable directory where Codex is signed in)';
+export async function checkCodexHome(env: Readonly<NodeJS.ProcessEnv>): Promise<void> {
+  const configured = env.CODEX_HOME;
+  let location =
+    configured && path.isAbsolute(configured)
+      ? configured
+      : env.HOME && path.isAbsolute(env.HOME)
+        ? path.join(env.HOME, '.codex')
+        : null;
+  while (location) {
+    try {
+      await fs.access(location, fs.constants.W_OK);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EROFS' || code === 'EPERM')
+        throw new ProviderError('unsupported_capability', codexHomeCapability);
+      if (code !== 'ENOENT' || path.dirname(location) === location) return;
+      location = path.dirname(location);
+    }
+  }
+}
+
 async function checkCodex(
   binary: string,
   directory: string,
@@ -790,6 +820,7 @@ async function checkCodex(
   // Discover per-installation disabling overrides, then verify the actual dispatch
   // configuration in a separate metadata-only process with those overrides applied.
   const authEnv = nativeCliEnvironment(source, directory);
+  await checkCodexHome(authEnv);
   for (const requireDisabled of checkRetrieval ? [false, true] : [false]) {
     const resolved = launched();
     const rpc = new Rpc({

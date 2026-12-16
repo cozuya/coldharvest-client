@@ -9,7 +9,12 @@ import { passedFidelity, fidelityLine } from './verification-fidelity.ts';
 import { spendBasis } from './spend-label.ts';
 
 export function verificationSpendBasis(check: Pick<VerificationCheck, 'formalizer' | 'review'>) {
-  return spendBasis([check.formalizer.mode, check.review?.route.mode ?? check.formalizer.mode]);
+  // go-v2.61: a supplied formalization spends only its review.
+  return spendBasis(
+    [check.formalizer?.mode, check.review?.route.mode ?? check.formalizer?.mode].filter(
+      (mode): mode is NonNullable<typeof mode> => mode !== undefined
+    )
+  );
 }
 
 const words = (value: string) => value.replaceAll('_', ' ');
@@ -121,7 +126,9 @@ export function verifyMarkdown(
     out.push(
       `## ${passedFidelity(check)?.title ?? (check.status === 'passed' && scope ? scopedPassLabel(scope) : words(check.status))} — ${check.checkedAt}`,
       '',
-      `Check ${check.id}. Formalizer: ${providerName(route.provider)} ${route.modelId} (${route.effort}, ${words(route.mode)}).`,
+      route
+        ? `Check ${check.id}. Formalizer: ${providerName(route.provider)} ${route.modelId} (${route.effort}, ${words(route.mode)}).`
+        : `Check ${check.id}. Formalization supplied by the participant.`,
       ''
     );
     if (scope)

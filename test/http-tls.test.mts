@@ -3,8 +3,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -81,6 +82,153 @@ test('an https origin is reached with certificate verification on; an untrusted 
     ),
     (error: unknown) => error instanceof TransportError && error.code === 'UNSUPPORTED_PROTOCOL'
   );
+});
+
+test('#192: the environment’s proxy carries service requests; https is tunnelled with its certificate still checked', {
+  skip: !openssl && 'openssl is not available to make a throwaway certificate',
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-proxy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const key = path.join(dir, 'key.pem'),
+    cert = path.join(dir, 'cert.pem');
+  const made = spawnSync(
+    'openssl',
+    ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1'].concat([
+      '-subj',
+      '/CN=service.example',
+      '-keyout',
+      key,
+      '-out',
+      cert,
+    ]),
+    { encoding: 'utf8' }
+  );
+  assert.equal(made.status, 0, made.stderr);
+  let origin = 0;
+  const secure = https.createServer(
+    { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+    (_request, response) => {
+      origin++;
+      response.end('{}');
+    }
+  );
+  const plain = http.createServer((_request, response) => {
+    origin++;
+    response.end('{"direct":true}');
+  });
+  // The proxy answers plain requests itself and tunnels CONNECT to the local https origin, whatever name it asks for:
+  // nothing here resolves a name.
+  const seen: string[] = [];
+  const proxy = http.createServer((request, response) => {
+    seen.push(`${request.method} ${request.url}`);
+    response.setHeader('content-type', 'application/json');
+    response.end('{"proxied":true}');
+  });
+  proxy.on('connect', (request: http.IncomingMessage, socket: net.Socket) => {
+    seen.push(`CONNECT ${request.url}`);
+    const upstream = net.connect((secure.address() as AddressInfo).port, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+  });
+  for (const server of [secure, plain, proxy]) {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+  }
+  const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  const client = createNodeHttpClient(
+    { timeoutMs: 5000, maxBodyBytes: 1024 },
+    { HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl }
+  );
+  const get = (url: string) =>
+    client.request(
+      new URL(url),
+      { method: 'GET', body: null, headers: { accept: 'application/json' } },
+      new AbortController().signal
+    );
+  const reply = await get('http://service.example/v2/session');
+  assert.deepEqual([reply.status, Buffer.from(reply.body).toString()], [200, '{"proxied":true}']);
+  assert.deepEqual(seen, ['GET http://service.example/v2/session']);
+  // The https request goes through the tunnel, and the origin's untrusted certificate is still refused there.
+  await assert.rejects(get('https://service.example/v2/session'), (error: unknown) => {
+    return error instanceof TransportError && securityFailure(error);
+  });
+  assert.deepEqual(seen.at(-1), 'CONNECT service.example:443');
+  assert.equal(origin, 0, 'nothing reached the origin over an untrusted connection');
+  // A loopback origin (the local development backend) is reached directly.
+  const local = await get(`http://127.0.0.1:${(plain.address() as AddressInfo).port}/v2/session`);
+  assert.deepEqual([Buffer.from(local.body).toString(), origin, seen.length], ['{"direct":true}', 1, 2]);
+});
+
+test('#192: a proxy setting Node refuses fails the request as a code, never showing the setting or its password', async () => {
+  const uncaught: unknown[] = [];
+  const record = (error: unknown) => void uncaught.push(error);
+  process.on('uncaughtException', record);
+  try {
+    for (const proxy of ['http://user:secret@[bad', 'http://user:secret@proxy.example:99999']) {
+      const client = createNodeHttpClient({ timeoutMs: 100, maxBodyBytes: 1024 }, { HTTPS_PROXY: proxy });
+      await assert.rejects(
+        client.request(
+          new URL('https://service.example/v2/session'),
+          { method: 'GET', body: null, headers: {} },
+          new AbortController().signal
+        ),
+        (error: unknown) =>
+          error instanceof TransportError &&
+          error.failure === 'network' &&
+          error.code === 'ERR_PROXY_INVALID_CONFIG' &&
+          !error.message.includes('secret')
+      );
+    }
+    // Past the deadline nothing is left armed.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.deepEqual(uncaught, []);
+  } finally {
+    process.off('uncaughtException', record);
+  }
+});
+
+test('#192: a proxy that never answers CONNECT is let go at the deadline and on cancellation, its connection closed', async () => {
+  // The proxy accepts each connection and says nothing. Each one must close once the request has failed, or the
+  // stalled tunnel keeps the command alive.
+  const closed: Promise<void>[] = [];
+  const accepted: net.Socket[] = [];
+  const proxy = net.createServer((socket) => {
+    accepted.push(socket);
+    socket.on('error', () => {});
+    // It reads (and ignores) the CONNECT, so it sees the client close the connection.
+    socket.resume();
+    closed.push(new Promise((resolve) => socket.once('close', () => resolve())));
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  try {
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const client = createNodeHttpClient({ timeoutMs: 300, maxBodyBytes: 1024 }, { HTTPS_PROXY: proxyUrl });
+    const get = (signal: AbortSignal) =>
+      client.request(new URL('https://service.example/v2/session'), { method: 'GET', body: null, headers: {} }, signal);
+    const released = async (count: number) => {
+      assert.equal(closed.length, count);
+      const bound = new Promise<'open'>((resolve) => setTimeout(() => resolve('open'), 2000).unref());
+      assert.equal(await Promise.race([closed.at(-1)!.then(() => 'closed' as const), bound]), 'closed');
+    };
+    await assert.rejects(get(new AbortController().signal), (error: unknown) => {
+      return error instanceof TransportError && error.failure === 'timeout';
+    });
+    await released(1);
+    const cancel = new AbortController();
+    const cancelled = get(cancel.signal);
+    while (closed.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+    cancel.abort();
+    await assert.rejects(cancelled, (error: unknown) => error instanceof TransportError && error.failure === 'aborted');
+    await released(2);
+  } finally {
+    // A connection the client left open would hold the server: close the proxy's side so a failure is reported.
+    for (const socket of accepted) socket.destroy();
+    await new Promise((resolve) => proxy.close(resolve));
+  }
 });
 
 test('c#160: verification sends again after a lost connection, never after a refused certificate', async () => {

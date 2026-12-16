@@ -16,7 +16,7 @@ import {
   resolveSandboxFilesystem,
   tomlValue,
 } from '../src/providers/codex-sandbox.ts';
-import { codexArgs, codexConfigArgs } from '../src/providers/codex.ts';
+import { checkCodexHome, codexArgs, codexConfigArgs, codexHomeCapability } from '../src/providers/codex.ts';
 import * as fs from 'node:fs/promises';
 import filesystem from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -1036,4 +1036,32 @@ test('paid native CLIs use isolated config while both command sandboxes still de
     assert.equal(policy[original.CLAUDE_CONFIG_DIR], 'deny');
     assert.equal(policy[locations.executions], 'deny');
   }
+});
+
+test('#192: a Codex home that cannot be written is named before Codex starts; a writable CODEX_HOME is accepted', {
+  skip: process.getuid?.() === 0 && 'root writes through directory permissions',
+}, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-codex-home-'));
+  t.after(async () => {
+    await fs.chmod(path.join(root, 'home'), 0o700).catch(() => {});
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const home = path.join(root, 'home'),
+    writable = path.join(root, 'writable');
+  await fs.mkdir(path.join(home, '.codex'), { recursive: true });
+  await fs.mkdir(writable);
+  const refused = (error: unknown) =>
+    error instanceof ProviderError && error.kind === 'unsupported_capability' && error.detail === codexHomeCapability;
+  // A read-only ~/.codex is refused with what to set, and so is a missing one under a read-only home.
+  await fs.chmod(path.join(home, '.codex'), 0o500);
+  await assert.rejects(checkCodexHome({ HOME: home }), refused);
+  await fs.chmod(path.join(home, '.codex'), 0o700);
+  await fs.rm(path.join(home, '.codex'), { recursive: true });
+  await fs.chmod(home, 0o500);
+  await assert.rejects(checkCodexHome({ HOME: home }), refused);
+  // A writable CODEX_HOME elsewhere is accepted, existing or still to be created.
+  await checkCodexHome({ HOME: home, CODEX_HOME: writable });
+  await checkCodexHome({ HOME: home, CODEX_HOME: path.join(writable, 'codex') });
+  await fs.chmod(home, 0o700);
+  await checkCodexHome({ HOME: home });
 });

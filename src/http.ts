@@ -5,6 +5,7 @@
 // user-facing option or environment variable.
 import http from 'node:http';
 import https from 'node:https';
+import type { Duplex } from 'node:stream';
 
 export interface HttpReply {
   readonly status: number;
@@ -192,7 +193,30 @@ export function createNodeTransport(limits: TransportLimits = DEFAULT_LIMITS): H
   };
 }
 
-export function createNodeHttpClient(limits: TransportLimits = DEFAULT_LIMITS): HttpClient {
+/**
+ * #192: a proxy named in the environment carries the request (HTTPS_PROXY for https, HTTP_PROXY for http, in either
+ * spelling, NO_PROXY honoured), as on a network whose only way out is its proxy. Node's agent
+ * tunnels https with CONNECT, so the origin's certificate is still checked end to end. A loopback address (the local
+ * development backend) never goes through a proxy. Each request still gets its own agent, so no keep-alive socket
+ * lingers.
+ */
+export function proxyAgent(url: URL, env: Readonly<NodeJS.ProcessEnv>): http.Agent | false {
+  const secure = url.protocol === 'https:';
+  const proxy = secure ? env.https_proxy || env.HTTPS_PROXY : env.http_proxy || env.HTTP_PROXY;
+  if (!proxy || loopbackHost(url.hostname)) return false;
+  const bypass = env.no_proxy || env.NO_PROXY;
+  const proxyEnv = { [secure ? 'HTTPS_PROXY' : 'HTTP_PROXY']: proxy, ...(bypass ? { NO_PROXY: bypass } : {}) };
+  return new (secure ? https.Agent : http.Agent)({ proxyEnv, keepAlive: false });
+}
+function loopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+export function createNodeHttpClient(
+  limits: TransportLimits = DEFAULT_LIMITS,
+  env: Readonly<NodeJS.ProcessEnv> = process.env
+): HttpClient {
   return {
     request(url, message, signal) {
       return new Promise<HttpReply>((resolve, reject) => {
@@ -207,6 +231,10 @@ export function createNodeHttpClient(limits: TransportLimits = DEFAULT_LIMITS): 
           return;
         }
         let settled = false;
+        // #192: the connections this request's agent opened. Through a proxy, Node attaches the socket to the request
+        // only once CONNECT and the tunnelled handshake finish, so destroying the request alone would leave a stalled
+        // proxy's socket open (and the process alive) after the deadline or a cancellation.
+        const opened: Duplex[] = [];
         const finish = (error: TransportError | null, reply?: HttpReply) => {
           if (settled) return;
           settled = true;
@@ -214,6 +242,7 @@ export function createNodeHttpClient(limits: TransportLimits = DEFAULT_LIMITS): 
           signal.removeEventListener('abort', onAbort);
           if (error) {
             request.destroy();
+            for (const socket of opened) socket.destroy();
             reject(error);
           } else if (reply) resolve(reply);
         };
@@ -221,11 +250,24 @@ export function createNodeHttpClient(limits: TransportLimits = DEFAULT_LIMITS): 
         const deadline = setTimeout(() => finish(new TransportError('timeout')), limits.timeoutMs);
         let request: http.ClientRequest;
         try {
+          // A proxy setting Node refuses (ERR_PROXY_INVALID_CONFIG) fails here, as a code only: its message would carry
+          // the proxy address, credentials included.
+          const agent = proxyAgent(url, env);
+          if (agent) {
+            const connect = agent.createConnection.bind(agent);
+            agent.createConnection = (options, callback) => {
+              const socket = connect(options, callback);
+              if (socket) opened.push(socket);
+              return socket;
+            };
+          }
           request = (url.protocol === 'https:' ? https : http).request(url, {
             method: message.method,
             // Certificates are always verified, whatever NODE_TLS_REJECT_UNAUTHORIZED the process inherited.
             ...(url.protocol === 'https:' ? { rejectUnauthorized: true } : {}),
-            agent: false, // a fresh connection that closes afterwards; no pooled keep-alive socket lingers
+            // A fresh connection that closes afterwards (through the environment's proxy, if one applies); no
+            // pooled keep-alive socket lingers.
+            agent,
             headers: {
               ...message.headers,
               ...(message.body === null ? {} : { 'content-length': message.body.byteLength }),

@@ -1758,7 +1758,8 @@ async function prepareStatement(
       directory,
       evidenceDirectory: directory,
     };
-    const sameProvider = reviewer.provider === prior.formalizer.provider;
+    // go-v2.61: a supplied formalization (no formalizer) shares a provider with no reviewer.
+    const sameProvider = reviewer.provider === prior.formalizer?.provider;
     const reviewed = await runStage(
       ui,
       sameProvider

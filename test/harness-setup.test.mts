@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import {
   checkHarnesses,
   harnesses,
@@ -291,6 +293,26 @@ test('install and sign-in run the harness the probe resolves: absolute PATH entr
     process.chdir(previous);
   }
   assert.equal(await fs.readFile(path.join(root, 'ran'), 'utf8'), `installed ${await fs.realpath(probe)} login\n`);
+});
+
+test('#192: under go --json an install or sign-in writes its output to stderr, keeping stdout for the summary', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-runner-output-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, 'bin');
+  await fs.mkdir(bin);
+  await fs.writeFile(path.join(bin, 'codex'), '#!/bin/sh\necho "codex says $*"\n', { mode: 0o755 });
+  const module = pathToFileURL(path.resolve('src/launch/harness-setup.ts')).href;
+  const script = `import { terminalRunner } from ${JSON.stringify(module)};
+const env = { PATH: ${JSON.stringify(bin)} };
+for (const output of ['stderr', 'inherit']) {
+  const result = await terminalRunner(env, ${JSON.stringify(root)}, output)(['codex', output], new AbortController().signal);
+  if (result.code !== 0) process.exit(1);
+}`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual([child.stdout, child.stderr], ['codex says inherit\n', 'codex says stderr\n']);
 });
 
 test('an install that succeeds behind an older copy earlier on PATH keeps the harness instead of looping', async () => {

@@ -9,6 +9,7 @@ import { isWslWindowsPath, wslWindowsDriveMessage } from './windows.ts';
 import { presentHelp, presentUsageError, presentWelcome, usesClack } from './presenter.ts';
 
 import { launchCommand, type LaunchOptions } from './launch/commands.ts';
+import { finalSummary } from './launch/run-summary.ts';
 import { LocalUi, PromptCancelled } from './ui/local.ts';
 export type RunOptions = LaunchOptions;
 
@@ -87,7 +88,19 @@ export async function run(argv: readonly string[], context: CliContext, options:
       command.kind === 'help' ||
       (command.kind === 'alias' && command.action === 'status');
     if (!readOnly) {
-      context.stderr.write('Change to a Linux directory and choose a Linux results path before retrying.\n');
+      const retry = 'Change to a Linux directory and choose a Linux results path before retrying.';
+      context.stderr.write(retry + '\n');
+      // #192 (W5): `go --json` ends with its one-line summary whatever stops it, this refusal included.
+      if (command.kind === 'go' && command.json)
+        context.stdout.write(
+          `${JSON.stringify(
+            finalSummary(
+              { outcome: 'needs_setup', message: `${wslWindowsDriveMessage} ${retry}` },
+              EXIT.setup,
+              `${context.commandName} login`
+            )
+          )}\n`
+        );
       return EXIT.setup;
     }
     if (usesClack(context) && context.stdin?.isTTY) {

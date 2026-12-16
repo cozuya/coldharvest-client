@@ -11,7 +11,7 @@ import { canonicalTransportJson } from '@coldharvest/contracts/go-v1';
 import { protectRunIndexHome, runIndexLockName } from '../persistence/run-index-file.ts';
 import { codexRuntimeControlsFor, codexUsesBuiltInWeb } from './codex-runtime.ts';
 import { NativeProcess, probe, type MacSolveBinding } from './process.ts';
-import { ProviderError } from './types.ts';
+import { ProviderError, sandboxStartup } from './types.ts';
 import { VerificationProofSetupError } from '../launch/verification-scratch.ts';
 import type { VerificationToolchain } from '../launch/verification-toolchain.ts';
 
@@ -598,6 +598,7 @@ socket.once('connect', () => done(true)); socket.once('error', () => done(false)
 // `codex sandbox` does not consult exec-policy rules. A participant's inherited `allow` rules were
 // verified with a loopback model on 0.163.0–0.166.0 not to run commands outside this profile under
 // approval `never`; that remains installed-harness evidence, not something this check proves.
+const codexSandboxStartup = 'native sandbox startup (codex sandbox)';
 export async function checkCodexSandbox(
   binary: string,
   args: readonly string[],
@@ -647,9 +648,13 @@ export async function checkCodexSandbox(
           signal,
         },
         'unsupported_capability',
-        'native sandbox startup (codex sandbox)'
+        codexSandboxStartup
       )
-    );
+    ).catch((error) => {
+      // #192: the sandbox did not start at all (a host that refuses bubblewrap's user or network namespace).
+      // The caller may then run the solve without computation; a sandbox that starts but leaks still fails closed.
+      throw error instanceof ProviderError && error.detail === codexSandboxStartup ? sandboxStartup(error) : error;
+    });
     let observed: Record<string, unknown> | null = null;
     try {
       observed = JSON.parse(output.trim().split('\n').at(-1) ?? '');

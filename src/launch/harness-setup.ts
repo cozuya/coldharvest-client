@@ -132,8 +132,12 @@ export function resolveExecutable(name: string, env: Readonly<NodeJS.ProcessEnv>
  * search path the probe used and started in setup's private probe directory (`cwd`), never the invocation
  * directory.
  */
+/**
+ * Runs an install or sign-in in the participant's terminal. `output: 'stderr'` (#192, `go --json`) sends the child's
+ * standard output to stderr, so stdout keeps only the command's summary.
+ */
 export const terminalRunner =
-  (env: Readonly<NodeJS.ProcessEnv>, cwd: string): HarnessRunner =>
+  (env: Readonly<NodeJS.ProcessEnv>, cwd: string, output: 'inherit' | 'stderr' = 'inherit'): HarnessRunner =>
   (argv, signal) =>
     new Promise((resolve) => {
       const file = resolveExecutable(argv[0]!, env);
@@ -142,7 +146,7 @@ export const terminalRunner =
         return;
       }
       const child = spawn(file, argv.slice(1), {
-        stdio: 'inherit',
+        stdio: output === 'stderr' ? ['inherit', 2, 'inherit'] : 'inherit',
         env: { ...env, PATH: absoluteSearchPath(env) },
         cwd,
         signal,

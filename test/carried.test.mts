@@ -9,6 +9,7 @@ import {
   carriedArtifactIds,
   carriedPathAllowed,
   carriedPlacements,
+  carriesFiles,
   materializeCarried,
   placeCarried,
 } from '../src/launch/carried.ts';
@@ -78,6 +79,14 @@ function fakeTransfer(entries: { relativePath: string; artifact: ReturnType<type
 const context = {
   interrupted: { cause: 'usage_exhausted', snapshot: ref('snapshot', 10), note: 'Synthetic carry note.' },
 };
+
+test('#192: a solve carries files when its stopped session kept a snapshot, or says so in a form not read here', () => {
+  assert.equal(carriesFiles(context), true);
+  assert.equal(carriesFiles({ interrupted: { ...context.interrupted, snapshot: null } }), false);
+  assert.equal(carriesFiles({}), false);
+  assert.equal(carriesFiles(null), false);
+  assert.equal(carriesFiles({ interrupted: { cause: 'a cause not known here' } }), true);
+});
 
 test('U2: a carried file lands at its first place, never nested under an earlier carry', () => {
   const placed = carriedPlacements([

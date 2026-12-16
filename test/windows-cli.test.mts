@@ -198,6 +198,13 @@ test('WSL blocks writes on drive mounts and allows redirected read-only help', {
     assert.match(result.stderr, /WSL Linux filesystem/);
     assert.match(result.stderr, /Change to a Linux directory/);
   }
+  // #192: `go --json` still ends with its one-line summary on stdout.
+  const json = run(home, ['go', '--json', '/mnt/c/results'], [mountedDrives], env);
+  assert.equal(json.status, EXIT.setup, json.stderr);
+  assert.equal(json.stdout.split('\n').length, 2);
+  const summary = JSON.parse(json.stdout);
+  assert.deepEqual([summary.outcome, summary.exitCode, summary.next], ['needs_setup', EXIT.setup, null]);
+  assert.match(summary.message, /WSL Linux filesystem.*Change to a Linux directory/);
   const help = run(home, ['--help'], [mountedDrives, mountedCwd], env);
   assert.equal(help.status, EXIT.ok, help.stderr);
   assert.match(help.stderr, /WSL Linux filesystem/);

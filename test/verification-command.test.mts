@@ -4582,7 +4582,7 @@ test('a failed proof rerun reuses the approved statement and bills only its new 
   assert.equal(second?.reusedApprovalFrom, first.id, f.shown.join('\n'));
   assert.deepEqual(second.review, first.review);
   assert.equal(second.spendMicrousd, 100);
-  assert.equal(second.formalizer.provider, 'anthropic');
+  assert.equal(second.formalizer!.provider, 'anthropic');
   assert.deepEqual(f.phases(), [
     'verify_statement',
     'verify_review',
@@ -7371,8 +7371,8 @@ test('matched Sol and Opus statement and proof adapters replay the same small pr
     assert.ok(checked);
     assert.equal(checked.status, 'passed', checked.cause ?? '');
     assert.equal(checked.proofExecutions.length, 1);
-    assert.equal(checked.formalizer.modelId, model);
-    assert.equal(checked.formalizer.effort, 'high');
+    assert.equal(checked.formalizer!.modelId, model);
+    assert.equal(checked.formalizer!.effort, 'high');
     assert.equal(checked.checker?.mainTypeSha256, approval.frozen.typeSha256);
     assert.equal(checked.checker?.kernelReplay?.exitCode, 0);
     const checkedDirectory = path.join(f.resultsPath, 'lean', 'evidence', checked.id);

@@ -144,6 +144,17 @@ export const launchBlockSchema = z.strictObject({
    */
   submitOnly: z.literal(true).optional(),
   /**
+   * #192: present on a solve whose profile authorizes computation when this host cannot start the computation sandbox.
+   * The solve runs without computation (its request profile says none); the pinned profile and its digest are
+   * unchanged. Absent otherwise and never defaulted, as `submit` above.
+   */
+  computationOff: z.literal('sandbox_unavailable').optional(),
+  /**
+   * go-v2.60: set with `computationOff` when the plan's revision lets the observation say so
+   * (`observation.computationOff`); an older plan still runs the solve without computation but never reports it.
+   */
+  reportComputationOff: z.literal(true).optional(),
+  /**
    * Present on a CH repair turn (R1c): the index of this request among the execution's requests (2 or more).
    * A repair session has no tools; it is given the refused output and what was wrong with it.
    */
@@ -650,6 +661,25 @@ export class ProviderError extends Error {
 }
 /** An explicit in-band provider rejection, distinct from a client-enforced budget stop. */
 export class ProviderResponseError extends ProviderError {}
+/**
+ * #192: the computation sandbox cannot be started on this host (one that refuses the user or network namespace
+ * bubblewrap needs, such as Ubuntu 24.04 with its AppArmor restriction, or Claude Code's sandbox prerequisites
+ * missing). A sandbox that starts but does not confine is not
+ * this: that still fails closed as a mismatched control.
+ */
+export class SandboxUnavailableError extends ProviderError {
+  constructor(detail: string, observedAt = Date.now()) {
+    super('unsupported_capability', detail, observedAt);
+  }
+}
+/** A capability failure of the sandbox's startup, as a {@link SandboxUnavailableError}; any other error unchanged. */
+export function sandboxStartup(error: unknown): unknown {
+  return error instanceof ProviderError &&
+    error.kind === 'unsupported_capability' &&
+    !(error instanceof SandboxUnavailableError)
+    ? new SandboxUnavailableError(error.detail ?? 'native sandbox startup', error.observedAt)
+    : error;
+}
 /** The contract's verdict on an invalid go-v2 output: schema paths and rule names, never returned text. */
 export class LaunchOutputError extends ProviderError {
   readonly issues: readonly ValidationIssue[];
@@ -738,6 +768,7 @@ export function withHarness(error: unknown, harness: 'Codex' | 'Claude Code', ve
   if (!(error instanceof ProviderError) || error.kind !== 'unsupported_capability') return error;
   if (error.detail?.startsWith(`${harness} `)) return error;
   const named = capabilityError(harness, error.detail ?? 'native capability', version);
+  if (error instanceof SandboxUnavailableError) return new SandboxUnavailableError(named.detail!, error.observedAt);
   return new ProviderError(named.kind, named.detail, error.observedAt);
 }
 /** The longest turn text the Codex app-server accepts, in characters (its `input_too_large` refusal). */
@@ -1011,6 +1042,15 @@ export interface LaunchExecutor {
   releasePreparedLaunch?(): Promise<void>;
   /** Recheck offline proof tools on an acknowledged preparation with no dispatch marker. */
   recheckPreparedProof?(prepared: LaunchPrepared, signal: AbortSignal): Promise<'replace' | void>;
+  /**
+   * #192: whether this host can start the computation sandbox a solve with this profile needs, checked with the real
+   * harness, permission profile and launch flags of the solve's own request, before it is prepared. `unavailable` only when the sandbox cannot start;
+   * any other readiness failure is thrown, as preparation would throw it. Absent: computation is assumed available.
+   */
+  solveSandbox?(
+    request: LaunchRequest,
+    signal: AbortSignal
+  ): Promise<{ available: true } | { available: false; detail: string }>;
   prepareLaunch(request: LaunchRequest, signal: AbortSignal): Promise<LaunchPrepared>;
   /**
    * A new execution of an input that was already prepared and accepted (the automatic retry): the same

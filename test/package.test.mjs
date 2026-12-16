@@ -14,7 +14,7 @@ test('runtime dependencies and development tools use exact pins', () => {
   assert.deepEqual(pkg.dependencies, {
     '@clack/core': '1.6.0',
     '@clack/prompts': '1.9.0',
-    '@coldharvest/contracts': 'file:vendor/coldharvest-contracts-go-v2.59.tgz',
+    '@coldharvest/contracts': 'file:vendor/coldharvest-contracts-go-v2.61.tgz',
     '@xmldom/xmldom': '0.9.12',
     '@zip.js/zip.js': '2.25.0',
     'get-east-asian-width': '1.7.0',
@@ -69,7 +69,7 @@ test('package does not include private design, source, or development tooling', 
     'README.md',
     'LICENSE',
     'NOTICE',
-    'vendor/coldharvest-contracts-go-v2.59.tgz',
+    'vendor/coldharvest-contracts-go-v2.61.tgz',
   ]);
 });
 test('local packaging commands exist and never publish', () => {

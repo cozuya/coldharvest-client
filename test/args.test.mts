@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseArguments, type Command } from '../src/args.ts';
+import { COMMANDS, parseArguments, type Command } from '../src/args.ts';
+import type { CliContext } from '../src/context.ts';
+import { presentHelp } from '../src/presenter.ts';
+import { LOCAL_DEVELOPMENT, releaseProfile } from '../src/profile.ts';
 
 function command(argv: string[]): Command {
   const result = parseArguments(argv);
@@ -332,4 +335,67 @@ test('#189: go takes repeatable --subfield keys spelled <field>.<subfield>, and 
   assert.match(usageError(['go', ...many(101)]), /accepts --subfield at most 100 times/);
   for (const name of ['run', 'target', 'resume', 'seed', 'setup'])
     assert.match(usageError([name, '--subfield', 'mathematics.combinatorics']), /Unknown option/);
+});
+
+test('#192: go takes --yes, --accept-terms and --json once each, and only go takes the last two', () => {
+  assert.deepEqual(command(['go', '--accept-terms', '--yes', '--json', 'out']), {
+    kind: 'go',
+    path: 'out',
+    yes: true,
+    acceptTerms: true,
+    json: true,
+  });
+  for (const flag of ['--yes', '--accept-terms', '--json']) assert.match(usageError(['go', flag, flag]), /only once/);
+  for (const name of ['run', 'setup', 'login', 'resume'])
+    for (const flag of ['--accept-terms', '--json']) usageError([name, flag]);
+  // The person's provider choice, repeatable; a repeat adds nothing.
+  assert.deepEqual(
+    command(['go', '--yes', '--provider', 'anthropic', '--provider=openai', '--provider', 'anthropic']),
+    {
+      kind: 'go',
+      path: null,
+      yes: true,
+      providers: ['anthropic', 'openai'],
+    }
+  );
+  for (const bad of [['--provider'], ['--provider', 'gemini'], ['--provider=']]) usageError(['go', ...bad]);
+  usageError(['run', 'CH-1', '--provider', 'openai']);
+});
+
+test('#192: help and every command’s usage text leave out the options for a run without a terminal', () => {
+  const hidden = /--accept-terms|--json|--proof|--provider/;
+  for (const profile of [LOCAL_DEVELOPMENT, releaseProfile('https://coldharvest.example')]) {
+    let help = '';
+    const sink = { write: (text: string) => void (help += text) };
+    presentHelp({
+      invocationCwd: null,
+      commandName: 'ch',
+      version: '0.0.0-test',
+      profile,
+      env: { NO_COLOR: '1' },
+      stdout: sink,
+      stderr: sink,
+    } as unknown as CliContext);
+    assert.doesNotMatch(help, hidden);
+    // `run`, `verify` and `novelty` document their own --yes; the go entry never shows one.
+    const go = help.slice(help.indexOf('\n  go '), help.indexOf('\n  run '));
+    assert.ok(go.length > 20, help);
+    assert.doesNotMatch(go, /--yes/);
+  }
+  const malformed = [
+    ['--unknown'],
+    ['one', 'two', 'three'],
+    ['--fresh'],
+    ['--all'],
+    ['--now'],
+    ['--doi'],
+    ['--help', 'x'],
+  ];
+  for (const name of COMMANDS)
+    for (const extra of malformed) {
+      const result = parseArguments([name, ...extra]);
+      if (result.ok) continue;
+      assert.doesNotMatch(result.message, hidden, `${name} ${extra.join(' ')}`);
+      if (name === 'go') assert.doesNotMatch(result.message, /--yes/, `go ${extra.join(' ')}`);
+    }
 });

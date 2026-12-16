@@ -27,6 +27,15 @@ export type Command =
       // `--choose`: after the ranking, ask which candidate to start (Start / Show other candidates) instead of
       // starting the top pick at once.
       readonly choose?: true;
+      // #192 (W5), for a run without a terminal: `--yes` fills missing setup with stated defaults (it never accepts
+      // terms, installs or signs in); `--accept-terms` accepts the guest notice it prints in full; `--json` ends with
+      // one machine-readable summary on stdout, the human progress going to stderr.
+      readonly yes?: true;
+      readonly acceptTerms?: true;
+      readonly json?: true;
+      // `--provider NAME` (repeatable): the providers the person chose, for a setup that has none saved; `--yes` never
+      // chooses one by itself.
+      readonly providers?: readonly CommandProvider[];
     }
   // A new attempt on one existing catalog target (number or canonical ID), never a search. `fresh` asks for
   // an attempt that is given none of the earlier attempts' findings.
@@ -76,7 +85,8 @@ export type ParseResult =
 const HELP_FLAGS = new Set(['--help', '-h']);
 const VERSION_FLAGS = new Set(['--version', '-v']);
 const ALIAS_ACTIONS: ReadonlySet<string> = new Set<AliasAction>(['install', 'remove', 'status']);
-const COMMANDS: ReadonlySet<string> = new Set([
+/** Every command name; also what the help and usage tests walk. */
+export const COMMANDS: ReadonlySet<string> = new Set([
   'login',
   'go',
   'alias',
@@ -112,6 +122,9 @@ interface Operands {
   readonly relocate: boolean;
   readonly choose: boolean;
   readonly now: boolean;
+  readonly json: boolean;
+  readonly acceptTerms: boolean;
+  readonly providers: readonly CommandProvider[];
   readonly formalizer?: CommandProvider;
   readonly doi?: string;
   readonly workTypes: readonly string[];
@@ -150,6 +163,9 @@ function operands(
   let relocate = false;
   let choose = false;
   let now = false;
+  let json = false;
+  let acceptTerms = false;
+  const providers = new Set<CommandProvider>();
   let hint: string | null = null;
   let hintFile: string | null = null;
   let optionsEnded = false;
@@ -181,7 +197,10 @@ function operands(
       )
         return '--doi needs a bare public paper identifier such as 10.1234/example.1. Quote identifiers containing punctuation.';
       doi = value;
-    } else if ((command === 'novelty' || command === 'verify' || command === 'run') && arg === '--yes') {
+    } else if (
+      (command === 'novelty' || command === 'verify' || command === 'run' || command === 'go') &&
+      arg === '--yes'
+    ) {
       if (yes) return 'The ' + command + ' command accepts --yes only once.';
       yes = true;
     } else if (command === 'publish' && arg === '--all') {
@@ -196,6 +215,16 @@ function operands(
     } else if (command === 'check' && arg === '--publish') {
       if (publish) return 'The check command accepts --publish only once.';
       publish = true;
+    } else if (command === 'go' && arg === '--json') {
+      if (json) return 'The go command accepts --json only once.';
+      json = true;
+    } else if (command === 'go' && arg === '--accept-terms') {
+      if (acceptTerms) return 'The go command accepts --accept-terms only once.';
+      acceptTerms = true;
+    } else if (command === 'go' && (arg === '--provider' || arg.startsWith('--provider='))) {
+      const provider = arg === '--provider' ? args[++i] : arg.slice('--provider='.length);
+      if (provider !== 'openai' && provider !== 'anthropic') return 'A go provider is openai or anthropic.';
+      providers.add(provider);
     } else if (command === 'go' && arg === '--choose') {
       if (choose) return 'The go command accepts --choose only once.';
       choose = true;
@@ -263,6 +292,9 @@ function operands(
     relocate,
     choose,
     now,
+    json,
+    acceptTerms,
+    providers: [...providers],
     workTypes: [...selection['--work-type']],
     fields: [...selection['--field']],
     subfields: [...selection['--subfield']],
@@ -330,6 +362,9 @@ function commandFor(
     relocate,
     choose,
     now,
+    json,
+    acceptTerms,
+    providers,
     formalizer,
     doi,
     workTypes,
@@ -379,6 +414,10 @@ function commandFor(
         ...(fields.length ? { fields } : {}),
         ...(subfields.length ? { subfields } : {}),
         ...(choose ? { choose: true as const } : {}),
+        ...(yes ? { yes: true as const } : {}),
+        ...(acceptTerms ? { acceptTerms: true as const } : {}),
+        ...(json ? { json: true as const } : {}),
+        ...(providers.length ? { providers } : {}),
       });
     }
     case 'alias': {

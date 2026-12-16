@@ -1,6 +1,6 @@
 import { preparationIntent } from './journal.ts';
 import { modelUnavailable } from './model-access.ts';
-import { carriedArtifactIds, materializeCarried } from './carried.ts';
+import { carriedArtifactIds, carriesFiles, materializeCarried } from './carried.ts';
 import { usesNativeHarness } from '@coldharvest/contracts/go-v2';
 // One go-v2 task from its instructions to an acknowledged delivery.
 //
@@ -132,7 +132,9 @@ export type LaunchTaskEvent =
    * U1c/U1b: the provider stopped at its usage limit, or a solve at its wall-clock limit, before the stop is delivered:
    * a scheduler starts nothing new from here, while the delivery decides what the stop was.
    */
-  | { kind: 'limit'; limit: 'usage' | 'time' };
+  | { kind: 'limit'; limit: 'usage' | 'time' }
+  /** #192: this solve runs without computation, because the host cannot start the computation sandbox. */
+  | { kind: 'computation'; off: 'sandbox_unavailable'; detail?: string };
 export interface LaunchTaskOptions {
   session: LaunchSession;
   transfer: LaunchTransfer;
@@ -392,6 +394,7 @@ async function runTask(options: LaunchTaskOptions, taskId: string): Promise<Laun
   const id = execution.clientExecutionId;
   emit({ kind: 'phase', phase: 'preparing' });
   let prepared = await loadPrepared(options.executionsRoot, id);
+  let sandboxDetail: string | undefined;
   if (options.retainedOnly && !prepared) throw new LaunchTaskError('no_receipt');
   if (!prepared && task.retryOfTaskId && task.input) {
     // R4: attempt 2 runs the input attempt 1 was accepted with. That preparation is adopted as it stands,
@@ -412,8 +415,8 @@ async function runTask(options: LaunchTaskOptions, taskId: string): Promise<Laun
       scope,
       plan.hint ?? null
     );
-    prepared = await executor.prepareLaunch(
-      await launchRequest(
+    const build = (computationOff?: 'sandbox_unavailable') =>
+      launchRequest(
         task,
         instructions,
         id,
@@ -427,11 +430,31 @@ async function runTask(options: LaunchTaskOptions, taskId: string): Promise<Laun
             : {}),
           suppliedFindingIds,
         },
-        resolved
-      ),
-      AbortSignal.any([scope, options.interrupt])
-    );
+        computationOff ? { ...resolved, computationOff } : resolved
+      );
+    let request = await build();
+    // #192: a solve that may compute first checks, with its own request, that this host can start the sandbox. A host
+    // that cannot (one that refuses bubblewrap's user or network namespace) runs the solve without computation; the
+    // sandbox is never bypassed. The choice is saved with the preparation, so a resume or retry keeps it.
+    if (task.profile.role === 'solve' && task.profile.computation && executor.solveSandbox) {
+      const sandbox = await executor.solveSandbox(request, AbortSignal.any([scope, options.interrupt]));
+      if (!sandbox.available) {
+        // A replacement solve's carried files are placed only in the sandbox's scratch: without it the session could
+        // not reach the work it continues. It stops here, recoverable, as a solve that cannot prepare does.
+        if (carriesFiles(instructions.context)) throw new ProviderError('unsupported_capability', sandbox.detail);
+        sandboxDetail = sandbox.detail;
+        request = await build('sandbox_unavailable');
+      }
+    }
+    prepared = await executor.prepareLaunch(request, AbortSignal.any([scope, options.interrupt]));
   }
+  // #192: said for a preparation resumed from disk or adopted from attempt 1 as well.
+  if (prepared.request.task.launch.computationOff)
+    emit({
+      kind: 'computation',
+      off: prepared.request.task.launch.computationOff,
+      ...(sandboxDetail ? { detail: sandboxDetail } : {}),
+    });
   // go-v2.14 (#93), display only: a scout's pinned source, also for a preparation resumed from disk or adopted from
   // attempt 1 (R4). The instructions are this task's own, already read into the private store; a read that fails
   // names nothing and changes nothing else.
@@ -862,8 +885,9 @@ async function repairTurn(
   const issues = previous.outcome.launch?.issues ?? [];
   const profile = executionProfileSchema.parse(task.profile);
   // A computing solve's correction would need the files of its sandbox, which a session without tools does
-  // not have. A solve with no sandbox (an API-key route) names no file and is corrected like any output.
-  if (modelRole(profile) === 'compact_solve') return null;
+  // not have. A solve with no sandbox (an API-key route, or #192 a host that could not start it) names no file and is
+  // corrected like any output.
+  if (modelRole(profile) === 'compact_solve' && !first.prepared.request.task.launch.computationOff) return null;
   // Only an output the contract refused, from a session that ended definitely, is corrected.
   if (
     previous.outcome.research ||

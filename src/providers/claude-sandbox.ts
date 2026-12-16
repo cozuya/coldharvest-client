@@ -9,7 +9,7 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { computationLimitBounds } from '@coldharvest/contracts/go-v1';
 import { NativeProcess, startupProbe, type MacSolveBinding } from './process.ts';
-import { ProviderError, providerLimits } from './types.ts';
+import { ProviderError, providerLimits, SandboxUnavailableError } from './types.ts';
 import { directoryHandlePath, resourceForkBytes, supportsDirectoryHandles } from '../persistence/directory-handle.ts';
 import { publishImmutable, syncDirectory } from '../persistence/atomic-file.ts';
 import {
@@ -255,7 +255,8 @@ export async function checkClaudeSandbox(
     return startupProbe({ ...common, args: emptyInput, solveDirectory });
   });
   if (/sandbox required but unavailable/i.test(stderr) || /"subtype"\s*:\s*"error_during_execution"/.test(stdout))
-    throw new ProviderError('unsupported_capability', 'native sandbox prerequisites (sandbox.failIfUnavailable)');
+    // #192: Claude Code reports that its sandbox cannot start here; the caller may run the solve without computation.
+    throw new SandboxUnavailableError('native sandbox prerequisites (sandbox.failIfUnavailable)');
   if (exitCode === 0 || stdout.trim() || !/Input must be provided/.test(stderr))
     throw new ProviderError('unsupported_capability', 'native sandbox startup check (empty-input print run)');
 }

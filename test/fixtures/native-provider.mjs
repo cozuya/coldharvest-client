@@ -338,6 +338,8 @@ if (provider === 'codex' && args[0] === 'sandbox') {
   assert.equal(config.permissions[config.default_permissions].network.enabled, false);
   audit({ kind: 'sandbox', profile: config.default_permissions, filesystem: config.permissions[config.default_permissions].filesystem, cwd: process.cwd(), tmpdir: process.env.TMPDIR });
   if (scenario.sandboxMode === 'startup_failure') { process.stderr.write('bwrap: setting up uid map: Permission denied\n'); process.exit(1); }
+  // #192: a host that refuses the network namespace bubblewrap builds for a denied network (a Docker container, or a hosted agent's).
+  if (scenario.sandboxMode === 'namespace_refused') { process.stderr.write('bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted\n'); process.exit(1); }
   if (scenario.sandboxMode === 'unconfined') {
     // No confinement at all: the client's real probe script must notice and fail closed.
     const child = spawn(command[0], command.slice(1), { stdio: ['ignore', 'inherit', 'inherit'] });
@@ -733,9 +735,13 @@ if (provider === 'claude') {
   const proofProbe = cwd.split(path.sep).findIndex((part) => part.startsWith('.proof-preflight-'));
   const plannedProof = proofProbe < 0 ? null : path.join(cwd.split(path.sep).slice(0, proofProbe - 1).join(path.sep), 'proof-dispatch.json');
   const plannedModel = plannedProof && fs.existsSync(plannedProof) ? JSON.parse(fs.readFileSync(plannedProof, 'utf8')).request.task.model.modelId : null;
-  const catalogModel = scenario.model ?? pendingRequest?.task.model.modelId ?? plannedModel;
-  const catalog = scenario.catalog ?? [{ id: catalogModel, model: catalogModel, hidden: false, displayName: 'Synthetic model', description: 'Synthetic', isDefault: true,
-    defaultReasoningEffort: 'max', inputModalities: ['text'], supportedReasoningEfforts: ['low','medium','high','xhigh','max','ultra'].map(reasoningEffort => ({reasoningEffort,description:'Synthetic'})) }];
+  // #192: a solve's sandbox probe runs before its request is written, in a directory beside the executions; the
+  // scenario names the model a real catalog would list there.
+  // A probe lists every model the scenario names for it (`probeModels`), as a real catalog lists several.
+  const known = scenario.model ?? pendingRequest?.task.model.modelId ?? plannedModel;
+  const catalogModels = known ? [known] : [scenario.probeModel, ...(scenario.probeModels ?? [])].filter(Boolean);
+  const catalog = scenario.catalog ?? catalogModels.map((catalogModel, index) => ({ id: catalogModel, model: catalogModel, hidden: false, displayName: 'Synthetic model', description: 'Synthetic', isDefault: index === 0,
+    defaultReasoningEffort: 'max', inputModalities: ['text'], supportedReasoningEfforts: ['low','medium','high','xhigh','max','ultra'].map(reasoningEffort => ({reasoningEffort,description:'Synthetic'})) }));
   process.stderr.write('synthetic-native-config-secret\n');
   for (let i = 2; i < args.length; i += 2) {
     assert.equal(args[i], '-c');
