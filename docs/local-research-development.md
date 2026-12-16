@@ -373,16 +373,16 @@ catalog problem. A statement approves only under `verificationFidelityApproves`:
 issues. `verify.md` records the reviewer's model, effort and mode, its claim verdict, each citation's
 assessment and reason, the target verdict and the checklist.
 
-Go-v2.53 (#162) says how long each part of a long command usually takes, in the owner's words: "This part takes on
-average __, and on the slower end, __." (the median and the 80th percentile). The client reads
+Go-v2.53 (#162) says how long each part of a long command usually takes, in the owner's words: "Typical __ · slower
+runs __" (the median and the 80th percentile). The client reads
 `GET /v2/estimates/stages` at most once per command, only when a part starts, and gives up after five seconds; any
 failure, and any part the service does not list (fewer than ten samples), says nothing. `go`/`run`/`resume` say it
-once per role, prefixed with the step's label, just before the step opens ("Solving: This part takes …"). A role every
+once per role, prefixed with the step's label, just before the step opens ("Solving: Typical … · slower runs …"). A role every
 enabled provider runs side by side (screen, solve preparation, solve, critique) is given the pooled figure; the scout
 and target resolution use their own provider and model's figure when listed. A screen shown in a GO's candidate list
 opens no step and says nothing. The read is sent once and never retried or announced, even when throttled; an
 interrupt during it stops the command before anything is journaled or started.
-Before a fresh `go` or `run` starts, "The whole run takes on average …, and on the slower end, …." sums the pooled
+Before a fresh `go` or `run` starts, "Whole run · Typical … · slower runs …" sums the pooled
 figures of the run's parts (a GO adds the scout; one screen), only when every part is listed. `ch verify` says it
 for a new check before the cap question (by the formalizer's model), `ch novelty` before its lookups, and `ch publish`
 once its route is known. The client also reports time: `ch novelty` measures from its lookups until both reviews are
@@ -740,8 +740,8 @@ $1.20`) and uses them without repeating them or showing their steps again. The q
 “unavailable” for spend a provider has not reported. A step that did not succeed closes with a stop mark. The cap follows the original
 run and you can raise it explicitly in an interactive terminal; the question names
 the spend so far and what the next attempt needs. After a cap
-stop with measured spend, the interactive prompt also lets you publish the
-saved work as an incomplete check. Further dispatches require measurable spend
+stop with measured spend, the interactive prompt also lets you send the
+saved work as an incomplete check ("Send the saved work as an incomplete check"). Further dispatches require measurable spend
 on completed work. If an interrupted estimate, draft
 or review incurred known spend and returned no usable output, the next invocation
 publishes an incomplete check with the exact paid receipt. A definite paid
@@ -831,7 +831,7 @@ visibility into one printed group, if a terminal cannot show the type verbatim, 
 if its expression table exceeds the representation limit. A new draft stopped this
 way keeps its source
 and receipts and is not reported as a failed draft. An interactive verify can
-publish it as an incomplete check. Replay uses
+send it as an incomplete check. Replay uses
 the original printer for preview and older approvals so both saved hashes still
 match. An unreviewed older draft can reuse its exact sources, estimate and
 drafting receipt for a review of the complete display. If a review already
