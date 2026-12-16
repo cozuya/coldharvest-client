@@ -25,6 +25,7 @@ import {
 } from './privacy.ts';
 import {
   announcementDraft,
+  latexBackslashLoss,
   PublicationReadmeRuleError,
   publicationReadmeInstructions,
   verifyPublicationCopyright,
@@ -633,6 +634,17 @@ export function publicationDocumentsForAuthor(
     [primaryAuthor['given-names'], primaryAuthor['family-names']].filter(Boolean).join(' ') !== accountName
   )
     throw new Error('CITATION.cff must credit the authenticated GitHub account as its first author.' + cost);
+  // 0.1.12 (CH-55532): a formula whose LaTeX lost a backslash between the model and here stops; nothing repairs it.
+  const lost = latexBackslashLoss(documents);
+  if (lost)
+    throw new PublicationReadmeRuleError(
+      'latex-backslash',
+      'A formula in ' +
+        lost.document +
+        ' lost a LaTeX backslash (' +
+        (lost.found.startsWith('U+') ? 'a ' + lost.found + ' control character' : lost.found) +
+        ') when the model returned it.'
+    );
   let manuscript: ReturnType<typeof announcementDraft>;
   try {
     manuscript = announcementDraft(documents['README.md'], copyright);

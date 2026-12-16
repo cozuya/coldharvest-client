@@ -57,8 +57,9 @@ export const previousPublicationMathInstruction =
 /** A README rule the draft did not meet: said to the participant as a requirement, never as the model's instruction. */
 export class PublicationReadmeRuleError extends Error {
   readonly rule: string;
-  constructor(rule: string) {
-    super('The drafted README did not meet a format rule: ' + readmeRuleWords(rule) + '.');
+  /** `message`: a complete participant-facing sentence, for a rule that is not one of the README's instructions. */
+  constructor(rule: string, message?: string) {
+    super(message ?? 'The drafted README did not meet a format rule: ' + readmeRuleWords(rule) + '.');
     this.name = 'PublicationReadmeRuleError';
     this.rule = rule;
   }
@@ -112,6 +113,84 @@ const markdown = unified()
   .use(remarkGfm)
   .use(remarkMath)
   .use(remarkRehype, { allowDangerousHtml: true });
+
+/**
+ * Command names whose backslash a model's malformed tool-call JSON can lose: a harness that parses `"\qquad"` leniently
+ * drops the backslash (the owner's CH-55532 README, `[u,v]=u^{-1}v^{-1}uv,qquad`). Whole words, inside math only.
+ */
+const bareLatexCommand =
+  /(?<![\\A-Za-z])(qquad|quad|frac|dfrac|tfrac|cdots?|ldots|langle|rangle|infty|mathbb|mathcal|mathrm|mathbf|operatorname|sqrt|varepsilon|leq|geq|neq|subseteq|supseteq|mapsto|forall|exists|otimes|oplus|setminus|emptyset)(?![A-Za-z])/u;
+// Text and font arguments hold words, not commands: `\text{for all}` or `\mathtt{Nat.sqrt}` is not a lost command.
+const latexTextCommand =
+  /\\(?:text(?:rm|it|bf|sf|tt|up|sc|normal)?|math(?:rm|it|sf|tt)|mbox|hbox|operatorname\*?)\s*\{/gu;
+/** The formula with each text argument (balanced braces) and `%` comment blanked to spaces, so tokens stay apart. */
+function latexCommandsOnly(formula: string): string {
+  const out = [...formula.replace(/(?<!\\)%.*$/gmu, (comment) => ' '.repeat(comment.length))];
+  for (const match of formula.matchAll(latexTextCommand)) {
+    let depth = 0;
+    for (let at = match.index + match[0].length - 1; at < formula.length; at++) {
+      if (formula[at] === '\\') {
+        at++;
+        continue;
+      }
+      if (formula[at] === '{') depth++;
+      else if (formula[at] === '}' && --depth === 0) break;
+      else if (depth) out[at] = ' ';
+    }
+  }
+  return out.join('');
+}
+// A single-backslash command that starts a valid JSON escape is decoded instead: `\frac` and `\forall` → form feed,
+// `\beta` and `\begin` → backspace, `\rho` and `\right` → carriage return, `\theta` and `\times` → tab. A form feed,
+// a backspace or a lone CR has no other place in these documents. A tab does (indentation), so it counts only inside
+// a formula and only before the rest of a `\t` command. A lost `\n…` (`\nu`, `\neq`) is a line feed and is not seen.
+const lostEscape = /[\b\f]|\r(?!\n)/u;
+const lostTabCommand =
+  /\t(?:heta|au|imes|ilde|o(?![A-Za-z])|op(?![A-Za-z])|ext[a-z]*|riangle[a-z]*|frac|an(?![A-Za-z]))/u;
+
+/**
+ * Where a model-written Markdown document lost a LaTeX backslash, or null. The check stops publication; it never repairs
+ * the text, which the digests and scope review bind. REPRODUCE.md is a placeholder the client replaces.
+ */
+export function latexBackslashLoss(
+  documents: Readonly<Record<string, string>>
+): { document: string; found: string } | null {
+  for (const [document, source] of Object.entries(documents)) {
+    if (!document.endsWith('.md') || document === 'REPRODUCE.md') continue;
+    const control = lostEscape.exec(source);
+    if (control)
+      return { document, found: 'U+' + control[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0') };
+    const formulas: string[] = [];
+    type Node = {
+      type: string;
+      lang?: string | null;
+      value?: string;
+      children?: Node[];
+      position?: { start: { offset?: number }; end: { offset?: number } };
+    };
+    const visit = (node: Node) => {
+      if (node.type === 'math' || (node.type === 'code' && node.lang === 'math')) formulas.push(node.value ?? '');
+      else if (node.type === 'inlineMath') {
+        // As readTree reads it: a single-dollar span that can be currency is text, not a formula.
+        const start = node.position?.start.offset ?? 0;
+        const end = node.position?.end.offset ?? 0;
+        const raw = source.slice(start, end);
+        const currency =
+          /^\$(?!\$)/u.test(raw) &&
+          (/^\$\s|\s\$$/u.test(raw) || /(?:^|[^\\])(?:\\\\)*\\\$$/u.test(raw) || /\d/u.test(source[end] ?? ''));
+        if (!currency) formulas.push(node.value ?? '');
+      }
+      node.children?.forEach(visit);
+    };
+    visit(markdown.parse(source) as Node);
+    for (const formula of formulas) {
+      if (lostTabCommand.test(formula)) return { document, found: 'U+0009' };
+      const bare = bareLatexCommand.exec(latexCommandsOnly(formula));
+      if (bare) return { document, found: bare[1]! };
+    }
+  }
+  return null;
+}
 
 function readTree(source: string, document = 'README.md'): Root {
   const tree = markdown.parse(source);

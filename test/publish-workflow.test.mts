@@ -32,6 +32,7 @@ import { PassThrough } from 'node:stream';
 import { publicationHeadline } from '../src/launch/publish/presentation.ts';
 import {
   announcementDraft,
+  latexBackslashLoss,
   PublicationReadmeRuleError,
   previousPublicationMathInstruction,
   publicationMathInstruction,
@@ -1958,6 +1959,77 @@ test('wrong citation authors and hidden copyright fail before package replay', a
     });
   await assert.rejects(runPublication(options), /README.*copyright/);
   assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
+test('0.1.12: a formula that lost a LaTeX backslash in the model output stops before package replay', async (t) => {
+  const { options, events } = await fixture(t);
+  // The owner's CH-55532 README line, as Codex parsed the model's `\qquad` (an invalid JSON escape) into `qquad`.
+  const lost = '$$\n[u,v]=u^{-1}v^{-1}uv,qquad [u,{}_0v]=u,qquad\n$$';
+  options.author = async (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      output.documents['README.md'] = output.documents['README.md'].replace('```math\nx=x\n```', () => lost);
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(
+    runPublication(options),
+    (error: Error) =>
+      error.message === 'A formula in README.md lost a LaTeX backslash (qquad) when the model returned it.' &&
+      /Run publish again to write new documents/u.test(String((error as { next?: unknown }).next ?? error.stack))
+  );
+  // A `\frac` whose `\f` became a form feed, in another model-written document, stops too.
+  options.author = async (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      Object.assign(output.documents, { 'PROOF.md': 'The ratio is $\\cdot$ and\n\n$$\n\fracab\n$$\n' });
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(
+    runPublication(options),
+    /^PublicationStopError: A formula in PROOF\.md lost a LaTeX backslash \(a U\+000C control character\) when the model returned it\./u
+  );
+  assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
+test('0.1.12: latexBackslashLoss reads model Markdown only, and only formulas for bare names', () => {
+  const check = (source: string, document = 'README.md') => latexBackslashLoss({ [document]: source });
+  // Intact commands, prose words and text arguments pass.
+  assert.equal(check('A quad and a frac in prose.\n\n$$\n\\frac{a}{b}\\qquad\\langle x\\mid y\\rangle\n$$\n'), null);
+  assert.equal(check('$$\nx=1 \\text{ for all } y,\\ \\mathrm{sqrt}\n$$\n'), null);
+  assert.equal(check('```math\n\\cdot\n```\n'), null);
+  // Currency is not a formula; an inline span that uses a command is.
+  assert.equal(check('It costs $5 and sqrt $6.\n'), null);
+  assert.deepEqual(check('Let $\\alpha cdot \\beta$ hold.\n'), { document: 'README.md', found: 'cdot' });
+  assert.deepEqual(check('```math\nx langle y\n```\n'), { document: 'README.md', found: 'langle' });
+  // A word that only contains a command name is not one.
+  assert.equal(check('$$\n\\mathrm{quadratic}+\\operatorname{fraction} x_{sqrtn}\n$$\n'), null);
+  // Lost JSON escapes: \beta → backspace, \rho → CR, \theta → tab (inside a formula).
+  assert.deepEqual(check('$$\n\beta\n$$\n'), { document: 'README.md', found: 'U+0008' });
+  assert.deepEqual(check('$$\n\rho\n$$\n'), { document: 'README.md', found: 'U+000D' });
+  assert.deepEqual(check('$$\n\theta\n$$\n'), { document: 'README.md', found: 'U+0009' });
+  // A tab in prose and CRLF line ends are text.
+  assert.equal(check('Item\twith a tab.\r\n'), null);
+  // Only Markdown documents are read: a build script's control characters are not this rule's concern.
+  assert.equal(check('printf "\x07"\n', 'verify.sh'), null);
+  // Panel latex-0112-r1. Font and text arguments hold words, nested or not, and a masked argument keeps tokens apart.
+  for (const valid of [
+    '$$\n\\mathtt{Nat.sqrt}\\,n \\le n\n$$\n',
+    '$$\n\\texttt{forall} + \\mathsf{frac}(x) + \\mathit{exists} + \\operatorname*{sqrt}\n$$\n',
+    '$$\nx \\text{ there exists a \\textbf{unique} solution}\n$$\n',
+    // A tab that indents rows is whitespace; a `%` comment is not a formula.
+    '$$\n\\begin{aligned}\n\ta &= b \\\\\n\tc &= d\n\\end{aligned}\n$$\n',
+    '```math\nx = y % use quad spacing here\n```\n',
+    // An escape sequence in a terminal transcript is not a lost backslash.
+    '```text\n\x1b[32mok\x1b[0m\n```\n',
+  ])
+    assert.equal(check(valid), null, JSON.stringify(valid));
+  assert.deepEqual(check('$$\nx\\text{ and }sqrt{2}\n$$\n'), { document: 'README.md', found: 'sqrt' });
+  // Inline formulas are read by their delimiters, not by a surviving command.
+  assert.deepEqual(check('Let $x neq 0$ hold.\n'), { document: 'README.md', found: 'neq' });
+  assert.deepEqual(check('Inline $$[u,v]=uv,qquad x$$ here.\n'), { document: 'README.md', found: 'qquad' });
+  assert.deepEqual(check('Let $A\times B$ be.\n'), { document: 'README.md', found: 'U+0009' });
+  // REPRODUCE.md is a placeholder the client replaces.
+  assert.equal(check('$$\nsqrt{x}\n$$\n\f', 'REPRODUCE.md'), null);
 });
 
 test('checks the source inventory and private URLs even without outreach before dispatch', async (t) => {
