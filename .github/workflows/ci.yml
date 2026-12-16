@@ -24,10 +24,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-        # A pull request runs Linux only; macOS runs for pushes to main and manual runs (and the release archives
-        # build on macOS for a tag, in standalone.yml). An exclusion only removes a combination.
+        # macOS runs only for a manual run: hosted macOS runners can be short of capacity, and a job no runner takes is
+        # cancelled, failing the commit's check. Linux runs for every push to main, pull request and manual run. (A
+        # release builds and checks its macOS archive on a hosted macOS runner, in release-darwin.yml.) An exclusion
+        # only removes a combination.
         exclude:
-          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}
+          - os: ${{ github.event_name != 'workflow_dispatch' && 'macos-15' || 'none' }}
     runs-on: ${{ matrix.os }}
     # Two lanes of about ten minutes each on a fast host; a hosted runner has fewer cores. The limit stops a hung job.
     timeout-minutes: 150

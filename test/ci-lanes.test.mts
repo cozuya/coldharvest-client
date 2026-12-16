@@ -171,10 +171,10 @@ test('the public workflow runs only on GitHub-hosted runners, for pushes and pul
   assert.equal((workflow.match(/^  \w+:\n/gm) ?? []).filter((x) => x === '  check:\n').length, 1);
   assert.match(workflow, /on:\n  push:\n    branches: \[main\]\n  pull_request:\n  workflow_dispatch:\n/);
   assert.match(workflow, /matrix:\n        os: \[ubuntu-24\.04, macos-15\]\n/);
-  // A pull request runs Linux only: macOS minutes count ten times on a private repository's allowance.
+  // macOS runs only for a manual run: a hosted macOS job no runner takes is cancelled and fails the commit's check.
   assert.match(
     workflow,
-    /\n        exclude:\n          - os: \$\{\{ github\.event_name == 'pull_request' && 'macos-15' \|\| 'none' \}\}\n/
+    /\n        exclude:\n          - os: \$\{\{ github\.event_name != 'workflow_dispatch' && 'macos-15' \|\| 'none' \}\}\n/
   );
   // The release archives build only inside the release pipeline or a manual run: a tag starts one pipeline.
   const standalone = fs.readFileSync(path.join(workflows, 'standalone.yml'), 'utf8');

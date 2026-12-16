@@ -1,10 +1,13 @@
 # Client CI
 
 `Client checks` (`.github/workflows/ci.yml`) runs on **GitHub-hosted runners only**: one `client-checks-<os>` job on
-each of `ubuntu-24.04` and `macos-15` for every push to `main` and a manual dispatch, and on `ubuntu-24.04` alone for a
-pull request (a macOS minute counts ten times against a private repository's allowance). Every job has a time limit. This
-repository is public, and a pull request (a fork's included) can change the workflow it runs, so no workflow may name
-a self-hosted runner; `test/ci-lanes.test.mts` checks every workflow for that. Pull requests get the read-only
+`ubuntu-24.04` for every push to `main`, pull request and manual dispatch, and on `macos-15` for a manual dispatch
+only. Hosted macOS runners can be short of capacity, and a job no runner takes is cancelled, which would fail the check
+of every push to `main`. To run the macOS checks, dispatch the workflow (for example on `main` before a release). A
+release builds and checks its macOS archive on a hosted macOS runner of its own (`release-darwin.yml`), independent of
+these checks. Every job has a time limit. This repository is public, and a pull request (a fork's included) can
+change the workflow it runs, so no workflow may name a self-hosted runner; `test/ci-lanes.test.mts` checks every
+workflow for that. Pull requests get the read-only
 `contents: read` token and no secrets. A newer push to a branch or pull request cancels its queued or running check;
 a rerun (attempt 2 or later) is in a group of its own.
 
@@ -12,8 +15,8 @@ On each runner, Node **24.12.0** then **current 24** run sequentially. Both must
 `pnpm check`, `pnpm format:test`, `pnpm test:integration` and source cleanliness/identity checks. A failed minimum
 lane still allows the current lane to provide diagnostics; any failed, skipped, cancelled or missing lane keeps the
 job from passing. Current 24 is resolved afresh by `setup-node` (`check-latest: true`). The job has a 150-minute
-deadline. The check names are `client-checks-ubuntu-24.04` and `client-checks-macos-15`; a pull request has only the
-first, so a branch rule for pull requests requires that one.
+deadline. The check names are `client-checks-ubuntu-24.04` and `client-checks-macos-15`; a push to `main` and a pull
+request have only the first, so a branch rule requires that one.
 
 Every run creates a private, short `/tmp/ch-client.*` directory, with separate local source clones, `node_modules`,
 build output, selected Node/npm/pnpm wrappers, pnpm stores, npm configuration/cache/prefix and temporary files for

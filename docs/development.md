@@ -230,8 +230,8 @@ Unit tests use six workers (a CI lane uses one per core on a smaller runner); pa
 process-isolated workers with one disposable Mongo replica set and separate database pairs per case.
 See [test performance and qualification](test-performance.md) for measured defaults and commands. CI runs `pnpm check`,
 `pnpm format:test` and `pnpm test:integration` on Node 24.12.0 and current 24.x, sequentially, on
-GitHub-hosted Linux and macOS runners for every push to `main`, and on Linux only for a pull request; see
-[CI](ci.md). The coupled suite
+GitHub-hosted Linux runners for every push to `main` and pull request, and on macOS as well when dispatched by hand;
+see [CI](ci.md). The coupled suite
 needs the private companion server and runs outside CI; CI does not claim that gate. Avoid running build/pack suites concurrently in one checkout.
 
 Contract tests consume the server-owned synthetic fixtures. The coupled suite checks exact private
