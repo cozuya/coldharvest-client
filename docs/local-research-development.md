@@ -2218,8 +2218,9 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `0ca0e92a62cb2bb3f6f8dc4459dda47ca34e5678`, tree
-`8a3c30ee1b5128b04987c4e178c122961e8755b2` (go-v2.58: `go --subfield`, #189). The previous pins were
+The current launch coupled pin is server `36645eb303a337fbd442e8faca8455c1ff993d10`, tree
+`5e22ec4dbfb570ed13789ab3b7f8429664bb05df` (go-v2.59: shared run history, prior human suggestions). The previous
+pins were `0ca0e92a62cb2bb3f6f8dc4459dda47ca34e5678` (go-v2.58: `go --subfield`, #189),
 `b1c9e3e0238fd6c929e35b845291c32ed5561994` (go-v2.57; the post-solve novelty check stages GPT-6.1 Terra, so
 `live-gate serve --novelty` checks Terra), `41378bb88805daaf6e199db8954901ad0ad2842c` (go-v2.57:
 Lean is the gate; fidelity labels), `abb8fabcc52acb3435e77024bc0c82ec8cb8c728` (go-v2.56: whether Lean can state a novelty attempt's problem), `dd46a415f87655a477ab132de62e8dc07d963ba4` (go-v2.55: maintenance windows and preferred-model access), `b6026524077f9238a2f4ddf1ff016cac3bfe6572` (go-v2.53: stage time estimates), `c10fe00a4bfa1bb335152f496eb4f86c5a403431` (go-v2.52: a stronger Lean statement passes when the catalog problem's
