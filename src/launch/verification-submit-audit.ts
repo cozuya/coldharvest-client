@@ -3,6 +3,7 @@
 // in-loop check and still be refused before its build.
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { commandAllowanceNativeComputationLimits } from '@coldharvest/contracts/go-v2';
 import { scratchDirectory, scratchFile } from '../providers/computation.ts';
 import { executionScratchDirectory, readPrivate } from '../providers/storage.ts';
 import { z } from 'zod';
@@ -25,6 +26,40 @@ export const approvedMainSchema = z.strictObject({
   source: z.string(),
 });
 
+/**
+ * CH-55352: the Lean sources a proof execution can deliver, the tighter of its capture's limits (from the prepared
+ * profile's computation limits; the capture keeps verification sources first) and the final check's. A missing or
+ * malformed profile value leaves the check's bound, and the per-file limit never exceeds the contract's.
+ */
+export function sourceEvidenceLimits(limits: unknown) {
+  const value = (name: string) => {
+    const found = limits && typeof limits === 'object' ? (limits as Record<string, unknown>)[name] : undefined;
+    return typeof found === 'number' && Number.isSafeInteger(found) && found > 0 ? found : undefined;
+  };
+  return {
+    fileBytes: Math.min(
+      value('maxFileBytes') ?? Number.POSITIVE_INFINITY,
+      commandAllowanceNativeComputationLimits.maxFileBytes
+    ),
+    files: Math.min(value('salvageFiles') ?? value('maxFiles') ?? Number.POSITIVE_INFINITY, maxVerificationSources),
+    bytes: Math.min(value('retainedBytes') ?? Number.POSITIVE_INFINITY, maxVerificationSourceBytes),
+  };
+}
+
+/** The proof instruction that states those limits, so generated data is split before it is checked. */
+export function sourceEvidenceInstruction(limits: unknown) {
+  const { fileBytes, files, bytes } = sourceEvidenceLimits(limits);
+  return (
+    'The final check receives a Lean file only up to ' +
+    byteSize(fileBytes) +
+    ', and at most ' +
+    files +
+    ' Lean files and ' +
+    byteSize(bytes) +
+    ' in all: split generated data, such as a large certificate, into modules within those limits.'
+  );
+}
+
 /** Shown at most this many files' findings; the rest are counted. */
 const shownFindings = 12;
 const maxEntries = 20_000;
@@ -35,9 +70,12 @@ const maxEntries = 20_000;
  * are those the final capture would treat as project modules, within its module count and project byte budget.
  * The model can still write to the directory while it is read: every directory and file is opened pinned, without
  * following a link, and a file is read only if it is still a regular file within the budget. A tree the capture
- * would refuse by its shape or size is left to the capture: this check reports only what the audit would refuse.
+ * would refuse by its shape is left to the capture. Its size is not (the owner's CH-55352, a 6.4 MB generated
+ * certificate the capture dropped after a paid hour): a Lean file over the per-file limit, and more Lean files or
+ * bytes than the execution can deliver (`sourceEvidenceLimits` of its profile's computation limits) are named too.
  */
-export async function submittedSourceFindings(executionDirectory: string): Promise<string[]> {
+export async function submittedSourceFindings(executionDirectory: string, profileLimits?: unknown): Promise<string[]> {
+  const limits = sourceEvidenceLimits(profileLimits);
   const scratch = executionScratchDirectory(path.dirname(executionDirectory), path.basename(executionDirectory));
   // The scratch directory itself is opened without following a link, as the final capture opens it.
   const info = await fs.lstat(scratch).catch(() => null);
@@ -72,7 +110,7 @@ export async function submittedSourceFindings(executionDirectory: string): Promi
             continue;
           }
           modules.push({ relativePath, parts: childParts });
-          if (modules.length >= maxVerificationSources) {
+          if (modules.length > limits.files) {
             partial = true;
             break walk;
           }
@@ -85,19 +123,53 @@ export async function submittedSourceFindings(executionDirectory: string): Promi
     }
   }
   const findings: string[] = [];
+  if (modules.length > limits.files) {
+    findings.push(
+      'The project has more than ' +
+        limits.files +
+        ' Lean files, and the final check receives at most ' +
+        limits.files +
+        '. Merge small modules or remove unused ones.'
+    );
+    modules.length = limits.files;
+  }
   // V3: the approved main file is checked against its approved text, as the final table check would refuse it.
   const approved = await readPrivate(executionDirectory, approvedMainFile)
     .then((text) => approvedMainSchema.parse(JSON.parse(text)))
     .catch(() => null);
   let mainSeen = false;
-  let budget = maxVerificationSourceBytes;
+  let budget = limits.bytes;
+  // Past the byte budget, each later file's size is still compared with the per-file limit, unread.
+  let exhausted = false;
   for (const { relativePath, parts } of modules.sort((a, b) => (a.relativePath < b.relativePath ? -1 : 1))) {
-    const bytes = await readPinned(root, parts, budget);
-    if (bytes === 'over') {
+    const read = await readPinned(root, parts, exhausted ? 0 : budget);
+    if (read === null) continue;
+    const size = typeof read === 'number' ? read : read.byteLength;
+    if (size > limits.fileBytes)
+      findings.push(
+        relativePath +
+          ': ' +
+          size.toLocaleString('en-US') +
+          ' bytes is over the ' +
+          byteSize(limits.fileBytes) +
+          ' evidence limit for one Lean file, so the final check would never receive it. Split it into modules of at most ' +
+          byteSize(limits.fileBytes) +
+          ' each.'
+      );
+    if (exhausted) continue;
+    if (typeof read === 'number') {
       partial = true;
-      break;
+      exhausted = true;
+      findings.push(
+        'The Lean files together are over the ' +
+          byteSize(limits.bytes) +
+          ' the final check receives for a project (reached at ' +
+          relativePath +
+          '). Make generated data smaller.'
+      );
+      continue;
     }
-    if (!bytes) continue;
+    const bytes = read;
     budget -= bytes.byteLength;
     if (approved && relativePath === approved.relativePath) {
       mainSeen = true;
@@ -124,14 +196,25 @@ export async function submittedSourceFindings(executionDirectory: string): Promi
   return findings;
 }
 
-/** A regular file's bytes, read through a pinned no-follow handle and never past `limit`; 'over' past it. */
-async function readPinned(root: string, parts: readonly Buffer[], limit: number): Promise<Buffer | null | 'over'> {
+/** A limit as a person reads it, never rounded: `4 MiB`, `512 KiB`, `1,000,000 bytes`. */
+const byteSize = (bytes: number) =>
+  bytes % (1024 * 1024) === 0
+    ? bytes / (1024 * 1024) + ' MiB'
+    : bytes % 1024 === 0
+      ? bytes / 1024 + ' KiB'
+      : bytes.toLocaleString('en-US') + ' bytes';
+
+/**
+ * A regular file's bytes, read through a pinned no-follow handle and never past `limit`; past it, only its size.
+ * Null when it cannot be read as a regular file.
+ */
+async function readPinned(root: string, parts: readonly Buffer[], limit: number): Promise<Buffer | number | null> {
   const handle = await scratchFile(root, parts).catch(() => null);
   if (!handle) return null;
   try {
     const info = await handle.stat();
     if (!info.isFile()) return null;
-    if (info.size > limit) return 'over';
+    if (info.size > limit) return info.size;
     const buffer = Buffer.alloc(info.size + 1);
     let length = 0;
     while (length < buffer.byteLength) {
@@ -153,7 +236,7 @@ export function sourceAuditReply(findings: readonly string[]): string {
   const shown = findings.slice(0, shownFindings);
   return [
     'rejected',
-    'files: the final check runs this source audit on every Lean file before it builds anything, and these files fail it (check-lean.sh does not run it). The approved main file must also keep the approved text (approvedMain) apart from its added imports, helpers before the main theorem, and the proof in place of its sorry:',
+    'files: the final check runs this source audit on every Lean file before it builds anything, and these files fail it or its evidence limits (check-lean.sh checks neither). The approved main file must also keep the approved text (approvedMain) apart from its added imports, helpers before the main theorem, and the proof in place of its sorry:',
     ...shown.map((finding) => '  ' + finding),
     ...(findings.length > shown.length ? ['  … ' + (findings.length - shown.length) + ' more files not shown.'] : []),
     'Fix every listed file, check it again with check-lean.sh, and submit again.',

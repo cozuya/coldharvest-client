@@ -239,7 +239,8 @@ input.on('line', (line): void => {
       inspecting = true;
       void import('./verification-submit-audit.ts')
         .then(async ({ sourceAuditReply, submittedSourceFindings }) => {
-          const findings = await submittedSourceFindings(directory);
+          // CH-55352: the evidence limits are the ones this execution's capture applies.
+          const findings = await submittedSourceFindings(directory, prepared.request.task.profile?.computation?.limits);
           return findings.length ? sourceAuditReply(findings) : null;
         })
         // An audit that cannot run does not hold the submission back: the final checker audits it in any case.

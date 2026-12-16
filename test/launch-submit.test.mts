@@ -1070,6 +1070,40 @@ test('#179: research text with a decoded LaTeX escape is sent back twice, then a
     ]);
 });
 
+test('CH-55352: submit refuses a Lean file over the execution’s per-file evidence limit, read from its profile', async () => {
+  const f = await nativeFixture(roots, 'anthropic');
+  const executions = path.join(f.root, 'v1', 'executions');
+  const directory = path.join(executions, f.request.executionId);
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const request = structuredClone(f.request) as any;
+  request.task.launch.outputRole = 'formalize';
+  request.task.launch.grammar = modelOutputGrammar('formalize', 'anthropic', request.task.model.mode);
+  // A smaller limit than the contract's 4 MiB, so the case stays small: the profile's own limit is the one applied.
+  request.task.profile = { ...request.task.profile, computation: { limits: { maxFileBytes: 1024 * 1024 } } };
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  const scratch = path.join(f.root, 'v1', 'scratch', f.request.executionId);
+  await fs.mkdir(scratch, { recursive: true });
+  // A generated certificate, as the owner's ShortData.lean was: valid Lean, one module, too large to keep.
+  const data = (count: number) => 'module\n\npublic def table : List Nat := [' + '7, '.repeat(count) + '0]\n';
+  await fs.writeFile(path.join(scratch, 'Data.lean'), data(500_000));
+  await fs.writeFile(path.join(scratch, 'Main.lean'), 'module\n\ntheorem main : True := trivial\n');
+  const output = { kind: 'formalize', summary: 'Synthetic proof.', files: ['Data.lean', 'Main.lean'] };
+  const [refused] = await exchangeInTurn(directory, [call(1, output)]);
+  assert.equal(refused!.result.isError, true, JSON.stringify(refused));
+  const text: string = refused!.result.content[0].text;
+  assert.match(text, /^rejected\nfiles: the final check runs this source audit .* fail it or its evidence limits/u);
+  assert.match(
+    text,
+    /\n {2}Data\.lean: 1,500,043 bytes is over the 1 MiB evidence limit for one Lean file, so the final check would never receive it\. Split it into modules of at most 1 MiB each\.\n/u
+  );
+  assert.doesNotMatch(text, /Main\.lean/u);
+  // Split within the limit, the same submission is accepted.
+  await fs.writeFile(path.join(scratch, 'Data.lean'), data(200_000));
+  await fs.writeFile(path.join(scratch, 'Data2.lean'), data(200_000));
+  const [accepted] = await exchangeInTurn(directory, [call(2, output)]);
+  assert.equal(accepted!.result.isError, undefined, JSON.stringify(accepted));
+});
+
 test('verify V1 (CH-119): submit refuses a formalizer project that fails the source audit, in the checker’s words', async () => {
   const f = await nativeFixture(roots, 'anthropic');
   const executions = path.join(f.root, 'v1', 'executions');

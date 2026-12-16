@@ -40,7 +40,11 @@ import {
   withApprovedMain,
 } from '../src/launch/verification-proof.ts';
 import { retainVerificationJson, spendMinimumFile, spendMinimumLabel } from '../src/launch/verification-phase.ts';
-import { approvedMainFile, submittedSourceFindings } from '../src/launch/verification-submit-audit.ts';
+import {
+  approvedMainFile,
+  sourceEvidenceInstruction,
+  submittedSourceFindings,
+} from '../src/launch/verification-submit-audit.ts';
 import { verificationModuleName, verificationSha256 } from '../src/launch/verification-snapshot.ts';
 import { VerificationProofSetupError } from '../src/launch/verification-scratch.ts';
 import { VerificationDraftError } from '../src/launch/verification-checker.ts';
@@ -397,6 +401,85 @@ test('V3: the submit tool refuses a main file that departs from the approved tex
   assert.deepEqual(await submittedSourceFindings(execution), [
     'CH/Main.lean: the approved main file is missing. Restore it from approvedMain.',
   ]);
+});
+
+test('CH-55352: the submit audit names the evidence limits a project breaks, not only the source audit', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-size-submit-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const execution = path.join(root, 'executions', 'e1');
+  const scratch = path.join(root, 'scratch', 'e1');
+  await fs.mkdir(execution, { recursive: true, mode: 0o700 });
+  await fs.mkdir(scratch, { recursive: true });
+  const module = (bytes: number) => {
+    const head = 'module\n\n-- ';
+    return head + 'x'.repeat(bytes - head.length - 1) + '\n';
+  };
+  // Without a profile limit, the contract's 4 MiB applies; a limit above it never raises it.
+  await fs.writeFile(path.join(scratch, 'Data.lean'), module(4 * 1024 * 1024 + 1));
+  const over =
+    'Data.lean: 4,194,305 bytes is over the 4 MiB evidence limit for one Lean file, so the final check would never receive it. Split it into modules of at most 4 MiB each.';
+  assert.deepEqual(await submittedSourceFindings(execution), [over]);
+  assert.deepEqual(await submittedSourceFindings(execution, { maxFileBytes: 64 * 1024 * 1024 }), [over]);
+  await fs.writeFile(path.join(scratch, 'Data.lean'), module(4 * 1024 * 1024));
+  assert.deepEqual(await submittedSourceFindings(execution), []);
+  // A profile's smaller limit is the one applied.
+  assert.deepEqual(await submittedSourceFindings(execution, { maxFileBytes: 512 * 1024 }), [
+    'Data.lean: 4,194,304 bytes is over the 512 KiB evidence limit for one Lean file, so the final check would never receive it. Split it into modules of at most 512 KiB each.',
+  ]);
+  // More bytes in all than the final check receives: named where the budget ran out.
+  for (const name of ['B.lean', 'C.lean', 'D.lean', 'E.lean'])
+    await fs.writeFile(path.join(scratch, name), module(4 * 1024 * 1024));
+  assert.deepEqual(await submittedSourceFindings(execution), [
+    'The Lean files together are over the 16 MiB the final check receives for a project (reached at E.lean). Make generated data smaller.',
+  ]);
+  for (const name of ['B.lean', 'C.lean', 'D.lean', 'E.lean', 'Data.lean']) await fs.rm(path.join(scratch, name));
+  // More Lean files than the final check receives.
+  for (let index = 0; index <= 256; index++)
+    await fs.writeFile(
+      path.join(scratch, 'M' + index + '.lean'),
+      'module\n\ntheorem t' + index + ' : True := trivial\n'
+    );
+  assert.deepEqual(await submittedSourceFindings(execution), [
+    'The project has more than 256 Lean files, and the final check receives at most 256. Merge small modules or remove unused ones.',
+  ]);
+  for (let index = 0; index <= 256; index++) await fs.rm(path.join(scratch, 'M' + index + '.lean'));
+  // A profile's tighter capture limits apply, stated exactly. A file over the remaining budget is named for the
+  // per-file limit too, and a later file is still compared with it, unread.
+  const tight = { maxFileBytes: 1_000_000, retainedBytes: 1024 * 1024, maxFiles: 8, salvageFiles: 8 };
+  await fs.writeFile(path.join(scratch, 'A.lean'), module(1_500_000));
+  await fs.writeFile(path.join(scratch, 'B.lean'), module(700_000));
+  await fs.writeFile(path.join(scratch, 'C.lean'), module(1_200_000));
+  const perFile = (name: string, size: string) =>
+    name +
+    ': ' +
+    size +
+    ' bytes is over the 1,000,000 bytes evidence limit for one Lean file, so the final check would never receive it. Split it into modules of at most 1,000,000 bytes each.';
+  assert.deepEqual(await submittedSourceFindings(execution, tight), [
+    perFile('A.lean', '1,500,000'),
+    'The Lean files together are over the 1 MiB the final check receives for a project (reached at A.lean). Make generated data smaller.',
+    perFile('C.lean', '1,200,000'),
+  ]);
+  for (const name of ['A.lean', 'B.lean', 'C.lean']) await fs.rm(path.join(scratch, name));
+  // The capture keeps salvageFiles files, or maxFiles from a profile without it.
+  for (const name of ['P.lean', 'Q.lean', 'R.lean', 'S.lean']) await fs.writeFile(path.join(scratch, name), module(64));
+  assert.deepEqual(await submittedSourceFindings(execution, { maxFiles: 2, salvageFiles: 3 }), [
+    'The project has more than 3 Lean files, and the final check receives at most 3. Merge small modules or remove unused ones.',
+  ]);
+  assert.match(
+    (await submittedSourceFindings(execution, { maxFiles: 3 }))[0]!,
+    /^The project has more than 3 Lean files/u
+  );
+  // Malformed profile values leave the final check's bounds.
+  assert.deepEqual(await submittedSourceFindings(execution, { maxFiles: 0, retainedBytes: '9', maxFileBytes: -1 }), []);
+  // The proof instruction states the same limits.
+  assert.equal(
+    sourceEvidenceInstruction(tight),
+    'The final check receives a Lean file only up to 1,000,000 bytes, and at most 8 Lean files and 1 MiB in all: split generated data, such as a large certificate, into modules within those limits.'
+  );
+  assert.equal(
+    sourceEvidenceInstruction(undefined),
+    'The final check receives a Lean file only up to 4 MiB, and at most 256 Lean files and 16 MiB in all: split generated data, such as a large certificate, into modules within those limits.'
+  );
 });
 
 const reviewInput = (typeRepresentation: string) =>

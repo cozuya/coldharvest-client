@@ -2712,6 +2712,11 @@ test('an unresolved proof offers a separate verification under the current provi
   assert.deepEqual(proofProviders, ['anthropic']);
   const proofRequest = f.requests.find(({ task }) => task.launch.outputRole === 'formalize');
   assert.match(proofRequest?.system ?? '', /∃ n : Nat, ∃ _h : 1 ≤ n, True/u);
+  // CH-55352: the proof prompt states the evidence limits of the profile it runs under.
+  assert.match(
+    proofRequest?.system ?? '',
+    / The final check receives a Lean file only up to 4 MiB, and at most 256 Lean files and 16 MiB in all: split generated data, such as a large certificate, into modules within those limits\./u
+  );
   const oldReceipt = path.join(saved, 'proof-1', 'proof-receipt.json');
   const originalReceipt = await fs.readFile(oldReceipt, 'utf8');
   assert.equal(JSON.parse(originalReceipt).receipt.spendMicrousd, null);
