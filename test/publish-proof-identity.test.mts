@@ -237,7 +237,7 @@ test('a Linux compiled tree matches the 2959b5b receipt across conventional buil
   assert.equal(await matchesLegacyLinuxCompiledTree(root, legacy, t.signal), false);
 });
 
-test('publication certification reuses the legacy Linux receipt and captures a stopped audit', {
+test('publication checks legacy Linux receipts, stopped audits and retries of a Mac-verified export', {
   skip: process.platform !== 'linux',
 }, async (t) => {
   await promisify(execFile)(

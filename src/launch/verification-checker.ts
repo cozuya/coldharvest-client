@@ -143,7 +143,10 @@ type CheckOptions = {
   signatureTimeoutMs?: number;
   macBinding?: MacVerificationBinding;
   macRecoveryRoot?: string;
-  publicationReceipt?: { compiledSha256: string; checker: LocalEvidence; onMismatch: () => Promise<void> };
+  publicationReceipt?: { checker: LocalEvidence; onMismatch: () => Promise<void> } & (
+    | { compiledSha256: string }
+    | { proofExportSha256: string; matches: (compiledSha256: string) => Promise<boolean> }
+  );
   citedBinders?: number[][] | undefined;
   /** V3: the approved expression table, so a changed definition is named in the cause. Unused unless it hashes to the frozen digest. */
   approvedTypeRepresentation?: string | undefined;
@@ -966,7 +969,10 @@ export async function checkVerificationProject(
       driver,
       options.toolchain,
       options.limitPublicationResources
-        ? { kind: 'readerBuild', verificationSettings: !!options.publicationReceipt }
+        ? {
+            kind: 'readerBuild',
+            verificationSettings: !!options.publicationReceipt && 'compiledSha256' in options.publicationReceipt,
+          }
         : { kind: 'build', draft: false },
       options.signal,
       undefined,
@@ -1006,19 +1012,41 @@ export async function checkVerificationProject(
     };
     if (options.publicationReceipt && options.limitPublicationResources) {
       const receipt = options.publicationReceipt;
-      const legacyMatch =
-        compiled !== receipt.compiledSha256 &&
-        options.toolchain.pin?.platform === 'linux' &&
-        (await matchesLegacyLinuxCompiledTree(compiledDirectory, receipt.compiledSha256, options.signal).catch(
-          () => false
-        ));
+      // Only historical verification receipts allow permission normalization. A publication retry
+      // must match the exact Linux reader build and export, even for a Mac-origin proof.
+      const legacy = 'compiledSha256' in receipt;
+      const matches = legacy
+        ? compiled === receipt.compiledSha256 ||
+          (options.toolchain.pin?.platform === 'linux' &&
+            (await matchesLegacyLinuxCompiledTree(compiledDirectory, receipt.compiledSha256, options.signal).catch(
+              () => false
+            )))
+        : options.toolchain.pin?.platform === 'linux' && (await receipt.matches(compiled));
       options.signal.throwIfAborted();
-      if (compiled === receipt.compiledSha256 || legacyMatch) {
-        const fingerprint = await exportCheckedTree(project, options, frozen, sources, receipt.checker.declarations);
-        if (!fingerprint) return fail('The pinned exporter could not fingerprint the previously checked tree.');
+      if (matches) {
+        const fingerprint = await exportCheckedTree(
+          project,
+          options,
+          frozen,
+          sources,
+          receipt.checker.declarations
+        ).catch((error: unknown) => {
+          options.signal.throwIfAborted();
+          if (legacy) throw error;
+          // The full declaration audit identifies export roots independently of the retry helper.
+          return null;
+        });
         const changed = await sameCompiled();
         if (changed) return changed;
         if (!(await exact())) return fail('The Lean sources changed while exporting the checked tree.');
+        if (!fingerprint || (!legacy && receipt.proofExportSha256 !== fingerprint)) {
+          if (legacy) return fail('The pinned exporter could not fingerprint the previously checked tree.');
+          return {
+            ...result,
+            compiledMismatch: true as const,
+            cause: 'The rebuilt proof export could not be matched to the publication check.',
+          };
+        }
         return {
           ...result,
           status: 'passed' as const,
@@ -1028,11 +1056,13 @@ export async function checkVerificationProject(
           reusedCompiled: true as const,
         };
       }
-      return {
-        ...result,
-        compiledMismatch: true as const,
-        cause: 'The rebuilt tree differs from the passing receipt.',
-      };
+      if (legacy)
+        return {
+          ...result,
+          compiledMismatch: true as const,
+          cause: 'The rebuilt tree differs from the passing receipt.',
+        };
+      // The first publication or a different build needs a normal full check on this same tree.
     }
     await options.onProgress?.('declaration audit');
     const {

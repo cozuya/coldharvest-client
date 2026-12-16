@@ -111,17 +111,18 @@ export async function certifyPublicationProof(
       [...sourcePaths].sort().map((source) => ({ module: verificationModuleName(source) })),
       verificationMacLeanPin
     );
-    // A Linux fresh certification rechecks the proof and axioms from source.
-    // Compiled evidence can only be reused with the original platform's pin.
-    const freshLinuxFromMac =
+    // Cross-platform reuse requires a prior full Linux certification of this exact Linux build,
+    // with a fresh export matching the Mac receipt. The Mac compiled digest never qualifies.
+    const retry = publicationReceipt && 'proofExportSha256' in publicationReceipt ? publicationReceipt : undefined;
+    const linuxFromMac =
       toolchain.pin?.platform === 'linux' &&
-      !replay.reusedCompiled &&
+      (!replay.reusedCompiled || retry?.proofExportSha256 === replay.proofExportSha256) &&
       replay.toolchain.lean === check.toolchain.lean &&
       replay.toolchain.mathlib === check.toolchain.mathlib &&
       replay.toolchain.manifestSha256 === check.toolchain.manifestSha256 &&
       check.toolchain.toolchainSha256 === verificationSha256(macConfig['TOOLCHAIN.json']);
     if (
-      (!sameToolchain && !freshLinuxFromMac) ||
+      (!sameToolchain && !linuxFromMac) ||
       replay.checker.mainTypeSha256 !== check.checker.mainTypeSha256 ||
       !check.statement ||
       approval.elaboratedType !== check.statement.elaboratedType ||
@@ -138,6 +139,8 @@ export async function certifyPublicationProof(
       compiledSha256: replay.compiledSha256,
       proofExportSha256: replay.proofExportSha256,
       reusedCompiled: replay.reusedCompiled === true,
+      // Only a matching original verification receipt can replace the final package build.
+      skipPackageBuild: sameToolchain && replay.reusedCompiled === true && !retry,
     };
   } finally {
     await fs.rm(leanPath, { recursive: true, force: true });

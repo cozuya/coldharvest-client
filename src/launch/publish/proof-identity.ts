@@ -6,7 +6,8 @@ import {
   verificationTypeDigest,
   type VerificationCheck,
 } from '@coldharvest/contracts/go-v2';
-import { readPrivateBytes } from '../../providers/storage.ts';
+import { privateDirectory, readPrivateBytes } from '../../providers/storage.ts';
+import { publishImmutable } from '../../persistence/atomic-file.ts';
 import {
   auditReport,
   previousSignatureAuditDrivers,
@@ -20,7 +21,13 @@ import type { readBoundRound } from '../verification-delivery.ts';
 import { verifiedKernelLog } from '../verification-export.ts';
 import { verificationCommandLog } from '../verification-runner.ts';
 import { auditVerificationSource, verificationModuleName, verificationSha256 } from '../verification-snapshot.ts';
-import { verificationLeanPin, verificationMathlibPin, type VerificationLeanPin } from '../verification-pins.ts';
+import {
+  verificationLeanPin,
+  verificationMacLeanPin,
+  verificationMathlibPin,
+  type VerificationLeanPin,
+} from '../verification-pins.ts';
+import type { VerificationToolchain } from '../verification-toolchain.ts';
 
 type Round = NonNullable<Awaited<ReturnType<typeof readBoundRound>>>;
 type Decision =
@@ -28,20 +35,35 @@ type Decision =
   | { kind: 'compiled'; round: Round; digest: string }
   | { kind: 'export'; fingerprint: string };
 
+type ProofEvidence = {
+  round: Round | null;
+  check: VerificationCheck;
+  receiptSha256: string;
+  frozen: Pick<FrozenVerificationType, 'typeRepresentationSha256' | 'instanceElision'>;
+  checkerSourceSha256: string | undefined;
+  sourcePaths: readonly string[];
+  verifiedProofExport?: string | undefined;
+  /** V3: the client-derived module-form table the passing proof was held to, when not the frozen one. */
+  moduleTypeRepresentation?: string | undefined;
+};
+
 export async function publicationProofIdentity(
   root: string,
-  evidence: {
-    round: Round | null;
-    check: VerificationCheck;
-    receiptSha256: string;
-    frozen: Pick<FrozenVerificationType, 'typeRepresentationSha256' | 'instanceElision'>;
-    checkerSourceSha256: string | undefined;
-    sourcePaths: readonly string[];
-    verifiedProofExport?: string | undefined;
-    /** V3: the client-derived module-form table the passing proof was held to, when not the frozen one. */
-    moduleTypeRepresentation?: string | undefined;
-  },
+  evidence: ProofEvidence,
   installedPinsMatch: () => Promise<boolean>,
+  signal: AbortSignal,
+  pin?: VerificationLeanPin
+): Promise<Decision> {
+  const archived = await archivedProofIdentity(root, evidence, signal, pin);
+  if (archived.kind !== 'full' && !(await installedPinsMatch()))
+    return { kind: 'full', reason: 'the installed toolchain, Mathlib manifest or leanchecker differs' };
+  return archived;
+}
+
+// Validating a saved proof under its original pin never attests to the installed host.
+async function archivedProofIdentity(
+  root: string,
+  evidence: ProofEvidence,
   signal: AbortSignal,
   pin?: VerificationLeanPin
 ): Promise<Decision> {
@@ -212,10 +234,76 @@ export async function publicationProofIdentity(
     signal.throwIfAborted();
     return full('a checked source, log or receipt could not be compared');
   }
-  if (!(await installedPinsMatch())) return full('the installed toolchain, Mathlib manifest or leanchecker differs');
   if (!verifiedProofExport && !round.proofExportSha256)
     return { kind: 'compiled', round, digest: round.compiledSha256 };
   if (verifiedProofExport && verifiedProofExport === round.proofExportSha256)
     return { kind: 'export', fingerprint: verifiedProofExport };
   return full('the proof-export certificate differs from the passing receipt');
+}
+
+/** A Linux publication check can be reused only after validating the original Mac receipt and
+ * installing and checking the pinned Linux toolchain. No file supplies a digest to the checker:
+ * derive every byte of the expected receipt from the selection and a fresh, isolated Linux build. */
+export async function linuxPublicationRetry(
+  workParent: string,
+  root: string,
+  evidence: ProofEvidence,
+  toolchain: Pick<VerificationToolchain, 'directory' | 'pin' | 'evidence'>,
+  version: string,
+  signal: AbortSignal
+) {
+  signal.throwIfAborted();
+  if (
+    toolchain.pin !== verificationLeanPin ||
+    !evidence.round ||
+    !evidence.verifiedProofExport ||
+    !evidence.check.attemptId ||
+    !evidence.check.id ||
+    !version
+  )
+    return;
+  const original = await archivedProofIdentity(root, evidence, signal, verificationMacLeanPin);
+  if (original.kind !== 'export') return;
+  // publicationReplayToolchain just checked this immutable inventory against the complete
+  // runtime and dependency trees. Reinstallations under identical release pins can differ.
+  const inventory = await readPrivateBytes(toolchain.directory, 'INSTALLATION-SHA256', 512).catch(() => null);
+  signal.throwIfAborted();
+  if (!inventory || !/^lean [a-f0-9]{64}\nmathlib [a-f0-9]{64}\n$/u.test(inventory.toString('utf8'))) return;
+  const directory = path.join(workParent, 'linux-certifications');
+  const binding = {
+    format: 'coldharvest-linux-publication-v1',
+    version,
+    attemptId: evidence.check.attemptId,
+    checkId: evidence.check.id,
+    // Binds the approved statement, source manifest, checker, configuration and kernel logs.
+    receiptSha256: evidence.receiptSha256,
+    proofExportSha256: original.fingerprint,
+    auditSha256: verificationSha256(await readFile(new URL('../verification-audit.lean', import.meta.url))),
+    toolchain: toolchain.evidence,
+    installationSha256: verificationSha256(inventory),
+  };
+  const bytes = (compiledSha256: string) => Buffer.from(canonicalTransportJson({ ...binding, compiledSha256 }) + '\n');
+  const name = (receipt: Buffer) => verificationSha256(receipt) + '.json';
+  return {
+    checker: evidence.round.checker,
+    proofExportSha256: original.fingerprint,
+    async matches(compiledSha256: string) {
+      const expected = bytes(compiledSha256);
+      const saved = await readPrivateBytes(directory, name(expected), expected.length).catch(() => null);
+      signal.throwIfAborted();
+      return !!saved?.equals(expected);
+    },
+    async remember(certificate: { compiledSha256: string; proofExportSha256: string; reusedCompiled: boolean }) {
+      signal.throwIfAborted();
+      if (certificate.reusedCompiled || certificate.proofExportSha256 !== original.fingerprint) return;
+      try {
+        await privateDirectory(directory, true);
+        const receipt = bytes(certificate.compiledSha256);
+        await publishImmutable(directory, name(receipt), receipt);
+      } catch {
+        // A failed optional write only costs a full check on the next retry. Never replace an existing receipt.
+      }
+      signal.throwIfAborted();
+    },
+  };
 }

@@ -12,7 +12,7 @@ import { LaunchServiceError } from '../service.ts';
 import { TransportError } from '../../http.ts';
 import { requirePublicationAuthorRoute } from './route-preflight.ts';
 import { providerName } from '../../ui/names.ts';
-import { publicationProofIdentity } from './proof-identity.ts';
+import { linuxPublicationRetry, publicationProofIdentity } from './proof-identity.ts';
 import { verificationLeanPinFor } from '../verification-pins.ts';
 import { publicationPinsMatch } from '../verification-toolchain.ts';
 import type { StageUi } from '../../ui/stage.ts';
@@ -299,7 +299,7 @@ async function runLockedPublication(
   );
   let lane: PublicationLane | null = null;
   let compiledSha256: string | undefined;
-  let reuseKernel = false;
+  let skipPackageBuild = false;
   async function replayStep<T>(step: Promise<T>, checkSignal: AbortSignal): Promise<T> {
     try {
       return await step;
@@ -717,19 +717,24 @@ async function runLockedPublication(
       );
       const reused = 'Reusing the passing Lean check from ' + checked.check.checkedAt + ' (same sources and toolchain)';
       if (decision.kind === 'export') {
-        reuseKernel = true;
+        skipPackageBuild = true;
         await ui.line(reused);
         return decision.fingerprint;
       }
-      if (decision.kind === 'full') await ui.line('Running the full Lean check because ' + decision.reason + '.');
-      else
-        await ui.line('Rebuilding to compare the compiled tree with the passing receipt before exporting the proof.');
       toolchain = await publicationReplayToolchain(options.toolchainRoot, checked.check, signal, async (plan) => {
         await ui.line('Publication replay needs Lean ' + plan.lean + ' and Mathlib ' + plan.mathlib + '.');
         await ui.line('The installation uses about ' + plan.installedGiB + ' GiB.');
         await ui.path(plan.directory, 'Toolchain path:');
         return (await ui.confirm('Install the pinned Lean and Mathlib toolchain for publication?', signal)) === true;
       });
+      const retry =
+        decision.kind === 'full'
+          ? await linuxPublicationRetry(workParent, root, checked, toolchain, context.version, checkSignal)
+          : undefined;
+      if (retry) await ui.line('Rebuilding on Linux to check for a matching publication certificate.');
+      else if (decision.kind === 'full') await ui.line('Running the full Lean check because ' + decision.reason + '.');
+      else
+        await ui.line('Rebuilding to compare the compiled tree with the passing receipt before exporting the proof.');
       const certificate = await replayStep(
         certifyPublicationProof(
           root,
@@ -749,19 +754,31 @@ async function runLockedPublication(
                   );
                 },
               }
-            : undefined,
+            : retry && {
+                checker: retry.checker,
+                proofExportSha256: retry.proofExportSha256,
+                async matches(compiled) {
+                  const match = await retry.matches(compiled);
+                  if (!match) await ui.line('No matching Linux certificate. Running the full Lean check.');
+                  return match;
+                },
+                onMismatch: () => ui.line('The proof export could not be confirmed. Running the full Lean check.'),
+              },
           checked.moduleTypeRepresentation
         ),
         checkSignal
       );
-      reuseKernel = certificate.reusedCompiled;
-      if (reuseKernel) await ui.line(reused);
+      await retry?.remember(certificate);
+      skipPackageBuild = certificate.skipPackageBuild;
+      if (skipPackageBuild) await ui.line(reused);
+      else if (certificate.reusedCompiled)
+        await ui.line('The Linux build and proof export match the passing publication check.');
       compiledSha256 = certificate.compiledSha256;
       return certificate.proofExportSha256;
     },
     runner: {
       async run(root, _, checkSignal) {
-        if (reuseKernel) return { exitCode: 0 };
+        if (skipPackageBuild) return { exitCode: 0 };
         if (!toolchain || !compiledSha256) throw new Error('The independent proof certificate is unavailable.');
         await replayStep(verifyCertifiedPackage(root, compiledSha256, toolchain, checkSignal), checkSignal);
         return { exitCode: 0 };

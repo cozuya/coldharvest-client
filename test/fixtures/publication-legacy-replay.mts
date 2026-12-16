@@ -3,12 +3,12 @@ import { mock } from 'node:test';
 import { execFile } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { verificationCheckSchema } from '@coldharvest/contracts/go-v2';
 import type { FrozenVerificationType, VerificationLocalResult } from '../../src/launch/verification-checker.ts';
-import { verificationLeanPin } from '../../src/launch/verification-pins.ts';
+import { verificationLeanPin, verificationMacLeanPin } from '../../src/launch/verification-pins.ts';
 import { verificationSha256 as hash } from '../../src/launch/verification-snapshot.ts';
 
 type CapturedFile = { relativePath: string; sha256: string; byteLength: number; contents?: string; compression?: 'gzip' };
@@ -64,23 +64,38 @@ async function rebuildCoreProject(project: string, signal: AbortSignal) {
   }
 }
 
+let audit: string | undefined;
+let exported = '1'.padStart(64, '0');
+let compiledChange = false;
+let rootsUnavailable = false;
+let malformedRoots = false;
+const phases: string[] = [];
 const stub: typeof runner.runVerificationSandbox = async (project, _, __, action, signal) => {
+  phases.push(action.kind);
   switch (action.kind) {
     case 'readerBuild': {
+      if (audit) assert.equal(action.verificationSettings, false);
       if (realCoreRebuild) await rebuildCoreProject(project, signal);
       else {
         const built = path.join(project, '.lake/build/lib/lean');
         await mkdir(built, { recursive: true, mode: 0o700 });
         for (const file of fixture.compiled)
           await writeFile(path.join(built, file.name), Buffer.from(file.contents, 'base64'), { mode: 0o600 });
+        if (compiledChange) await writeFile(path.join(built, fixture.compiled[0]!.name), 'different build');
       }
       return { ...completed, args: ['/lean/bin/lake', 'build'] };
     }
     case 'exportRoots':
+      if (rootsUnavailable) return { ...completed, args: ['/lean/bin/lean'], exitCode: 1 };
+      if (malformedRoots) return { ...completed, args: ['/lean/bin/lean'], stdout: '{"truncated":' };
       return { ...completed, args: ['/lean/bin/lean'], stdout: '["main","restatement"]' };
     case 'export':
-      return { ...completed, args: ['/usr/bin/bash'], stdout: '1'.padStart(64, '0') + '  -\n' };
+      return { ...completed, args: ['/usr/bin/bash'], stdout: exported + '  -\n' };
+    case 'replay':
+      assert(audit);
+      return { ...completed, args: ['/lean/bin/leanchecker', ...action.modules] };
     case 'inspect':
+      if (audit) return { ...completed, args: ['/lean/bin/lean', '--run', '/audit.lean'], stdout: audit };
       return {
         ...completed,
         args: ['/lean/bin/lean', '--run', '/audit.lean'],
@@ -103,7 +118,9 @@ const stub: typeof runner.runVerificationSandbox = async (project, _, __, action
 mock.module('../../src/launch/verification-runner.ts', { namedExports: { ...runner, runVerificationSandbox: stub } });
 
 const { certifyPublicationProof, PublicationReplayFailure } = await import('../../src/launch/publish/replay.ts');
-const { publicationProofIdentity } = await import('../../src/launch/publish/proof-identity.ts');
+const { publicationProofIdentity, linuxPublicationRetry } = await import('../../src/launch/publish/proof-identity.ts');
+const { verificationProjectFiles } = await import('../../src/launch/verification-checker.ts');
+const { verifiedKernelLog } = await import('../../src/launch/verification-export.ts');
 const dir = await mkdtemp(path.join(os.tmpdir(), 'publication-legacy-replay-'));
 try {
   const root = path.join(dir, 'publication');
@@ -178,6 +195,7 @@ try {
     onMismatch: async () => assert.fail('the historical fixture receipt should be reused'),
   });
   assert.equal(certificate.reusedCompiled, true);
+  assert.equal(certificate.skipPackageBuild, true);
   assert.notEqual(certificate.compiledSha256, round.compiledSha256);
   await assert.rejects(certifyPublicationProof(root, sourcePaths, frozen, check, toolchain, signal), (error: unknown) => {
     assert.ok(error instanceof PublicationReplayFailure);
@@ -194,6 +212,128 @@ try {
     assert.equal(independent.declarationAudit.kernelOomKillObserved, false);
     return true;
   });
+
+  if (!realCoreRebuild) {
+    // Simulate a Mac-verified export and the Linux reader build using retained compiler output.
+    // No Docker, Lean installation, paid session or participant workspace is involved.
+    const original = exported;
+    const report = JSON.parse((await readFile(path.join(root, 'evidence/build.log'), 'utf8'))
+      .split('\nstdout:\n').at(-1)!.split('\nstderr:\n')[0]!);
+    audit = JSON.stringify({ ...report, exportRoots: ['main', 'restatement'] });
+    const macConfig = verificationProjectFiles([{ module: 'Main' }, { module: 'Verification' }], verificationMacLeanPin);
+    const macTool = { ...round.toolchain, toolchainSha256: hash(macConfig['TOOLCHAIN.json']) };
+    const kernel = verifiedKernelLog(round.checker.kernelReplay, original);
+    const update = async (name: string, bytes: Buffer) => {
+      await writeFile(path.join(root, name), bytes, { mode: 0o600 });
+      Object.assign(read(name), { byteLength: bytes.byteLength, sha256: hash(bytes) });
+    };
+    await update('TOOLCHAIN.json', macConfig['TOOLCHAIN.json']);
+    await update('evidence/kernel-check.log', kernel);
+    assert(check.checker);
+    const macCheck = {
+      ...check, toolchain: macTool,
+      checker: { ...check.checker, kernelReplay: command(round.checker.kernelReplay, 'evidence/kernel-check.log') },
+    };
+    const bytes = Buffer.from(JSON.stringify(macCheck));
+    await writeFile(path.join(root, 'evidence', 'verification.json'), bytes);
+    const evidence = {
+      round: { ...selected.round, toolchain: macTool, proofExportSha256: original },
+      check: macCheck, frozen, sourcePaths, receiptSha256: hash(bytes), verifiedProofExport: original,
+      checkerSourceSha256: read('evidence/checker.lean').sha256,
+    };
+    assert.equal((await publicationProofIdentity(root, evidence, async () => true, signal, verificationLeanPin)).kind, 'full');
+    const retryFor = (version = 'fixture') => linuxPublicationRetry(dir, root, evidence, toolchain, version, signal);
+    const install = (version: string) =>
+      writeFile(path.join(dir, 'INSTALLATION-SHA256'), 'lean ' + hash('runtime') + '\nmathlib ' + hash(version) + '\n', { mode: 0o600 });
+    assert.equal(await retryFor(), undefined);
+    await install('A');
+    const retry = await retryFor();
+    assert(retry);
+    let mismatches = 0;
+    const certify = async () => {
+      phases.length = 0;
+      const current = await retryFor();
+      assert(current);
+      return certifyPublicationProof(root, sourcePaths, frozen, macCheck, toolchain, signal, undefined, {
+        ...current, onMismatch: async () => { mismatches++; },
+      });
+    };
+    const full = ['readerBuild', 'inspect', 'replay', 'replay', 'export'];
+    const fast = ['readerBuild', 'exportRoots', 'export'];
+    const first = await certify();
+    assert.deepEqual(phases, full);
+    assert.equal(first.reusedCompiled, false);
+    assert.equal(first.skipPackageBuild, false);
+    await retry.remember({ ...first, proofExportSha256: hash('different') });
+    await retry.remember({ ...first, reusedCompiled: true });
+    assert.equal(await retry.matches(first.compiledSha256), false);
+    await retry.remember(first);
+    const again = await certify();
+    assert.deepEqual(phases, fast);
+    assert.deepEqual(again, { ...first, reusedCompiled: true });
+    assert.equal(again.skipPackageBuild, false);
+    const folder = path.join(dir, 'linux-certifications');
+    const [name] = await readdir(folder);
+    const entry = path.join(folder, name!);
+    await install('B');
+    assert.equal((await certify()).reusedCompiled, false);
+    assert.deepEqual(phases, full);
+    await install('A');
+    assert.equal(await (await retryFor('new-release'))!.matches(first.compiledSha256), false);
+    assert.equal(await retry.matches(hash('different')), false);
+    const other = { ...evidence, check: { ...macCheck, attemptId: id(66) } };
+    const rebound = await linuxPublicationRetry(dir, root, other, toolchain, 'fixture', signal);
+    assert.equal(await rebound!.matches(first.compiledSha256), false);
+    assert.equal(await linuxPublicationRetry(dir, root, { ...evidence, round: null }, toolchain, 'fixture', signal), undefined);
+    assert.equal(await linuxPublicationRetry(dir, root, evidence, { ...toolchain, pin: verificationMacLeanPin }, 'fixture', signal), undefined);
+    assert.equal(await linuxPublicationRetry(dir, root, { ...evidence, receiptSha256: hash('other') }, toolchain, 'fixture', signal), undefined);
+    const drift = { ...toolchain, evidence: { ...toolchain.evidence, manifestSha256: hash('drift') } };
+    const changed = await linuxPublicationRetry(dir, root, evidence, drift, 'fixture', signal);
+    assert.equal(await changed!.matches(first.compiledSha256), false);
+    // Even an available valid certificate cannot authorize a changed Linux build or proof.
+    compiledChange = true;
+    const changedBuild = await certify();
+    assert.equal(changedBuild.reusedCompiled, false);
+    assert.deepEqual(phases, full);
+    await retry.remember(changedBuild);
+    assert.equal((await readdir(folder)).length, 2);
+    assert.equal((await certify()).reusedCompiled, true);
+    assert.deepEqual(phases, fast);
+    compiledChange = false;
+    assert.equal((await certify()).reusedCompiled, true);
+    assert.deepEqual(phases, fast);
+    exported = hash('different export');
+    assert.equal((await certify()).reusedCompiled, false);
+    assert.equal(mismatches, 1);
+    assert.deepEqual(phases, [...fast, ...full]);
+    exported = original;
+    rootsUnavailable = true;
+    assert.equal((await certify()).reusedCompiled, false);
+    assert.deepEqual(phases, ['readerBuild', 'exportRoots', ...full]);
+    assert.equal(mismatches, 2);
+    rootsUnavailable = false;
+    malformedRoots = true;
+    assert.equal((await certify()).reusedCompiled, false);
+    assert.deepEqual(phases, ['readerBuild', 'exportRoots', ...full]);
+    assert.equal(mismatches, 3);
+    malformedRoots = false;
+    assert.equal((await stat(entry)).mode & 0o777, 0o600);
+    await chmod(entry, 0o644);
+    assert.equal(await retry.matches(first.compiledSha256), false);
+    await chmod(entry, 0o600);
+    await rename(entry, entry + '.old');
+    await symlink(entry + '.old', entry);
+    assert.equal(await retry.matches(first.compiledSha256), false);
+    await rm(entry);
+    await writeFile(entry, '{}', { mode: 0o600 });
+    assert.equal((await certify()).reusedCompiled, false);
+    assert.deepEqual(phases, full);
+    await retry.remember(first);
+    assert.equal(await readFile(entry, 'utf8'), '{}');
+    await writeFile(path.join(root, sourcePaths[0]!), 'changed source');
+    assert.equal(await retryFor(), undefined);
+    await assert.rejects(linuxPublicationRetry(dir, root, evidence, toolchain, 'fixture', AbortSignal.abort()), { name: 'AbortError' });
+  }
 } finally {
   await rm(dir, { recursive: true, force: true });
 }
