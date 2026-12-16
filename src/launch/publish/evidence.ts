@@ -386,13 +386,13 @@ export function publicationAttempts(entries: readonly NoveltyIndexEntry[]): Publ
  * #92: whether publish can take this attempt now (its latest checks qualify), for the next-step hints of verify
  * and novelty. The same rule as publish's own selection.
  */
-export function publicationNextCommand(entry: NoveltyIndexEntry): 'publish' | 'publish --all' | null {
+export function publicationNextCommand(entry: NoveltyIndexEntry): 'publish' | null {
   const ready = publicationAttempts([entry]).some(
     ({ latestVerification: verify, latestNovelty: novelty }) =>
       !!verify?.passed && !verify.needsRecheck && !!novelty && novelty.verdict !== 'prior_found'
   );
-  if (!ready) return null;
-  return entry.published?.length ? 'publish --all' : 'publish';
+  // `publish <selector>` offers a named result whether or not it was published before.
+  return ready ? 'publish' : null;
 }
 
 export const externalPublicationSource =

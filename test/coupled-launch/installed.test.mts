@@ -2730,7 +2730,10 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       firstRepo.topics.push(...proposed[1]!.split(', '));
       await fs.writeFile(fixture.repositories, JSON.stringify(created));
       const metadataRetry = await client.run(['publish', '--formalizer', 'openai']);
-      assert.match(metadataRetry, /No unpublished checked results/);
+      assert.match(
+        metadataRetry,
+        /Every checked result here was published before:\n- CH-1 \(attempt [0-9a-f-]+\) · .* · ch publish /
+      );
       const repaired = await repositories();
       assert.deepEqual(Object.keys(repaired), [repoKey]);
       assert.equal(repaired[repoKey]!.id, firstRepo.id);

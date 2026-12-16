@@ -95,6 +95,18 @@ test('novelty and publish draft accept the short selectors printed in hints', ()
   assert.deepEqual(command(['publish', 'draft', '9ef0e008']), { kind: 'publish', draftAttemptId: '9ef0e008' });
   assert.deepEqual(command(['publish', 'draft', 'ch-133']), { kind: 'publish', draftAttemptId: 'CH-133' });
   assert.match(usageError(['novelty', '9ef0e00']), /Usage: novelty/);
+  // 0.1.10 (the owner's CH-55532): publish takes the same selectors as verify and novelty.
+  assert.deepEqual(command(['publish', 'ch-55532']), { kind: 'publish', selector: 'CH-55532' });
+  assert.deepEqual(command(['publish', '9ef0e008', '--formalizer', 'openai']), {
+    kind: 'publish',
+    selector: '9ef0e008',
+    formalizer: 'openai',
+  });
+  assert.deepEqual(command(['publish', '--all']), { kind: 'publish', all: true });
+  assert.match(usageError(['publish', 'CH-1', '--all']), /--all` lists every result/);
+  assert.match(usageError(['publish', 'CH-1', 'CH-2']), /publish <CH-number, attempt ID or prefix>/);
+  assert.match(usageError(['publish', 'draft']), /publish draft <CH-number/);
+  assert.match(usageError(['publish', 'nope']), /Usage: publish|publish <CH-number/);
 });
 test('verify takes an optional exact catalog label or attempt ID and --yes', () => {
   const attemptId = '00000000-0000-4000-8000-0000000000ab';

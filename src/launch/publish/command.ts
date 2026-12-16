@@ -1,4 +1,11 @@
-import { publicationDraftHintSelector, verificationHintSelector } from '../verification-selector.ts';
+import {
+  attemptsForTarget,
+  isVerificationPrefix,
+  publicationDraftHintSelector,
+  targetSelectorLine,
+  verificationHintSelector,
+  verificationPrefixMatches,
+} from '../verification-selector.ts';
 import type { StageEstimateLine } from '../stage-estimates.ts';
 import { reviewPublicationReadme, savedScopeReviewSpend, preflightScopeReview } from './scope-review.ts';
 import { LaunchServiceError } from '../service.ts';
@@ -20,7 +27,7 @@ import { publicationHandoffEmail, savePublicationHandoff } from './handoff.ts';
 import type { LocalUi } from '../../ui/local.ts';
 import { privateDirectory } from '../../providers/storage.ts';
 import { ProviderError, type LaunchExecutor } from '../../providers/types.ts';
-import type { NoveltyIndex } from '../novelty-index.ts';
+import type { NoveltyIndex, NoveltyIndexEntry } from '../novelty-index.ts';
 import { checkedEvidenceWorkspace } from '../verification-workspace.ts';
 import type { LaunchSession, LaunchTask, LaunchWorkflow } from '../session.ts';
 import type { LaunchService } from '../service.ts';
@@ -54,7 +61,12 @@ import {
   publicationReplayToolchain,
   verifyCertifiedPackage,
 } from './replay.ts';
-import { acquirePublicationRecoveryLock, recoverConfirmedPublications } from './recovery.ts';
+import { PublicationHandoffError } from './record.ts';
+import {
+  acquirePublicationRecoveryLock,
+  publicationDraftPrefixMatches,
+  recoverConfirmedPublications,
+} from './recovery.ts';
 import { runPublication, type PublicationWorkflow } from './workflow.ts';
 import { usesClack } from '../../presenter.ts';
 import { isWslWindowsPath, wslWindowsDriveMessage } from '../../windows.ts';
@@ -75,6 +87,8 @@ interface PublicationOptions {
   defaultProvider: string | null;
   providers: readonly string[];
   showPublished?: boolean;
+  /** `publish <selector>`: CH-N, an attempt ID or a verification prefix. */
+  selector?: string;
   formalizer?: 'openai' | 'anthropic';
   usable(model: PublicationLane['profile']['model']): boolean;
   executor(task: LaunchTask, root: string): LaunchExecutor;
@@ -194,18 +208,64 @@ export async function publicationRunNumber(
   }
 }
 
+/**
+ * `publish <selector>`: the attempt IDs it names, or the line that says why it names none. It reads the same backfilled
+ * index the listing does. CH-N follows `attemptsForTarget` (#156); an ID must be in the index; a prefix must name one
+ * attempt among the index and the retained publication identities (`retained`, as `publish draft` reads them).
+ */
+export function resolvePublicationSelector(
+  selector: string,
+  entries: readonly NoveltyIndexEntry[],
+  commandName: string,
+  retained: readonly string[] = []
+): ReadonlySet<string> | string {
+  let ids: string[];
+  if (/^CH-/u.test(selector)) {
+    const numbered = attemptsForTarget(entries, selector);
+    const moved = targetSelectorLine(selector, numbered, commandName + ' publish');
+    if (moved) return moved;
+    ids = numbered.entries.map(({ attemptId }) => attemptId);
+  } else if (entries.some(({ attemptId }) => attemptId === selector)) ids = [selector];
+  else if (isVerificationPrefix(selector)) {
+    ids = verificationPrefixMatches(entries, selector).map(({ attemptId }) => attemptId);
+    if (new Set([...ids, ...retained]).size > 1)
+      return 'This selector matches more than one local attempt. Use a longer prefix or a full attempt ID.';
+  } else ids = [];
+  if (!ids.length)
+    return (
+      'Nothing to publish for ' +
+      selector +
+      '. No local attempt matches it. Check the CH number or attempt ID, or run ' +
+      commandName +
+      ' sync to refresh the local check history.'
+    );
+  return new Set(ids);
+}
+
 export async function runPublicationCommand(options: PublicationOptions) {
   await privateDirectory(options.root, true);
   const workParent = await fs.realpath(options.root);
   const recoveryParent = path.join(workParent, 'recovery');
   await privateDirectory(recoveryParent, true);
+  // A prefix must be unique among retained publication identities too, read under the lock as `publish draft` does.
+  let retained: readonly string[] = [];
+  if (options.selector && isVerificationPrefix(options.selector))
+    try {
+      retained = (
+        await publicationDraftPrefixMatches(recoveryParent, options.index, options.selector, options.signal)
+      ).map(({ attemptId }) => attemptId);
+    } catch (error) {
+      if (!(error instanceof PublicationHandoffError)) throw error;
+      await options.ui.line(error.message);
+      return EXIT.usage;
+    }
   const release = await acquirePublicationRecoveryLock(recoveryParent);
   if (!release) {
     await options.ui.line('Another publication is active for this account.');
     return EXIT.setup;
   }
   try {
-    return await runLockedPublication(options, workParent, recoveryParent);
+    return await runLockedPublication(options, workParent, recoveryParent, retained);
   } catch (error) {
     if (!(error instanceof PublicationReplayFailure)) throw error;
     await options.ui.line('Clean-copy publication verification failed. ' + error.message);
@@ -215,7 +275,12 @@ export async function runPublicationCommand(options: PublicationOptions) {
   }
 }
 
-async function runLockedPublication(options: PublicationOptions, workParent: string, recoveryParent: string) {
+async function runLockedPublication(
+  options: PublicationOptions,
+  workParent: string,
+  recoveryParent: string,
+  retained: readonly string[] = []
+) {
   const { context, ui, signal, index, service, receipt } = options;
   const readIndex = async () => index.readForVerification(await options.localPaths(), signal);
   let github: ReturnType<typeof connectPublicationGitHub> | undefined;
@@ -328,10 +393,24 @@ async function runLockedPublication(options: PublicationOptions, workParent: str
     authorRouteReady = true;
   }
   let toolchain: Awaited<ReturnType<typeof publicationReplayToolchain>> | undefined;
+  // 0.1.10 panel: a named result is resolved over the whole index with the rule verify, novelty and `publish draft`
+  // use (unlisted rows, renumbered and uncertain numbers, unique prefixes), before eligibility narrows anything.
+  let named: { selector: string; attemptIds: ReadonlySet<string> } | undefined;
+  if (options.selector) {
+    const resolved = resolvePublicationSelector(options.selector, await readIndex(), context.commandName, retained);
+    signal.throwIfAborted();
+    if (typeof resolved === 'string') {
+      await ui.line(resolved);
+      return EXIT.usage;
+    }
+    named = { selector: options.selector, attemptIds: resolved };
+  }
   const code = await runPublication({
     commandName: context.commandName,
     ...(options.stageEstimate && { stageEstimate: options.stageEstimate }),
     showPublished: Boolean(options.showPublished),
+    ...(named && { named }),
+    interactive: usesClack(context) && !!context.stdin?.isTTY,
     async readAttempts(_, selectedAttemptId) {
       const paths = await options.localPaths();
       const entries = selectedAttemptId

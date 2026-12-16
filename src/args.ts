@@ -58,6 +58,8 @@ export type Command =
       readonly kind: 'publish';
       readonly all?: boolean;
       readonly draftAttemptId?: string;
+      /** `publish <CH-N, attempt ID or prefix>`: only that target's attempts, published ones included. */
+      readonly selector?: string;
       readonly formalizer?: CommandProvider;
     }
   // #67 H03: writes, or rebuilds, the latest attempt's results folder from the service's public artifacts.
@@ -346,20 +348,25 @@ function commandFor(
       return ok({ kind: first });
     case 'publish': {
       if (!positionals.length) return ok({ kind: 'publish', ...(all && { all }), ...(formalizer && { formalizer }) });
-      if (
-        !all &&
-        !formalizer &&
-        positionals.length === 2 &&
-        positionals[0] === 'draft' &&
-        (idSchema.safeParse(positionals[1]).success ||
-          isVerificationPrefix(positionals[1]!) ||
-          /^CH-[1-9][0-9]{0,28}$/i.test(positionals[1]!))
-      )
-        return ok({
-          kind: 'publish',
-          draftAttemptId: /^CH-/i.test(positionals[1]!) ? positionals[1]!.toUpperCase() : positionals[1]!,
-        });
-      return fail('Use `publish` or `publish draft <attempt ID>`.');
+      const publishSelector = (value: string | undefined) =>
+        value !== undefined &&
+        (idSchema.safeParse(value).success || isVerificationPrefix(value) || /^CH-[1-9][0-9]{0,28}$/i.test(value))
+          ? /^CH-/i.test(value)
+            ? value.toUpperCase()
+            : value
+          : null;
+      if (positionals[0] === 'draft') {
+        const draft = positionals.length === 2 ? publishSelector(positionals[1]) : null;
+        if (!all && !formalizer && draft) return ok({ kind: 'publish', draftAttemptId: draft });
+      } else if (positionals.length === 1) {
+        const selector = publishSelector(positionals[0]);
+        if (selector && all)
+          return fail('`publish --all` lists every result; name a target without --all to publish only that one.');
+        if (selector) return ok({ kind: 'publish', selector, ...(formalizer && { formalizer }) });
+      }
+      return fail(
+        'Use `publish`, `publish <CH-number, attempt ID or prefix>` or `publish draft <CH-number, attempt ID or prefix>`.'
+      );
     }
     case 'go': {
       if (positionals.length > 1) return fail('`go` accepts at most one results path.');

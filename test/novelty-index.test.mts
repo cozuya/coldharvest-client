@@ -2235,13 +2235,10 @@ test('#92 B4: the novelty card says the verdict and gaps in fixed words, never a
     command: 'ch verify CH-40',
   });
   // #92: an attempt publish can already take is pointed at publish.
+  // 0.1.10: the hint names the result, which publish offers whether or not it was published before.
   assert.deepEqual(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish'), {
     label: 'Prepare a private GitHub repository',
-    command: 'ch publish',
-  });
-  assert.deepEqual(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish --all'), {
-    label: 'Prepare a private GitHub repository',
-    command: 'ch publish --all',
+    command: 'ch publish CH-40',
   });
   // Only a cited readable proof of the same result is a record. The other labels change nothing; prior_found still
   // refuses publication (as the server does), so it warns and never leads to verify.

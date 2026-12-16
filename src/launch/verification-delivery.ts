@@ -240,10 +240,7 @@ export function repairSeedStop(check: {
  * when the service holds none for the attempt (the entry lists its checks). One that found no earlier record, or one
  * that did, is not suggested again (the owner's CH-220193, 2026-12-13).
  */
-export function verifiedNextStep(
-  entry: NoveltyIndexEntry,
-  publishesElsewhere: boolean
-): 'publish' | 'publish --all' | 'novelty' | null {
+export function verifiedNextStep(entry: NoveltyIndexEntry, publishesElsewhere: boolean): 'publish' | 'novelty' | null {
   const publish = publishesElsewhere ? null : publicationNextCommand(entry);
   if (publish) return publish;
   return entry.noveltyCheck.length ? null : 'novelty';
@@ -1107,7 +1104,7 @@ async function publishVerificationResult(
               tone === 'warning'
                 ? 'Review the statement before preparing a private GitHub repository'
                 : 'Prepare a private GitHub repository',
-            command: name + ' ' + next,
+            command: name + ' publish ' + ((await options.attemptSelector?.()) ?? check.attemptId),
           });
         else if (tone === 'warning') await ui.outro?.('Review the statement and its assumptions before sharing.');
       }

@@ -26,6 +26,7 @@ import {
   publicationRunNumber,
   publicationJournalInventory,
   publicationWorkflowUi,
+  resolvePublicationSelector,
 } from '../src/launch/publish/command.ts';
 import { PassThrough } from 'node:stream';
 import { publicationHeadline } from '../src/launch/publish/presentation.ts';
@@ -2000,11 +2001,94 @@ test('publish hides published attempts and preselects an unpublished result even
   options.readAttempts = async () => [published];
   assert.equal(await runPublication(options), EXIT.ok);
   assert.equal(menus.length, 2);
-  assert.equal(lines.at(-1), 'No unpublished checked results. ch publish --all lists published ones.');
+  // CH-55532: the hidden result, its attempt and earlier repository are named, with the commands that offer it again.
+  assert.deepEqual(lines.slice(-3), [
+    'Nothing to publish. Every checked result here was published before:',
+    '- CH-40 (attempt older) · ' + repo + ' · ch publish older',
+    'To publish one again (for example after deleting its repository), run the command beside it, or ch publish --all to choose.',
+  ]);
+  // Each row's command uses the selector hints use.
+  options.attemptSelector = async () => 'CH-40';
+  await runPublication(options);
+  assert.equal(lines.at(-2), '- CH-40 (attempt older) · ' + repo + ' · ch publish CH-40');
+  delete options.attemptSelector;
+  // A published result publish could not offer again (blocked, or its evidence elsewhere) is not listed, and the
+  // line says so instead of denying its passed verification.
+  for (const unofferable of [
+    { ...published, publicationBlock: 'Reconcile its saved recovery files.' },
+    { ...published, localEvidenceAvailable: false },
+  ]) {
+    options.readAttempts = async () => [unofferable];
+    await runPublication(options);
+    assert.equal(
+      lines.at(-1),
+      'Nothing to publish. Every checked result here was published before and cannot be published again on this machine as it is. Run ch publish --all to see why.'
+    );
+  }
+  options.readAttempts = async () => [published];
   // #156 B5: the hint names the command this run was invoked by.
   options.commandName = 'coldharvest';
   assert.equal(await runPublication(options), 0);
-  assert.equal(lines.at(-1), 'No unpublished checked results. coldharvest publish --all lists published ones.');
+  assert.match(lines.at(-1)!, /or coldharvest publish --all to choose\.$/);
+  // 0.1.11: `publish <selector>` offers only the attempts it resolved to, published or not.
+  options.commandName = 'ch';
+  const named = (selector: string, ...ids: string[]) => ({ selector, attemptIds: new Set(ids) });
+  options.readAttempts = async () => [{ ...published, target: 'CH-41' }, fresh];
+  const asked: string[] = [];
+  const confirm = options.ui.confirm;
+  options.ui.confirm = async (message) => {
+    asked.push(message);
+    return false;
+  };
+  // One eligible match in an interactive terminal skips the picker.
+  lines.length = 0;
+  await runPublication({ ...options, interactive: true, named: named('CH-41', published.id) });
+  assert.ok(lines.includes('Publication skipped.'), lines.join('\n'));
+  assert.equal(menus.length, 2);
+  assert.ok(asked.length >= 1);
+  options.ui.confirm = confirm;
+  // Without a terminal, the picker is not skipped: it says to choose in an interactive terminal.
+  assert.equal(await runPublication({ ...options, named: named('CH-41', published.id) }), EXIT.usage);
+  assert.equal(lines.at(-1), 'Choose a publication attempt in an interactive terminal.');
+  assert.deepEqual(menus.at(-1), { values: [published.id], initial: published.id });
+  // Several matches narrow the picker.
+  options.readAttempts = async () => [
+    { ...published, target: 'CH-40' },
+    fresh,
+    { ...fresh, id: 'other', target: 'CH-9' },
+  ];
+  await runPublication({ ...options, interactive: true, named: named('CH-40', fresh.id, published.id) });
+  assert.deepEqual(menus.at(-1)!.values, [fresh.id, published.id]);
+  // A named attempt with no result publish can take says so, rather than "no match".
+  options.readAttempts = async () => [fresh];
+  assert.equal(await runPublication({ ...options, named: named('CH-77', 'unlisted-id') }), EXIT.ok);
+  assert.equal(
+    lines.at(-1),
+    'Nothing to publish for CH-77. It has no solved or partial result that can be checked and published.'
+  );
+  // A named number given to another target after the listing stops before the paid route check.
+  let routeChecks = 0;
+  options.checkAuthorRoute = async () => {
+    routeChecks++;
+  };
+  options.readAttempts = async (_signal, selected) =>
+    selected ? [{ ...published, target: 'CH-42' }] : [{ ...published, target: 'CH-41' }];
+  lines.length = 0;
+  assert.equal(
+    await runPublication({ ...options, interactive: true, named: named('CH-41', published.id) }),
+    EXIT.setup
+  );
+  assert.equal(routeChecks, 0);
+  assert.ok(lines.includes('CH-41 is now CH-42. Run ch publish CH-42 to publish it.'), lines.join('\n'));
+  delete options.checkAuthorRoute;
+  // Other reasons name the target too.
+  options.readAttempts = async () => [{ ...fresh, latestVerification: null }];
+  await runPublication({ ...options, named: named('CH-40', fresh.id) });
+  assert.match(lines.at(-1)!, /^Nothing to publish for CH-40\. No attempt has a passed verification\./);
+  options.ui.choose = async (_message, choices, initial) => {
+    menus.push({ values: choices.map(({ value }) => value), initial: String(initial) });
+    return null;
+  };
   options.commandName = 'ch';
   options.readAttempts = async () => [published, { ...fresh, localEvidenceAvailable: false }];
   await runPublication(options);
@@ -5449,4 +5533,45 @@ test('CH-55532: display math must be in GitHub’s form, quoted math counts, and
   assert.match(publicationMathInstruction, /`\$\$`.*GitHub renders.*does not render `\\\[ … \\\]`/);
   assert.notEqual(previousPublicationMathInstruction, publicationMathInstruction);
   assert.ok(!(publicationReadmeInstructions as readonly string[]).includes(previousPublicationMathInstruction));
+});
+
+test('0.1.11: publish <selector> resolves over the whole index as verify and publish draft do', async () => {
+  const row = (attemptId: string, target: string, targetId: string, extra: object = {}) =>
+    ({ attemptId, problem: { target, targetId }, ...extra }) as never;
+  const entries = [
+    row('aaaaaaaa-0000-4000-8000-000000000001', 'CH-40', 't-40'),
+    row('aaaaaaaa-0000-4000-8000-000000000002', 'CH-40', 't-40'),
+    // An unlisted problem kept its old number; CH-40 now belongs to another problem.
+    row('bbbbbbbb-0000-4000-8000-000000000003', 'CH-40', 't-old', { unlistedAt: '2026-12-10T00:00:00Z' }),
+    row('cccccccc-0000-4000-8000-000000000004', 'CH-220193', 't-moved', { formerTargets: ['CH-7'] }),
+    row('dddddddd-0000-4000-8000-000000000005', 'CH-50', 't-50a'),
+    row('dddddddd-1000-4000-8000-000000000006', 'CH-50', 't-50b'),
+  ];
+  const resolve = async (selector: string, retained: string[] = []) =>
+    resolvePublicationSelector(selector, entries, 'ch', retained);
+  assert.deepEqual(
+    [...((await resolve('CH-40')) as Set<string>)],
+    ['aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-000000000002']
+  );
+  assert.equal(await resolve('CH-7'), 'CH-7 is now CH-220193. Run ch publish CH-220193');
+  assert.match((await resolve('CH-50')) as string, /^CH-50 may now be another problem’s number/);
+  assert.deepEqual([...((await resolve('bbbbbbbb')) as Set<string>)], ['bbbbbbbb-0000-4000-8000-000000000003']);
+  assert.deepEqual(
+    [...((await resolve('cccccccc-0000-4000-8000-000000000004')) as Set<string>)],
+    ['cccccccc-0000-4000-8000-000000000004']
+  );
+  // A prefix shared by two attempts is refused before eligibility could pick one of them.
+  assert.equal(
+    await resolve('dddddddd'),
+    'This selector matches more than one local attempt. Use a longer prefix or a full attempt ID.'
+  );
+  // So is a prefix an indexed attempt shares with one known only from a retained publication record.
+  assert.equal(
+    await resolve('bbbbbbbb', ['bbbbbbbb-9999-4000-8000-000000000009']),
+    'This selector matches more than one local attempt. Use a longer prefix or a full attempt ID.'
+  );
+  assert.equal(
+    await resolve('CH-999'),
+    'Nothing to publish for CH-999. No local attempt matches it. Check the CH number or attempt ID, or run ch sync to refresh the local check history.'
+  );
 });

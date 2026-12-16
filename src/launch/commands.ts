@@ -221,7 +221,7 @@ export type LaunchCommand =
   | { kind: 'helpers'; subfield?: string }
   | { kind: 'login' | 'logout' | 'setup' | 'close' | 'target' }
   | { kind: 'resume'; now?: true }
-  | { kind: 'publish'; all?: boolean; draftAttemptId?: string; formalizer?: ClientProvider }
+  | { kind: 'publish'; all?: boolean; draftAttemptId?: string; selector?: string; formalizer?: ClientProvider }
   | { kind: 'check'; novelty?: true; verify?: true; publish?: true }
   | { kind: 'novelty' | 'verify'; selector: string | null; yes: boolean; formalizer?: ClientProvider; doi?: string }
   | {
@@ -624,7 +624,12 @@ async function launchOnce(
               ? 'check --publish'
               : 'check';
       case 'publish':
-        return ['publish', command.all && '--all', command.formalizer && '--formalizer ' + command.formalizer]
+        return [
+          'publish',
+          command.all && '--all',
+          command.selector,
+          command.formalizer && '--formalizer ' + command.formalizer,
+        ]
           .filter(Boolean)
           .join(' ');
       case 'novelty':
@@ -2085,6 +2090,7 @@ async function launchOnce(
             context,
             root: path.join(state, 'publication', currentAccount.accountId),
             showPublished: Boolean(command.all),
+            ...(command.selector && { selector: command.selector }),
             ...(command.formalizer && { formalizer: command.formalizer }),
             providers: startRoutes(currentAccount)
               .filter((r) => usable(currentAccount, r))

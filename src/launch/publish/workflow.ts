@@ -153,6 +153,13 @@ export interface PublicationWorkflow {
   commandName: string;
   attemptSelector?: (attemptId: string) => Promise<string>;
   showPublished?: boolean;
+  /**
+   * `publish <selector>`: the attempts it names, resolved over the whole index (`resolvePublicationSelector`),
+   * published ones included. One eligible match in an interactive terminal skips the picker; several narrow it.
+   */
+  named?: { selector: string; attemptIds: ReadonlySet<string> };
+  /** Whether questions can be asked here. The picker is skipped only where the next confirmation can be answered. */
+  interactive?: boolean;
   /** Reads the current index both for the picker and at the repository creation boundary. */
   readAttempts(signal: AbortSignal, selectedAttemptId?: string): Promise<readonly PublicationAttempt[]>;
   resolveRoute(signal: AbortSignal): Promise<PublicationRoute>;
@@ -267,12 +274,40 @@ const needsSearch = (attempt: PublicationAttempt) =>
   !attempt.publicationBlock &&
   attempt.localEvidenceAvailable === true;
 
+/** A CH number the participant named that a refresh now gives to this attempt under another number. */
+function renamedTarget(options: PublicationWorkflow, attempt: Pick<PublicationAttempt, 'target'>): string | null {
+  const selector = options.named?.selector;
+  if (!selector || !/^CH-/u.test(selector) || attempt.target === selector) return null;
+  return (
+    selector +
+    ' is now ' +
+    attempt.target +
+    '. Run ' +
+    options.commandName +
+    ' publish ' +
+    attempt.target +
+    ' to publish it.'
+  );
+}
+
 export async function runPublication(options: PublicationWorkflow): Promise<ExitCode> {
   const { ui, signal } = options;
   signal.throwIfAborted();
-  const attempts = [...(await options.readAttempts(signal))];
+  const named = options.named;
+  const selector = named?.selector;
+  const attempts = [...(await options.readAttempts(signal))].filter(
+    (attempt) => !named || named.attemptIds.has(attempt.id)
+  );
   signal.throwIfAborted();
-  const isVisible = (attempt: PublicationAttempt) => options.showPublished || !attempt.earlierRepos.length;
+  const nothing = selector ? 'Nothing to publish for ' + selector + '.' : 'Nothing to publish.';
+  if (selector && !attempts.length) {
+    // The selector names an attempt in the index, but none of its results is one publish can take.
+    await ui.line(nothing + ' It has no solved or partial result that can be checked and published.');
+    return EXIT.ok;
+  }
+  // A named target is shown even if it was published before, as --all shows every result.
+  const isVisible = (attempt: PublicationAttempt) =>
+    options.showPublished || !!selector || !attempt.earlierRepos.length;
   const pending = attempts.filter((attempt) => isVisible(attempt) && needsSearch(attempt));
   // The listing may predate a search on another machine. Confirm this one gap through the same
   // per-attempt refresh used before creation. A newly eligible result goes through the normal picker.
@@ -292,8 +327,13 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
       return EXIT.ok;
     }
     const current = fresh.find((attempt) => attempt.id === stale.id);
+    const moved = current && renamedTarget(options, current);
+    if (moved) {
+      await ui.line(moved);
+      return EXIT.usage;
+    }
     if (current && isVisible(current) && needsSearch(current)) {
-      const selector = (await options.attemptSelector?.(current.id).catch(() => current.id)) ?? current.id;
+      const hint = (await options.attemptSelector?.(current.id).catch(() => current.id)) ?? current.id;
       signal.throwIfAborted();
       await ui.card({
         compact: true,
@@ -306,7 +346,7 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
       });
       await ui.outro({
         label: 'Search for earlier work on this result',
-        command: options.commandName + ' novelty ' + selector,
+        command: options.commandName + ' novelty ' + hint,
       });
       return EXIT.ok;
     }
@@ -314,7 +354,7 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
   }
   const visible = attempts.filter(isVisible);
   const candidates = publicationCandidates(visible);
-  if (options.showPublished)
+  if (options.showPublished || selector)
     candidates.sort((a, b) => Number(Boolean(a.earlier.length)) - Number(Boolean(b.earlier.length)));
   if (!candidates.length) {
     const blocked = visible.filter((attempt) => attempt.publicationBlock && eligibleChecks(attempt));
@@ -324,7 +364,7 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
           !!attempt.elsewhereCopy
       );
       // The reason shown first is the one the advice below answers.
-      await ui.line('Nothing to publish. ' + (copies[0] ?? blocked[0]).publicationBlock);
+      await ui.line(nothing + ' ' + (copies[0] ?? blocked[0]).publicationBlock);
       if (copies[0]) {
         // Until a solving machine can adopt a check verified elsewhere: what to copy there.
         await ui.line(
@@ -346,12 +386,52 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
     const missingEvidence = visible.some(
       (attempt) => attempt.localEvidenceAvailable === false && eligibleChecks(attempt)
     );
+    // Only results publish could offer again: not blocked, with their Lean evidence here.
+    const published = attempts.filter(
+      (attempt) =>
+        attempt.earlierRepos.length &&
+        eligibleChecks(attempt) &&
+        !attempt.publicationBlock &&
+        attempt.localEvidenceAvailable !== false
+    );
+    if (!missingEvidence && !options.showPublished && !selector && published.length) {
+      // CH-55532: name what is hidden and where it went, so a deleted repository can be published again (#190).
+      await ui.line('Nothing to publish. Every checked result here was published before:');
+      for (const attempt of published) {
+        const name = (await options.attemptSelector?.(attempt.id).catch(() => attempt.id)) ?? attempt.id;
+        signal.throwIfAborted();
+        await ui.line(
+          '- ' +
+            sanitizeTerminalText(attempt.target) +
+            ' (attempt ' +
+            attempt.id +
+            ') · ' +
+            attempt.earlierRepos.map((repo) => sanitizeTerminalText(repo)).join(', ') +
+            ' · ' +
+            options.commandName +
+            ' publish ' +
+            name
+        );
+      }
+      await ui.line(
+        'To publish one again (for example after deleting its repository), run the command beside it, or ' +
+          options.commandName +
+          ' publish --all to choose.'
+      );
+      return EXIT.ok;
+    }
     if (
       !missingEvidence &&
       !options.showPublished &&
+      !selector &&
       attempts.some((attempt) => attempt.earlierRepos.length && eligibleChecks(attempt))
     ) {
-      await ui.line('No unpublished checked results. ' + options.commandName + ' publish --all lists published ones.');
+      // Published before, but blocked or without its Lean evidence here: --all shows what stops it.
+      await ui.line(
+        'Nothing to publish. Every checked result here was published before and cannot be published again on this machine as it is. Run ' +
+          options.commandName +
+          ' publish --all to see why.'
+      );
       return EXIT.ok;
     }
     const reason = missingEvidence
@@ -365,20 +445,22 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
         : visible.some((attempt) => attempt.latestVerification?.passed)
           ? 'No passed verification has a qualifying novelty check.'
           : 'No attempt has a passed verification.';
-    await ui.line(
-      'Nothing to publish. ' + reason + ' Run ' + options.commandName + ' sync to refresh the local check history.'
-    );
+    await ui.line(nothing + ' ' + reason + ' Run ' + options.commandName + ' sync to refresh the local check history.');
     return EXIT.ok;
   }
 
   const choices = new Map(candidates.map((candidate) => [candidate.selection.attemptId, candidate]));
   if (choices.size !== candidates.length) throw new Error('The publication index contains duplicate attempt IDs.');
-  const picked = await ui.choose(
-    'Choose an attempt to publish',
-    candidates.map(({ selection, label, hint }) => ({ value: selection.attemptId, label, hint })),
-    candidates[0]!.selection.attemptId,
-    signal
-  );
+  // A selector that names one eligible attempt needs no picker, where its confirmation can be answered.
+  const picked =
+    selector && candidates.length === 1 && options.interactive
+      ? candidates[0]!.selection.attemptId
+      : await ui.choose(
+          'Choose an attempt to publish',
+          candidates.map(({ selection, label, hint }) => ({ value: selection.attemptId, label, hint })),
+          candidates[0]!.selection.attemptId,
+          signal
+        );
   signal.throwIfAborted();
   if (picked === null) {
     await ui.line('Choose a publication attempt in an interactive terminal.');
@@ -437,6 +519,15 @@ export class PublicationIneligibleError extends Error {
 }
 
 async function requireEligible(options: PublicationWorkflow, selection: PublicationSelection): Promise<void> {
+  // A named CH number is checked again here, before the paid route check and the proof certification.
+  if (options.named && /^CH-/u.test(options.named.selector)) {
+    const current = (await options.readAttempts(options.signal, selection.attemptId)).find(
+      ({ id }) => id === selection.attemptId
+    );
+    options.signal.throwIfAborted();
+    const moved = current && renamedTarget(options, current);
+    if (moved) throw new PublicationIneligibleError(moved);
+  }
   const message = await options.checkEligibility?.(selection, options.signal);
   options.signal.throwIfAborted();
   if (message !== undefined && message !== null) throw new PublicationIneligibleError(message);
@@ -450,7 +541,9 @@ async function requireCurrentSelection(options: PublicationWorkflow, selection: 
       id === selection.attemptId && localEvidenceAvailable !== false && !publicationBlock
   );
   signal.throwIfAborted();
-  if (!options.showPublished && attempts.length === 1 && attempts[0]!.earlierRepos.length)
+  const moved = attempts.length === 1 && renamedTarget(options, attempts[0]!);
+  if (moved) throw new Error(moved);
+  if (!options.showPublished && !options.named && attempts.length === 1 && attempts[0]!.earlierRepos.length)
     throw new Error(
       'This attempt has already been published. ' + options.commandName + ' publish --all lists published results.'
     );

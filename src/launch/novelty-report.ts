@@ -466,7 +466,7 @@ export function noveltyNext(
   command: string,
   selector: string,
   report: string | null,
-  publish: 'publish' | 'publish --all' | null = null,
+  publish: 'publish' | null = null,
   verifiable = true,
   target: string | null = null
 ): string | NextAction {
@@ -475,7 +475,7 @@ export function noveltyNext(
   if (outcome === 'labelled' && check.verdict === 'prior_found')
     return 'Review the earlier work flagged in ' + (report ?? 'the report');
   if (outcome !== 'clear') return { label: 'Search again for earlier work', command: `${command} novelty ${selector}` };
-  if (publish) return { label: 'Prepare a private GitHub repository', command: `${command} ${publish}` };
+  if (publish) return { label: 'Prepare a private GitHub repository', command: `${command} publish ${selector}` };
   if (verifiable) return { label: 'Check the proof in Lean', command: `${command} verify ${selector}` };
   if (check.input.claim.outcome === 'partial' && target) return continuationStep(command, target, null);
   return (

@@ -373,7 +373,7 @@ async function alreadyCheckedLine(
     (next === 'novelty'
       ? ' Run ' + options.commandName + ' novelty ' + name + ' before publishing it.'
       : next
-        ? ' Run ' + options.commandName + ' ' + next + ' to publish it.'
+        ? ' Run ' + options.commandName + ' publish ' + name + ' to publish it.'
         : '')
   );
 }
