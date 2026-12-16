@@ -180,6 +180,15 @@ export const publicationAuthorGuidance = [
   'Begin PRIOR_ART.md with “## Comparison with the checked claim”. When the evidence identifies related partial work, make the first paragraph one short plain-text sentence naming the closest work and the cases it covered. Give the author and year when recorded. Explain how the checked claim differs in the next paragraph. Use no links or bibliography in the comparison. Put the supplied novelty headline with its sources and limitations verbatim in a separate final “## Search record” section.',
 ] as const;
 
+/**
+ * 0.1.14 (CH-55532): the outreach email quotes two sentences alone, and the README review rejects a quote that
+ * needs the README around it. GitHub renders no `\(…\)` math. Drafts saved by 0.1.12–0.1.13 had neither line.
+ */
+export const publicationStandaloneGuidance = [
+  'The bold opening sentence of README.md and the first sentence of PRIOR_ART.md are also quoted alone in the outreach email, so each must make sense without the rest of the README. Name every object the sentence mentions, with a short inline formula where needed (for example “the commutator $[x,y]$ in $M_n$”, never “the specified commutator”), and include every material qualification. Longer definitions still belong in the next section. The PRIOR_ART sentence says what the closest work proves for the cases it covers, not only that it covers them.',
+  'Write inline math between single dollar signs, such as $n \\ge 3$, in every .md document. GitHub renders neither \\( … \\) nor \\[ … \\], and submit refuses them.',
+] as const;
+
 export function publicationDraftingTemplate(refutation = false, standingRecord = false) {
   return {
     instructions: [
@@ -199,6 +208,7 @@ export function publicationDraftingTemplate(refutation = false, standingRecord =
       publicationSourceManifest +
         ' lists SHA-256 and paths relative to the repository root for .gitattributes, all scripts, and the checked project outside evidence/. It excludes prose, LICENSE, CITATION.cff, NOTICE, evidence/, and both manifests.',
       ...publicationAuthorGuidance,
+      ...publicationStandaloneGuidance,
       ...publicationReadmeInstructions,
       ...(standingRecord
         ? [
@@ -574,6 +584,7 @@ export function publicationDocumentsForAuthor(
     if (!(error instanceof PublicationDraftRule)) throw error;
     if (error.rule === 'publish_copyright' || error.document === 'CITATION.cff') throw new Error(error.message + cost);
     if (error.rule === 'publish_latex_escape') throw new PublicationReadmeRuleError('latex-backslash', error.message);
+    if (error.rule === 'publish_math_delimiter') throw new PublicationReadmeRuleError('math-delimiter', error.message);
     throw new PublicationReadmeRuleError(error.message);
   }
   return {

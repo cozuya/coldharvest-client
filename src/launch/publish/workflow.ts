@@ -1354,6 +1354,10 @@ async function publishAttempt(
           ? 'The README prose did not pass scope review. Using the checked record.'
           : 'The README scope review was unavailable. Using the checked record.'
       );
+    else if (scopeDecision.quotesWithheld && scopeInput?.candidate.outreachQuotes)
+      await ui.line(
+        'The README passed scope review, but its quoted sentences did not: the review found that a sentence quoted alone did not state the result or the earlier work fully. The email draft quotes no README sentence.'
+      );
     const totalSpend = authorSpend === null ? null : (authorSpend + scopeDecision.spendMicrousd) / 1_000_000;
     await ui.line(
       'Publication spend: ' +
@@ -1365,7 +1369,8 @@ async function publishAttempt(
     );
     // Only the exact standalone quotations in the approved review may join the template.
     // The package inventory must bind that same email before the repository URL is known.
-    const quotes = manuscriptApproved ? scopeInput?.candidate.outreachQuotes : undefined;
+    const quotes =
+      manuscriptApproved && !scopeDecision.quotesWithheld ? scopeInput?.candidate.outreachQuotes : undefined;
     const deliveryPresentation = { ...emailPresentation, ...(quotes && { quotes }) };
     const deliveryEmail = quotes
       ? await stopOnRefusedLink(() => validatePublicationOutreach(outreach, evidence.exclusions, deliveryPresentation))

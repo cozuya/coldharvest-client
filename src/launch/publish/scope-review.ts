@@ -45,8 +45,21 @@ export interface ReadmeScopeInput {
 
 export interface ReadmeScopeDecision {
   verdict: 'approved' | 'rejected' | 'unavailable';
+  /** 0.1.14 (CH-55532): the README passed, but its outreach quotes did not; the email quotes none. */
+  quotesWithheld?: boolean;
   spendMicrousd: number;
 }
+
+/**
+ * 0.1.14 (CH-55532): one verdict covers the README and its outreach quotes, so a quote that needed the README around
+ * it discarded the whole README. A reviewer that passes the README and refuses only quotes says so with this marker.
+ * It fails safe: a verdict without the exact marker, or from a request without this instruction, rejects the README.
+ */
+export const quotesOnlyMarker = 'Outreach quotes only:';
+const quotesOnlyInstruction =
+  'If the README passes and only an outreach quote fails, submit verdict differs with a note that begins exactly “' +
+  quotesOnlyMarker +
+  '” and names each failing quote. Otherwise never begin the note with those words.';
 
 export interface SavedReadmeReviewSpend {
   spendMicrousd: number;
@@ -85,7 +98,21 @@ function reviewVerdict(request: LaunchRequest, outcome: LaunchExecutionOutcome) 
     return null;
   const parsed = verifyReviewBeforeFidelitySchema.safeParse(research.output);
   if (!parsed.success) return null;
-  return parsed.data.verdict === 'matches' && !parsed.data.scopeReview ? 'approved' : 'rejected';
+  if (parsed.data.scopeReview) return 'rejected';
+  // Panel publish-0114-r2: `matches` with the marker contradicts itself, and a contradiction rejects.
+  if (parsed.data.verdict === 'matches') return parsed.data.note.startsWith(quotesOnlyMarker) ? 'rejected' : 'approved';
+  // Only the exact instructed combination: `weaker`, `stronger` or `matches_scoped` with the marker still rejects.
+  return parsed.data.verdict === 'differs' &&
+    request.system.includes(quotesOnlyInstruction) &&
+    parsed.data.note.startsWith(quotesOnlyMarker)
+    ? 'quotes_withheld'
+    : 'rejected';
+}
+
+/** A saved review that passed the README under one of these request templates, and whether it passed the quotes. */
+function savedPass(history: { passed: Set<string>; quotesPassed: Set<string> } | null, digests: readonly string[]) {
+  if (!history || !digests.some((digest) => history.passed.has(digest))) return null;
+  return digests.some((digest) => history.quotesPassed.has(digest)) ? 'approved' : 'quotes_withheld';
 }
 
 const reviewMarker = (id: string) => 'readme-review-' + id + '.json';
@@ -148,6 +175,7 @@ async function savedReviews(
       throw unresolvedReview(commandName);
   }
   const passed = new Set<string>();
+  const quotesPassed = new Set<string>();
   const fingerprints = new Set<string>();
   let spendMicrousd = 0;
   if (ids.size) {
@@ -180,10 +208,11 @@ async function savedReviews(
         throw new SavedReadmeReviewError('over_allowance', 'A saved README review exceeded its allowance.');
       spendMicrousd += charge;
       if (
-        verdict === 'approved' &&
+        verdict !== 'rejected' &&
         settlement.templateDigest === (await transportDigest(publicationRequestIdentity(prepared.request)))
       ) {
         passed.add(settlement.templateDigest);
+        if (verdict === 'approved') quotesPassed.add(settlement.templateDigest);
         // Legacy proof certification may not have a retained export digest.
         // Recover only the digest field from a settled exact request. All
         // other fields must match a freshly reconstructed request.
@@ -197,7 +226,7 @@ async function savedReviews(
       }
     }
   }
-  return ids.size ? { passed, fingerprints, spendMicrousd } : null;
+  return ids.size ? { passed, quotesPassed, fingerprints, spendMicrousd } : null;
 }
 
 export async function savedScopeReviewSpend(
@@ -210,7 +239,18 @@ export async function savedScopeReviewSpend(
   return history && { spendMicrousd: history.spendMicrousd, hasPassingReview: history.passed.size > 0 };
 }
 
-async function scopeReviewRequest(lane: PublicationLane, input: ReadmeScopeInput) {
+/** The README review request; `released` builds the 0.1.13 form, without the quotes-only instruction (exported for tests). */
+export async function scopeReviewRequest(
+  lane: PublicationLane,
+  input: ReadmeScopeInput,
+  released = false
+): Promise<{
+  profile: PublicationLane['profile'];
+  task: LaunchTask;
+  request: LaunchRequest;
+  templateDigest: string;
+  templateDigests: string[];
+}> {
   const profile = { ...lane.profile, turns: publicationTurns };
   const provider = adapterOf(profile);
   const { mode } = profile.model;
@@ -227,6 +267,7 @@ async function scopeReviewRequest(lane: PublicationLane, input: ReadmeScopeInput
           'The subject after the entry number must be a neutral noun phrase identifying the mathematics. Reject any claim, answer, credit or status in that phrase. Check the opening answer against the exact verified statement, including all restrictions.',
         'outreachQuotes' in input.candidate &&
           'Check each proposed outreach quote as a standalone sentence copied from the README. The answer must state the checked result with all material qualifications. The comparison must name the closest prior work and describe its actual coverage using the supplied evidence. Reject unsupported claims of priority, instructions, personal messages and first-person prose.',
+        'outreachQuotes' in input.candidate && !released && quotesOnlyInstruction,
       ]
         .filter(Boolean)
         .join('\n'),
@@ -242,7 +283,18 @@ async function scopeReviewRequest(lane: PublicationLane, input: ReadmeScopeInput
     { outputRole: role, outputRules, fidelityReview: false, grammarRevision: readmeReviewRevision }
   );
   const templateDigest = await transportDigest(publicationRequestIdentity(request));
-  return { profile, task, request, templateDigest };
+  // A review that passed under the 0.1.13 instructions (no quotes-only marker) still admits the same draft.
+  const releasedDigest =
+    !released && 'outreachQuotes' in input.candidate
+      ? (await scopeReviewRequest(lane, input, true)).templateDigest
+      : null;
+  return {
+    profile,
+    task,
+    request,
+    templateDigest,
+    templateDigests: releasedDigest ? [templateDigest, releasedDigest] : [templateDigest],
+  };
 }
 
 /**
@@ -293,7 +345,7 @@ export async function preflightScopeReview(
   allowance: number,
   draft: { directory?: string; allowNewReview: boolean; fingerprintUnknown?: boolean; commandName: string }
 ): Promise<ReadmeReviewAdmission> {
-  const { profile, request, templateDigest } = await scopeReviewRequest(lane, input);
+  const { profile, request, templateDigests } = await scopeReviewRequest(lane, input);
   const history = draft.directory ? await savedReviews(draft.directory, executor, profile, draft.commandName) : null;
   const spendMicrousd = history?.spendMicrousd ?? 0;
   const ceiling = reviewCeiling(lane, allowance, spendMicrousd);
@@ -304,7 +356,7 @@ export async function preflightScopeReview(
         ...input,
         approvedRecord: { ...input.approvedRecord, proofExportSha256: fingerprint },
       });
-      if (history.passed.has(rebound.templateDigest)) {
+      if (savedPass(history, rebound.templateDigests)) {
         needsCertification = true;
         break;
       }
@@ -314,7 +366,7 @@ export async function preflightScopeReview(
     spendMicrousd,
     ...(needsCertification && { needsCertification }),
     availableMicrousd: ceiling,
-    hasPassingReview: !draft.fingerprintUnknown && (history?.passed.has(templateDigest) ?? false),
+    hasPassingReview: !draft.fingerprintUnknown && !!savedPass(history, templateDigests),
     canRun: draft.allowNewReview && reviewInputQuote(request) + routeReserveMicrousd <= ceiling,
   };
 }
@@ -329,13 +381,15 @@ export async function reviewPublicationReadme(
   confirmNewReview?: (remaining: number) => Promise<boolean>
 ): Promise<ReadmeScopeDecision> {
   signal.throwIfAborted();
-  const { profile, task, request, templateDigest } = await scopeReviewRequest(lane, input);
+  const { profile, task, request, templateDigest, templateDigests } = await scopeReviewRequest(lane, input);
   const { mode } = profile.model;
   const { commandName } = draft;
   const history = await savedReviews(draft.directory, executor, profile, commandName);
   const prior = history?.spendMicrousd ?? 0;
   const ceiling = reviewCeiling(lane, allowance, prior);
-  if (history?.passed.has(templateDigest)) return { verdict: 'approved', spendMicrousd: prior };
+  const saved = savedPass(history, templateDigests);
+  if (saved)
+    return { verdict: 'approved', ...(saved === 'quotes_withheld' && { quotesWithheld: true }), spendMicrousd: prior };
 
   const quotedInput = reviewInputQuote(request);
   if (!draft.allowNewReview || quotedInput + routeReserveMicrousd > ceiling) {
@@ -428,5 +482,7 @@ export async function reviewPublicationReadme(
       'The checked result and draft are saved.',
       chooseDraftAgain(commandName)
     );
-  return { verdict, spendMicrousd: prior + charge };
+  return verdict === 'quotes_withheld'
+    ? { verdict: 'approved', quotesWithheld: true, spendMicrousd: prior + charge }
+    : { verdict, spendMicrousd: prior + charge };
 }

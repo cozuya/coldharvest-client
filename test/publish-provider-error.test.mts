@@ -7,7 +7,12 @@ import * as fs from 'node:fs/promises';
 import { executionProfileSchema, publicationLaneSchema } from '@coldharvest/contracts/go-v2';
 import { outputFixtures, profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import { saveOutcome } from '../src/providers/storage.ts';
-import { reviewPublicationReadme } from '../src/launch/publish/scope-review.ts';
+import {
+  preflightScopeReview,
+  quotesOnlyMarker,
+  reviewPublicationReadme,
+  scopeReviewRequest,
+} from '../src/launch/publish/scope-review.ts';
 import { PublicationStopError } from '../src/launch/publish/model.ts';
 import { checkPublicationAuthorRoute, publicationAuthorStopUnconfirmed } from '../src/launch/publish/author.ts';
 import {
@@ -127,6 +132,102 @@ for (const { error, status, text, said } of accountErrors)
     assert.equal(passed.verdict, 'approved');
     assert.equal((await native.audits()).filter(({ kind }) => kind === 'dispatch').length, 2);
   });
+
+test('0.1.14 (CH-55532): a README review that refuses only the outreach quotes keeps the README, fail-safe', async () => {
+  const root = await scratch('ch-review-quotes-only-');
+  const native = await providerNatives(root);
+  const lane = anthropicLane();
+  let answer: { verdict: string; note: string } = { verdict: 'differs', note: '' };
+  const executor: Parameters<typeof reviewPublicationReadme>[1] = (_task, executions) => {
+    const adapter = native.native(executions);
+    adapter.scenario = {
+      mode: 'no_retrieval',
+      toolCalls: 0,
+      modelUsage: { 'claude-sonnet-5-5': { inputTokens: 10, outputTokens: 20 } },
+    };
+    adapter.answer = () => ({ kind: 'verify_review', ...answer, scopeReview: null });
+    const dispatch = adapter.dispatchLaunch.bind(adapter);
+    adapter.dispatchLaunch = async (...args) => {
+      const outcome = await dispatch(...args);
+      await writeUsageReport(args[0].directory);
+      return outcome;
+    };
+    return adapter;
+  };
+  const quoted = {
+    draftSha256: '0'.repeat(64),
+    candidate: {
+      proposal: null,
+      outreachQuotes: { answer: 'Yes: the specified commutator has infinite order.' },
+      readme: '**Yes: the specified commutator has infinite order.**',
+    },
+    approvedRecord: { approvedType: 'True', proofExportSha256: 'a'.repeat(64) },
+  };
+  const signal = new AbortController().signal;
+  const confirm = async () => true;
+  const review = async (
+    input: typeof quoted | (Omit<typeof quoted, 'candidate'> & { candidate: object }),
+    name: string
+  ) => {
+    const directory = path.join(root, name);
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const draft = { directory, exclusionsDigest: '1'.repeat(64), allowNewReview: true, commandName: 'ch' };
+    return { draft, decision: await reviewPublicationReadme(lane, executor, input, 1_000_000, signal, draft, confirm) };
+  };
+  const dispatches = async () => (await native.audits()).filter(({ kind }) => kind === 'dispatch').length;
+
+  // The marker passes the README and withholds the quotes; a saved review is reused with the same tier.
+  answer = { verdict: 'differs', note: quotesOnlyMarker + ' the answer does not identify the commutator.' };
+  const withheld = await review(quoted, 'withheld');
+  assert.equal(withheld.decision.verdict, 'approved');
+  assert.equal(withheld.decision.quotesWithheld, true);
+  const reused = await reviewPublicationReadme(lane, executor, quoted, 1_000_000, signal, withheld.draft, confirm);
+  assert.deepEqual({ ...reused, spendMicrousd: 0 }, { verdict: 'approved', quotesWithheld: true, spendMicrousd: 0 });
+  assert.equal(await dispatches(), 1);
+  const admission = await preflightScopeReview(lane, executor, quoted, 1_000_000, withheld.draft);
+  assert.equal(admission.hasPassingReview, true);
+
+  // Fail safe: no marker, the marker anywhere but the start, a request that offered no quotes, or the marker with any
+  // verdict but `differs` (panel publish-0114-r1: `stronger` means the README overclaims) rejects the README.
+  for (const [name, note, input, verdict] of [
+    ['plain', 'The answer does not identify the commutator.', quoted, 'differs'],
+    ['inside', 'Rejected. ' + quotesOnlyMarker + ' the answer.', quoted, 'differs'],
+    [
+      'unquoted',
+      quotesOnlyMarker + ' the answer.',
+      { ...quoted, candidate: { proposal: null, readme: 'R' } },
+      'differs',
+    ],
+    ['stronger', quotesOnlyMarker + ' the answer.', quoted, 'stronger'],
+    ['weaker', quotesOnlyMarker + ' the answer.', quoted, 'weaker'],
+    // Panel publish-0114-r2: a pass that carries the marker contradicts itself.
+    ['contradiction', quotesOnlyMarker + ' the answer.', quoted, 'matches'],
+  ] as const) {
+    answer = { verdict, note } as typeof answer;
+    const { decision } = await review(input, name);
+    assert.equal(decision.verdict, 'rejected', name);
+    assert.equal(decision.quotesWithheld, undefined, name);
+  }
+  // A full pass keeps the quotes.
+  answer = { verdict: 'matches', note: 'Every assertion is supported.' };
+  const passed = await review(quoted, 'passed');
+  assert.equal(passed.decision.verdict, 'approved');
+  assert.equal(passed.decision.quotesWithheld, undefined);
+
+  // A review saved by 0.1.13 used the same request without the quotes-only instruction, and still admits the draft.
+  const current = await scopeReviewRequest(lane, quoted);
+  const released = await scopeReviewRequest(lane, quoted, true);
+  assert.deepEqual(current.templateDigests, [current.templateDigest, released.templateDigest]);
+  assert.equal(released.templateDigests.length, 1);
+  const line = current.request.system.split('\n').find((text) => text.includes(quotesOnlyMarker))!;
+  assert.match(line, /^If the README passes and only an outreach quote fails, submit verdict differs/u);
+  assert.equal(released.request.system, current.request.system.replace('\n' + line, ''));
+  // Without quotes there is no instruction and a single template.
+  assert.equal(
+    (await scopeReviewRequest(lane, { ...quoted, candidate: { proposal: null } })).templateDigests.length,
+    1
+  );
+});
 
 for (const { error, status, text, said } of accountErrors)
   test('the author route preflight stops on ' + error + ' with the provider message on a stop card', async () => {

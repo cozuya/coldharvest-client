@@ -38,6 +38,7 @@ import {
   publicationAnswer,
   priorArtDraft,
   latexBackslashLoss,
+  mathDelimiterUse,
   PublicationReadmeRuleError,
   previousPublicationMathInstruction,
   publicationMathInstruction,
@@ -66,6 +67,7 @@ import {
   publicationAttribution,
   publicationDocumentsForAuthor,
   publicationAuthorGuidance,
+  publicationStandaloneGuidance,
   publicationRecoveryContexts,
   publicationCapMicrousd,
   publicationRoute,
@@ -797,9 +799,9 @@ test('an omitted author search section still passes through the original link an
   assert.ok(!events.includes('git') && !events.includes('replay'));
 });
 
-for (const verdict of ['approved', 'rejected', 'unavailable'] as const)
+for (const verdict of ['approved', 'rejected', 'unavailable', 'quotes-withheld'] as const)
   test('CH-55532: one comparison and search record, evidence and owner-only address help · ' + verdict, async (t) => {
-    const { options, input, records, github, stagedFiles } = await fixture(t);
+    const { options, input, records, github, stagedFiles, lines } = await fixture(t);
     const answer = 'For every integer n ≥ 3 the commutator has infinite order.';
     const comparison = 'Ferudun (2026) established infiniteness in seven divisibility families.';
     const explanation = 'The checked claim covers every period at least three.';
@@ -881,7 +883,10 @@ for (const verdict of ['approved', 'rejected', 'unavailable'] as const)
       const review = candidate as { outreachQuotes: object; readme: string };
       assert.deepEqual(review.outreachQuotes, { answer, comparison });
       assert.ok(review.readme.includes(answer) && review.readme.includes(comparison));
-      return { verdict, spendMicrousd: 0 };
+      // 0.1.14: the README passed and only its quotes did not.
+      return verdict === 'quotes-withheld'
+        ? { verdict: 'approved', quotesWithheld: true, spendMicrousd: 0 }
+        : { verdict, spendMicrousd: 0 };
     };
     const publish = github.publish.bind(github);
     github.publish = async (...args) => {
@@ -929,7 +934,15 @@ for (const verdict of ['approved', 'rejected', 'unavailable'] as const)
     assert.equal(email.body.includes('“' + comparison + '”'), verdict === 'approved');
     if (verdict === 'approved') assert.doesNotMatch(email.body, /related or weaker prior work/);
     assert.match(email.body, /I make no claim of priority/);
-    assert.equal(readme.includes(comparison), verdict === 'approved');
+    assert.equal(readme.includes(comparison), verdict === 'approved' || verdict === 'quotes-withheld');
+    assert.equal(
+      lines.some(
+        (line) =>
+          line.startsWith('The README passed scope review, but its quoted sentences did not:') &&
+          line.endsWith('The email draft quotes no README sentence.')
+      ),
+      verdict === 'quotes-withheld'
+    );
     assert.ok(email.body.endsWith('Best regards,\n' + authorName));
     const root = await mkdtemp(join(tmpdir(), 'publication-address-'));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -2376,6 +2389,78 @@ test('0.1.12: latexBackslashLoss reads model Markdown only, and only formulas fo
   assert.equal(check('$$\nsqrt{x}\n$$\n\f', 'REPRODUCE.md'), null);
 });
 
+test('0.1.14: mathDelimiterUse finds formulas GitHub shows as raw text, outside code and existing math', () => {
+  const check = (source: string, document = 'README.md') => mathDelimiterUse({ [document]: source });
+  // The owner's CH-55532 PROOF.md.
+  assert.deepEqual(check('Let \\(n,m\\ge3\\), and define \\([u,v]=u^{-1}v^{-1}uv\\).\n', 'PROOF.md'), {
+    document: 'PROOF.md',
+    delimiters: '\\( \\)',
+    count: 2,
+  });
+  // Display brackets hold math when they hold a command, a script, a relation, a plus or a line break.
+  assert.deepEqual(check('Then\n\\[\nx^2\n\\]\n'), { document: 'README.md', delimiters: '\\[ \\]', count: 1 });
+  assert.equal(check('See \\[\\alpha\\] and \\[x+y\\] here.')?.count, 2);
+  assert.equal(check('Both \\(x\\) and \\[x^2\\].')?.delimiters, '\\( \\) and \\[ \\]');
+  // Currency dollars are text, as readTree reads them: a formula between two prices is still found.
+  assert.equal(check('The cost is $1 for \\(x^2\\) and $2 for something else.\n')?.count, 1);
+  // Panel publish-0114-r2: letters standing alone are variables, so a bracket formula needs no command.
+  assert.equal(check('Then \\[f(x)\\] and \\[A-B\\] and \\(G\\).\n')?.count, 3);
+  for (const valid of [
+    // Escaped brackets in prose, GitHub's own math, code and an escaped backslash are not formulas.
+    'As noted \\[1\\] and \\[sic\\].\n',
+    'Let $n \\ge 3$ and\n\n$$\nx^2\n$$\n',
+    'Run `echo \\(x\\)` or\n\n```sh\nprintf "\\(%s\\)"\n```\n',
+    '```math\n\\left( x \\right)\n```\n',
+    'A literal \\\\(x\\\\) backslash.\n',
+    // Panel publish-0114-r1: link destinations, reference definitions and images are not prose.
+    'See [Group](https://en.wikipedia.org/wiki/Group_\\(mathematics\\)) and [paper][p].\n\n[p]: https://doi.org/10.1000/xyz\\(2019\\)\n',
+    '![A figure](figure\\(1\\).png)\n',
+    // Panel publish-0114-r2: a run of letters is escaped prose, as in a copyright credit for a parenthesised name.
+    'Copyright 2026 Ada Lovelace \\(she/her\\) and \\(ADA Lab\\), see \\(1\\).\n',
+    // Code and link destinations between two currency dollars are still not read.
+    'Cost $1 for `\\(x\\)` and [a](https://example.org/a_\\(b\\)) and $2 otherwise.\n',
+    // A pair never spans a blank line (LF or CRLF) or two Markdown blocks.
+    'Open \\( here.\n\nClose \\) there.\n',
+    'Open \\(x here.\r\n\r\nClose y\\) there.\r\n',
+    '# Title \\(x\n## Next y\\)\n',
+    'An open \\( with no close.\n',
+  ])
+    assert.equal(check(valid), null, JSON.stringify(valid));
+  // A visible link label is still read.
+  assert.equal(check('[the case \\(n=3\\)](https://example.org/)')?.count, 1);
+  // PRIOR_ART.md's search record is the supplied verbatim record, which the client rebuilds; the comparison is read.
+  const record = '## Search record\n\nA source titled On \\(p\\)-groups.\n';
+  assert.equal(check('## Comparison with the checked claim\n\nPlain.\n\n' + record, 'PRIOR_ART.md'), null);
+  assert.equal(check('## Comparison with the checked claim\n\nFor \\(n\\).\n\n' + record, 'PRIOR_ART.md')?.count, 1);
+  // The record's footnotes are kept in the published comparison, so they are read.
+  assert.equal(
+    check(
+      '## Comparison with the checked claim\n\nPlain[^1].\n\n' + record + '\n[^1]: Only for \\(p>3\\).\n',
+      'PRIOR_ART.md'
+    )?.count,
+    1
+  );
+  assert.equal(check(record, 'README.md')?.count, 1);
+  // REPRODUCE.md and non-Markdown files are not read.
+  assert.equal(check('\\(x\\)', 'REPRODUCE.md'), null);
+  assert.equal(check('\\(x\\)', 'verify.sh'), null);
+});
+
+test('0.1.14: math between \\( \\) in the model output stops before package replay', async (t) => {
+  const { options, events } = await fixture(t);
+  options.author = async (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      Object.assign(output.documents, { 'PROOF.md': 'Let \\(n,m\\ge3\\).\n' });
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(
+    runPublication(options),
+    /^PublicationStopError: PROOF\.md writes math between \\\( \\\), which GitHub shows as raw text\./u
+  );
+  assert.ok(!events.includes('replay') && !events.includes('git'));
+});
+
 test('checks the source inventory and private URLs even without outreach before dispatch', async (t) => {
   const { options, input, events, lines } = await fixture(t);
   const { checked } = input.package;
@@ -3131,66 +3216,80 @@ test('refuses incomplete proof metadata before model dispatch', async (t) => {
   assert.ok(!events.includes('model') && !events.includes('git'));
 });
 
-test('an author who stops after a rejection leaves a plain rule and measured spend, with no new call', async (t) => {
-  const { options, input, events } = await fixture(t);
-  const root = await mkdtemp(join(tmpdir(), 'publication-unrepaired-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const provider = await providerNatives(root);
-  const profile = profileFixture('solve_preparation');
-  Object.assign(profile.model, {
-    provider: 'anthropic',
-    effort: 'medium',
-    modelId: 'claude-sonnet-5-5',
-    capabilities: ['isolated_context', 'structured_output'],
-  });
-  Object.assign(profile.limits, { searchCalls: 0, fetchCalls: 0 });
-  const lane = publicationLaneSchema.parse({
-    role: 'publish',
-    tier: 'frontier',
-    instructions: 'Write the documents.',
-    defaultCapMicrousd: 15_000_000,
-    profile,
-  });
-  const privacy = await draftPrivacy(input.exclusions);
-  options.author = (request, meter, signal) => {
-    const executor = () => {
-      const adapter = provider.native(join(root, 'executions-' + 'b'.repeat(64)));
-      const output = modelOutput(request);
-      Object.assign(output.documents, { 'PROOF.md': 'NEVER-DISPLAY-ME $x,qquad x$' });
-      adapter.answer = () => ({ kind: 'publish', ...output });
-      const usage = { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-      adapter.scenario = {
-        mode: 'no_retrieval',
-        toolCalls: 0,
-        finalText: 'Done.',
-        finalCostUsd: 0.25,
-        searchUsage: usage,
-        submitUsage: usage,
-        modelUsage: {
-          'claude-sonnet-5-5': {
-            inputTokens: 20,
-            outputTokens: 40,
-            cacheReadInputTokens: 0,
-            cacheCreationInputTokens: 0,
-            webSearchRequests: 0,
-          },
-        },
+for (const [proof, label] of [
+  ['NEVER-DISPLAY-ME $x,qquad x$', /PROOF\.md: missing LaTeX backslash/],
+  // Panel publish-0114-r1: the delimiter rule has its own fixed label.
+  ['Let \\(x_{NEVER-DISPLAY-ME}\\).', /PROOF\.md: math written between \\\( \\\) or \\\[ \\\]/],
+] as const)
+  test(
+    'an author who stops after a rejection leaves a plain rule and measured spend, with no new call · ' +
+      proof.slice(0, 4),
+    async (t) => {
+      const { options, input, events } = await fixture(t);
+      const root = await mkdtemp(join(tmpdir(), 'publication-unrepaired-'));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const provider = await providerNatives(root);
+      const profile = profileFixture('solve_preparation');
+      Object.assign(profile.model, {
+        provider: 'anthropic',
+        effort: 'medium',
+        modelId: 'claude-sonnet-5-5',
+        capabilities: ['isolated_context', 'structured_output'],
+      });
+      Object.assign(profile.limits, { searchCalls: 0, fetchCalls: 0 });
+      const lane = publicationLaneSchema.parse({
+        role: 'publish',
+        tier: 'frontier',
+        instructions: 'Write the documents.',
+        defaultCapMicrousd: 15_000_000,
+        profile,
+      });
+      const privacy = await draftPrivacy(input.exclusions);
+      options.author = (request, meter, signal) => {
+        const executor = () => {
+          const adapter = provider.native(join(root, 'executions-' + 'b'.repeat(64)));
+          const output = modelOutput(request);
+          Object.assign(output.documents, { 'PROOF.md': proof });
+          adapter.answer = () => ({ kind: 'publish', ...output });
+          const usage = {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          };
+          adapter.scenario = {
+            mode: 'no_retrieval',
+            toolCalls: 0,
+            finalText: 'Done.',
+            finalCostUsd: 0.25,
+            searchUsage: usage,
+            submitUsage: usage,
+            modelUsage: {
+              'claude-sonnet-5-5': {
+                inputTokens: 20,
+                outputTokens: 40,
+                cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0,
+                webSearchRequests: 0,
+              },
+            },
+          };
+          return adapter;
+        };
+        return publicationAuthor(lane, executor, privacy)(request, meter, signal);
       };
-      return adapter;
-    };
-    return publicationAuthor(lane, executor, privacy)(request, meter, signal);
-  };
-  await assert.rejects(runPublication(options), (stop) => {
-    assert.ok(stop instanceof PublicationStopError, String(stop));
-    assert.match(stop.message, /PROOF\.md: missing LaTeX backslash/);
-    assert.doesNotMatch(stop.message, /NEVER-DISPLAY-ME/);
-    assert.match(stop.spent, /0\.25/);
-    assert.match(stop.next, /new paid draft/);
-    return true;
-  });
-  assert.equal((await provider.audits()).filter(({ kind }) => kind === 'dispatch').length, 1);
-  assert.ok(!events.includes('create') && !events.includes('push'));
-});
+      await assert.rejects(runPublication(options), (stop) => {
+        assert.ok(stop instanceof PublicationStopError, String(stop));
+        assert.match(stop.message, label);
+        assert.doesNotMatch(stop.message, /NEVER-DISPLAY-ME/);
+        assert.match(stop.spent, /0\.25/);
+        assert.match(stop.next, /new paid draft/);
+        return true;
+      });
+      assert.equal((await provider.audits()).filter(({ kind }) => kind === 'dispatch').length, 1);
+      assert.ok(!events.includes('create') && !events.includes('push'));
+    }
+  );
 
 // #143: provider account errors in the native author session are reported in the provider's words, with the
 // zero spend the stream proves, and nothing reaches GitHub.
@@ -3305,6 +3404,8 @@ for (const mode of [
   'legacy-long',
   'legacy-whitespace',
   'legacy-quoted-helper',
+  'released-guidance',
+  'mixed-guidance',
 ] as const) {
   test(
     'saved publication authoring requires its intact native cost capture and honors legacy estimates: ' + mode,
@@ -3390,35 +3491,46 @@ for (const mode of [
         assert.match(draft.context.proof.statement, /theorem restated : True$/u);
       }
       const previousInstructions = draft.instructions.filter(
-        (line) => !publicationAuthorGuidance.some((added) => line === added)
+        (line) => ![...publicationAuthorGuidance, ...publicationStandaloneGuidance].some((added) => line === added)
       );
       const savedDraft = {
         ...draft,
         context: oldContext,
         instructions:
-          mode === 'mixed-json'
-            ? draft.instructions.map((line) =>
-                line === publicationMathInstruction ? previousPublicationMathInstruction : line
-              )
-            : mode === 'mixed-version'
-              ? // Never issued: the earlier opening with 0.1.10's display-math line.
-                previousInstructions.map((line) =>
-                  line === publicationReadmeInstructions[0] ? previousPublicationReadmeOpening : line
-                )
-              : mode === 'editorial' || mode === 'previous-opening'
-                ? // These openings were issued before 0.1.10, with the earlier display-math line.
-                  previousInstructions.map((line) =>
-                    line === publicationReadmeInstructions[0]
-                      ? mode === 'editorial'
-                        ? editorialPublicationReadmeOpening
-                        : previousPublicationReadmeOpening
-                      : line === publicationMathInstruction
-                        ? previousPublicationMathInstruction
-                        : line
+          // 0.1.12–0.1.13 issued the backslash and PRIOR_ART guidance without 0.1.14's two lines; never the reverse.
+          mode === 'released-guidance'
+            ? draft.instructions.filter((line) => !publicationStandaloneGuidance.some((added) => line === added))
+            : mode === 'mixed-guidance'
+              ? draft.instructions.filter((line) => !publicationAuthorGuidance.some((added) => line === added))
+              : mode === 'mixed-json'
+                ? draft.instructions.map((line) =>
+                    line === publicationMathInstruction ? previousPublicationMathInstruction : line
                   )
-                : previousInstructions,
+                : mode === 'mixed-version'
+                  ? // Never issued: the earlier opening with 0.1.10's display-math line.
+                    previousInstructions.map((line) =>
+                      line === publicationReadmeInstructions[0] ? previousPublicationReadmeOpening : line
+                    )
+                  : mode === 'editorial' || mode === 'previous-opening'
+                    ? // These openings were issued before 0.1.10, with the earlier display-math line.
+                      previousInstructions.map((line) =>
+                        line === publicationReadmeInstructions[0]
+                          ? mode === 'editorial'
+                            ? editorialPublicationReadmeOpening
+                            : previousPublicationReadmeOpening
+                          : line === publicationMathInstruction
+                            ? previousPublicationMathInstruction
+                            : line
+                      )
+                    : previousInstructions,
       };
-      if (mode === 'editorial' || mode === 'previous-opening' || mode === 'mixed-version')
+      if (
+        mode === 'editorial' ||
+        mode === 'previous-opening' ||
+        mode === 'mixed-version' ||
+        mode === 'released-guidance' ||
+        mode === 'mixed-guidance'
+      )
         assert.notDeepEqual(savedDraft.instructions, draft.instructions);
       const root = await mkdtemp(join(tmpdir(), 'publication-saved-cost-'));
       t.after(() => rm(root, { recursive: true, force: true }));
@@ -3469,7 +3581,7 @@ for (const mode of [
         attribution: publicationAttribution(draft.context.author, options.now.getUTCFullYear()),
       };
       // A prompt mixing versions that were never issued together is not recovered.
-      const recovered = mode === 'mixed-version' || mode === 'mixed-json' ? 0 : 1;
+      const recovered = mode === 'mixed-version' || mode === 'mixed-json' || mode === 'mixed-guidance' ? 0 : 1;
       assert.equal(
         (await Array.fromAsync(savedPublicationAuthors({ ...history, draft: undefined }))).length,
         recovered
@@ -4082,7 +4194,11 @@ async function checkCh74Scope(t: TestContext, mode: 'approved' | 'rejected') {
   )!;
   assert.ok(credit.editors.includes('E. I. Khukhro'));
   const lean = await file('Verification.lean');
-  const archivedProof = await file('PROOF.md');
+  // CH-74's archived PROOF.md predates 0.1.14 and writes math between \( \) and \[ \], which submit now refuses.
+  // The draft here is the same text in GitHub's $…$ and $$ form.
+  const archivedProof = (await file('PROOF.md'))
+    .replace(/^\\[[\]]$/gmu, '$$$$')
+    .replace(/\\\(([^\n]*?)\\\)/gu, (_match, formula: string) => '$' + formula + '$');
   const [main, restatement, witness] = record.declarations.map((d: { declaration: string }) => d.declaration);
   input.package.checked = input.package.checked.map((item) =>
     item.path === 'Verification.lean' ? source(item.path, lean) : item

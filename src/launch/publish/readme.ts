@@ -206,6 +206,153 @@ export function latexBackslashLoss(
   return null;
 }
 
+// GitHub renders `$…$`, `$$` lines and ```math blocks. In Markdown `\(` and `\[` are escaped punctuation, so a
+// formula between them shows as raw TeX in parentheses or brackets (CH-55532's PROOF.md: `\(n,m\ge3\)`).
+const openInline = /(?<!\\)(?:\\\\)*\\\(/gu;
+const closeInline = /(?<!\\)(?:\\\\)*\\\)/u;
+const openDisplay = /(?<!\\)(?:\\\\)*\\\[/gu;
+const closeDisplay = /(?<!\\)(?:\\\\)*\\\]/u;
+// A delimited body is math when it holds a TeX command, a script, a relation, a plus or a line break, or when its
+// letters stand alone, as variables do (`x`, `n,m`, `f(x)`, `A-B`). A run of letters is prose: an escaped `\(she/her\)`
+// in a copyright credit, `\[sic\]` or a citation `\[1\]` shows as written. Unflagged: a bare `\(xy\)`.
+const delimitedMath = (body: string) =>
+  /\\[A-Za-z]|[\^_=<>+]|\n/u.test(body) || (/[A-Za-z]/u.test(body) && !/[A-Za-z]{2}/u.test(body));
+const searchRecordHeading = /^Search record(?: \(verbatim\))?[.:]?$/iu;
+const blankLine = /\r?\n[ \t>]*\r?\n/u;
+
+type DelimiterNode = {
+  type: string;
+  depth?: number;
+  value?: string;
+  children?: DelimiterNode[];
+  position?: { start: { offset?: number }; end: { offset?: number } };
+};
+const nodeSpan = (node: DelimiterNode) => [node.position?.start.offset, node.position?.end.offset] as const;
+
+/** As readTree reads it: a single-dollar span that can be currency is text. */
+function currencySpan(source: string, start: number, end: number) {
+  const raw = source.slice(start, end);
+  return (
+    /^\$(?!\$)/u.test(raw) &&
+    (/^\$\s|\s\$$/u.test(raw) || /(?:^|[^\\])(?:\\\\)*\\\$$/u.test(raw) || /\d/u.test(source[end] ?? ''))
+  );
+}
+
+/** The tree with currency dollars read as text: each such `$` pair is replaced by a plain letter and parsed again. */
+function delimiterTree(source: string) {
+  let text = source;
+  for (let pass = 0; pass < 64; pass++) {
+    const tree = markdown.parse(text) as DelimiterNode;
+    const currency: [number, number][] = [];
+    const find = (node: DelimiterNode) => {
+      const [start, end] = nodeSpan(node);
+      if (node.type === 'inlineMath' && start != null && end != null && currencySpan(text, start, end))
+        currency.push([start, end]);
+      node.children?.forEach(find);
+    };
+    find(tree);
+    if (!currency.length) return tree;
+    const units = text.split('');
+    for (const [start, end] of currency) {
+      units[start] = 'S';
+      units[end - 1] = 'S';
+    }
+    text = units.join('');
+  }
+  return markdown.parse(text) as DelimiterNode;
+}
+
+/**
+ * Where a model-written Markdown document puts a formula between `\(`…`\)` or `\[`…`\]`, which GitHub does not
+ * render as math, or null. Code, code spans, existing math, link destinations and the record text of PRIOR_ART.md's
+ * search record (the client rebuilds it from the supplied verbatim record; its footnotes are kept and read) are not
+ * read. A pair stays within one Markdown block. Only fixed text is returned: the submit reply never quotes the draft.
+ */
+export function mathDelimiterUse(
+  documents: Readonly<Record<string, string>>
+): { document: string; delimiters: '\\( \\)' | '\\[ \\]' | '\\( \\) and \\[ \\]'; count: number } | null {
+  for (const [document, source] of Object.entries(documents)) {
+    if (!document.endsWith('.md') || document === 'REPRODUCE.md') continue;
+    const masked: [number, number][] = [];
+    const visit = (node: DelimiterNode) => {
+      const [start, end] = nodeSpan(node);
+      if (start == null || end == null) return node.children?.forEach(visit);
+      if (
+        ['code', 'inlineCode', 'math', 'inlineMath', 'html', 'definition', 'image', 'imageReference'].includes(
+          node.type
+        )
+      ) {
+        masked.push([start, end]);
+        return;
+      }
+      if (node.type === 'link' || node.type === 'linkReference') {
+        // The visible label is read; the destination and title are not.
+        const children = (node.children ?? []).map(nodeSpan).filter(([a, b]) => a != null && b != null);
+        if (!children.length) masked.push([start, end]);
+        else {
+          masked.push([start, children[0]![0]!]);
+          masked.push([children.at(-1)![1]!, end]);
+        }
+      }
+      node.children?.forEach(visit);
+    };
+    const tree = delimiterTree(source);
+    visit(tree);
+    const blocks = (tree.children ?? []).map(nodeSpan).filter(([a, b]) => a != null && b != null) as [number, number][];
+    if (document === 'PRIOR_ART.md') {
+      const children = tree.children ?? [];
+      const headings = children.filter((node) => node.type === 'heading' && (node.depth ?? 9) <= 2);
+      for (const [index, heading] of headings.entries()) {
+        const label = (heading.children ?? []).map((child) => (child.type === 'text' ? child.value : '')).join('');
+        if (!searchRecordHeading.test(label.trim())) continue;
+        const from = nodeSpan(heading)[0] ?? 0;
+        const to = (headings[index + 1] && nodeSpan(headings[index + 1]!)[0]) ?? source.length;
+        // priorArtDraft keeps the section's footnote definitions in the published comparison.
+        let at = from;
+        for (const block of children) {
+          const [start, end] = nodeSpan(block);
+          if (block.type !== 'footnoteDefinition' || start == null || end == null || start < from || start >= to)
+            continue;
+          masked.push([at, start]);
+          at = end;
+        }
+        masked.push([at, to]);
+      }
+    }
+    // Offsets count UTF-16 code units; blank them in a code-unit copy, keeping line breaks.
+    const units = source.split('');
+    for (const [start, end] of masked)
+      for (let at = start; at < end; at++) if (units[at] !== '\n' && units[at] !== '\r') units[at] = ' ';
+    const text = units.join('');
+    const kinds = new Set<string>();
+    let count = 0;
+    for (const [open, close, kind] of [
+      [openInline, closeInline, '\\( \\)'],
+      [openDisplay, closeDisplay, '\\[ \\]'],
+    ] as const) {
+      for (const opener of text.matchAll(open)) {
+        const from = opener.index + opener[0].length;
+        const block = blocks.find(([start, end]) => start <= from && from < end);
+        if (!block) continue;
+        const rest = text.slice(from, block[1]);
+        const closer = close.exec(rest);
+        if (!closer) continue;
+        const body = rest.slice(0, closer.index + closer[0].length - 2);
+        if (blankLine.test(body) || !delimitedMath(body)) continue;
+        kinds.add(kind);
+        count++;
+      }
+    }
+    if (count)
+      return {
+        document,
+        delimiters: kinds.size === 2 ? '\\( \\) and \\[ \\]' : kinds.has('\\( \\)') ? '\\( \\)' : '\\[ \\]',
+        count,
+      };
+  }
+  return null;
+}
+
 function readTree(source: string, document = 'README.md'): Root {
   const tree = markdown.parse(source);
   type Block = (typeof tree)['children'][number];

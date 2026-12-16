@@ -167,6 +167,19 @@ for (const provider of ['openai', 'anthropic'] as const) {
       ['publish_latex_escape', 'README.md', readme.replace('\\qquad', 'qquad'), /qquad.*\\\\qquad/],
       ['publish_latex_escape', 'PROOF.md', '$x=y,\frac{1}{2}$', /U\+000C.*\\\\frac/],
       ['publish_latex_escape', 'PRIOR_ART.md', '$\theta$', /U\+0009.*\\\\theta/],
+      // 0.1.14 (CH-55532's PROOF.md): GitHub shows `\(…\)` and `\[…\]` as raw text.
+      [
+        'publish_math_delimiter',
+        'PROOF.md',
+        'Let \\(n,m\\ge3\\) and \\(x_{SYNTHETIC-PRIVATE-WRONG}\\).',
+        /PROOF\.md has 2 formulas between \\\( \\\), which GitHub shows as raw text\. Write inline math as \$…\$.*\$\$/u,
+      ],
+      [
+        'publish_math_delimiter',
+        'PRIOR_ART.md',
+        'A display:\n\n\\[\nx^2\n\\]\n',
+        /PRIOR_ART\.md has a formula between \\\[ \\\]/u,
+      ],
     ];
     const valid = publicationOutput(documents);
     const messages = tests.map(([, key, text], i) => call(i + 1, publicationOutput({ ...documents, [key]: text })));

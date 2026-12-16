@@ -1,6 +1,12 @@
 import { publicationDocumentPaths } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
-import { announcementDraft, latexBackslashLoss, PublicationDraftRule, verifyPublicationMarkdown } from './readme.ts';
+import {
+  announcementDraft,
+  latexBackslashLoss,
+  mathDelimiterUse,
+  PublicationDraftRule,
+  verifyPublicationMarkdown,
+} from './readme.ts';
 
 const authoredText = z
   .string()
@@ -87,7 +93,22 @@ export function publicationManuscript(
       lost.document
     );
   }
-  return announcementDraft(documents['README.md'], copyright);
+  // The README's own display-math rule speaks first; this one covers inline math and every other document.
+  const announcement = announcementDraft(documents['README.md'], copyright);
+  const delimited = mathDelimiterUse(documents);
+  if (delimited)
+    throw new PublicationDraftRule(
+      'publish_math_delimiter',
+      delimited.document + ' writes math between ' + delimited.delimiters + ', which GitHub shows as raw text.',
+      delimited.document +
+        ' has ' +
+        (delimited.count === 1 ? 'a formula' : delimited.count + ' formulas') +
+        ' between ' +
+        delimited.delimiters +
+        ', which GitHub shows as raw text. Write inline math as $…$ and each displayed formula between lines holding only $$, in every .md document.',
+      delimited.document
+    );
+  return announcement;
 }
 
 /** The prepared author request holds the bindings. A synthetic route check asks for placeholders only. */

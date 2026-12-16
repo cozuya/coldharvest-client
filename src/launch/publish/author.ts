@@ -58,6 +58,7 @@ import { publicationScanner, publicationTextCheck, type PublicationExclusions } 
 import {
   publicationAttribution,
   publicationAuthorGuidance,
+  publicationStandaloneGuidance,
   publicationDraftingTemplate,
   previousPublicationCiTemplate,
   publicationDocumentsForAuthor,
@@ -546,7 +547,15 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
   const historical = history.draft
     ? [...current, ...publicationRecoveryContexts(history.draft).map((context) => ({ ...history.draft!, context }))]
     : current;
-  const templates = historical.map((template) => ({
+  // 0.1.12–0.1.13 drafts: the 0.1.12 guidance without 0.1.14's standalone-quote and inline-math lines.
+  const withoutStandalone = (template: (typeof historical)[number]) => ({
+    ...template,
+    instructions: template.instructions.filter(
+      (line) => !publicationStandaloneGuidance.some((added) => line === added)
+    ),
+  });
+  const guidedTemplates = historical.map(withoutStandalone);
+  const templates = guidedTemplates.map((template) => ({
     ...template,
     instructions: template.instructions.filter((line) => !publicationAuthorGuidance.some((added) => line === added)),
   }));
@@ -576,6 +585,7 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
   // the current opening and source credit of 0.1.9, was issued with the earlier math line, exactly as listed here.
   const supportedTemplates = [
     ...current,
+    ...guidedTemplates,
     ...templates,
     ...earlierTemplates.map((template) => ({
       ...template,
@@ -760,6 +770,7 @@ async function unfinishedDraft(directory: string, calls: number) {
     publish_citation_format: 'citation format',
     publish_citation_author: 'first author',
     publish_latex_escape: 'missing LaTeX backslash',
+    publish_math_delimiter: 'math written between \\( \\) or \\[ \\]',
     publish_copyright: 'copyright line',
     publish_copyright_position: 'copyright paragraph at the end',
     publish_introduction: 'opening paragraph',
