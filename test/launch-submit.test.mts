@@ -9,11 +9,14 @@ import { fixtureId } from '@coldharvest/contracts/go-v2/fixtures';
 import { modelOutputGrammar, outputContextSchema, submitToolDescription } from '@coldharvest/contracts/go-v2';
 import {
   acceptedSubmissionFile,
+  provisionalSubmissionFile,
   readSubmissions,
+  reconcileSubmissions,
   submissionIssues,
   submissionLogFile,
   submitServerCommand,
 } from '../src/launch/submit.ts';
+import { controlCharacterIssues } from '../src/launch/output.ts';
 import { parseLaunchResearch } from '../src/providers/types.ts';
 import { catalogResolution, launchOutput, nativeFixture, rankedScout } from './helpers/launch-native.mts';
 
@@ -820,6 +823,122 @@ test('scout latency (L2): a scout whose only fault is menu notes is accepted wit
   assert.equal(refused.isError, true);
   assert.match(refused.content[0].text, /^rejected\n/);
   await assert.rejects(fs.readFile(path.join(second.directory, acceptedSubmissionFile)));
+});
+
+test('#179: research text with a decoded LaTeX escape is sent back twice, then accepted as sent', async () => {
+  const { directory, request } = await prepared();
+  const launch = (request.task as any).launch;
+  // `\frac` written with one backslash in the tool call's JSON arrives as a form feed and "rac".
+  const lost = { ...novelty(), explanation: 'The ratio \fracab holds.' };
+  // A refusal for another rule is not one for control characters alone: it does not count.
+  const mixed = { ...lost, targetVersionId: fixtureId(9) };
+  const [refusedMixed] = await exchange(directory, [call(1, mixed)]);
+  assert.match(refusedMixed!.result.content[0].text, /^rejected\n\(root\): input_references/u);
+  // The session ends after one refusal: the refused answer is still the output, provisionally.
+  const [refusedOnce] = await exchange(directory, [call(2, lost)]);
+  assert.equal(refusedOnce!.result.isError, true);
+  const early = await readSubmissions(directory, false);
+  assert.deepEqual([early.output, early.provisional, early.accepted], [lost, true, 0]);
+  const first = [refusedOnce!, ...(await exchange(directory, [call(3, lost)]))];
+  for (const reply of first) {
+    assert.equal(reply.result.isError, true);
+    assert.equal(
+      reply.result.content[0].text,
+      'rejected\nexplanation: text_control_character — this text holds a control character, usually a LaTeX command written with one backslash in the tool call’s JSON (\\frac is read as a form feed and "rac", \\beta as a backspace and "eta"). Write every LaTeX backslash as two backslashes in the JSON (\\\\frac, \\\\beta) and submit again.'
+    );
+  }
+  // The count survives a restart of the server: the third such submit is accepted as sent and does not stall the run.
+  const [third] = await exchange(directory, [call(4, lost)]);
+  assert.equal(third!.result.isError, undefined);
+  assert.match(
+    third!.result.content[0].text,
+    /^accepted\nYour text still holds control characters.*Do not submit again\.$/u
+  );
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, acceptedSubmissionFile), 'utf8')), lost);
+  const log = (await fs.readFile(path.join(directory, submissionLogFile), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    log.map(({ accepted, output, acceptedWithControlCharacters, provisional }) => [
+      accepted,
+      output,
+      acceptedWithControlCharacters,
+      provisional,
+    ]),
+    [
+      [false, false, undefined, undefined],
+      [false, false, undefined, true],
+      [false, false, undefined, true],
+      [true, true, true, undefined],
+    ]
+  );
+  const read = await readSubmissions(directory, false);
+  assert.deepEqual([read.output, read.provisional], [lost, undefined]);
+  // Stopped before the acceptance's line arrived: it is restored from its file with its mark.
+  const lines = (await fs.readFile(path.join(directory, submissionLogFile), 'utf8')).trim().split('\n');
+  const outputBytes = await fs.readFile(path.join(directory, acceptedSubmissionFile));
+  const provisionalBytes = await fs.readFile(path.join(directory, provisionalSubmissionFile));
+  const shape = (restored: ReturnType<typeof reconcileSubmissions>['lines']) =>
+    restored.map(({ accepted, provisional, acceptedWithControlCharacters, issues }) => [
+      accepted,
+      provisional,
+      acceptedWithControlCharacters,
+      issues.map(({ rule }) => rule),
+    ]);
+  assert.deepEqual(
+    shape(reconcileSubmissions(lines.slice(0, 3).join('\n') + '\n', outputBytes, provisionalBytes).lines),
+    [
+      [false, undefined, undefined, ['input_references']],
+      [false, true, undefined, ['text_control_character']],
+      [false, true, undefined, ['text_control_character']],
+      [true, undefined, true, []],
+    ]
+  );
+  // Stopped before a refusal's line arrived: the provisional value is restored as that refusal, and is the output.
+  const restored = reconcileSubmissions(lines.slice(0, 1).join('\n') + '\n', null, provisionalBytes);
+  assert.deepEqual(shape(restored.lines), [
+    [false, undefined, undefined, ['input_references']],
+    [false, true, undefined, ['text_control_character']],
+  ]);
+  // Only one refusal is on record there, so a restored acceptance would carry no mark.
+  assert.deepEqual(shape(reconcileSubmissions(restored.text, outputBytes, provisionalBytes).lines).at(-1), [
+    true,
+    undefined,
+    undefined,
+    [],
+  ]);
+  // A model that fixes its escapes is accepted on the next call, and the accepted value, not the provisional one, is
+  // the output.
+  const second = await prepared();
+  const replies = await exchange(second.directory, [call(1, lost), call(2, novelty())]);
+  assert.deepEqual(
+    replies.map(({ result }) => result.isError),
+    [true, undefined]
+  );
+  const fixed = await readSubmissions(second.directory, false);
+  assert.deepEqual([fixed.output, fixed.provisional], [novelty(), undefined]);
+  // Line feeds, tabs and CRLF are text; a lone CR, DEL and the other C0 controls are named, each by its path.
+  for (const text of ['Line one.\nLine two.', 'Cell\tcell.', 'Windows line.\r\nNext.'])
+    assert.deepEqual(submissionIssues(launch, { ...novelty(), explanation: text }), []);
+  for (const text of ['\rho', 'x\u007fy', '\u001b[0m', '\beta'])
+    assert.deepEqual(submissionIssues(launch, { ...novelty(), explanation: text }), [
+      { path: 'explanation', rule: 'text_control_character' },
+    ]);
+  // Roles outside research text are not read: publish has its own rules, and Lean and screening output are not text.
+  for (const role of ['publish', 'formalize', 'scout', 'verify_statement', 'helper'] as const)
+    assert.deepEqual(controlCharacterIssues(role, { note: 'x\fy' }), []);
+  for (const role of [
+    'compact_solve',
+    'inline_solve',
+    'critique',
+    'novelty',
+    'novelty_check',
+    'verify_review',
+  ] as const)
+    assert.deepEqual(controlCharacterIssues(role, { a: [{ b: 'x\fy' }] }), [
+      { path: 'a.0.b', rule: 'text_control_character' },
+    ]);
 });
 
 test('verify V1 (CH-119): submit refuses a formalizer project that fails the source audit, in the checker’s words', async () => {

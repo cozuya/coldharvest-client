@@ -14,9 +14,11 @@ import {
   submitToolName,
   transportLimits,
 } from '@coldharvest/contracts/go-v2';
+import { controlCharacterRule } from './output.ts';
 import { explainedReply } from './rejections.ts';
 import {
   acceptedSubmissionFile,
+  provisionalSubmissionFile,
   explainedValue,
   invalidMenuNotes,
   reconcileSubmissions,
@@ -57,13 +59,20 @@ const replace = (file: string, text: string) => {
 // An earlier server of this execution may have been stopped between its two writes or inside the second.
 // The files are brought into agreement first, and the log is left ending on a complete line, so that
 // nothing written from here on is appended to a fragment.
+const provisionalFile = path.join(directory, provisionalSubmissionFile);
 const before = existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
-const earlier = reconcileSubmissions(before, existsSync(outputFile) ? readFileSync(outputFile) : null);
+const earlier = reconcileSubmissions(
+  before,
+  existsSync(outputFile) ? readFileSync(outputFile) : null,
+  existsSync(provisionalFile) ? readFileSync(provisionalFile) : null
+);
 if (earlier.text !== before) replace(logFile, earlier.text);
 let calls = earlier.lines.length;
 let displayRepairIssued = earlier.lines.some(({ issues }) =>
   issues.some(({ rule }) => rule === 'statement_display_limit')
 );
+// #179: refusals for control characters so far, across restarts of this execution's server.
+let controlRefusals = earlier.lines.filter(({ provisional }) => provisional).length;
 
 let inspecting = false;
 const closed = new AbortController();
@@ -155,6 +164,11 @@ input.on('line', (line): void => {
         issues = [];
       }
     }
+    // #179: a model that cannot change how its tool call escapes LaTeX does not stall a paid run. After two refusals
+    // for control characters alone, the value is accepted as sent, as delivery accepts it, and the reply says so.
+    const tolerated =
+      issues.length > 0 && issues.every(({ rule }) => rule === controlCharacterRule) && controlRefusals >= 2;
+    if (tolerated) issues = [];
     const text = JSON.stringify(value);
     const finish = (rejection?: { issue: { path: string; rule: string }; reply: string }) => {
       if (rejection) issues.push(rejection.issue);
@@ -164,6 +178,12 @@ input.on('line', (line): void => {
       // the value at the next start, and by the adapter when it reads these files.
       const first = !issues.length && !earlier.lines.some((line) => line.output) && !existsSync(outputFile);
       if (first) replace(outputFile, text);
+      // #179: a value refused for control characters alone is kept, before its line, as the fallback output.
+      const provisional = !rejection && issues.length > 0 && issues.every(({ rule }) => rule === controlCharacterRule);
+      if (provisional) {
+        replace(provisionalFile, text);
+        controlRefusals++;
+      }
       // Shape only: what was decided about each call, never what it contained.
       appendFileSync(
         logFile,
@@ -175,6 +195,8 @@ input.on('line', (line): void => {
           sha256: createHash('sha256').update(text).digest('hex'),
           issues,
           ...(dropped ? { droppedNotes: dropped.count } : {}),
+          ...(tolerated && !issues.length ? { acceptedWithControlCharacters: true } : {}),
+          ...(provisional ? { provisional: true } : {}),
         })}\n`,
         { mode: 0o600 }
       );
@@ -183,9 +205,12 @@ input.on('line', (line): void => {
       // Client-go C: each rule in plain words, with the elements that break it (the log above stays shape-only).
       // An oversized value is not read again: its rejection needs no element named.
       const small = Buffer.byteLength(text) <= transportLimits.jsonBytes;
-      const reply = dropped
-        ? `accepted\nDropped ${dropped.count === 1 ? '1 menu note that breaks' : `${dropped.count} menu notes that break`} the notes rule; your picks and everything else were accepted as sent. Do not submit again.\n${dropped.lines}`
-        : explainedReply(issues, small ? explainedValue(launch.outputRole, value) : null, launch.context);
+      const reply =
+        tolerated && !issues.length
+          ? 'accepted\nYour text still holds control characters, usually LaTeX backslashes the JSON decoded. It was accepted as sent. Do not submit again.'
+          : dropped
+            ? `accepted\nDropped ${dropped.count === 1 ? '1 menu note that breaks' : `${dropped.count} menu notes that break`} the notes rule; your picks and everything else were accepted as sent. Do not submit again.\n${dropped.lines}`
+            : explainedReply(issues, small ? explainedValue(launch.outputRole, value) : null, launch.context);
       return void send({
         id,
         result: {

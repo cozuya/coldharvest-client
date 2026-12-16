@@ -4,7 +4,7 @@ import { captureNamePattern } from '../../providers/storage.ts';
 import { basename, isAbsolute } from 'node:path';
 import { refusedOutputFile } from '../repair.ts';
 import { routeCheckFile } from '../route-check.ts';
-import { acceptedSubmissionFile, submissionLogFile } from '../submit.ts';
+import { acceptedSubmissionFile, provisionalSubmissionFile, submissionLogFile } from '../submit.ts';
 import { computationLogPath } from '../solve.ts';
 
 /** Supplied by the trusted input adapter, independent of the model and package. */
@@ -337,6 +337,7 @@ const privateRecords = new Set(
     refusedOutputFile,
     submissionLogFile,
     acceptedSubmissionFile,
+    provisionalSubmissionFile,
     'request.pending.json',
     'preparation.lock',
     'launch-not-started.json',

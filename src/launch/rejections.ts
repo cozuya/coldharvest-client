@@ -16,7 +16,7 @@ import {
   transportPathKey,
 } from '@coldharvest/contracts/go-v2';
 import type { ValidationIssue } from './output.ts';
-import { blockedEverywhereRule, rescreenLeadsRule } from './output.ts';
+import { blockedEverywhereRule, controlCharacterRule, rescreenLeadsRule } from './output.ts';
 
 type Check = z.infer<typeof namedOutputCheckSchema>;
 type Context = z.infer<typeof outputContextSchema>;
@@ -111,6 +111,8 @@ const otherWords: Record<string, string> = {
   [rescreenLeadsRule]: 'a re-screen keeps every material lead of the screen it continues: same id, role and source.',
   [blockedEverywhereRule]:
     'a blocked_everywhere lead must be a source every provider of this role is recorded as blocked from.',
+  [controlCharacterRule]:
+    'this text holds a control character, usually a LaTeX command written with one backslash in the tool call’s JSON (\\frac is read as a form feed and "rac", \\beta as a backspace and "eta"). Write every LaTeX backslash as two backslashes in the JSON (\\\\frac, \\\\beta) and submit again.',
   invalid_type: 'the value has the wrong type here.',
   invalid_value: 'the value is not one of the allowed values here.',
   invalid_union: 'the value matches none of the allowed forms here.',

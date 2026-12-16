@@ -808,6 +808,45 @@ export const rescreenLeadsRule = 'rescreen_prior_leads_kept';
  * the model is told while it can still keep the lead unresolved instead.
  */
 export const blockedEverywhereRule = 'blocked_everywhere_listed';
+/**
+ * The rule a research output is sent back under, in its session, when its text holds a control character (#179,
+ * CH-55532). A model that writes a LaTeX command with one backslash in its tool call's JSON gets it decoded:
+ * `\frac` → form feed, `\beta` → backspace, `\rho` → carriage return. Line feeds and tabs are text and are never named.
+ * Submission feedback only: delivery accepts what it always accepted.
+ */
+export const controlCharacterRule = 'text_control_character';
+const controlCharacter = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]|\r(?!\n)/u;
+/** The research roles whose text the rule reads. Not publish, which has its own rules, and not Lean or helper output. */
+const controlCheckedRoles: ReadonlySet<ModelRole> = new Set([
+  'compact_solve',
+  'inline_solve',
+  'critique',
+  'novelty',
+  'novelty_check',
+  'verify_review',
+]);
+/** Each string of a research role's output that holds a control character, by path (at most eight). */
+export function controlCharacterIssues(role: ModelRole, value: unknown): ValidationIssue[] {
+  return controlCheckedRoles.has(role) ? controlCharacterPaths(value) : [];
+}
+/** Whether any string of a value holds a control character the rule names, whatever the role. */
+export const holdsControlCharacter = (value: unknown) => controlCharacterPaths(value).length > 0;
+function controlCharacterPaths(value: unknown): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  const visit = (node: unknown, parts: readonly (string | number)[]) => {
+    if (issues.length >= 8) return;
+    if (typeof node === 'string') {
+      if (!controlCharacter.test(node)) return;
+      const path = parts.length ? parts.join('.') : '(root)';
+      const issue = validationIssueSchema.safeParse({ path, rule: controlCharacterRule });
+      issues.push(issue.success ? issue.data : { path: '(root)', rule: controlCharacterRule });
+    } else if (Array.isArray(node)) node.forEach((item, index) => visit(item, [...parts, index]));
+    else if (node !== null && typeof node === 'object')
+      for (const [key, item] of Object.entries(node)) visit(item, [...parts, key]);
+  };
+  visit(value, []);
+  return issues;
+}
 function excludesOnlyBlocked(
   value: unknown,
   exclusions?: { blockedForEveryone: readonly string[]; blockedForOthers: readonly string[]; aloneInRole: boolean }

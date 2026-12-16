@@ -17,7 +17,15 @@ import {
   type LaunchBlock,
   type LaunchExecutionOutcome,
 } from '../providers/types.ts';
-import { catalogTargetsSchema, modelRoleSchema, normalizeOutput, type ValidationIssue } from './output.ts';
+import {
+  catalogTargetsSchema,
+  controlCharacterIssues,
+  controlCharacterRule,
+  holdsControlCharacter,
+  modelRoleSchema,
+  normalizeOutput,
+  type ValidationIssue,
+} from './output.ts';
 
 /** The adapter validated the submission and observed this turn complete before local teardown failed.
  * The raw receipt still describes whether the supervisor could confirm process and pipe closure.
@@ -47,6 +55,11 @@ export const claudeStatusTool = 'mcp__ch__status';
 /** Private files in the execution directory: one line per call, and the first accepted value. */
 export const submissionLogFile = 'submissions.ndjson';
 export const acceptedSubmissionFile = 'submitted.json';
+/**
+ * #179: the latest submission refused for control characters alone. It is the output only if nothing was accepted,
+ * so a session that ends before the model resubmits keeps the answer delivery would have taken.
+ */
+export const provisionalSubmissionFile = 'submitted-provisional.json';
 /** What the server reads from the execution's prepared request. */
 export const submitSpecSchema = z.object({
   request: z.object({
@@ -68,7 +81,9 @@ export const submitSpecSchema = z.object({
  * function the adapter later reads the accepted value with (`parseLaunchResearch`: R1a normalization, the
  * role's schema, the bindings to the task's frozen input, and transport validity), so the tool never accepts
  * what delivery would refuse and never refuses what delivery would accept. It adds one thing delivery only
- * skips: a scout candidate outside the selected fields is named, while the model can still drop or fix it.
+ * skips: a scout candidate outside the selected fields is named, while the model can still drop or fix it. And one
+ * delivery accepts: a research role's text that holds a control character, usually a LaTeX backslash the tool call's
+ * JSON decoded (`controlCharacterIssues`); the submit server stops asking after two such refusals.
  * The files a compact solve names are bound later, when they are captured.
  */
 export function submissionIssues(
@@ -86,9 +101,10 @@ export function submissionIssues(
     throw error;
   }
   const role = launch.outputRole;
+  const control = controlCharacterIssues(role, output);
   if (role === 'helper' || role === 'solve_preparation' || role === 'compact_solve' || role === 'inline_solve')
-    return [];
-  return outputBindingIssues(role, output, launch.context);
+    return control;
+  return [...outputBindingIssues(role, output, launch.context), ...control];
 }
 /**
  * The submitted value as the checks read it (R1a normalization), for naming the elements a rejection is about. The
@@ -166,6 +182,9 @@ const logLineSchema = z.strictObject({
   issues: z.array(validationIssueSchema),
   /** Scout latency (L2): menu notes dropped from an otherwise valid scout output, which was then accepted. */
   droppedNotes: z.number().int().min(1).optional(),
+  acceptedWithControlCharacters: z.literal(true).optional(),
+  /** Refused for control characters alone; its value is the provisional file while it is the latest such call. */
+  provisional: z.literal(true).optional(),
 });
 /**
  * The log's complete lines, in order. An append that was cut short (the process was stopped, the disk
@@ -197,25 +216,46 @@ export function submissionLog(text: string): z.infer<typeof logLineSchema>[] {
  */
 export function reconcileSubmissions(
   log: string,
-  output: Uint8Array | null
+  output: Uint8Array | null,
+  provisional: Uint8Array | null = null
 ): { lines: z.infer<typeof logLineSchema>[]; text: string } {
   const lines = submissionLog(log);
-  if (output !== null && !lines.some((line) => line.output)) {
-    let json = true;
+  const read = (bytes: Uint8Array): { value: unknown } | null => {
     try {
-      JSON.parse(Buffer.from(output).toString('utf8'));
+      return { value: JSON.parse(Buffer.from(bytes).toString('utf8')) };
     } catch {
-      json = false;
+      return null;
     }
-    if (json)
-      lines.push({
-        call: lines.length + 1,
-        accepted: true,
-        output: true,
-        byteLength: output.byteLength,
-        sha256: createHash('sha256').update(output).digest('hex'),
-        issues: [],
-      });
+  };
+  const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  // #179: a provisional value written before its line is restored the same way, as a refusal for control characters.
+  if (
+    provisional !== null &&
+    read(provisional) &&
+    !lines.some((line) => line.provisional && line.sha256 === digest(provisional))
+  )
+    lines.push({
+      call: lines.length + 1,
+      accepted: false,
+      output: false,
+      byteLength: provisional.byteLength,
+      sha256: digest(provisional),
+      issues: [{ path: '(root)', rule: controlCharacterRule }],
+      provisional: true,
+    });
+  const parsed = output === null ? null : read(output);
+  if (output !== null && parsed && !lines.some((line) => line.output)) {
+    // An acceptance after two refusals for control characters keeps its mark when its line is restored.
+    const tolerated = lines.filter((line) => line.provisional).length >= 2 && holdsControlCharacter(parsed.value);
+    lines.push({
+      call: lines.length + 1,
+      accepted: true,
+      output: true,
+      byteLength: output.byteLength,
+      sha256: digest(output),
+      issues: [],
+      ...(tolerated ? { acceptedWithControlCharacters: true as const } : {}),
+    });
   }
   return { lines, text: lines.map((line) => `${JSON.stringify(line)}\n`).join('') };
 }
@@ -230,6 +270,8 @@ export interface Submissions {
    * take its place: the first accepted submission is the output, and it is gone.
    */
   lost?: true;
+  /** #179: the output is the latest submission refused for control characters alone; nothing was accepted. */
+  provisional?: true;
 }
 /**
  * What the server recorded for an execution, reconciled as the server itself reconciles it at a restart. The
@@ -252,19 +294,37 @@ export async function readSubmissions(
       }
     );
   const output = await read(acceptedSubmissionFile);
-  if (
-    paid &&
-    output &&
-    (options.privateFiles ? await privateCredentialCheck(directory) : credentialCheck(directory))(
-      output.toString('utf8')
-    )
-  )
+  const provisional = await read(provisionalSubmissionFile);
+  const credential =
+    paid && (output || provisional)
+      ? options.privateFiles
+        ? await privateCredentialCheck(directory)
+        : credentialCheck(directory)
+      : null;
+  if (credential && [output, provisional].some((bytes) => bytes && credential(bytes.toString('utf8'))))
     throw new Error('Private account data in submitted output.');
-  const { lines } = reconcileSubmissions((await read(submissionLogFile))?.toString('utf8') ?? '', output);
+  const { lines } = reconcileSubmissions((await read(submissionLogFile))?.toString('utf8') ?? '', output, provisional);
   const accepted = lines.filter((line) => line.accepted).length;
   const result: Submissions = { calls: lines.length, accepted, rejected: lines.length - accepted };
   const first = lines.find((line) => line.output);
-  if (!first) return result;
+  if (!first) {
+    // #179: nothing was accepted, and the latest refusal for control characters alone is still on file: it is the
+    // answer delivery would have taken before that rule, so a session that ended before resubmitting keeps it.
+    const latest = lines.findLast((line) => line.provisional);
+    if (
+      latest &&
+      provisional &&
+      provisional.byteLength === latest.byteLength &&
+      createHash('sha256').update(provisional).digest('hex') === latest.sha256
+    )
+      try {
+        result.output = JSON.parse(provisional.toString('utf8'));
+        result.provisional = true;
+      } catch {
+        // Not used.
+      }
+    return result;
+  }
   try {
     if (
       output &&
