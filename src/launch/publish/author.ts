@@ -1,5 +1,7 @@
 import {
   previousPublicationReadmeOpening,
+  previousPublicationMathInstruction,
+  publicationMathInstruction,
   editorialPublicationReadmeOpening,
   previousPublicationSourceInstruction,
   publicationReadmeInstructions,
@@ -552,7 +554,18 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
     ),
   }));
   const publishTemplates = [...templates, ...previousTemplates, ...sourceCreditTemplates, ...proposalTemplates];
-  const supportedTemplates = [...publishTemplates, ...sourceCreditTemplates.map(previousPublicationCiTemplate)];
+  const earlierTemplates = [...publishTemplates, ...sourceCreditTemplates.map(previousPublicationCiTemplate)];
+  // 0.1.10 issues the explicit `$$` instruction only in the current templates. Every version before it, including
+  // the current opening and source credit of 0.1.9, was issued with the earlier math line, exactly as listed here.
+  const supportedTemplates = [
+    ...templates,
+    ...earlierTemplates.map((template) => ({
+      ...template,
+      instructions: template.instructions.map((line) =>
+        line === publicationMathInstruction ? previousPublicationMathInstruction : line
+      ),
+    })),
+  ];
   const expectedInputs = new Map<string, Set<string> | null>();
   for (const template of supportedTemplates) {
     const digest = await transportDigest(

@@ -31,6 +31,9 @@ import { PassThrough } from 'node:stream';
 import { publicationHeadline } from '../src/launch/publish/presentation.ts';
 import {
   announcementDraft,
+  PublicationReadmeRuleError,
+  previousPublicationMathInstruction,
+  publicationMathInstruction,
   editorialPublicationReadmeOpening,
   previousPublicationReadmeOpening,
   publicationReadmeInstructions,
@@ -2735,6 +2738,7 @@ test('publication checks the original subject label before normalizing a GitHub 
 for (const mode of [
   'previous-opening',
   'editorial',
+  'mixed-version',
   'legacy-long',
   'legacy-whitespace',
   'legacy-quoted-helper',
@@ -2826,17 +2830,25 @@ for (const mode of [
         ...draft,
         context: oldContext,
         instructions:
-          mode === 'editorial' || mode === 'previous-opening'
-            ? draft.instructions.map((line) =>
-                line === publicationReadmeInstructions[0]
-                  ? mode === 'editorial'
-                    ? editorialPublicationReadmeOpening
-                    : previousPublicationReadmeOpening
-                  : line
+          mode === 'mixed-version'
+            ? // Never issued: the earlier opening with 0.1.10's display-math line.
+              draft.instructions.map((line) =>
+                line === publicationReadmeInstructions[0] ? previousPublicationReadmeOpening : line
               )
-            : draft.instructions,
+            : mode === 'editorial' || mode === 'previous-opening'
+              ? // These openings were issued before 0.1.10, with the earlier display-math line.
+                draft.instructions.map((line) =>
+                  line === publicationReadmeInstructions[0]
+                    ? mode === 'editorial'
+                      ? editorialPublicationReadmeOpening
+                      : previousPublicationReadmeOpening
+                    : line === publicationMathInstruction
+                      ? previousPublicationMathInstruction
+                      : line
+                )
+              : draft.instructions,
       };
-      if (mode === 'editorial' || mode === 'previous-opening')
+      if (mode === 'editorial' || mode === 'previous-opening' || mode === 'mixed-version')
         assert.notDeepEqual(savedDraft.instructions, draft.instructions);
       const root = await mkdtemp(join(tmpdir(), 'publication-saved-cost-'));
       t.after(() => rm(root, { recursive: true, force: true }));
@@ -2886,8 +2898,14 @@ for (const mode of [
         privacy: () => draftPrivacy(input.exclusions),
         attribution: publicationAttribution(draft.context.author, options.now.getUTCFullYear()),
       };
-      assert.equal((await Array.fromAsync(savedPublicationAuthors({ ...history, draft: undefined }))).length, 1);
-      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, 1);
+      // A prompt mixing versions that were never issued together is not recovered.
+      const recovered = mode === 'mixed-version' ? 0 : 1;
+      assert.equal(
+        (await Array.fromAsync(savedPublicationAuthors({ ...history, draft: undefined }))).length,
+        recovered
+      );
+      assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, recovered);
+      if (mode === 'mixed-version') return;
       if (mode === 'legacy-long') {
         const changed = {
           ...draft,
@@ -5384,4 +5402,51 @@ test('CH-55532: a JSON evidence record is checked by its strings, so a link befo
     { publicEvidence: [JSON.stringify({ excerpt: 'Table\u0000 row from https://arxiv.org/abs/1401.0300' })] },
     scanner()
   );
+});
+
+test('CH-55532: display math must be in GitHub’s form, quoted math counts, and a README rule is said plainly', () => {
+  const copyright = 'Copyright 2026 Fixture.';
+  const readme = publicationManuscript('Working title', 'All cases are proved.', 'Synthetic.result', copyright, date)
+    .replace('## The checked Lean statement', '## Encoding notes')
+    .replace('> All cases are proved.', '');
+  // LaTeX `\[ \]` is not display math GitHub renders, so the rule fails; nothing rewrites the model's text.
+  assert.throws(
+    () => announcementDraft(readme.replace('```math\nx=x\n```', '\\[\nx=x\n\\]'), copyright),
+    /display math in the mathematical section/
+  );
+  // A formula in a quoted question counts.
+  assert.ok(
+    announcementDraft(
+      readme.replace('```math\nx=x\n```', () => '> $$\n> x=x\n> $$'),
+      copyright
+    )
+  );
+  // A formula only in a footnote definition is not shown in the section, so it does not count.
+  assert.throws(
+    () =>
+      announcementDraft(
+        readme.replace('```math\nx=x\n```', () => 'See [^f].\n\n[^f]: $$\n    x=x\n    $$'),
+        copyright
+      ),
+    /display math in the mathematical section/
+  );
+  assert.ok(announcementDraft(readme, copyright));
+  // The participant reads a requirement the draft did not meet, never the model's instruction.
+  assert.equal(
+    new PublicationReadmeRuleError('Explain the mathematics using display math in the mathematical section.').message,
+    'The drafted README did not meet a format rule: its mathematics section needs a displayed formula in GitHub’s $$ form.'
+  );
+  assert.equal(
+    new PublicationReadmeRuleError('README.md needs a numbered proof overview.').message,
+    'The drafted README did not meet a format rule: it needs a numbered proof overview.'
+  );
+  assert.match(
+    new PublicationReadmeRuleError('Use a Markdown link for a URL in the announcement.').message,
+    /a web address in the README must be a Markdown link\.$/
+  );
+  // The instruction names the $$ form; drafts written under the earlier wording stay recognized.
+  assert.ok(publicationReadmeInstructions.includes(publicationMathInstruction));
+  assert.match(publicationMathInstruction, /`\$\$`.*GitHub renders.*does not render `\\\[ … \\\]`/);
+  assert.notEqual(previousPublicationMathInstruction, publicationMathInstruction);
+  assert.ok(!(publicationReadmeInstructions as readonly string[]).includes(previousPublicationMathInstruction));
 });

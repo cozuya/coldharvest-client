@@ -47,6 +47,45 @@ export const publicationSourceInstruction =
 export const editorialPublicationReadmeOpening =
   'Write the surrounding mathematical prose in Markdown. Propose a concise mathematical H1 title in plain text, without inline Markdown or math syntax, and immediately follow it with a plain Markdown blockquote containing a single plain-text line that begins “Proposed claim:”. The claim is one sentence of at most 230 characters and states the Lean-checked result, including its domain and any cited hypothesis. Then write an introductory paragraph naming the source and explaining the question. A separate scope review decides whether the proposed title, claim and surrounding prose appear publicly. The client owns the verification status and checked conclusion.';
 
+/** The README's mathematical-section instruction. 0.1.10 names GitHub's `$$` form (CH-55532's draft used `\\[ \\]`, which fails). */
+export const publicationMathInstruction =
+  'Under “The question and what is proved”, introduce the mathematical objects, quote or paraphrase the question and explain it with display math (each displayed formula between lines holding only `$$`, which GitHub renders; it does not render `\\[ … \\]`) and a small example if available. The client supplies the status table, checked conclusion, omissions, assumptions and theorem citations. Do not write those sections or repeat the record’s omitted claims elsewhere. Keep additional mathematical observations in your commentary.';
+/** The same instruction before 0.1.10, which saved drafts were written under. */
+export const previousPublicationMathInstruction =
+  'Under “The question and what is proved”, introduce the mathematical objects, quote or paraphrase the question and explain it with display math and a small example if available. The client supplies the status table, checked conclusion, omissions, assumptions and theorem citations. Do not write those sections or repeat the record’s omitted claims elsewhere. Keep additional mathematical observations in your commentary.';
+
+/** A README rule the draft did not meet: said to the participant as a requirement, never as the model's instruction. */
+export class PublicationReadmeRuleError extends Error {
+  readonly rule: string;
+  constructor(rule: string) {
+    super('The drafted README did not meet a format rule: ' + readmeRuleWords(rule) + '.');
+    this.name = 'PublicationReadmeRuleError';
+    this.rule = rule;
+  }
+}
+
+const imperativeRules: [RegExp, string][] = [
+  [
+    /^Explain the mathematics using display math/,
+    'its mathematics section needs a displayed formula in GitHub’s $$ form',
+  ],
+  [/^Start the introduction with a paragraph/, 'its introduction must start with a paragraph'],
+  [/^Label the original source/, 'the original source must be labelled with its title or problem number'],
+  [
+    /^Describe the verification in prose/,
+    'the verification must be described in prose, naming the director only through the supplied byline',
+  ],
+  [/^Use a Markdown link for a URL/, 'a web address in the README must be a Markdown link'],
+];
+
+function readmeRuleWords(rule: string): string {
+  const known = imperativeRules.find(([pattern]) => pattern.test(rule))?.[1];
+  if (known) return known;
+  // The other rules already state a requirement ("README.md must …"); the README is named once, above.
+  const text = rule.replace(/\.$/, '').replace(/^(?:The publication )?README(?:\.md)? /, 'it ');
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
 export const publicationReadmeInstructions = [
   [
     'Write mathematical prose for a reader arriving from a link. Begin with an H1 working title. If the title is only a numbered collection entry, use “# Topic: ” followed by a short plain-text noun phrase naming the mathematical objects (at most 80 characters, no claim or punctuation). The client keeps the entry number and may append this subject after review.',
@@ -56,7 +95,7 @@ export const publicationReadmeInstructions = [
     'Keep the model credits and evidence identifiers in PROVENANCE.md. Explain limitations that affect verification or interpretation. Omit drafting instructions and commentary about the author input, context window or files supplied by hash.',
   ].join(' '),
   'Use these H2 headings in order: The question and what is proved; Proof overview; Encoding notes; Provenance. End with the supplied copyright in a separate paragraph.',
-  'Under “The question and what is proved”, introduce the mathematical objects, quote or paraphrase the question and explain it with display math and a small example if available. The client supplies the status table, checked conclusion, omissions, assumptions and theorem citations. Do not write those sections or repeat the record’s omitted claims elsewhere. Keep additional mathematical observations in your commentary.',
+  publicationMathInstruction,
   publicationSourceInstruction,
   'Write a numbered proof outline consistent with PROOF.md. Under Encoding notes explain non-obvious encodings in the checked source and their relationship to the informal definitions. The client inserts the exact source code and expanded-type link.',
   'The client names the director from the byline. Name the recorded solver, reviewer, formalizer and novelty models in prose. The client writes the discovery and novelty summary from the selected verdict. Put all internal UUIDs in PROVENANCE.md. Omit the terms result revision, success standard, recorded coverage and negative control from the README. No priority claims.',
@@ -1249,8 +1288,15 @@ export function announcementDraft(source: string, copyright: string) {
   if (body.some((s) => !s)) throw new Error('Each authored README.md section needs its own explanation.');
   if (!children(readTree(body[1]!), 'ol').length) throw new Error('README.md needs a numbered proof overview.');
   if (!withEncoding) body.splice(2, 0, '');
-  const math = markdown.parse(body[0]!).children;
-  if (!math.some((node) => node.type === 'math' || (node.type === 'code' && node.lang === 'math')))
+  // Display math a reader sees in the section counts, including a quoted question's formula or one in a list. A
+  // footnote definition is not shown there, so its math does not count.
+  type MathNode = { type: string; lang?: string | null; children?: MathNode[] };
+  const shown = new Set(['root', 'blockquote', 'list', 'listItem']);
+  const displays = (node: MathNode): boolean =>
+    node.type === 'math' ||
+    (node.type === 'code' && node.lang === 'math') ||
+    (shown.has(node.type) && !!node.children?.some(displays));
+  if (!displays(markdown.parse(body[0]!) as MathNode))
     throw new Error('Explain the mathematics using display math in the mathematical section.');
   const proposedTitle = normalize(visibleText(heading));
   // Only the explicit subject format is eligible for the reviewed README. Never promote

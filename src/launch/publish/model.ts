@@ -23,7 +23,12 @@ import {
   scanPublicationPath,
   type PublicationExclusions,
 } from './privacy.ts';
-import { announcementDraft, publicationReadmeInstructions, verifyPublicationCopyright } from './readme.ts';
+import {
+  announcementDraft,
+  PublicationReadmeRuleError,
+  publicationReadmeInstructions,
+  verifyPublicationCopyright,
+} from './readme.ts';
 import type { PublicationCheckedClaim, PublicationNovelty, PublicationOutreachInput } from './outreach.ts';
 import { publicationExcerptBytes, type publicationSourceExcerpts } from './source-excerpts.ts';
 
@@ -572,7 +577,8 @@ export async function authorPublication(
       !(error instanceof Error) ||
       (error.constructor !== Error &&
         !(error instanceof PublicationMeasuredError) &&
-        !(error instanceof PublicationProviderError))
+        !(error instanceof PublicationProviderError) &&
+        !(error instanceof PublicationReadmeRuleError))
     )
       throw error;
     // Nothing reaches GitHub before the documents are written and checked.
@@ -587,9 +593,11 @@ export async function authorPublication(
       'No repository was created and nothing was pushed.',
       error instanceof PublicationProviderError
         ? error.next
-        : dispatched
-          ? 'Run publish again. If it fails the same way, run check for the publication provider.'
-          : 'Nothing was sent to the provider. The same attempt and route stop here again until what the message names changes.'
+        : error instanceof PublicationReadmeRuleError
+          ? 'Run publish again to write new documents. Each try is a new paid draft; another author model may meet the rule.'
+          : dispatched
+            ? 'Run publish again. If it fails the same way, run check for the publication provider.'
+            : 'Nothing was sent to the provider. The same attempt and route stop here again until what the message names changes.'
     );
   }
 }
@@ -625,7 +633,14 @@ export function publicationDocumentsForAuthor(
     [primaryAuthor['given-names'], primaryAuthor['family-names']].filter(Boolean).join(' ') !== accountName
   )
     throw new Error('CITATION.cff must credit the authenticated GitHub account as its first author.' + cost);
-  const manuscript = announcementDraft(documents['README.md'], copyright);
+  let manuscript: ReturnType<typeof announcementDraft>;
+  try {
+    manuscript = announcementDraft(documents['README.md'], copyright);
+  } catch (error) {
+    // A README rule the draft broke is said as a requirement it did not meet (not as the model's instruction).
+    if (error instanceof Error && error.constructor === Error) throw new PublicationReadmeRuleError(error.message);
+    throw error;
+  }
   return {
     manuscript,
     slug: publicationSlugError(slug) ? '' : slug.trim(),

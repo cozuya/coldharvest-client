@@ -33,6 +33,9 @@ import {
   verificationUnavailableReason,
   unavailableBecause,
   processReason,
+  leanActionTimeoutMs,
+  publicationAuditTimeoutMs,
+  type LeanAction,
 } from '../src/launch/verification-runner.ts';
 import {
   assertVerificationSourceInventory,
@@ -1481,4 +1484,21 @@ test('a cited binder supplies only its reviewed existential premise', {
   const checked = await checkVerificationProject(options, frozen);
   assert.equal(checked.status, 'passed', checked.cause ?? undefined);
   assert.equal(checked.checker.nonvacuity, 'conditional_witness');
+});
+
+test('CH-55532: the publication export audit has its own 30-minute limit; verify’s audit keeps 10 minutes', () => {
+  const inspect: LeanAction = {
+    kind: 'inspect',
+    draft: false,
+    format: 'qualified',
+    module: 'Verification',
+    declaration: 'Verification.main',
+    modules: ['Verification'],
+  };
+  assert.equal(publicationAuditTimeoutMs, 30 * 60_000);
+  assert.equal(leanActionTimeoutMs(inspect, true), publicationAuditTimeoutMs);
+  assert.equal(leanActionTimeoutMs(inspect, false), 10 * 60_000);
+  assert.equal(leanActionTimeoutMs({ ...inspect, draft: true } as LeanAction, true), 10 * 60_000);
+  assert.equal(leanActionTimeoutMs({ kind: 'export', declarations: [] }, true), 10 * 60_000);
+  assert.equal(leanActionTimeoutMs({ kind: 'replay', modules: [], timeoutMs: 5 }, true), 5);
 });

@@ -187,7 +187,7 @@ export function processReason(
 
 export type VerificationAuditFormat = 'legacy' | 'compact' | 'qualified' | 'elided';
 
-type LeanAction =
+export type LeanAction =
   | { kind: 'build'; draft: boolean }
   | {
       kind: 'inspect';
@@ -220,6 +220,13 @@ const commandLimit = 1024 * 1024;
 export const verificationBuildTimeoutMs = 5 * 60_000;
 /** The kernel replay's limit, shared by all of a project's modules (as the publication reader shares it). */
 export const verificationReplayTimeoutMs = 60 * 60_000;
+/**
+ * The publication declaration audit (`export-qualified-check`: declaration types and transitive axioms, and the root
+ * names the proof export starts from) has its own limit. CH-55532's eight-module Mathlib proof took about 8–8.5 minutes on an idle
+ * PC (a 9m28s publication check with a one-minute build) and was stopped at 600,176 ms under other load; 30 minutes
+ * leaves about 3.5 times that. The task, memory and disk limits are unchanged. Verify's audit keeps `inspect`.
+ */
+export const publicationAuditTimeoutMs = 30 * 60_000;
 const limits = {
   build: verificationBuildTimeoutMs,
   inspect: 10 * 60_000,
@@ -232,6 +239,13 @@ const limits = {
   publication: 60 * 60_000,
   readerBuild: 5 * 60_000,
 } as const;
+
+/** A Lean command's time limit: the publication declaration audit has its own (`publicationAuditTimeoutMs`). */
+export function leanActionTimeoutMs(action: LeanAction, forPublication: boolean): number {
+  if (action.kind === 'signature' || action.kind === 'replay') return action.timeoutMs ?? limits[action.kind];
+  if (action.kind === 'inspect' && forPublication && !action.draft) return publicationAuditTimeoutMs;
+  return limits[action.kind];
+}
 
 // The receipt records at most 48 command arguments.
 const recordedArguments = 48;
@@ -350,10 +364,7 @@ export async function runVerificationSandbox(
     const child = new NativeProcess({
       ...launch,
       signal,
-      timeoutMs:
-        action.kind === 'signature' || action.kind === 'replay'
-          ? (action.timeoutMs ?? limits[action.kind])
-          : limits[action.kind],
+      timeoutMs: leanActionTimeoutMs(action, limitPublicationResources),
       maxBytes: action.kind === 'inspect' ? 8 * commandLimit : commandLimit,
       capture,
     });

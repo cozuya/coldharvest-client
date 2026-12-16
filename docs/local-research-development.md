@@ -2328,6 +2328,8 @@ The client writes both reader entry points, `verify.sh` and `scripts/audit.py`. 
 
 The installed publication test accepts a dedicated private 2 GiB fixture mount via `COLDHARVEST_TEST_PUBLICATION_BUILD_TMPFS` when its systemd user service cannot mount one. The reader validates its ownership, mode, filesystem type and size.
 
+The publication declaration audit (declaration types and transitive axioms, and the roots the proof export starts from) has a 30-minute limit: CH-55532's eight-module Mathlib proof took about 8–8.5 minutes on an idle PC and was stopped at the earlier 10-minute limit under other load. Verify's declaration audit keeps 10 minutes.
+
 The packaged and independent builds use one Lean worker per process. Both replay paths run under a 64-task ceiling, a memory limit of half the host
 memory up to 12 GiB, and zero swap. Project Lake outputs have a separate 2 GiB filesystem quota. The publisher reserves 8 MiB of it for reader overhead. It audits and exports the compiled library retained from that same build. The private build uses Python 3 and a systemd user service for the temporary mount, or an existing dedicated private 2 GiB tmpfs supplied through `PUBLICATION_BUILD_TMPFS`. Dependency overlays and process temporary files use memory outside that filesystem and count toward the phase memory limit. The public verification receipt carries the frozen representation and
 rendering markers when present. A replay failure stops before GitHub creation. Bounded compiler and script
