@@ -20,6 +20,7 @@ import { reconcilePreAttempt } from '../src/launch/checkpoint.ts';
 import { refusedOutputFile } from '../src/launch/repair.ts';
 import { launchObservation, launchSettlement, launchRequest } from '../src/launch/engine.ts';
 import { acceptedPublicationSubmission, capturePublicationCall } from '../src/launch/publish/author.ts';
+import { publicationManuscript } from './helpers/publication-announcement.mts';
 import { ScratchAdmissionError } from '../src/providers/scratch-space.ts';
 import { executionMayHaveStarted, loadLaunchPrepared } from '../src/providers/storage.ts';
 import { NativeProcess } from '../src/providers/process.ts';
@@ -1853,20 +1854,41 @@ for (const { provider, retry, limited, modelOnly } of [
       profile.limits.fetchCalls = 0;
     });
     const grammar = modelOutputGrammar('publish', provider, 'subscription');
+    const attribution = { author: 'Test Author', copyright: 'Copyright 2026 Test Author.' };
     const request = await launchRequest(
       { ...f.task, targetVersionId: null },
-      { ...launchInstructions(f.profile), grammar: { schema: grammar.schema, instructions: grammar.instructions } },
+      {
+        ...launchInstructions(f.profile, attribution),
+        grammar: { schema: grammar.schema, instructions: grammar.instructions },
+      },
       f.request.executionId,
       { selectedFieldKeys: [] },
       { outputRole: 'publish' }
     );
     const value = outputFixtures().publish;
+    value.documents['CITATION.cff'] = JSON.stringify({
+      'cff-version': '1.2.0',
+      title: 'Example',
+      message: 'Cite this.',
+      authors: [{ 'family-names': attribution.author }],
+    });
+    value.documents['README.md'] = publicationManuscript(
+      'Example',
+      'The claim holds.',
+      'Example.result',
+      attribution.copyright,
+      '2026-01-01'
+    );
+    const rejected = {
+      ...value,
+      documents: { ...value.documents, 'README.md': value.documents['README.md'].replace('x=x', 'x qquad x') },
+    };
     Object.assign(f.scenario, {
       system: request.system,
       user: request.user,
       mode: 'no_retrieval',
       toolCalls: 0,
-      submissions: [value],
+      submissions: [rejected, value],
       research: value,
       delayAfterSubmit: true,
       ...(provider === 'anthropic'
@@ -1925,6 +1947,7 @@ for (const { provider, retry, limited, modelOnly } of [
       signal()
     );
     assert.equal(outcome.launch?.submitted, true);
+    assert.deepEqual(outcome.launch?.submissions, { calls: 2, accepted: 1, rejected: 1 });
     assert.ok(acceptedPublicationSubmission(outcome, 'publish'));
     for (const failure of ['turn_limit', 'output_limit'] as const) {
       const limitedOutcome = { ...outcome, state: 'interrupted' as const, failure };

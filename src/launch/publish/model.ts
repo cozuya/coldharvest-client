@@ -11,25 +11,15 @@ import {
   PublicationReferenceRefusal,
   streamPublicationWebLinks,
 } from './links.ts';
-import {
-  publicationDocuments,
-  publicationSourceManifest,
-  type PublicationPackageInput,
-  type PublicationSourceFile,
-} from './package.ts';
+import { publicationSourceManifest, type PublicationPackageInput, type PublicationSourceFile } from './package.ts';
 import {
   publicationScanner,
   publicationTextCheck,
   scanPublicationPath,
   type PublicationExclusions,
 } from './privacy.ts';
-import {
-  announcementDraft,
-  latexBackslashLoss,
-  PublicationReadmeRuleError,
-  publicationReadmeInstructions,
-  verifyPublicationCopyright,
-} from './readme.ts';
+import { PublicationDraftRule, PublicationReadmeRuleError, publicationReadmeInstructions } from './readme.ts';
+import { authoredOutput, publicationManuscript } from './draft.ts';
 import type { PublicationCheckedClaim, PublicationNovelty, PublicationOutreachInput } from './outreach.ts';
 import { publicationExcerptBytes, type publicationSourceExcerpts } from './source-excerpts.ts';
 
@@ -61,53 +51,6 @@ export function publicationRoute(
     throw new Error('Configure one publication route for your default provider.');
   const { role, tier, provider, model, effort, mode } = route;
   return Object.freeze({ role, tier, provider, model, effort, mode });
-}
-
-const authoredText = z
-  .string()
-  .min(1)
-  .refine((text) => text.trim().length > 0);
-const requiredDocuments = Object.fromEntries(publicationDocuments.map((path) => [path, authoredText])) as Record<
-  (typeof publicationDocuments)[number],
-  typeof authoredText
->;
-const authoredOutput = z.strictObject({
-  slug: z.string(),
-  documents: z.strictObject({ ...requiredDocuments, NOTICE: authoredText.nullable() }),
-});
-
-const citation = z.strictObject({
-  'cff-version': z.literal('1.2.0'),
-  title: authoredText,
-  message: authoredText,
-  authors: z
-    .array(z.strictObject({ 'family-names': authoredText, 'given-names': authoredText.optional() }))
-    .min(1)
-    .refine((authors) => new Set(authors.map((author) => JSON.stringify(author))).size === authors.length),
-  license: z.literal('Apache-2.0').optional(),
-});
-
-// Check the original JSON after parsing so duplicate keys cannot change what a YAML reader sees.
-export function parsePublicationCitation(text: string) {
-  const parsed: unknown = JSON.parse(text);
-  const objects: Set<string>[] = [];
-  const property = /\s*:/y;
-  for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
-    const value = token[0];
-    if (value === '{') {
-      objects.push(new Set());
-    } else if (value === '}') {
-      objects.pop();
-    } else {
-      property.lastIndex = token.index + value.length;
-      if (!property.test(text)) continue;
-      const name = JSON.parse(value) as string;
-      const keys = objects.at(-1)!;
-      if (keys.has(name)) throw new Error('Duplicate citation property.');
-      keys.add(name);
-    }
-  }
-  return citation.parse(parsed);
 }
 
 type PackageEvidence = Omit<PublicationPackageInput, 'documents'>;
@@ -231,6 +174,12 @@ export function previousPublicationCiTemplate<T extends { instructions: readonly
   };
 }
 
+/** Keep these instructions together. Saved drafts from before this change had neither line. */
+export const publicationAuthorGuidance = [
+  'In the submit tool’s JSON, escape every LaTeX backslash as `\\\\`. For example, write `\\\\qquad`, `\\\\frac{a}{b}` and `\\\\theta` so each command reaches the Markdown with one backslash. Check every .md document. If submit rejects a rule, correct it and resubmit the complete documents in this session.',
+  'Begin PRIOR_ART.md with “## Comparison with the checked claim”. When the evidence identifies related partial work, make the first paragraph one short plain-text sentence naming the closest work and the cases it covered. Give the author and year when recorded. Explain how the checked claim differs in the next paragraph. Use no links or bibliography in the comparison. Put the supplied novelty headline with its sources and limitations verbatim in a separate final “## Search record” section.',
+] as const;
+
 export function publicationDraftingTemplate(refutation = false, standingRecord = false) {
   return {
     instructions: [
@@ -249,6 +198,7 @@ export function publicationDraftingTemplate(refutation = false, standingRecord =
       'The client writes scripts/replay-lean.sh, scripts/tree-digest.py and scripts/export-root.lean. A successful private replay adds evidence/proof-export.json. PACKAGE_SHA256SUMS lists every packaged file including SOURCE_SHA256SUMS and evidence, except itself.',
       publicationSourceManifest +
         ' lists SHA-256 and paths relative to the repository root for .gitattributes, all scripts, and the checked project outside evidence/. It excludes prose, LICENSE, CITATION.cff, NOTICE, evidence/, and both manifests.',
+      ...publicationAuthorGuidance,
       ...publicationReadmeInstructions,
       ...(standingRecord
         ? [
@@ -609,7 +559,6 @@ export function publicationDocumentsForAuthor(
   spend: number | null,
   mode = 'subscription'
 ) {
-  const { copyright, author: accountName } = attribution;
   const cost = publicationCostNote(spend, mode);
   const parsed = authoredOutput.safeParse(output);
   if (!parsed.success)
@@ -618,40 +567,14 @@ export function publicationDocumentsForAuthor(
     slug,
     documents: { NOTICE, ...documents },
   } = parsed.data;
+  let manuscript: ReturnType<typeof publicationManuscript>;
   try {
-    verifyPublicationCopyright(documents['README.md'], copyright);
-  } catch {
-    throw new Error('The README must include the copyright line for the authenticated GitHub account.' + cost);
-  }
-  let primaryAuthor: z.infer<typeof citation>['authors'][number] | undefined;
-  try {
-    primaryAuthor = parsePublicationCitation(documents['CITATION.cff']).authors[0];
-  } catch {
-    throw new Error('The model must supply a valid CITATION.cff for the authenticated GitHub account.' + cost);
-  }
-  if (
-    !primaryAuthor ||
-    [primaryAuthor['given-names'], primaryAuthor['family-names']].filter(Boolean).join(' ') !== accountName
-  )
-    throw new Error('CITATION.cff must credit the authenticated GitHub account as its first author.' + cost);
-  // 0.1.12 (CH-55532): a formula whose LaTeX lost a backslash between the model and here stops; nothing repairs it.
-  const lost = latexBackslashLoss(documents);
-  if (lost)
-    throw new PublicationReadmeRuleError(
-      'latex-backslash',
-      'A formula in ' +
-        lost.document +
-        ' lost a LaTeX backslash (' +
-        (lost.found.startsWith('U+') ? 'a ' + lost.found + ' control character' : lost.found) +
-        ') when the model returned it.'
-    );
-  let manuscript: ReturnType<typeof announcementDraft>;
-  try {
-    manuscript = announcementDraft(documents['README.md'], copyright);
+    manuscript = publicationManuscript(documents, attribution);
   } catch (error) {
-    // A README rule the draft broke is said as a requirement it did not meet (not as the model's instruction).
-    if (error instanceof Error && error.constructor === Error) throw new PublicationReadmeRuleError(error.message);
-    throw error;
+    if (!(error instanceof PublicationDraftRule)) throw error;
+    if (error.rule === 'publish_copyright' || error.document === 'CITATION.cff') throw new Error(error.message + cost);
+    if (error.rule === 'publish_latex_escape') throw new PublicationReadmeRuleError('latex-backslash', error.message);
+    throw new PublicationReadmeRuleError(error.message);
   }
   return {
     manuscript,

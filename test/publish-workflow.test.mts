@@ -59,6 +59,8 @@ import { promisify } from 'node:util';
 import type { PublicationGitHub } from '../src/launch/publish/github.ts';
 import {
   publicationAttribution,
+  publicationDocumentsForAuthor,
+  publicationAuthorGuidance,
   publicationRecoveryContexts,
   publicationCapMicrousd,
   publicationRoute,
@@ -488,6 +490,8 @@ test('runs the independent workflow through clean replay, private push, history 
   assert.match(request.instructions.join(' '), /plain Markdown.*without raw HTML.*packaged paths/);
   assert.match(request.instructions.join(' '), /only keys are cff-version.*no other keys.*Omit all other CFF metadata/);
   assert.equal(request.context.copyright, 'Copyright 2026 Fixture Researcher.');
+  for (const command of ['qquad', 'frac', 'theta'])
+    assert.ok(request.instructions.some((line) => line.includes('\\\\' + command)));
   assert.ok(request.context.checked.some(({ path }) => path === 'Synthetic/Supporting.lean'));
   assert.ok(
     request.context.sourceEvidence?.included.some(
@@ -618,6 +622,11 @@ for (const verdict of ['approved', 'rejected'] as const)
         output.documents['README.md'] = output.documents['README.md']
           .replace('# A synthetic proof', '# Topic: ' + topic)
           .replace(/^> [^\n]*\n\nThe source asks[^\n]*/mu, lead);
+        if (verdict === 'approved')
+          Object.assign(output.documents, {
+            'PRIOR_ART.md':
+              '## Comparison with the checked claim\n\nExample contrast.\n\n## Search record\n\n' + headline,
+          });
         return { output, spendMicrousd: 1 };
       });
     options.reviewReadme = async (review) => {
@@ -645,6 +654,12 @@ for (const verdict of ['approved', 'rejected'] as const)
     assert.ok(readme.includes('The group has odd order.'));
     assert.match(readme, /The search was incomplete\./);
     assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes(headline));
+    assert.equal(
+      stagedFiles()
+        .get('PRIOR_ART.md')!
+        .match(/^## Search record$/gmu)?.length,
+      1
+    );
     assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes('- Only one report was returned.'));
     assert.match(stagedFiles().get('REPRODUCE.md')!, /## 1\. Check the host[\s\S]*## 3\. Interpret the result/);
   });
@@ -2028,6 +2043,8 @@ test('0.1.12: latexBackslashLoss reads model Markdown only, and only formulas fo
   assert.deepEqual(check('Let $x neq 0$ hold.\n'), { document: 'README.md', found: 'neq' });
   assert.deepEqual(check('Inline $$[u,v]=uv,qquad x$$ here.\n'), { document: 'README.md', found: 'qquad' });
   assert.deepEqual(check('Let $A\times B$ be.\n'), { document: 'README.md', found: 'U+0009' });
+  assert.deepEqual(check('Let $\theta$ vary.'), { document: 'README.md', found: 'U+0009' });
+  assert.equal(check('It costs $\t5 and sqrt $6.'), null);
   // REPRODUCE.md is a placeholder the client replaces.
   assert.equal(check('$$\nsqrt{x}\n$$\n\f', 'REPRODUCE.md'), null);
 });
@@ -2787,6 +2804,67 @@ test('refuses incomplete proof metadata before model dispatch', async (t) => {
   assert.ok(!events.includes('model') && !events.includes('git'));
 });
 
+test('an author who stops after a rejection leaves a plain rule and measured spend, with no new call', async (t) => {
+  const { options, input, events } = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), 'publication-unrepaired-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const provider = await providerNatives(root);
+  const profile = profileFixture('solve_preparation');
+  Object.assign(profile.model, {
+    provider: 'anthropic',
+    effort: 'medium',
+    modelId: 'claude-sonnet-5-5',
+    capabilities: ['isolated_context', 'structured_output'],
+  });
+  Object.assign(profile.limits, { searchCalls: 0, fetchCalls: 0 });
+  const lane = publicationLaneSchema.parse({
+    role: 'publish',
+    tier: 'frontier',
+    instructions: 'Write the documents.',
+    defaultCapMicrousd: 15_000_000,
+    profile,
+  });
+  const privacy = await draftPrivacy(input.exclusions);
+  options.author = (request, meter, signal) => {
+    const executor = () => {
+      const adapter = provider.native(join(root, 'executions-' + 'b'.repeat(64)));
+      const output = modelOutput(request);
+      Object.assign(output.documents, { 'PROOF.md': 'NEVER-DISPLAY-ME $x,qquad x$' });
+      adapter.answer = () => ({ kind: 'publish', ...output });
+      const usage = { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+      adapter.scenario = {
+        mode: 'no_retrieval',
+        toolCalls: 0,
+        finalText: 'Done.',
+        finalCostUsd: 0.25,
+        searchUsage: usage,
+        submitUsage: usage,
+        modelUsage: {
+          'claude-sonnet-5-5': {
+            inputTokens: 20,
+            outputTokens: 40,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+          },
+        },
+      };
+      return adapter;
+    };
+    return publicationAuthor(lane, executor, privacy)(request, meter, signal);
+  };
+  await assert.rejects(runPublication(options), (stop) => {
+    assert.ok(stop instanceof PublicationStopError, String(stop));
+    assert.match(stop.message, /PROOF\.md: missing LaTeX backslash/);
+    assert.doesNotMatch(stop.message, /NEVER-DISPLAY-ME/);
+    assert.match(stop.spent, /0\.25/);
+    assert.match(stop.next, /new paid draft/);
+    return true;
+  });
+  assert.equal((await provider.audits()).filter(({ kind }) => kind === 'dispatch').length, 1);
+  assert.ok(!events.includes('create') && !events.includes('push'));
+});
+
 // #143: provider account errors in the native author session are reported in the provider's words, with the
 // zero spend the stream proves, and nothing reaches GitHub.
 for (const [error, status, text, said] of [
@@ -2895,6 +2973,8 @@ for (const mode of [
   'previous-opening',
   'editorial',
   'mixed-version',
+  'previous-json',
+  'mixed-json',
   'legacy-long',
   'legacy-whitespace',
   'legacy-quoted-helper',
@@ -2982,27 +3062,34 @@ for (const mode of [
         assert.equal(oldContext.proof.statement, 'True');
         assert.match(draft.context.proof.statement, /theorem restated : True$/u);
       }
+      const previousInstructions = draft.instructions.filter(
+        (line) => !publicationAuthorGuidance.some((added) => line === added)
+      );
       const savedDraft = {
         ...draft,
         context: oldContext,
         instructions:
-          mode === 'mixed-version'
-            ? // Never issued: the earlier opening with 0.1.10's display-math line.
-              draft.instructions.map((line) =>
-                line === publicationReadmeInstructions[0] ? previousPublicationReadmeOpening : line
+          mode === 'mixed-json'
+            ? draft.instructions.map((line) =>
+                line === publicationMathInstruction ? previousPublicationMathInstruction : line
               )
-            : mode === 'editorial' || mode === 'previous-opening'
-              ? // These openings were issued before 0.1.10, with the earlier display-math line.
-                draft.instructions.map((line) =>
-                  line === publicationReadmeInstructions[0]
-                    ? mode === 'editorial'
-                      ? editorialPublicationReadmeOpening
-                      : previousPublicationReadmeOpening
-                    : line === publicationMathInstruction
-                      ? previousPublicationMathInstruction
-                      : line
+            : mode === 'mixed-version'
+              ? // Never issued: the earlier opening with 0.1.10's display-math line.
+                previousInstructions.map((line) =>
+                  line === publicationReadmeInstructions[0] ? previousPublicationReadmeOpening : line
                 )
-              : draft.instructions,
+              : mode === 'editorial' || mode === 'previous-opening'
+                ? // These openings were issued before 0.1.10, with the earlier display-math line.
+                  previousInstructions.map((line) =>
+                    line === publicationReadmeInstructions[0]
+                      ? mode === 'editorial'
+                        ? editorialPublicationReadmeOpening
+                        : previousPublicationReadmeOpening
+                      : line === publicationMathInstruction
+                        ? previousPublicationMathInstruction
+                        : line
+                  )
+                : previousInstructions,
       };
       if (mode === 'editorial' || mode === 'previous-opening' || mode === 'mixed-version')
         assert.notDeepEqual(savedDraft.instructions, draft.instructions);
@@ -3055,13 +3142,13 @@ for (const mode of [
         attribution: publicationAttribution(draft.context.author, options.now.getUTCFullYear()),
       };
       // A prompt mixing versions that were never issued together is not recovered.
-      const recovered = mode === 'mixed-version' ? 0 : 1;
+      const recovered = mode === 'mixed-version' || mode === 'mixed-json' ? 0 : 1;
       assert.equal(
         (await Array.fromAsync(savedPublicationAuthors({ ...history, draft: undefined }))).length,
         recovered
       );
       assert.equal((await Array.fromAsync(savedPublicationAuthors(history))).length, recovered);
-      if (mode === 'mixed-version') return;
+      if (!recovered) return;
       if (mode === 'legacy-long') {
         const changed = {
           ...draft,
@@ -5587,6 +5674,10 @@ test('CH-55532: display math must be in GitHub’s form, quoted math counts, and
     /display math in the mathematical section/
   );
   assert.ok(announcementDraft(readme, copyright));
+  const attribution = publicationAttribution('Fixture', 2026);
+  const output = modelOutput({ context: attribution });
+  output.documents['README.md'] += '\nExtra text after the credit.';
+  assert.throws(() => publicationDocumentsForAuthor(output, attribution, 1), PublicationReadmeRuleError);
   // The participant reads a requirement the draft did not meet, never the model's instruction.
   assert.equal(
     new PublicationReadmeRuleError('Explain the mathematics using display math in the mathematical section.').message,

@@ -6,7 +6,12 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fixtureId } from '@coldharvest/contracts/go-v2/fixtures';
-import { modelOutputGrammar, outputContextSchema, submitToolDescription } from '@coldharvest/contracts/go-v2';
+import {
+  modelOutputGrammar,
+  outputContextSchema,
+  publicationDocumentPaths,
+  submitToolDescription,
+} from '@coldharvest/contracts/go-v2';
 import {
   acceptedSubmissionFile,
   provisionalSubmissionFile,
@@ -18,7 +23,14 @@ import {
 } from '../src/launch/submit.ts';
 import { controlCharacterIssues } from '../src/launch/output.ts';
 import { parseLaunchResearch } from '../src/providers/types.ts';
-import { catalogResolution, launchOutput, nativeFixture, rankedScout } from './helpers/launch-native.mts';
+import {
+  catalogResolution,
+  launchInstructions,
+  launchOutput,
+  nativeFixture,
+  rankedScout,
+} from './helpers/launch-native.mts';
+import { launchRequest } from '../src/launch/engine.ts';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -70,6 +82,123 @@ const call = (id: number, value: unknown) => ({
   params: { name: 'submit', arguments: value },
 });
 const novelty = (): Record<string, any> => ({ ...launchOutput('novelty'), targetVersionId: fixtureId(2) });
+
+async function publicationTask(provider: 'openai' | 'anthropic', context: object) {
+  const f = await nativeFixture(roots, provider, 'solve_preparation');
+  const directory = path.join(f.root, 'execution');
+  await fs.mkdir(directory, { mode: 0o700 });
+  const request = await launchRequest(
+    f.task,
+    launchInstructions(f.profile, context),
+    f.request.executionId,
+    { selectedFieldKeys: [] },
+    { outputRole: 'publish' }
+  );
+  await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
+  return directory;
+}
+
+function publicationOutput(changed: Record<string, string> = {}) {
+  return {
+    kind: 'publish',
+    slug: 'synthetic-proof',
+    documents: {
+      ...Object.fromEntries(publicationDocumentPaths.map((file) => [file, 'Publication route check.'])),
+      NOTICE: null,
+      ...changed,
+    },
+  };
+}
+
+test('the publication route check still accepts its synthetic placeholders', async () => {
+  const directory = await publicationTask('openai', { routeCheck: true, documents: publicationDocumentPaths });
+  const [reply] = await exchangeInTurn(directory, [call(1, publicationOutput())]);
+  assert.equal(reply!.result.content[0].text, 'accepted');
+});
+
+for (const provider of ['openai', 'anthropic'] as const) {
+  test('publish repairs the draft in one submit session and saves only the accepted bytes on ' + provider, async () => {
+    const author = 'Test Author';
+    const copyright = 'Copyright 2026 Test Author.';
+    const directory = await publicationTask(provider, { author, copyright });
+    const citation = JSON.stringify({
+      'cff-version': '1.2.0',
+      title: 'Test result',
+      message: 'Cite this work.',
+      authors: [{ 'given-names': 'Test', 'family-names': 'Author' }],
+    });
+    const formula = '$$\nx=x,\\qquad \\frac{1}{2}\\theta\n$$';
+    const overview = '1. Start with equality.\n2. Substitute.';
+    const readme = [
+      '# Topic: Equality',
+      '**The equality holds.** The key is reflexivity.',
+      '## The question and what is proved',
+      formula,
+      '## Proof overview',
+      overview,
+      '## Encoding notes',
+      'The type is fixed.',
+      '## Provenance',
+      'See [source](https://example.org/).',
+      copyright,
+    ].join('\n\n');
+    const documents = { 'README.md': readme, 'CITATION.cff': citation };
+    const tests: [string, string, string, RegExp][] = [
+      ['publish_display_math', 'README.md', readme.replace(formula, '\\[x=x\\]'), /\$\$/],
+      ['publish_display_fence', 'README.md', readme.replace('theta\n$$', 'theta\n'), /line/],
+      ['publish_display_fence', 'PROOF.md', 'An equality.\n\n$$\nx=x\n', /PROOF\.md.*publish_display_fence/],
+      ['publish_markdown', 'README.md', '> '.repeat(3000) + 'SYNTHETIC-PRIVATE-WRONG', /Simplify deeply nested/],
+      [
+        'publish_url',
+        'README.md',
+        readme.replace('[source](https://example.org/)', '`https://example.org/`'),
+        /Markdown link/,
+      ],
+      ['publish_numbered_overview', 'README.md', readme.replace(overview, 'A single step.'), /numbered list/],
+      ['publish_copyright', 'README.md', readme.replace(copyright, 'SYNTHETIC-PRIVATE-WRONG'), /copyright/],
+      ['publish_copyright_position', 'README.md', readme + '\n\nText after the credit.', /end with/],
+      [
+        'publish_citation_author',
+        'CITATION.cff',
+        citation.replace('Test"', 'SYNTHETIC-PRIVATE-WRONG"'),
+        /first author/,
+      ],
+      ['publish_citation_format', 'CITATION.cff', '{bad', /CFF 1.2.0/],
+      ['publish_latex_escape', 'README.md', readme.replace('\\qquad', 'qquad'), /qquad.*\\\\qquad/],
+      ['publish_latex_escape', 'PROOF.md', '$x=y,\frac{1}{2}$', /U\+000C.*\\\\frac/],
+      ['publish_latex_escape', 'PRIOR_ART.md', '$\theta$', /U\+0009.*\\\\theta/],
+    ];
+    const valid = publicationOutput(documents);
+    const messages = tests.map(([, key, text], i) => call(i + 1, publicationOutput({ ...documents, [key]: text })));
+    const replies = await exchangeInTurn(directory, [...messages, call(tests.length + 1, valid)]);
+    const log = await fs.readFile(path.join(directory, submissionLogFile), 'utf8');
+    assert.doesNotMatch(log, /SYNTHETIC|qquad|theta|Test Author/);
+    const lines = log
+      .trim()
+      .split('\n')
+      .map((entry) => JSON.parse(entry));
+    for (const [index, [rule, file, , explanation]] of tests.entries()) {
+      const { result } = replies[index]!;
+      assert.equal(result.isError, true, rule);
+      assert.match(result.content[0].text, explanation, rule);
+      assert.doesNotMatch(result.content[0].text, /SYNTHETIC-PRIVATE-WRONG/);
+      assert.equal(lines[index].output, false);
+      assert.equal(lines[index].provisional, undefined);
+      assert.deepEqual(lines[index].issues, [
+        { path: rule === 'publish_markdown' ? 'documents' : 'documents.' + file, rule },
+      ]);
+    }
+    assert.equal(replies.at(-1)!.result.content[0].text, 'accepted');
+    assert.deepEqual(await readSubmissions(directory), {
+      calls: tests.length + 1,
+      accepted: 1,
+      rejected: tests.length,
+      output: valid,
+    });
+    assert.equal(await fs.readFile(path.join(directory, acceptedSubmissionFile), 'utf8'), JSON.stringify(valid));
+    await assert.rejects(fs.stat(path.join(directory, provisionalSubmissionFile)), { code: 'ENOENT' });
+  });
+}
 
 test('the server offers one tool whose input is the role grammar, and nothing else', async () => {
   const { directory, request } = await prepared();

@@ -76,35 +76,41 @@ export const submitSpecSchema = z.object({
     }),
   }),
 });
-/**
- * The tool's verdict on a submitted value. It is the client's own reading of a returned output, the very
- * function the adapter later reads the accepted value with (`parseLaunchResearch`: R1a normalization, the
- * role's schema, the bindings to the task's frozen input, and transport validity), so the tool never accepts
- * what delivery would refuse and never refuses what delivery would accept. It adds one thing delivery only
- * skips: a scout candidate outside the selected fields is named, while the model can still drop or fix it. And one
- * delivery accepts: a research role's text that holds a control character, usually a LaTeX backslash the tool call's
- * JSON decoded (`controlCharacterIssues`); the submit server stops asking after two such refusals.
- * The files a compact solve names are bound later, when they are captured.
- */
-export function submissionIssues(
-  launch: Pick<LaunchBlock, 'outputRole' | 'context' | 'priorLeads' | 'catalogTargets' | 'exclusions'> &
-    Partial<Pick<LaunchBlock, 'grammar'>>,
-  value: unknown
-): ValidationIssue[] {
+type SubmitSpec = Pick<LaunchBlock, 'outputRole' | 'context' | 'priorLeads' | 'catalogTargets' | 'exclusions'> &
+  Partial<Pick<LaunchBlock, 'grammar'>>;
+
+export function submissionIssues(launch: SubmitSpec, value: unknown): ValidationIssue[] {
+  return submissionVerdict(launch, value).issues;
+}
+
+/** Use the adapter's normalization and transport checks, then the contract bindings. The client
+ * additionally checks publication documents while the author can still resubmit. Keep any detailed
+ * feedback separate from the shape-only issues written to the log. After two refusals the submit
+ * server can tolerate the control character rule on research roles. Publication rules stay mandatory. */
+export function submissionVerdict(
+  launch: SubmitSpec,
+  value: unknown,
+  checkPublication?: ((output: Record<string, unknown>) => { issue: ValidationIssue; reply: string } | undefined) | null
+): { issues: ValidationIssue[]; reply?: string } {
   let output: Record<string, unknown>;
   try {
     output = parseLaunchResearch(launch as LaunchBlock, value).output;
   } catch (error) {
-    if (error instanceof LaunchOutputError) return [...error.issues];
+    if (error instanceof LaunchOutputError) return { issues: [...error.issues] };
     if (error instanceof ProviderError && error.kind === 'output_limit')
-      return [{ path: '(root)', rule: 'output_bytes' }];
+      return { issues: [{ path: '(root)', rule: 'output_bytes' }] };
     throw error;
   }
   const role = launch.outputRole;
   const control = controlCharacterIssues(role, output);
   if (role === 'helper' || role === 'solve_preparation' || role === 'compact_solve' || role === 'inline_solve')
-    return control;
-  return [...outputBindingIssues(role, output, launch.context), ...control];
+    return { issues: control };
+  const issues = [...outputBindingIssues(role, output, launch.context), ...control];
+  if (role === 'publish' && !issues.length && checkPublication) {
+    const rejection = checkPublication(output);
+    if (rejection) return { issues: [rejection.issue], reply: rejection.reply };
+  }
+  return { issues };
 }
 /**
  * The submitted value as the checks read it (R1a normalization), for naming the elements a rejection is about. The

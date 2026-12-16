@@ -54,6 +54,19 @@ export const publicationMathInstruction =
 export const previousPublicationMathInstruction =
   'Under “The question and what is proved”, introduce the mathematical objects, quote or paraphrase the question and explain it with display math and a small example if available. The client supplies the status table, checked conclusion, omissions, assumptions and theorem citations. Do not write those sections or repeat the record’s omitted claims elsewhere. Keep additional mathematical observations in your commentary.';
 
+/** Only fixed rule text and known command names may go back to the author through submit. */
+export class PublicationDraftRule extends Error {
+  readonly rule: `publish_${string}`;
+  readonly fix: string;
+  readonly document: string;
+  constructor(rule: `publish_${string}`, message: string, fix = message, document = 'README.md') {
+    super(message);
+    this.rule = rule;
+    this.fix = fix;
+    this.document = document;
+  }
+}
+
 /** A README rule the draft did not meet: said to the participant as a requirement, never as the model's instruction. */
 export class PublicationReadmeRuleError extends Error {
   readonly rule: string;
@@ -178,7 +191,8 @@ export function latexBackslashLoss(
         const currency =
           /^\$(?!\$)/u.test(raw) &&
           (/^\$\s|\s\$$/u.test(raw) || /(?:^|[^\\])(?:\\\\)*\\\$$/u.test(raw) || /\d/u.test(source[end] ?? ''));
-        if (!currency) formulas.push(node.value ?? '');
+        // A leading LaTeX command such as \theta can itself have become the whitespace after "$".
+        if (!currency || lostTabCommand.exec(raw)?.index === 1) formulas.push(node.value ?? '');
       }
       node.children?.forEach(visit);
     };
@@ -208,7 +222,12 @@ function readTree(source: string, document = 'README.md'): Root {
       const bodyLines = node.value ? node.value.split(/\r\n?|\n/).length : 0;
       const linesAfterOpener = node.position!.end.line - node.position!.start.line;
       if (bodyLines >= linesAfterOpener || !/\n[ >\t]*\${2,}[ \t]*$/.test(raw) || node.meta)
-        throw new Error(document + ' must close its display math on a separate line.');
+        throw new PublicationDraftRule(
+          'publish_display_fence',
+          document + ' must close its display math on a separate line.',
+          'Put each opening and closing `$$` on a line of its own.',
+          document
+        );
     }
     if (node.type !== 'inlineMath') return;
     const raw = source.slice(start, end);
@@ -970,9 +989,19 @@ export function validatePublicationDocumentLinks(
   readTree(source, document).children.forEach(inspect);
 }
 
-export function verifyPublicationCopyright(readme: string, copyright: string): void {
-  if (!children(readTree(readme), 'p').some((paragraph) => visibleText(paragraph).trim() === copyright))
-    throw new Error('The README must include the copyright line for the authenticated GitHub account.');
+export function verifyPublicationMarkdown(documents: Readonly<Record<string, string>>, copyright: string): void {
+  // Use the delivery parser for display fences in every retained manuscript, including the proof.
+  for (const [name, text] of Object.entries(documents)) {
+    if (name.endsWith('.md') && name !== 'README.md' && name !== 'REPRODUCE.md') readTree(text, name);
+  }
+  if (
+    !children(readTree(documents['README.md']!), 'p').some((paragraph) => visibleText(paragraph).trim() === copyright)
+  )
+    throw new PublicationDraftRule(
+      'publish_copyright',
+      'The README must include the copyright line for the authenticated GitHub account.',
+      'End the README with the exact supplied copyright as a standalone paragraph. Escape Markdown punctuation so it renders unchanged.'
+    );
 }
 
 export function publicationTitle(
@@ -1322,50 +1351,82 @@ export function announcementDraft(source: string, copyright: string) {
   const heading = blocks[0];
   const intro = blocks[1];
   if (intro?.tagName === 'blockquote')
-    throw new Error('Start the introduction with a paragraph. The client supplies the opening claim box.');
+    throw new PublicationDraftRule(
+      'publish_introduction',
+      'Start the introduction with a paragraph. The client supplies the opening claim box.'
+    );
   if (
     !heading ||
     heading.tagName !== 'h1' ||
     blocks.filter((b) => b.tagName === 'h1').length !== 1 ||
     (intro?.tagName !== 'p' && !(discardedIntroduction && intro?.tagName === 'h2'))
   )
-    throw new Error('README.md needs a working title and mathematical commentary.');
+    throw new PublicationDraftRule('publish_heading', 'README.md needs a working title and mathematical commentary.');
   const sections = blocks.filter((b) => b.tagName === 'h2');
   const withEncoding = sections.some((b) => visibleText(b) === 'Encoding notes');
   const expected = manuscriptSections.filter(
     (name) => withEncoding || !legacyStatementSection || name !== 'Encoding notes'
   );
   if (sections.length !== expected.length || sections.some((b, i) => visibleText(b) !== expected[i]))
-    throw new Error('README.md must supply the mathematical announcement sections in order.');
+    throw new PublicationDraftRule(
+      'publish_sections',
+      'README.md must supply the mathematical announcement sections in order.'
+    );
   function checkProse(node: Element) {
     if (node === blocks.at(-1) || node.tagName === 'pre') return;
     const text = visibleText(node);
     if (node.tagName === 'code' && /https?:\/\//iu.test(text))
-      throw new Error('Use a Markdown link for a URL in the announcement.');
+      throw new PublicationDraftRule(
+        'publish_url',
+        'Use a Markdown link for a URL in the announcement.',
+        'Replace each URL in inline code with a Markdown link such as [paper title](https://…).'
+      );
     if (node.tagName === 'a' && /\.tex(?:$|[:#])/iu.test(text.trim()))
-      throw new Error('Label the original source with its title or problem number.');
+      throw new PublicationDraftRule(
+        'publish_source_label',
+        'Label the original source with its title or problem number.'
+      );
     if (['p', 'h3', 'li'].includes(node.tagName) && reservedField.test(text))
-      throw new Error('Describe the verification in prose and use the supplied byline for the director.');
+      throw new PublicationDraftRule(
+        'publish_byline',
+        'Describe the verification in prose and use the supplied byline for the director.'
+      );
     children(node).forEach(checkProse);
   }
   const narrative = rendered.filter((block) => block !== heading);
   narrative.forEach(checkProse);
   if (narrative.some((b) => editorialTerms.test(visibleText(b))))
-    throw new Error('README.md must describe the mathematics without internal publication terminology.');
+    throw new PublicationDraftRule(
+      'publish_terminology',
+      'README.md must describe the mathematics without internal publication terminology.'
+    );
   if (narrative.flatMap((b) => paragraphs(b, true)).some((line) => trustField.test(line)))
-    throw new Error(
+    throw new PublicationDraftRule(
+      'publish_trust',
       'An authored trust field disagrees with the checked evidence or duplicates a client-owned disclosure.'
     );
   const credit = blocks.at(-1);
   if (credit?.tagName !== 'p' || visibleText(credit).trim() !== copyright)
-    throw new Error('README.md must end with the supplied copyright paragraph.');
+    throw new PublicationDraftRule(
+      'publish_copyright_position',
+      'README.md must end with the supplied copyright paragraph.'
+    );
   const between = (start: number, end?: number) =>
     readme.slice(start, end).replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/gu, '');
   const body = sections.map((b, i) =>
     between(b.position!.end.offset!, (sections[i + 1] ?? credit).position!.start.offset!)
   );
-  if (body.some((s) => !s)) throw new Error('Each authored README.md section needs its own explanation.');
-  if (!children(readTree(body[1]!), 'ol').length) throw new Error('README.md needs a numbered proof overview.');
+  if (body.some((s) => !s))
+    throw new PublicationDraftRule(
+      'publish_empty_section',
+      'Each authored README.md section needs its own explanation.'
+    );
+  if (!children(readTree(body[1]!), 'ol').length)
+    throw new PublicationDraftRule(
+      'publish_numbered_overview',
+      'README.md needs a numbered proof overview.',
+      'Use a top-level numbered list under “Proof overview” (1. …, 2. …).'
+    );
   if (!withEncoding) body.splice(2, 0, '');
   // Display math a reader sees in the section counts, including a quoted question's formula or one in a list. A
   // footnote definition is not shown there, so its math does not count.
@@ -1376,7 +1437,11 @@ export function announcementDraft(source: string, copyright: string) {
     (node.type === 'code' && node.lang === 'math') ||
     (shown.has(node.type) && !!node.children?.some(displays));
   if (!displays(markdown.parse(body[0]!) as MathNode))
-    throw new Error('Explain the mathematics using display math in the mathematical section.');
+    throw new PublicationDraftRule(
+      'publish_display_math',
+      'Explain the mathematics using display math in the mathematical section.',
+      'Under “The question and what is proved”, include a formula between lines containing only `$$`. GitHub does not render `\\[ … \\]`.'
+    );
   const proposedTitle = normalize(visibleText(heading));
   // Only the explicit subject format is eligible for the reviewed README. Never promote
   // a saved working title or the old proposal/claim pair to a public title.

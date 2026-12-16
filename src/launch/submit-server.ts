@@ -23,6 +23,7 @@ import {
   invalidMenuNotes,
   reconcileSubmissions,
   submissionIssues,
+  submissionVerdict,
   submissionLogFile,
   submitSpecSchema,
   withoutMenuNotes,
@@ -39,6 +40,12 @@ const send = (message: Record<string, unknown>) =>
 const checkEnabled = launch.outputRole === 'verify_statement' && launch.statementCheck;
 // Verify V1 (CH-119): a formalizer's submission passes the final checker's source audit before it is accepted.
 const sourceAuditEnabled = launch.outputRole === 'formalize';
+// The contract checks the publish envelope. Bind the documents to this author's input before accepting
+// them, on the same turn as the call. Other roles never load the Markdown parser.
+const checkPublication =
+  launch.outputRole === 'publish'
+    ? (await import('./publish/draft.ts')).publicationSubmissionCheck(prepared.request.user)
+    : null;
 // Read the immutable preparation before opening stdin or reconciling counters.
 // Older preparations accept inline on the same event turn as the complete call.
 // An unreadable context still takes the fail-closed inspection path.
@@ -149,7 +156,8 @@ input.on('line', (line): void => {
     }
     if (params?.name !== submitToolName) return void send({ id, error: { code: -32602, message: 'Unknown tool' } });
     let value = params.arguments ?? {};
-    let issues = submissionIssues(launch, value);
+    const verdict = submissionVerdict(launch, value, checkPublication);
+    let { issues } = verdict;
     // Scout latency (L2): a scout whose only fault is some menu notes is not sent back to rewrite its whole answer.
     // The notes that break the rule are dropped (the picks never are), the rest is accepted as sent, and the reply
     // and the log say what was dropped.
@@ -210,7 +218,8 @@ input.on('line', (line): void => {
           ? 'accepted\nYour text still holds control characters, usually LaTeX backslashes the JSON decoded. It was accepted as sent. Do not submit again.'
           : dropped
             ? `accepted\nDropped ${dropped.count === 1 ? '1 menu note that breaks' : `${dropped.count} menu notes that break`} the notes rule; your picks and everything else were accepted as sent. Do not submit again.\n${dropped.lines}`
-            : explainedReply(issues, small ? explainedValue(launch.outputRole, value) : null, launch.context);
+            : (verdict.reply ??
+              explainedReply(issues, small ? explainedValue(launch.outputRole, value) : null, launch.context));
       return void send({
         id,
         result: {

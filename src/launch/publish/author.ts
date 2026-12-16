@@ -1,4 +1,5 @@
 import {
+  PublicationReadmeRuleError,
   previousPublicationReadmeOpening,
   previousPublicationMathInstruction,
   publicationMathInstruction,
@@ -26,7 +27,14 @@ import {
   submitToolDefinition,
   type PublicationLane,
 } from '@coldharvest/contracts/go-v2';
-import { executionMayHaveStarted, loadLaunchPrepared, privateDirectory, readCapture } from '../../providers/storage.ts';
+import {
+  executionMayHaveStarted,
+  loadLaunchPrepared,
+  privateDirectory,
+  readCapture,
+  readPrivate,
+} from '../../providers/storage.ts';
+import { submissionLog, submissionLogFile } from '../submit.ts';
 import { recoverCaptures, recoverReceipt } from '../../providers/receipt.ts';
 import type { LaunchExecutionOutcome, LaunchExecutor, LaunchPrepared, LaunchRequest } from '../../providers/types.ts';
 import { claudeCodeResultEstimate } from '../../providers/claude.ts';
@@ -45,10 +53,11 @@ import {
   publicationSessionEnd,
   type PublicationSessionEnd,
 } from './provider-error.ts';
-import { publicationDocumentContents, type PublicationPackageInput } from './package.ts';
+import { publicationDocumentContents, publicationDocuments, type PublicationPackageInput } from './package.ts';
 import { publicationScanner, publicationTextCheck, type PublicationExclusions } from './privacy.ts';
 import {
   publicationAttribution,
+  publicationAuthorGuidance,
   publicationDraftingTemplate,
   previousPublicationCiTemplate,
   publicationDocumentsForAuthor,
@@ -530,9 +539,17 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
   const candidates = await publicationCandidates(root);
   if (!candidates.length) return;
   const profileDigest = await transportDigest(lane.profile);
-  const templates: (Pick<PublicationModelRequest, 'instructions'> & { context?: object })[] = history.draft
-    ? [history.draft, ...publicationRecoveryContexts(history.draft).map((context) => ({ ...history.draft!, context }))]
+  const current: (Pick<PublicationModelRequest, 'instructions'> & { context?: object })[] = history.draft
+    ? [history.draft]
     : [publicationDraftingTemplate(), publicationDraftingTemplate(true), publicationDraftingTemplate(false, true)];
+  // Reconstruct the 0.1.10–0.1.12 instructions before applying any older substitutions.
+  const historical = history.draft
+    ? [...current, ...publicationRecoveryContexts(history.draft).map((context) => ({ ...history.draft!, context }))]
+    : current;
+  const templates = historical.map((template) => ({
+    ...template,
+    instructions: template.instructions.filter((line) => !publicationAuthorGuidance.some((added) => line === added)),
+  }));
   // Preserve the exact earlier opening for paid drafts. Assemble older variants from
   // that template only, so recovery never accepts an invented mixture of prompt versions.
   const previousTemplates = templates.map((template) => ({
@@ -555,9 +572,10 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
   }));
   const publishTemplates = [...templates, ...previousTemplates, ...sourceCreditTemplates, ...proposalTemplates];
   const earlierTemplates = [...publishTemplates, ...sourceCreditTemplates.map(previousPublicationCiTemplate)];
-  // 0.1.10 issues the explicit `$$` instruction only in the current templates. Every version before it, including
+  // 0.1.10 introduced the explicit `$$` instruction. Every version before it, including
   // the current opening and source credit of 0.1.9, was issued with the earlier math line, exactly as listed here.
   const supportedTemplates = [
+    ...current,
     ...templates,
     ...earlierTemplates.map((template) => ({
       ...template,
@@ -728,6 +746,48 @@ export async function capturePublicationCall(
   }
 }
 
+// A rejected submission never becomes an output. If it is all we have after settlement, name the
+// last failed rule using only fixed labels. Never read the rejected text or repeat a log field.
+async function unfinishedDraft(directory: string, calls: number) {
+  const log = await readPrivate(directory, submissionLogFile, 1_048_576).catch(() => null);
+  const entry = log && submissionLog(log).at(-1);
+  if (!entry || entry.call !== calls || entry.accepted) return;
+  const issue = entry.issues[0];
+  if (!issue) return;
+  const document = publicationDocuments.find((name) => issue.path === 'documents.' + name);
+  const labels: Record<string, string> = {
+    publish_documents: 'required document text',
+    publish_citation_format: 'citation format',
+    publish_citation_author: 'first author',
+    publish_latex_escape: 'missing LaTeX backslash',
+    publish_copyright: 'copyright line',
+    publish_copyright_position: 'copyright paragraph at the end',
+    publish_introduction: 'opening paragraph',
+    publish_heading: 'title and introduction',
+    publish_sections: 'section order',
+    publish_url: 'Markdown links for web addresses',
+    publish_source_label: 'source label',
+    publish_byline: 'verification byline',
+    publish_terminology: 'internal terminology',
+    publish_trust: 'verification disclosures',
+    publish_empty_section: 'empty section',
+    publish_numbered_overview: 'numbered proof overview',
+    publish_display_math: 'displayed formula in the mathematics section',
+    publish_display_fence: 'opening and closing display math delimiters on separate lines',
+    publish_markdown: 'unreadable Markdown',
+  };
+  if ((document || issue.path === 'documents') && Object.hasOwn(labels, issue.rule))
+    return new PublicationReadmeRuleError(
+      issue.rule,
+      'The author session ended without a corrected draft. Last failed check for ' +
+        (document ?? 'the documents') +
+        ': ' +
+        labels[issue.rule] +
+        '.'
+    );
+  return undefined;
+}
+
 export function publicationAuthor(
   lane: PublicationLane,
   executor: (task: LaunchTask) => LaunchExecutor,
@@ -739,7 +799,7 @@ export function publicationAuthor(
       publicationRequestIdentity((await staticAuthorRequest(lane, draft)).request)
     );
     const ceiling = admitAuthorRequest(lane, request);
-    const { outcome, spendMicrousd } = await meter.request(ceiling, async () => {
+    const { outcome, spendMicrousd, directory } = await meter.request(ceiling, async () => {
       const { prepared, outcome, end, settlement } = await capturePublicationCall(
         executor(task),
         request,
@@ -775,7 +835,7 @@ export function publicationAuthor(
         throw spendMicrousd === null ? new Error(message) : new PublicationMeasuredError(message, spendMicrousd);
       }
       return {
-        output: { outcome, spendMicrousd },
+        output: { outcome, spendMicrousd, directory: prepared.directory },
         spendMicrousd,
         observedEstimateMicrousd: minimumMicrousd ?? 0,
         acceptedSubmission: acceptedPublicationSubmission(outcome, 'publish'),
@@ -783,6 +843,12 @@ export function publicationAuthor(
       };
     });
     signal.throwIfAborted();
+    const submissions = outcome.launch?.submissions;
+    if (submissions?.rejected && !submissions.accepted && !outcome.research && outcome.failure === 'invalid_output') {
+      const failure = await unfinishedDraft(directory, submissions.calls);
+      signal.throwIfAborted();
+      if (failure) throw failure;
+    }
     return authoredDocuments(outcome, request, spendMicrousd);
   };
 }

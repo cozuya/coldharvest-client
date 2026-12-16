@@ -5,7 +5,7 @@ import { expandedStatementFile, expandedStatementLink, leanSourceBlock } from '.
 import { publicationReproductionCommands } from './reproduction.ts';
 import { publicationSearchSummary, type PublicationOutreachInput } from './outreach.ts';
 import type { PublicationDocument, PublicationPackageInput } from './package.ts';
-import { parsePublicationCitation } from './model.ts';
+import { parsePublicationCitation } from './draft.ts';
 import {
   type announcementDraft,
   announcementSections,
@@ -593,11 +593,10 @@ export function publicationPresentation(
           ...(searchLimits?.length
             ? ['## Search limits', searchLimits.map((limit) => '- ' + literal(limit)).join('\n')]
             : []),
-          '## Search record',
           // Preserve the exact stored answer even when the author paraphrased it. Quoted text from
           // a search must not turn into active Markdown links or headings.
           ...(novelty.headline && !documents['PRIOR_ART.md'].includes(novelty.headline)
-            ? [leanSourceBlock(novelty.headline).replace(/^(`+)lean/u, '$1text')]
+            ? ['## Search record', leanSourceBlock(novelty.headline).replace(/^(`+)lean/u, '$1text')]
             : []),
         ].join('\n\n'),
         'Prior-art review'
