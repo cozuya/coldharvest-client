@@ -96,7 +96,7 @@ or Codex in `coldharvest setup` uses npm; without it, install them with their ow
 | Command | What it does |
 | --- | --- |
 | `go [path]` | Choose the next open problem in your fields, then screen, solve and critique it. |
-| `run CH-N` | Work on the catalogue problem you name. It warns first: already tried by your models, rated 5 stars, resolved, settled or unlisted, a proof on record, a flagged statement, or a duplicate. In a terminal a warning asks "Run anyway?". A repeat by your own models is not asked about when you give a hint, nor outside a terminal, where any other warning starts nothing unless you add `--yes`, which answers Yes; `--hint` gives the solvers an idea, `--fresh` leaves out earlier findings. |
+| `run CH-N` | Work on the catalogue problem you name. It warns first: already tried by your models, rated 5 stars, resolved, settled or unlisted, a proof on record, a flagged statement, or a duplicate. In a terminal a warning asks "Run anyway?". A repeat by your own models is not asked about when you give a hint, nor outside a terminal, where any other warning starts nothing unless you add `--yes`, which answers Yes. Press Enter to continue without a new hint, or use `--hint` to add one. `--fresh` skips earlier work and subfield lessons. |
 | `setup` | Choose your fields and provider access. |
 | `login` / `logout` | Sign in with your coldharvest.io account, or sign out. |
 | `resume` | Continue your latest attempt after an interruption. |

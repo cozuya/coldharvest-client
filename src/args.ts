@@ -473,7 +473,7 @@ function commandFor(
       // A malformed reference never reaches the service or a provider.
       if (!problem)
         return fail(
-          '`run` needs exactly one problem: its catalog number (e.g. 12 or CH-12) or its problem ID. Add --fresh for an attempt without the earlier findings.'
+          '`run` needs exactly one problem: its catalog number (e.g. 12 or CH-12) or its problem ID. Add --fresh to skip earlier work and subfield lessons.'
         );
       return ok({
         kind: 'run',

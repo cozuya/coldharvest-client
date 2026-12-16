@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { fixtureId } from '@coldharvest/contracts/go-v2/fixtures';
 import { previewLines, summaryLines, type TargetRecord } from '../src/launch/history.ts';
 import { findingRows } from '../src/launch/go-output.ts';
+import { sharesRunHistory } from '../src/launch/shared-history.ts';
 
 const finding = (n: number, runId: string, status: 'claimed' | 'critic_supported' | 'critic_objected') => ({
   id: fixtureId(100 + n),
@@ -74,11 +75,13 @@ test('the record of a target is shown as counts, then its most recent findings a
     '  - failed approach (claimed): Synthetic finding 2.',
     'Earlier attempts (the most recent 1 of 3):',
     '  - 2026-01-02 run: closed, 1 result (participant_closed)',
-    'The attempt builds on earlier findings: the models are given those that fit its input budget, and the attempt records which were supplied and which were left out.',
+    sharesRunHistory()
+      ? 'The solvers use as much earlier work as fits. They can also consider hints from previous runs.'
+      : 'The solvers receive eligible earlier findings that fit the input budget.',
   ]);
   assert.equal(
     previewLines(record(), true).at(-1),
-    'This attempt starts fresh: the earlier findings are not given to the models.'
+    'Starting fresh. The solvers skip earlier work and subfield lessons.'
   );
   // A target with nothing on record says so and says nothing about what the models are given.
   const empty = record();
@@ -91,6 +94,9 @@ test('the record of a target is shown as counts, then its most recent findings a
     findings: [],
   };
   empty.findings = [];
+  // An attempt can still have left a public suggestion even when it found nothing.
+  assert.equal(previewLines(empty, false).at(-1)!.includes('hints from previous runs'), sharesRunHistory());
+  assert.doesNotMatch(previewLines(empty, false).join('\n'), /receive eligible earlier findings/);
   empty.attempts = [];
   assert.deepEqual(previewLines(empty, true), [
     'On record for this target: 0 attempts.',

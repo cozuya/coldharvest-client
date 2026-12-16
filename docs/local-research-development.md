@@ -218,14 +218,14 @@ on the subscription, and is shown on this machine only.
 ### Subfield helpers (go-v2.48, #158)
 
 After starting the default disposable frontier gate, use `node scripts/live-gate.mts "$GATE" --authorize-live-calls helper-check` for a single synthetic counterexample with the staged helper prompt. This publishes nothing. It requires a whole-execution spend bound and the shared session ledger. Current Codex CLI reports no such bound, so admission stops before dispatch.
-The run preview flags a possible refresh. After eligible research finishes, the first frontier subscription route can write a due helper. The writer reads public evidence and a prior note from one server snapshot. It runs separately from the attempt and its local usage ledger carries role `helper`. Writer failure leaves the research result intact. A later eligible run can retry.
+The run preview flags a possible refresh. With go-v2.59, eligible runs count toward the five-run refresh even when the participant supplied a hint. Raw hints stay out of the helper evidence. After eligible research finishes, the first frontier subscription route can write a due helper. The writer reads public evidence and a prior note from one server snapshot. It runs separately from the attempt and its local usage ledger carries role `helper`. Writer failure leaves the research result intact. A later eligible run can retry.
 
 After migration 0046 and helper policy activation, an administrator can run `ch helpers refresh --due` for bootstrap or `ch helpers refresh --subfield mathematics.combinatorics` for one due key. Both use the active subscription route and attribute the note to the administrator.
 
 ### Human hints on `run` (go-v2.46, #148)
 
-After the run preview, an interactive `ch run` asks: "Anything the solvers should know? An idea, an approach to try,
-or a path to a file. This is published with the run. Press Enter to skip." A single-line answer naming an existing
+After the run preview, an interactive `ch run` asks "Anything the solvers should know? Enter an idea or a path to
+a text file. It will be public. Press Enter to continue without adding a hint." A single-line answer naming an existing
 file (quoted or escaped as a terminal drags it in) sends that file; an answer that reads as a path (`/`, `~/`, `./`,
 `../`, or one word ending like a text file) but names nothing is asked again; anything else, LaTeX and quotes
 included, is the hint's text. `--hint "…"` and `--hint-file <path>` give it without the
@@ -240,6 +240,15 @@ run gives the same hint) as a labelled section after the task input: a human sug
 a critique, a request to say whether the hint did the hard part. A hinted run is not asked the same-configuration
 "Run anyway?"; every other warning (go-v2.50) is still confirmed. The end card's
 `Hinted` row says so. A hint the service cannot keep (413 `BODY_TOO_LARGE`) starts nothing and exits 2.
+
+### Shared problem history (go-v2.59)
+
+Once the problem is selected, `go` and `run` draw on the same eligible public work. A new hint is optional.
+Preparation and solve see up to three distinct prior suggestions, subject to the remaining input budget.
+Each keeps its run ID and number. A file may be a prefix of up to 4,096 UTF-8 bytes. The client labels
+these ideas as untrusted and asks the models to check them independently. Only a hint supplied for this
+attempt goes directly to the critics and sets the Hinted label. `--fresh` skips the earlier research,
+suggestions and subfield lessons. Its own hint still goes to the models and the run can help later attempts.
 
 ### Interrupts, crashes and time limits (go-v2.33, client-go U1b)
 
@@ -1470,7 +1479,7 @@ the harness's own model requests are in the usage ledger.
   attempt was relocated since it was selected. An attempt with any Lean verification saved on this machine is not
   relocated, because its evidence lives in the folder it ran in. An interrupted relocation, or one whose index row
   could not be saved, is finished by running it again. `run <problem> --fresh` asks for an attempt that is given none
-  of the earlier findings. The packaged-client coupled tests of go-v1 (`test/coupled/installed*.test.mts`)
+  of the earlier work, prior hints or subfield lessons. The packaged-client coupled tests of go-v1 (`test/coupled/installed*.test.mts`)
   are removed with the switch, because the installed CLI no longer speaks go-v1. Their go-v2 successor is
   `test/coupled-launch/installed.test.mts`: the npm-installed CLI against the pinned go-v2.1 server and
   isolated Mongo, with setup answered in a real PTY, then `go`, `resume` and `run --fresh` from the installed
@@ -1708,7 +1717,7 @@ an attempt, and a record that cannot be read is said in one line while the attem
   record for the target (`getTargetHistory`, following its cursor: a page mixes attempts, findings and
   results): the number of attempts and the standing outcome, the difficulty ratings, the findings by kind
   and standing, the most recent findings (one line each) and attempts, and whether this attempt builds on
-  the earlier findings (`--fresh` withholds them; otherwise the models are given those that fit the
+  the earlier work (`--fresh` withholds it, otherwise the models get the records that fit the
   attempt's input budget, which the attempt itself records). The attempt that has just started is not
   counted among the earlier ones, nor is its start their latest activity. An attempt the service already
   ended at its start (server #67 H02: a target version that is not solve-ready, or one its record rules out)

@@ -98,10 +98,10 @@ export function presentHelp(context: CliContext): void {
     '                       says whether your current models already tried it, and warns if it is rated 5',
     '                       stars, resolved or settled, already has a proof on record, is flagged or is a',
     '                       duplicate. With a warning a terminal asks "Run anyway?"; outside one only a',
-    '                       repeat starts unasked. --yes answers Yes. --fresh leaves out the earlier',
-    '                       findings. A terminal then asks for a hint for the solvers; --hint and',
-    '                       --hint-file (one text file, up to 100 KB) give it instead. A hint is published',
-    '                       with the run, and a hinted repeat is not asked about.',
+    '                       repeat starts unasked. --yes answers Yes. By default, solvers can build on',
+    '                       earlier research. --fresh skips earlier work and subfield lessons.',
+    '                       Add a public hint at the prompt, with --hint or with --hint-file (one text',
+    '                       file up to 100 KB). Press Enter to skip. A hint skips the repeat question.',
     '  close                Discard the latest open attempt after confirmation.',
     ...(context.profile.kind === 'release'
       ? []

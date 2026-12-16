@@ -17,7 +17,7 @@ export type RunHint = Hint;
 export class RunHintError extends Error {}
 
 export const runHintPrompt =
-  'Anything the solvers should know? An idea, an approach to try, or a path to a file. This is published with the run. Press Enter to skip.';
+  'Anything the solvers should know? Enter an idea or a path to a text file. It will be public. Press Enter to continue without adding a hint.';
 
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 /** The contract allows tab, LF, FF and CR; any other control character is refused. */

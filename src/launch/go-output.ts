@@ -11,6 +11,7 @@ import type { Card, CardRow, CardTone, NextAction } from '../ui/card.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import type { LaunchWorkflow } from './session.ts';
 import { displaySourceText, isOeisRecord } from './source-text.ts';
+import { sharesRunHistory } from './shared-history.ts';
 
 type TargetCard = z.infer<typeof targetCardSchema>;
 export const targetSubject = (card: { title: string; targetNo: number | null }) =>
@@ -227,12 +228,11 @@ const resultText = (result: Result, refutes: boolean | null) =>
 export const headlinePartial = (results: readonly Result[]) =>
   results.length > 0 && Math.min(...results.map(headlineRank)) === 2;
 
-/** A repeat can carry earlier findings and file names, but only a hinted run can use a previous hint's work. */
-export function continuationStep(command: string, target: string, hinted: boolean | null): NextAction {
-  const label = hinted
-    ? 'Give a new hint at the prompt or with --hint to include this hinted run’s work where it fits.'
-    : 'Try again with earlier unhinted findings and file names where they fit.' +
-      (hinted === null ? ' To include a hinted run, give a hint at the prompt or with --hint.' : '');
+/** Runs on the same problem share progress whether or not the next participant has a hint. */
+export function continuationStep(command: string, target: string): NextAction {
+  const label = sharesRunHistory()
+    ? 'Build on earlier work. A new hint is optional.'
+    : 'To include work from hinted runs, give a hint at the prompt or with --hint.';
   return { label, command: `${command} run ${target}` };
 }
 

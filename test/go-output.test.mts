@@ -1,5 +1,6 @@
 // #92 B2: `go` progress as live steps, the selected target card, the results card and target.md.
 import { test } from 'node:test';
+import { sharesRunHistory } from '../src/launch/shared-history.ts';
 import assert from 'node:assert/strict';
 import { GoProgress, progressCounts } from '../src/launch/go-progress.ts';
 import {
@@ -1277,14 +1278,16 @@ test("the owner's CH-1 run: a partial result offers one way to continue, with gu
   );
   assert.equal(headlinePartial([result('not_met', 'supports', null)]), false);
   assert.equal(headlinePartial([]), false);
-  const next = continuationStep('ch', 'CH-1', false);
-  assert.match(next.label, /unhinted findings and file names where they fit/);
+  const next = continuationStep('ch', 'CH-1');
+  assert.equal(
+    next.label,
+    sharesRunHistory()
+      ? 'Build on earlier work. A new hint is optional.'
+      : 'To include work from hinted runs, give a hint at the prompt or with --hint.'
+  );
   assert.equal(next.command, 'ch run CH-1');
   assert.equal(runAction('ch', 'CH-1', false, next), next);
   assert.equal(runAction('ch', null, false, next), next);
   assert.equal(runAction('ch', 'CH-1', true, next)?.command, 'ch login');
-  const hinted = continuationStep('ch', 'CH-1', true);
-  assert.match(hinted.label, /new hint.*--hint.*hinted run/);
-  assert.doesNotMatch(hinted.command, /…/);
-  assert.match(continuationStep('ch', 'CH-1', null).label, /unhinted.*hinted run.*--hint/);
+  assert.equal(continuationStep('coldharvest', 'CH-1').command, 'coldharvest run CH-1');
 });

@@ -68,6 +68,7 @@ import { automaticRetryWords, TransportError } from '../http.ts';
 import { withInterrupt } from '../interrupt.ts';
 import { PrivateStoreError } from '../persistence/private-store.ts';
 import { crossingLines, previewLines, readTargetRecord } from './history.ts';
+import { sharesRunHistory } from './shared-history.ts';
 import { overallEstimate, overallEstimateWords, runParts, stageEstimateReader } from './stage-estimates.ts';
 import { GoProgress } from './go-progress.ts';
 import {
@@ -2502,7 +2503,7 @@ async function launchOnce(
             }
           }
         }
-        if (helperAllowed && !runHint && routes[0]?.mode === 'subscription') {
+        if (helperAllowed && (!runHint || sharesRunHistory()) && routes[0]?.mode === 'subscription') {
           try {
             const { target } = await service.call(
               'getTarget',
@@ -2802,7 +2803,12 @@ async function launchOnce(
       if (finish ? !disclosed?.size : !!disclosed) return;
       const plan = await transfer.json(workflow.plan, invocationPlanSchema, signal);
       const route = plan.models[0];
-      if (!supportsSubfieldHelpers(plan.contractRevision) || plan.hint || route?.mode !== 'subscription') return;
+      if (
+        !supportsSubfieldHelpers(plan.contractRevision) ||
+        (plan.hint && !sharesRunHistory(plan.contractRevision)) ||
+        route?.mode !== 'subscription'
+      )
+        return;
       if (!finish) return previewHelpers(targetVersionId);
       if (!workflow.runId || !workflow.tasks.some((t) => t.role === 'solve')) return;
       const current = await service.call('targetHelpers', { targetVersionId }, undefined, receipt, signal);
@@ -4886,9 +4892,8 @@ async function launchOnce(
     // #92 B2: the card is printed whatever happens while its rows are gathered: an interrupt or an error part way
     // through still shows the outcome and what was gathered, and says that the rest is missing.
     let selector: string | null = null;
-    // Use the current catalog number for a repeat, and only when we know how the run was hinted.
+    // Use the current catalog number for a repeat, regardless of whether the participant added a hint.
     let continueTarget: string | null = null;
-    let runHinted: boolean | null = workflow.command === 'go' ? false : null;
     let gathered = false;
     try {
       // RC1 (go-v2.50): a named run whose screen found a prior resolution goes on to its solves; the source it found is
@@ -4956,7 +4961,6 @@ async function launchOnce(
             return 'unread' as const;
           });
         // A plan that cannot be read is said so: it is never taken for a hinted or an unhinted run.
-        runHinted = hint === 'unread' ? null : hint !== null;
         if (hint === 'unread') rows.push({ label: 'Hinted', value: 'could not be read for display' });
         else if (hint) {
           hinted = true;
@@ -5094,8 +5098,11 @@ async function launchOnce(
     }
     if (runless(workflow.command)) return null;
     const continuation =
-      researched && runHinted !== null && continueTarget && headlinePartial(workflow.results)
-        ? continuationStep(name, continueTarget, runHinted)
+      researched &&
+      (workflow.command === 'go' || workflow.command === 'run') &&
+      continueTarget &&
+      headlinePartial(workflow.results)
+        ? continuationStep(name, continueTarget)
         : null;
     return runAction(name, selector, guestResearch, continuation);
   };

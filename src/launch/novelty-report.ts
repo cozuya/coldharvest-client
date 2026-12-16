@@ -477,7 +477,7 @@ export function noveltyNext(
   if (outcome !== 'clear') return { label: 'Search again for earlier work', command: `${command} novelty ${selector}` };
   if (publish) return { label: 'Prepare a private GitHub repository', command: `${command} publish ${selector}` };
   if (verifiable) return { label: 'Check the proof in Lean', command: `${command} verify ${selector}` };
-  if (check.input.claim.outcome === 'partial' && target) return continuationStep(command, target, null);
+  if (check.input.claim.outcome === 'partial' && target) return continuationStep(command, target);
   return (
     (findingSummaries(check).length ? 'Read the finding assessments in ' : 'Read the report in ') +
     (report ?? 'the run index')

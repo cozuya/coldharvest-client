@@ -87,7 +87,7 @@ To work on a problem you choose instead, name it: `coldharvest run CH-12`.
 | Command | What it does |
 | --- | --- |
 | `go [path]` | Choose the next open problem in your fields, then screen, solve and critique it. |
-| `run CH-N` | Work on the catalogue problem you name. `--hint` gives the solvers an idea; `--fresh` leaves out earlier findings. |
+| `run CH-N` | Work on a problem in the catalogue. Press Enter to continue or add an idea with `--hint`. Use `--fresh` to skip earlier work and subfield lessons. |
 | `setup` | Choose your fields and provider access. |
 | `login` / `logout` | Sign in with your coldharvest.io account, or sign out. |
 | `resume` | Continue your latest attempt after an interruption. |

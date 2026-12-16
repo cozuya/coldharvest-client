@@ -1,3 +1,4 @@
+import { sharesRunHistory } from '../src/launch/shared-history.ts';
 import {
   noveltyCard,
   noveltyGapCounts,
@@ -2679,11 +2680,16 @@ test("the owner's CH-1 run: a partial result's novelty check ends with the run t
     { findingId: randomUUID(), statement: 'A bound.' },
   ];
   check.providers[0]!.delivery.output!.findings = [];
-  // A partial result without an eligible proof can be continued, with a reminder about hinted work.
+  // A partial result can be continued with no new hint.
   const partial = noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, false, 'CH-40');
   assert(typeof partial !== 'string');
   assert.equal(partial.command, 'ch run CH-40');
-  assert.match(partial.label, /unhinted.*hinted run.*--hint/);
+  assert.equal(
+    partial.label,
+    sharesRunHistory()
+      ? 'Build on earlier work. A new hint is optional.'
+      : 'To include work from hinted runs, give a hint at the prompt or with --hint.'
+  );
   assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, true, 'CH-40'), {
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',

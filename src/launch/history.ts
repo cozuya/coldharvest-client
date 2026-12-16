@@ -13,6 +13,7 @@ import {
 import type { z } from 'zod';
 import type { CapacityStop, ScratchFile } from '../providers/types.ts';
 import { difficultyText, outcomeWords } from './go-output.ts';
+import { sharesRunHistory } from './shared-history.ts';
 import { terminalShowsVerbatim } from '../text.ts';
 import type { LaunchSession } from './session.ts';
 import type { LaunchTransfer } from './transfer.ts';
@@ -192,13 +193,13 @@ export function previewLines(record: TargetRecord, fresh: boolean, refutes = fal
           (attempt.reason ? ` (${excerpt(attempt.reason, 80)})` : '')
       );
   }
-  if (total)
+  if (total || (record.attempts.length && sharesRunHistory()))
     lines.push(
       fresh
-        ? 'This attempt starts fresh: the earlier findings are not given to the models.'
-        : // What is actually supplied is the attempt's own frozen selection: findings that do not fit its
-          // input budget are left out, and the attempt records which.
-          'The attempt builds on earlier findings: the models are given those that fit its input budget, and the attempt records which were supplied and which were left out.'
+        ? 'Starting fresh. The solvers skip earlier work and subfield lessons.'
+        : sharesRunHistory()
+          ? 'The solvers use as much earlier work as fits. They can also consider hints from previous runs.'
+          : 'The solvers receive eligible earlier findings that fit the input budget.'
     );
   return lines;
 }

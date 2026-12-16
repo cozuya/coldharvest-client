@@ -673,7 +673,7 @@ test('login, setup and go: the attempt runs to completion and reports what happe
     assert.match(shown, /Findings on record: \d+ [a-z ]+ \(supported by the critic\)/);
     assert.match(shown, /Earlier findings:\n  - /);
     assert.match(shown, /Earlier attempts:\n  - \d{4}-\d\d-\d\d go: completed, 2 results/);
-    assert.match(shown, /This attempt starts fresh: the earlier findings are not given to the models\./);
+    assert.match(shown, /Starting fresh\. The solvers skip earlier work and subfield lessons\./);
     // HW-C (go-v2.39): the run's preview warned that this configuration tried it before, in the service's words,
     // once; the start's own warning is not printed again.
     assert.match(shown, /This configuration \(.+\) has tried this statement once:/);
@@ -3254,7 +3254,10 @@ test('run says why it ended: a target not ready for a solve, then a prior resolu
     assert.equal((await c.latest()).workflow!.calls.dispatches, 0);
     assert.doesNotMatch(unready.output, ended);
     // No preview of work that will not happen.
-    assert.doesNotMatch(unready.output, /builds on earlier findings|Earlier findings:|Earlier attempts:/);
+    assert.doesNotMatch(
+      unready.output,
+      /use as much earlier work|receive eligible earlier findings|Earlier findings:|Earlier attempts:/
+    );
     assert.equal(await calls(), before);
     // Ready again; its screen finds the exact statement already resolved, and the source is named.
     await versions.updateOne({ _id: current }, { $set: { successStandard: standard } });

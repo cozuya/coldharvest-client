@@ -194,7 +194,7 @@ const contentRef = (value: unknown): ContentRef | null => {
   return parsed.success ? parsed.data : null;
 };
 /** Reads what the instruction context references, so the model receives the content and not an id. */
-async function resolveInputs(
+export async function resolveInputs(
   transfer: LaunchTransfer,
   task: LaunchTask,
   context: unknown,
@@ -219,6 +219,10 @@ async function resolveInputs(
       filesNotSupplied: continuation.content.artifacts.map((artifact) => artifact.relativePath ?? artifact.artifact.id),
       omitted: continuation.omitted,
     };
+    // go-v2.59: only use suggestions validated by the vendored continuation schema. Older inputs have none.
+    const { content } = continuation;
+    if (!continuation.fresh && 'priorHints' in content && Array.isArray(content.priorHints))
+      resolved.priorHints = content.priorHints;
   }
   // The context names these inputs by key. A solve without its prepared prompt, or a critic with nothing to
   // review, would run and be paid for nothing, so a missing reference stops the task before dispatch.

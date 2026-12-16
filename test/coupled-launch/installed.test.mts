@@ -4057,7 +4057,10 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
       assert.equal(await dispatches(), 7);
       // A fresh attempt on the same catalog target, by its number.
       const number = /\nCH-(\d+) · /.exec(go)![1]!;
-      const rerun = await installed(['run', `CH-${number}`, '--fresh'], cwd, env);
+      // With the go-v2.59 pin, the fresh attempt adds an idea that the next ordinary run can use.
+      const idea = 'Try descending induction on the support.';
+      const legacy = String(researchContractRevision) === 'go-v2.58';
+      const rerun = await installed(['run', `CH-${number}`, '--fresh', ...(legacy ? [] : ['--hint', idea])], cwd, env);
       assert.match(rerun, ended);
       const second = (await journal()).at(-1)!;
       assert.deepEqual(
@@ -4066,7 +4069,7 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
       );
       assert((await dispatches()) > 7);
       // The ordinary run continues from both earlier attempts; --fresh gave its solvers none of them.
-      const continuations = async (entry: typeof first) => {
+      const continuations = async (entry: typeof first, previous: unknown[] = []) => {
         const solving = new Set(entry.workflow!.tasks.filter((task) => task.role === 'solve').map((task) => task.id));
         const files = await fs.readdir(path.join(home, 'state'), { recursive: true });
         return Promise.all(
@@ -4078,6 +4081,8 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
               )!;
               const request = JSON.parse(await fs.readFile(path.join(home, 'state', file), 'utf8')).request;
               const lines = request.user.split('\n');
+              const hints = lines.findIndex((line: string) => line.startsWith('Human suggestions from earlier runs'));
+              assert.deepEqual(hints < 0 ? [] : JSON.parse(lines[hints + 1]), previous);
               return JSON.parse(lines[lines.indexOf('Earlier research on this target (JSON):') + 1]);
             })
         );
@@ -4094,13 +4099,30 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
         .toArray();
       assert.equal(earlier.length, 4);
       const continuedOutput = await installed(['run', `CH-${number}`], cwd, env);
-      assert.match(continuedOutput, /The attempt builds on earlier findings/);
+      assert.match(
+        continuedOutput,
+        legacy ? /The solvers receive eligible earlier findings/ : /The solvers use as much earlier work as fits/
+      );
       assert.match(continuedOutput, ended);
       const continued = (await journal()).at(-1)!;
       const continuedRun = await f.collection('runs').findOne({ _id: continued.workflow!.runId });
       const expectedFindings = earlier.map((finding: { _id: string }) => finding._id).sort();
       assert.deepEqual([...continuedRun!.inputs.findingIds].sort(), expectedFindings);
-      const continuedInputs = await continuations(continued);
+      assert.equal(continuedRun!.hinted, undefined);
+      assert.doesNotMatch(continuedOutput, /Hinted: yes/);
+      const continuedInputs = await continuations(
+        continued,
+        legacy
+          ? []
+          : [
+              {
+                runId: second.workflow!.runId,
+                runNumber: freshRun!.runNumber,
+                hint: { text: idea, file: null },
+                fileTruncated: false,
+              },
+            ]
+      );
       assert.equal(continuedInputs.length, 2);
       for (const input of continuedInputs) {
         assert.equal(input.fresh, false);
@@ -5583,7 +5605,8 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       for (let i = 106; i <= 110; i++) await seed(i);
       const file = path.join(launchJournalRoot(client.env), account.accountId + '.json');
       let stale = '';
-      const run = await client.run(['run', targetId], {
+      const legacy = String(researchContractRevision) === 'go-v2.58';
+      const run = await client.run(['run', targetId, ...(legacy ? [] : ['--hint', 'Try another basis.'])], {
         during: async (_child, signal) => {
           while (!signal.aborted) {
             const raw = await fs.readFile(file, 'utf8');
@@ -5601,6 +5624,9 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       assert.ok(run.indexOf('refresh the mathematics') < run.indexOf('Starting…'));
       assert.ok(run.includes('Results:') && run.indexOf('Results:') < run.indexOf('Refreshing the mathematics'));
       const second = await f.collection('subfield_helpers').findOne({ version: 2 });
+      const writer = await f.collection('runs').findOne({ _id: second.writerRunId });
+      assert.equal(writer.hinted, legacy ? undefined : true);
+      assert.ok(second.basedOnRunIds.includes(writer._id));
       const pins = await f.collection('run_helper_pins').findOne({ runId: second.writerRunId });
       assert.deepEqual(pins.helperIds, [note._id]);
       // Lost terminal reply. The journal still looks active but the server
