@@ -948,6 +948,92 @@ export function publicationRunUrl(number?: number) {
   return number && Number.isSafeInteger(number) && number > 0 ? RELEASE_ORIGIN + '/run/' + number : null;
 }
 
+/** Select whole author paragraphs by their original offsets. Only a short, literal sentence can be
+ * quoted in an email. Never flatten a linked claim, concatenate lines or trim away qualifications. */
+function publicationQuote(source: string, bold: boolean) {
+  const first = markdown.parse(source).children[0];
+  if (first?.type !== 'paragraph') return;
+  const node = bold ? first.children[0] : first;
+  if (!node || (node.type !== 'strong' && node.type !== 'paragraph')) return;
+  const start = node.children[0]?.position?.start.offset;
+  const end = node.children.at(-1)?.position?.end.offset;
+  if (
+    start === undefined ||
+    end === undefined ||
+    // Definitions elsewhere in the manuscript can turn bracketed text into a link or footnote.
+    node.children.some((child) => (child.type === 'text' ? /[[\]]/u.test(child.value) : child.type !== 'inlineMath'))
+  )
+    return;
+  const text = source.slice(start, end);
+  if (
+    text.length > 420 ||
+    !readablePublicationText(text) ||
+    /[\r\n\t@“”]|:\/\/|\bwww\.|\b(?:we|our|my|us|you|your)\b/iu.test(text) ||
+    /\bI\b/u.test(text) ||
+    /(?<!\b\p{L})[.!?]\s+\p{Lu}/u.test(text) ||
+    /^(?:Dear|From|Subject|To|Cc|Bcc|Reply-To)\b/iu.test(text) ||
+    !/[.!?]$/u.test(text)
+  )
+    return;
+  return text;
+}
+
+export function publicationAnswer(draft: ReturnType<typeof announcementDraft>) {
+  // Never promote a historical unapproved claim box or proposed title to an outreach quote.
+  return draft.claim || draft.proposal ? undefined : publicationQuote(draft.intro, true);
+}
+
+/** Keep the authored comparison intact. The client renders the search record from the selected
+ * reports, even when a saved draft put it first or the author escaped its punctuation. */
+export function priorArtDraft(source: string, headline?: string) {
+  const blocks = markdown.parse(source).children;
+  const headings = blocks.filter((node) => node.type === 'heading' && node.depth <= 2);
+  const parts: string[] = [];
+  let comparison: string | undefined;
+  let start = 0;
+  for (const [index, heading] of headings.entries()) {
+    if (heading.type !== 'heading') continue;
+    const label = heading.children
+      .map((child) => (child.type === 'text' ? child.value : ''))
+      .join('')
+      .trim();
+    const isComparison = /^Comparison with the checked claim[.:]?$/iu.test(label);
+    const record = /^Search record(?: \(verbatim\))?[.:]?$/iu.test(label);
+    if (!record && !isComparison && !(index === 0 && heading.depth === 1)) continue;
+    const before = source.slice(start, heading.position!.start.offset!).trim();
+    if (before) parts.push(before);
+    start = heading.position!.end.offset!;
+    if (record || isComparison) {
+      const end = headings[index + 1]?.position?.start.offset ?? source.length;
+      const body = source.slice(start, end).trim();
+      if (isComparison && !comparison) comparison = body;
+      else if (record) {
+        // End-of-document definitions belong to the whole manuscript, even under a retired heading.
+        for (const block of blocks) {
+          if (block.type !== 'definition' && block.type !== 'footnoteDefinition') continue;
+          const offset = block.position!.start.offset!;
+          if (offset >= start && offset < end) parts.push(source.slice(offset, block.position!.end.offset!));
+        }
+      } else if (body) parts.push(body);
+      start = end;
+    }
+  }
+  const tail = source.slice(start).trim();
+  if (tail) parts.push(tail);
+  // Some older drafts included the complete record as a standalone block with no heading.
+  const withoutRecord = (part: string) => {
+    if (part === headline) return '';
+    if (headline && part.startsWith(headline + '\n\n')) return part.slice(headline.length + 2);
+    if (headline && part.endsWith('\n\n' + headline)) return part.slice(0, -headline.length - 2);
+    return part;
+  };
+  if (comparison) comparison = withoutRecord(comparison);
+  return {
+    body: [comparison, ...parts.map(withoutRecord)].filter(Boolean).join('\n\n'),
+    summary: comparison && publicationQuote(comparison, false),
+  };
+}
+
 export function publicationCitationKey(link: string): string {
   // Compare the same HTTP resource after the Markdown renderer's URI encoding. Fragments identify passages within it.
   // Markdown percent-escapes the IPv6 host delimiters. Restore only a complete IPv6

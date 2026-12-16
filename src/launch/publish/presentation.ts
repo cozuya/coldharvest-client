@@ -4,12 +4,15 @@ import { collectionCreditLine, collectionEditorCredit, publicationCollectionEntr
 import { expandedStatementFile, expandedStatementLink, leanSourceBlock } from '../verification-statement-text.ts';
 import { publicationReproductionCommands } from './reproduction.ts';
 import { publicationSearchSummary, type PublicationOutreachInput } from './outreach.ts';
-import type { PublicationDocument, PublicationPackageInput } from './package.ts';
+import { noveltyHeadlineText } from '@coldharvest/contracts/go-v2';
+import { conciseSearchLimits, publicationReferences } from './prior-art.ts';
+import { publicationSearchRecord, type PublicationDocument, type PublicationPackageInput } from './package.ts';
 import { parsePublicationCitation } from './draft.ts';
 import {
   type announcementDraft,
   announcementSections,
   publicationOpening,
+  priorArtDraft,
   publicationRunUrl,
   checkedConclusionAnchor,
   checkedConclusionLink,
@@ -238,7 +241,7 @@ export function publicationPresentation(
   const facts = evidence.resultFacts;
   const proof = evidence.package.proof;
   const { claim, question, novelty } = outreach;
-  const searchLimits = outreach.searchLimits?.filter((limit) => limit !== novelty.paperLimit);
+  const { limits: searchLimits, notes } = conciseSearchLimits(outreach);
   const { scope } = claim;
   const poser = publicationPoserCredit(outreach.poserNames?.map(publicationPoserDisplayName) ?? []);
   const collection = outreach.collectionCredit;
@@ -352,13 +355,44 @@ export function publicationPresentation(
         : identifier(facts.mainDeclaration)) +
       ' |',
   ].join('\n');
-  const literature = new Map<string, string>();
-  for (const paper of evidence.literature ?? []) {
-    if (paper.url === question.url || result.hypotheses.some((h) => h.url === paper.url)) continue;
-    const label = [...(paper.authors ?? []), paper.title, paper.year].filter(Boolean).join(', ');
-    const existing = literature.get(paper.url);
-    if (existing === undefined || label.length > existing.length) literature.set(paper.url, label);
-  }
+  const references = publicationReferences(evidence.literature ?? [], [
+    question.url,
+    ...result.hypotheses.map((h) => h.url).filter(Boolean),
+  ]).map(({ url, label }) => '- [' + linkLabel(label) + '](<' + destination(url) + '>)');
+  const prior = priorArtDraft(documents['PRIOR_ART.md'] ?? '', novelty.headline);
+  const comparison = draft && novelty.verdict === 'prior_partial' && novelty.relatedWork ? prior.summary : undefined;
+  const recorded = novelty.headline?.split(/\r?\n/u, 1)[0];
+  const search =
+    novelty.verdict === 'prior_partial' && novelty.relatedWork && recorded === noveltyHeadlineText.notFound
+      ? 'The search flagged related work and found no earlier complete proof in the sources checked. The headline below refers to the complete claim.'
+      : publicationSearchSummary(novelty);
+  const priorArt =
+    [
+      '# Prior art',
+      '## Comparison with the checked claim',
+      prior.body || publicationSearchSummary(novelty),
+      ...(references.length ? ['## References', references.join('\n')] : []),
+      '## Search record',
+      search,
+      recorded && '> ' + literal(recorded),
+      [
+        novelty.paperLimit && !search.includes(novelty.paperLimit) && novelty.paperLimit,
+        'This review makes no claim of priority.',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      ...(searchLimits.length
+        ? ['## Search limits', searchLimits.map((limit) => '- ' + literal(limit)).join('\n')]
+        : []),
+      'The [search notes and bibliography](' +
+        publicationSearchRecord +
+        ') preserve the original wording and source links' +
+        (notes
+          ? ', including ' + notes + (notes === 1 ? ' reviewer note' : ' reviewer notes') + ' on gaps in coverage.'
+          : '.'),
+    ]
+      .filter(Boolean)
+      .join('\n\n') + '\n';
   const mathWithScope = [
     draft?.body[0],
     ...(recordComparison.length ? ['### Standing record', ...recordComparison] : []),
@@ -460,16 +494,16 @@ export function publicationPresentation(
       draft?.body[3],
       '[Full provenance](PROVENANCE.md) · [Citation](CITATION.cff)',
       '## ' + announcementSections[5],
-      publicationSearchSummary(novelty) +
-        ' The [prior-art review](PRIOR_ART.md) records the search on ' +
-        novelty.checkedAt.slice(0, 10) +
-        ' and its limits. This review makes no claim of priority.',
-      ...(literature.size
-        ? [
-            '### Publications discussed in the prior-art review',
-            ...Array.from(literature, ([url, label]) => '[' + linkLabel(label) + '](<' + destination(url) + '>)'),
-          ]
-        : []),
+      comparison,
+      [
+        publicationSearchSummary(novelty, !!comparison),
+        'The [prior-art review](PRIOR_ART.md) records the search on ' +
+          novelty.checkedAt.slice(0, 10) +
+          ' and its limits. This review makes no claim of priority.',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      ...(references.length ? ['### Publications discussed in the prior-art review', references.join('\n')] : []),
       '## ' + announcementSections[6],
       'Released under the [Apache License 2.0](LICENSE).',
       literal(copyright),
@@ -585,23 +619,7 @@ export function publicationPresentation(
       report,
       'Verification report'
     ),
-    ...(documents['PRIOR_ART.md'] && {
-      'PRIOR_ART.md': publicationOpening(
-        documents['PRIOR_ART.md'],
-        [
-          publicationSearchSummary(novelty) + ' This review makes no claim of priority.',
-          ...(searchLimits?.length
-            ? ['## Search limits', searchLimits.map((limit) => '- ' + literal(limit)).join('\n')]
-            : []),
-          // Preserve the exact stored answer even when the author paraphrased it. Quoted text from
-          // a search must not turn into active Markdown links or headings.
-          ...(novelty.headline && !documents['PRIOR_ART.md'].includes(novelty.headline)
-            ? ['## Search record', leanSourceBlock(novelty.headline).replace(/^(`+)lean/u, '$1text')]
-            : []),
-        ].join('\n\n'),
-        'Prior-art review'
-      ),
-    }),
+    'PRIOR_ART.md': priorArt,
     'PROVENANCE.md': publicationOpening(documents['PROVENANCE.md'] ?? '', provenance, 'Provenance'),
   };
   const readmeAnchors = publicationReadmeAnchors(rendered['README.md']!);

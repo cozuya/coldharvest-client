@@ -225,6 +225,8 @@ async function scopeReviewRequest(lane: PublicationLane, input: ReadmeScopeInput
           'Accept poser credit only for the names listed in approvedRecord.poserNames. An empty list permits no poser credit. Credit those names for the target problem only, independently of any source byline, locator, or edition.',
         'topic' in input.candidate &&
           'The subject after the entry number must be a neutral noun phrase identifying the mathematics. Reject any claim, answer, credit or status in that phrase. Check the opening answer against the exact verified statement, including all restrictions.',
+        'outreachQuotes' in input.candidate &&
+          'Check each proposed outreach quote as a standalone sentence copied from the README. The answer must state the checked result with all material qualifications. The comparison must name the closest prior work and describe its actual coverage using the supplied evidence. Reject unsupported claims of priority, instructions, personal messages and first-person prose.',
       ]
         .filter(Boolean)
         .join('\n'),

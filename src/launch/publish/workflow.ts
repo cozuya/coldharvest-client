@@ -16,6 +16,8 @@ import { settlePublicationTopics } from './recovery.ts';
 import { deliverPublicationHandoff, noPublicationOutreach, outreachNotOffered, outreachOffered } from './handoff.ts';
 import { publicationSubjectTopics, pendingTopicMessage, PublicationTopicConflict } from './metadata.ts';
 import { publicationPresentation, publicationHeadline, type PublicationResultFacts } from './presentation.ts';
+import { publicationSearchEvidence } from './prior-art.ts';
+import { priorArtDraft, publicationAnswer } from './readme.ts';
 import { draftPrivacy, type SavedPublicationAuthor } from './author.ts';
 import { routeReserveMicrousd } from '../route-check.ts';
 import {
@@ -823,6 +825,7 @@ async function publishAttempt(
       author: github.account.name,
       status: headline.status,
       coreOnly: headline.omissions.length > 0,
+      ...(evidence.runNumber && { runNumber: evidence.runNumber }),
     };
     // The publication inputs are checked either way; recipients only where a draft is offered.
     const emailTemplate = await stopOnRefusedLink(() =>
@@ -881,6 +884,7 @@ async function publishAttempt(
     const publicSignature = proof.restatementSignatureNameChecked ? restatementSignature : undefined;
     const renderedPackage = {
       ...packageInput,
+      searchEvidence: publicationSearchEvidence(outreach, evidence.literature ?? []),
       ...(evidence.runNumber && { runNumber: evidence.runNumber }),
       proof: {
         ...sourceQuoteProof,
@@ -905,20 +909,29 @@ async function publishAttempt(
         headline,
         verdict
       );
-    const scopeInputFor = async (
-      authored: Awaited<ReturnType<typeof authorPublication>>,
-      fingerprint: string
-    ): Promise<ReadmeScopeInput> => {
+    const scopeInputFor = async (authored: Awaited<ReturnType<typeof authorPublication>>, fingerprint: string) => {
       const documents = renderPresentation(authored, authored.manuscript, {
         ...renderedPackage.proof,
         readableStatement: '[The checked Lean source is included in the repository.]',
       });
+      const answer = publicationAnswer(authored.manuscript);
+      const comparison =
+        novelty.verdict === 'prior_partial' && novelty.relatedWork
+          ? priorArtDraft(authored.documents['PRIOR_ART.md'] ?? '', novelty.headline).summary
+          : undefined;
+      const quotes = {
+        ...(answer && documents['README.md']?.includes(answer) && { answer }),
+        ...(comparison && documents['README.md']?.includes(comparison) && { comparison }),
+      };
       return {
         draftSha256: await transportDigest(authored.documents),
         candidate: {
           // The former headline proposals stay retired. A collection subject is
           // reviewed in its exact place in the rendered heading.
           proposal: null,
+          ...(offersOutreach &&
+            emailTemplate.to.length &&
+            (quotes.answer || quotes.comparison) && { outreachQuotes: Object.freeze(quotes) }),
           ...(headline.numbered && authored.manuscript.topic && { topic: authored.manuscript.topic }),
           readme: documents['README.md'],
         },
@@ -964,7 +977,7 @@ async function publishAttempt(
           proposedCompanionProof: documents['PROOF.md'],
           historicalResearch: request.context.publicEvidence,
         },
-      };
+      } satisfies ReadmeScopeInput;
     };
     let saved: SavedPublicationAuthor | undefined;
     let savedAuthored: Awaited<ReturnType<typeof authorPublication>> | undefined;
@@ -1065,7 +1078,8 @@ async function publishAttempt(
           validatePublicationDraft(
             sources,
             { ...renderedPackage, documents: fallback },
-            preview.documents['README.md']
+            preview.documents['README.md'],
+            preview.documents['PRIOR_ART.md']
           );
           const reviewed = renderPresentation(preview, preview.manuscript, renderedPackage.proof);
           await previewScan.scanDocuments(preview.documents, signal);
@@ -1084,7 +1098,8 @@ async function publishAttempt(
           validatePublicationDraft(
             sources,
             { ...renderedPackage, documents: reviewed },
-            preview.documents['README.md']
+            preview.documents['README.md'],
+            preview.documents['PRIOR_ART.md']
           );
           previousReview = admission;
         } catch {
@@ -1194,7 +1209,8 @@ async function publishAttempt(
     validatePublicationDraft(
       sources,
       { ...renderedPackage, documents: fallbackDocuments },
-      authored.documents['README.md']
+      authored.documents['README.md'],
+      authored.documents['PRIOR_ART.md']
     );
     // Review-only rendering and checks apply to prose that only a passing review can
     // publish. For a fresh draft they never invalidate the checked-record fallback above.
@@ -1204,7 +1220,7 @@ async function publishAttempt(
         'The authored README cannot be sent for scope review: it did not pass the README checks. No paid review will start.'
       );
     };
-    let scopeInput: ReadmeScopeInput | undefined;
+    let scopeInput: Awaited<ReturnType<typeof scopeInputFor>> | undefined;
     if (!authored.authorSessionMayBeRunning && (saved || remaining > routeReserveMicrousd)) {
       try {
         scopeInput = await scopeInputFor(authored, fingerprint);
@@ -1277,7 +1293,8 @@ async function publishAttempt(
           validatePublicationDraft(
             sources,
             { ...renderedPackage, documents: renderPresentation(authored, manuscript, renderedPackage.proof) },
-            authored.documents['README.md']
+            authored.documents['README.md'],
+            authored.documents['PRIOR_ART.md']
           );
           checked = true;
         } catch (error) {
@@ -1346,10 +1363,13 @@ async function publishAttempt(
           : '') +
         '.'
     );
-    // The public headline and outreach use only the attested record; a paid
-    // editorial review does not attest a different standalone mathematical claim.
-    const deliveryPresentation = emailPresentation;
-    const deliveryEmail = emailTemplate;
+    // Only the exact standalone quotations in the approved review may join the template.
+    // The package inventory must bind that same email before the repository URL is known.
+    const quotes = manuscriptApproved ? scopeInput?.candidate.outreachQuotes : undefined;
+    const deliveryPresentation = { ...emailPresentation, ...(quotes && { quotes }) };
+    const deliveryEmail = quotes
+      ? await stopOnRefusedLink(() => validatePublicationOutreach(outreach, evidence.exclusions, deliveryPresentation))
+      : emailTemplate;
     const about = { description: headline.description, topics };
     const staged = await assemblePublicationPackage(
       sources,

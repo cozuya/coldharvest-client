@@ -1,6 +1,7 @@
 import { noveltyHeadlineText } from '@coldharvest/contracts/go-v2';
 import { type CollectionCredit, collectionCreditLine } from './collection.ts';
 import { publicationPoserDisplayName } from './poser.ts';
+import { publicationRunUrl } from './readme.ts';
 import { domainToASCII } from 'node:url';
 import {
   publicationClaimSummary,
@@ -86,6 +87,8 @@ export interface PublicationEmail {
   readonly to: readonly Readonly<PublicationRecipient>[];
   readonly subject: string;
   readonly body: string;
+  /** Owner-only address lookup. Never part of the message or the recipient addresses. */
+  readonly addressGuide?: 'kourovka' | 'proposer' | undefined;
 }
 
 const checkedDrafts = new WeakSet<PublicationEmail>();
@@ -219,20 +222,17 @@ function greeting(recipients: readonly PublicationRecipient[], salutation = 'Hi'
 }
 
 /** Describe the search, without treating the contract's binary publication gate as a priority claim. */
-export function publicationSearchSummary(novelty: PublicationNovelty) {
-  if (novelty.paperLimit)
-    return (
-      (novelty.verdict === 'prior_partial' && novelty.relatedWork
-        ? 'The search found related or weaker prior work. '
-        : '') +
-      'The search was incomplete. ' +
-      novelty.paperLimit
-    );
+export function publicationSearchSummary(novelty: PublicationNovelty, comparisonShown = false) {
+  const related =
+    novelty.verdict === 'prior_partial' && novelty.relatedWork && !comparisonShown
+      ? 'The search found related or weaker prior work.'
+      : '';
+  if (novelty.paperLimit) return [related, 'The search was incomplete.', novelty.paperLimit].filter(Boolean).join(' ');
   const limited = novelty.headline?.split('\n').some((line) => line.startsWith(noveltyHeadlineText.couldNotCheck));
   if (novelty.verdict === 'inconclusive')
     return 'The search was incomplete. Whether an earlier result covers the full claim remains open.';
   if (novelty.verdict === 'prior_partial' && novelty.relatedWork)
-    return 'The search found related or weaker prior work.' + (limited ? ' Parts of the search were incomplete.' : '');
+    return [related, limited && 'Parts of the search were incomplete.'].filter(Boolean).join(' ');
   if (novelty.verdict === 'prior_partial')
     return 'The search could not establish how much of this result was already known.';
   return (
@@ -412,6 +412,8 @@ interface OutreachPresentation {
   status: string;
   coreOnly?: boolean;
   headline?: string | undefined;
+  runNumber?: number;
+  quotes?: { answer?: string; comparison?: string };
 }
 
 function outreachDraft(
@@ -434,6 +436,8 @@ function outreachDraft(
     ['the statement review', input.statementReview],
     ...(input.searchLimits ?? []).map((value, i) => ['search limit ' + (i + 1), value] as [string, string]),
     ['the headline', presentation.headline],
+    ['the reviewed answer', presentation.quotes?.answer],
+    ['the reviewed comparison', presentation.quotes?.comparison],
     ['the reviewed result', input.reviewedResult],
     ['the reviewed summary’s result', input.reviewedSummary?.result],
     ['the reviewed summary’s hypotheses', input.reviewedSummary?.hypotheses],
@@ -522,19 +526,35 @@ function outreachDraft(
   if (!author) throw new Error('Publication outreach requires the author’s name.');
   const subject = 'Lean-checked result: ' + (title || 'the selected target');
   const result = reviewedHeadline ?? 'I’m writing about a Lean-checked result for ' + (title || 'the selected target');
+  const run = publicationRunUrl(presentation.runNumber);
+  const { answer, comparison } = presentation.quotes ?? {};
   const body = [
     greeting(to, 'Dear'),
     /[.!?]$/u.test(result) ? result : result + '.',
-    presentation.status,
-    repository && 'Repository: ' + sourceUrl(repository, check),
-    scopeSentence,
-    publicationSearchSummary(input.novelty) + ' I make no claim of priority.',
+    answer && 'The README states “' + answer + '”',
+    presentation.status !== 'Lean-checked' && presentation.status,
+    [repository && 'Repository: ' + sourceUrl(repository, check), run && 'ColdHarvest run: ' + sourceUrl(run, check)]
+      .filter(Boolean)
+      .join('\n'),
+    (!answer || scope.kind !== 'full' || limits.length > 0) && scopeSentence,
+    comparison && input.novelty.verdict === 'prior_partial' && 'On earlier work, the README notes “' + comparison + '”',
+    [publicationSearchSummary(input.novelty, !!comparison), 'I make no claim of priority.'].filter(Boolean).join(' '),
     'I’d welcome any feedback on the formalization.',
     'Best regards,\n' + author,
   ]
     .filter(Boolean)
     .join('\n\n');
-  return checkedEmail({ to, subject, body }, check);
+  const addressGuide = input.poserNames?.length
+    ? 'proposer'
+    : /^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf|html)\/1401\.0300(?:v\d+)?(?:\.pdf)?\/?(?:[?#].*)?$/iu.test(
+          question.url
+        )
+      ? 'kourovka'
+      : undefined;
+  return checkedEmail(
+    { to, subject, body, ...(addressGuide && to.some(({ email }) => !email) && { addressGuide }) },
+    check
+  );
 }
 
 export function validatePublicationOutreach(
@@ -551,8 +571,8 @@ export function publicationEmail(
   checked: CheckedPublicationPackage,
   presentation: OutreachPresentation
 ): PublicationEmail {
-  const { to, subject, body } = outreachDraft(input, repository, publicationMetadataCheck(checked), presentation);
-  const draft = Object.freeze({ to: Object.freeze(to.map((recipient) => Object.freeze(recipient))), subject, body });
+  const email = outreachDraft(input, repository, publicationMetadataCheck(checked), presentation);
+  const draft = Object.freeze({ ...email, to: Object.freeze(email.to.map((recipient) => Object.freeze(recipient))) });
   checkedDrafts.add(draft);
   return draft;
 }

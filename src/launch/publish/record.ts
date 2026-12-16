@@ -23,6 +23,7 @@ export const publicationRecordSchema = z.strictObject({
       to: z.array(z.strictObject({ name: z.string().min(1), email: z.string().nullable() })).readonly(),
       subject: z.string().min(1),
       body: z.string().min(1),
+      addressGuide: z.enum(['kourovka', 'proposer']).optional(),
     })
     .nullable(),
   ownerProvidedPoser: z

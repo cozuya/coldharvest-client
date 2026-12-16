@@ -231,6 +231,13 @@ export async function savePublicationHandoff(
         ? 'The paper supplied no verified address for ' + authors + '. Check the recipient line before sending.'
         : 'Add verified email addresses for ' + authors + ' before sending.'
     );
+    await ui.line(
+      publication.email.addressGuide === 'kourovka'
+        ? 'For the Kourovka editors, see the correspondence note on page 2 of the Notebook, https://arxiv.org/pdf/1401.0300#page=2'
+        : publication.email.addressGuide === 'proposer'
+          ? 'Check the proposer’s credit in the original entry linked from the README. Verify their own address separately from the editors’ contact details.'
+          : 'Check the correspondence details or author affiliations in the original paper linked from the README.'
+    );
   }
   await ui.line('Review the repository and give the recipients access before sending.');
 }

@@ -2257,6 +2257,18 @@ and exact type remain available even when the introduction is withheld.
 Use `ch publish --all` to select an earlier publication again. Deleting the GitHub repository leaves
 its receipt intact. To include new literature, run `ch novelty` first, then publish from the same attempt.
 The outreach draft uses credited poser names without inferring their addresses from bylines.
+For an unverified address the local handoff points to the paper or entry. The Kourovka editor
+contact note is separate from the email. An approved draft may quote the opening answer and,
+for related partial work, the comparison from the README. Scope review checks each quote
+on its own. A rejected or unavailable review leaves those quotes out. The selected result's
+confirmed run link can appear in the email either way.
+
+The prior-art review leads with the comparison and explains what the original search headline
+covers. The README and prior-art review share one reference list. The package manifest covers
+`evidence/novelty.txt`, which preserves the recorded headline, verbatim coverage notes,
+selected comparison, lookup limits and alternate links. Publication checks the original manuscript before rendering
+the client-owned search record.
+
 The prompt rejects control characters and bidirectional formatting marks. A typed name is saved in the local publication record, tied to that target version.
 If no recipient can be identified, the private push and receipt still complete. The client reports that it did
 not write an email, including when the participant opens the saved publication offline.

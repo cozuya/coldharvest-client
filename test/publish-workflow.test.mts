@@ -1,6 +1,6 @@
 import { PublicationReferenceRefusal } from '../src/launch/publish/links.ts';
 import { publicationIneligibilityText, publicationLaneSchema } from '@coldharvest/contracts/go-v2';
-import { profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
+import { fixtureId, profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import {
   draftPrivacy,
   publicationAuthor,
@@ -30,8 +30,13 @@ import {
 } from '../src/launch/publish/command.ts';
 import { PassThrough } from 'node:stream';
 import { publicationHeadline } from '../src/launch/publish/presentation.ts';
+import { publicationReferences } from '../src/launch/publish/prior-art.ts';
+import { savePublicationHandoff } from '../src/launch/publish/handoff.ts';
+import { publicationRecordSchema } from '../src/launch/publish/record.ts';
 import {
   announcementDraft,
+  publicationAnswer,
+  priorArtDraft,
   latexBackslashLoss,
   PublicationReadmeRuleError,
   previousPublicationMathInstruction,
@@ -589,7 +594,7 @@ test('public navigation resolves only the selected owned result on ColdHarvest',
 
 for (const verdict of ['approved', 'rejected'] as const)
   test('a numbered collection entry leads with the reviewed result and a verified run link · ' + verdict, async (t) => {
-    const { options, input, github, stagedFiles } = await fixture(t);
+    const { options, input, github, stagedFiles, records } = await fixture(t);
     const title = 'Example Notebook 12.34';
     const topic = 'The structure of finite groups';
     const lead = '**The assertion holds for every group of odd order.**';
@@ -633,6 +638,7 @@ for (const verdict of ['approved', 'rejected'] as const)
       const candidate = (review.candidate as { readme: string }).readme;
       assert.ok(candidate.startsWith('# ' + title + ' — ' + topic + '\n'));
       assert.ok(candidate.includes(lead));
+      assert.deepEqual((review.candidate as { outreachQuotes: object }).outreachQuotes, { answer: lead.slice(2, -2) });
       return { verdict, spendMicrousd: 0 };
     };
     const publish = github.publish.bind(github);
@@ -643,6 +649,7 @@ for (const verdict of ['approved', 'rejected'] as const)
       assert.ok(!description.includes(topic));
       const citation = JSON.parse(await readFile(join(args[1].root, 'CITATION.cff'), 'utf8'));
       assert.equal(citation.title, title + (verdict === 'approved' ? ' — ' + topic : ''));
+      assert.ok((await readFile(join(args[1].root, 'evidence/novelty.txt'), 'utf8')).includes(headline));
       return publish(...args);
     };
     assert.equal(await runPublication(options), 0);
@@ -653,7 +660,13 @@ for (const verdict of ['approved', 'rejected'] as const)
     assert.match(readme, /Problem proposed by B\. Proposer.*Collection edited by A\. Editor/);
     assert.ok(readme.includes('The group has odd order.'));
     assert.match(readme, /The search was incomplete\./);
-    assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes(headline));
+    const email = records[0]!.record.email!;
+    assert.equal(email.addressGuide, 'proposer');
+    assert.equal(email.body.includes(lead.slice(2, -2)), verdict === 'approved');
+    assert.ok(email.body.includes('https://coldharvest.io/run/45'));
+    assert.doesNotMatch(email.body, /^Lean-checked$/mu);
+    assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes(headline.split('\n')[0]!));
+    assert.doesNotMatch(stagedFiles().get('PRIOR_ART.md')!, /Couldn't check:/);
     assert.equal(
       stagedFiles()
         .get('PRIOR_ART.md')!
@@ -662,6 +675,278 @@ for (const verdict of ['approved', 'rejected'] as const)
     );
     assert.ok(stagedFiles().get('PRIOR_ART.md')!.includes('- Only one report was returned.'));
     assert.match(stagedFiles().get('REPRODUCE.md')!, /## 1\. Check the host[\s\S]*## 3\. Interpret the result/);
+  });
+
+const priorPreprint = {
+  title:
+    'Partial Answers to Kourovka Problems 11.18 and 17.80: Infinite Groups G(a,b) and Their Two-Dimensional Images',
+  authors: ['Alper Ferudun'],
+  year: 2026,
+  url: 'https://papers.example.test/full.pdf',
+};
+const suppliedDOI = {
+  ...priorPreprint,
+  title: 'Zenodo preprint on Kourovka Problems 11.18 and 17.80 (participant-supplied DOI)',
+  url: 'https://doi.org/10.5281/zenodo.23557947',
+};
+
+test('publication references prefer a DOI then a publisher without conflating ambiguous titles or authors', () => {
+  const title = 'On n-Engel pairs';
+  const copy = { title, authors: ['S. G. Quek', 'K. B. Wong'], year: 2014, url: 'https://arxiv.org/abs/1234.56789' };
+  const publisher = {
+    ...copy,
+    title: 'ON N–ENGEL PAIRS.',
+    authors: ['S.G. Quek', 'K.B. Wong'],
+    url: 'https://link.springer.com/article/1',
+  };
+  const doi = { ...copy, url: 'https://dx.doi.org/10.1000/abc' };
+  const urls = (papers: NonNullable<PublicationEvidence['literature']>) =>
+    publicationReferences(papers, []).map(({ url }) => url);
+  assert.deepEqual(urls([copy, publisher]), [publisher.url]);
+  assert.deepEqual(urls([publisher, doi, copy]), [doi.url]);
+  assert.deepEqual(urls([{ ...doi, authors: null, year: null }, copy, doi]), [doi.url]);
+  assert.deepEqual(urls([copy, { ...publisher, year: null }]), [copy.url, publisher.url]);
+  assert.deepEqual(
+    urls([
+      { ...copy, title: 'Growth of n!' },
+      { ...publisher, title: 'Growth of n' },
+    ]),
+    [copy.url, publisher.url]
+  );
+  assert.deepEqual(urls([copy, { ...publisher, year: 2016 }]), [copy.url, publisher.url]);
+  assert.deepEqual(urls([copy, { ...publisher, authors: ['K. B. Wong'] }]), [copy.url, publisher.url]);
+  assert.deepEqual(urls([copy, { ...publisher, authors: null }]), [copy.url, publisher.url]);
+  const other = {
+    ...priorPreprint,
+    title: 'A note on Kourovka Problems 11.18 and 17.80',
+    url: 'https://papers.example.test/other',
+  };
+  assert.deepEqual(urls([priorPreprint, other, suppliedDOI]), [priorPreprint.url, other.url, suppliedDOI.url]);
+  assert.deepEqual(urls([priorPreprint, { ...suppliedDOI, title: 'Unrelated preprint' }]), [
+    priorPreprint.url,
+    suppliedDOI.url,
+  ]);
+  assert.deepEqual(urls([suppliedDOI, priorPreprint]), [suppliedDOI.url]);
+  const cited = (url: string, original: string) => publicationReferences([{ ...copy, url }], [original]).length;
+  const site = 'https://papers.example.test/';
+  assert.equal(cited(site + '#code=review', site + '#code=original'), 1);
+  assert.equal(cited(site + '?v=2', site + '?v=3'), 1);
+  assert.equal(cited(site + '#page=2', site), 0);
+  assert.equal(cited('https://arxiv.org/pdf/1401.0300', 'https://arxiv.org/abs/1401.0300'), 0);
+  assert.equal(cited('https://arxiv.org/pdf/1401.0300v48', 'https://arxiv.org/abs/1401.0300'), 1);
+});
+
+test('outreach quotes keep a whole qualified answer or leave it out', () => {
+  const attribution = publicationAttribution('Fixture', 2026);
+  const base = modelOutput({ context: attribution }).documents['README.md'];
+  const answer = (text: string) =>
+    publicationAnswer(
+      announcementDraft(
+        base.replace(/^> [^\n]*\n\nThe source asks[^\n]*/mu, () => '**' + text + '** Further explanation.'),
+        attribution.copyright
+      )
+    );
+  const exact = 'For all $i \\geq 2$, the bound holds under the stated hypothesis.';
+  assert.equal(answer(exact), exact);
+  for (const text of [
+    'I solved this.',
+    'The result holds. Please reply to me.',
+    'The result holds\nin one case.',
+    'The result holds [here](https://papers.example.org).',
+    'The result holds under [the earlier hypothesis][h].',
+    'A'.repeat(440) + '.',
+    'Yes',
+  ])
+    assert.equal(answer(text), undefined, text);
+  const record = "Couldn't find a record.\n\nCouldn't check: incomplete.";
+  const section = '## Comparison with the checked claim\n\nThe earlier paper covered one case.';
+  const draft = priorArtDraft(section + '\n\n' + record, record);
+  assert.equal(draft.body, 'The earlier paper covered one case.');
+  assert.equal(draft.summary, draft.body);
+  const linked = 'A result of [Smith][paper] covers one case[^1].';
+  const definitions = '[paper]: https://doi.org/10.1000/example\n\n[^1]: Only under the extra condition.';
+  const retained = priorArtDraft(
+    '# Prior art\n\n## Comparison with the checked claim\n\n' +
+      linked +
+      '\n\n## Search record\n\n' +
+      record +
+      '\n\n' +
+      definitions,
+    record
+  );
+  assert.equal(retained.body, linked + '\n\n' + definitions);
+  assert.equal(retained.summary, undefined);
+});
+
+test('an omitted author search section still passes through the original link and private file gates', async (t) => {
+  const { options, input, events } = await fixture(t);
+  let note = '[Other paper](https://papers.example.test/unrecorded)';
+  const prior = () => '## Comparison with the checked claim\n\nSee the paper.\n\n## Search record\n\n' + note;
+  input.package.citationUrls = [input.outreach.question.url];
+  options.reviewReadme = async () => assert.fail('must stop before editorial review');
+  options.author = (request, meter) =>
+    meter.request(1, async () => {
+      const output = modelOutput(request);
+      Object.assign(output.documents, { 'PRIOR_ART.md': prior() });
+      return { output, spendMicrousd: 1 };
+    });
+  await assert.rejects(runPublication(options), /PRIOR_ART.md contains a citation outside/);
+  note = 'Private file bytes.';
+  input.exclusions.privateFileSha256 = [createHash('sha256').update(prior()).digest('hex')];
+  await assert.rejects(runPublication(options), /private material/);
+  assert.ok(!events.includes('git') && !events.includes('replay'));
+});
+
+for (const verdict of ['approved', 'rejected', 'unavailable'] as const)
+  test('CH-55532: one comparison and search record, evidence and owner-only address help · ' + verdict, async (t) => {
+    const { options, input, records, github, stagedFiles } = await fixture(t);
+    const answer = 'For every integer n ≥ 3 the commutator has infinite order.';
+    const comparison = 'Ferudun (2026) established infiniteness in seven divisibility families.';
+    const explanation = 'The checked claim covers every period at least three.';
+    const title = 'Kourovka Notebook 17.80';
+    const headline = "Couldn't find any record of someone else doing this proof/solution on the internet.";
+    const note = "Couldn't check: I read 11.18 but could not locate the other entry.";
+    const raw = [headline, '', 'Related work:', '- Related work. ' + priorPreprint.url, '', note, note].join('\n');
+    const source = 'https://arxiv.org/abs/1401.0300';
+    const journal = {
+      title: 'On the existence of Engel pairs in certain linear groups',
+      year: 2016,
+      authors: ['S. G. Quek', 'K. B. Wong', 'P. C. Wong'],
+      url: 'https://research.monash.edu/en/publications/engel',
+    };
+    const earlier = {
+      ...journal,
+      title: 'On n-Engel pair satisfying certain conditions',
+      year: 2014,
+      url: 'https://research.monash.edu/en/publications/pair',
+    };
+    input.runNumber = 45;
+    input.literature = [
+      priorPreprint,
+      { ...priorPreprint, url: 'https://papers.example.test/author-page' },
+      suppliedDOI,
+      { ...journal, url: 'https://www.semanticscholar.org/paper/engel' },
+      journal,
+      { ...earlier, url: 'https://www.researchgate.net/publication/pair' },
+      earlier,
+    ];
+    input.package.citationUrls = [source, ...input.literature.map(({ url }) => url)];
+    input.outreach.question.url = source;
+    input.outreach.claim = { kind: 'proof', statement, scope: { kind: 'full' }, outcome: 'standard_met' };
+    input.outreach.papers = [{ text: 'Notebook Editor', authors: [{ name: { start: 0, end: 15 } }] }];
+    input.outreach.searchLimits = [
+      'One or more searches accessed a source only through abstracts.',
+      'One or more searches accessed a source only through snippets.',
+      'One or more searches could not access a source.',
+      'A paywall limited access to a source.',
+      'Part of the search could not be completed.',
+      'Direct lookups were rate-limited for OpenAlex.',
+      'Direct lookups were rate-limited for Semantic Scholar.',
+      'Mathlib had local archive inspection limits.',
+    ];
+    input.selection = { ...input.selection, verifyCheckId: fixtureId(11), noveltyCheckId: fixtureId(12) };
+    options.readAttempts = async () => [
+      {
+        ...publicationAttempt(),
+        result: 'standard_met',
+        title,
+        latestVerification: { ...publicationAttempt().latestVerification!, id: input.selection.verifyCheckId },
+        latestNovelty: {
+          id: input.selection.noveltyCheckId,
+          checkedAt: date + 'T11:00:00.000Z',
+          verdict: 'prior_partial',
+          headline: raw,
+          relatedWork: priorPreprint.title,
+          distinction: 'partial progress',
+          paperLimit: 'Only an abstract was available for the requested DOI.',
+        },
+      },
+    ];
+    options.author = (request, meter) =>
+      meter.request(1, async () => {
+        const output = modelOutput(request);
+        output.documents['README.md'] = output.documents['README.md'].replace(
+          /^> [^\n]*\n\nThe source asks[^\n]*/mu,
+          '**' + answer + '** The proof uses a presentation.'
+        );
+        const section = '## Comparison with the checked claim\n\n' + comparison + '\n\n' + explanation;
+        const record = '## Search record\n\n> ' + raw.replaceAll('\n', '\n> ');
+        Object.assign(output.documents, {
+          'PRIOR_ART.md':
+            '# Prior art\n\n' + (verdict === 'approved' ? record + '\n\n' + section : section + '\n\n' + record),
+        });
+        return { output, spendMicrousd: 1 };
+      });
+    options.reviewReadme = async ({ candidate }) => {
+      const review = candidate as { outreachQuotes: object; readme: string };
+      assert.deepEqual(review.outreachQuotes, { answer, comparison });
+      assert.ok(review.readme.includes(answer) && review.readme.includes(comparison));
+      return { verdict, spendMicrousd: 0 };
+    };
+    const publish = github.publish.bind(github);
+    github.publish = async (...args) => {
+      const root = args[1].root;
+      const evidence = await readFile(join(root, 'evidence/novelty.txt'), 'utf8');
+      assert.ok(evidence.includes(raw));
+      assert.ok(evidence.includes(priorPreprint.title + '\npartial progress'));
+      for (const { url } of input.literature!) assert.ok(evidence.includes(url), url);
+      const manifest = await readFile(join(root, 'PACKAGE_SHA256SUMS'), 'utf8');
+      assert.ok(manifest.includes(createHash('sha256').update(evidence).digest('hex') + '  evidence/novelty.txt'));
+      assert.doesNotMatch(await readFile(join(root, 'SOURCE_SHA256SUMS'), 'utf8'), /novelty\.txt/u);
+      return publish(...args);
+    };
+    assert.equal(await runPublication(options), 0);
+    const readme = stagedFiles().get('README.md')!;
+    const prior = stagedFiles().get('PRIOR_ART.md')!;
+    for (const display of [readme, prior]) {
+      assert.equal(display.split(priorPreprint.title).length, 2);
+      assert.equal(display.split(suppliedDOI.url).length, 2);
+      assert.equal(display.split(journal.url).length, 2);
+      assert.equal(display.split(earlier.url).length, 2);
+      assert.doesNotMatch(
+        display,
+        /author-page|full\.pdf|researchgate|semanticscholar|Couldn't check|I read 11\.18|One or more searches/
+      );
+    }
+    assert.ok(
+      prior.startsWith('# Prior art\n\n## Comparison with the checked claim\n\n' + comparison + '\n\n' + explanation)
+    );
+    assert.ok(prior.includes('no earlier complete proof') && prior.includes(headline));
+    assert.doesNotMatch(prior, /found partial results|full search record/iu);
+    assert.match(prior, /flagged related work/);
+    assert.match(prior, /inaccessible.*paywall.*could not be completed/);
+    assert.equal(prior.match(/^## Search record$/gmu)?.length, 1);
+    assert.match(prior, /Rate limits affected OpenAlex and Semantic Scholar\./);
+    assert.match(prior, /1 reviewer note\b/);
+    assert.match(prior, /evidence\/novelty\.txt/);
+    const record = publicationRecordSchema.parse(records[0]!.record);
+    const email = record.email!;
+    assert.deepEqual(email.to, [{ name: 'Notebook Editor', email: null }]);
+    assert.equal(email.addressGuide, 'kourovka');
+    assert.match(email.body, /https:\/\/coldharvest\.io\/run\/45\b/);
+    assert.doesNotMatch(email.body, /^Lean-checked$|correspondence note|#page=2/mu);
+    assert.equal(email.body.includes('“' + answer + '”'), verdict === 'approved');
+    assert.equal(email.body.includes('“' + comparison + '”'), verdict === 'approved');
+    if (verdict === 'approved') assert.doesNotMatch(email.body, /related or weaker prior work/);
+    assert.match(email.body, /I make no claim of priority/);
+    assert.equal(readme.includes(comparison), verdict === 'approved');
+    assert.ok(email.body.endsWith('Best regards,\n' + authorName));
+    const root = await mkdtemp(join(tmpdir(), 'publication-address-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    for (const step of ['new', 'reopen']) {
+      const lines: string[] = [];
+      await savePublicationHandoff(
+        root,
+        {
+          async line(text) {
+            lines.push(text);
+          },
+          async path() {},
+        },
+        record
+      );
+      assert.match(lines.join('\n'), /Kourovka editors.*1401\.0300#page=2/, step);
+    }
   });
 
 test('outreach-only metadata preserves every byte of the existing paid authoring request', async (t) => {
@@ -1521,6 +1806,48 @@ test('unusable and over-cap reviews leave older drafts in the picker', async (t)
   );
   assert.ok(lines.some((line) => line.includes('Saved draft 2 exceeded its README review allowance')));
   assert.equal(records[0]?.record.spendUsd, 0.00105);
+});
+
+test('saved draft with an unrecorded link in its omitted author search section is skipped before consent', async (t) => {
+  const { options, input, lines, records } = await fixture(t);
+  input.package.citationUrls = [input.outreach.question.url];
+  options.recoverAuthors = async function* () {
+    for (const executionId of ['bad-original', 'older'])
+      yield {
+        executionId,
+        spendMicrousd: 500,
+        author: (request, meter) =>
+          meter.request(1000, async () => {
+            const output = modelOutput(request);
+            if (executionId === 'bad-original')
+              Object.assign(output.documents, {
+                'PRIOR_ART.md': '## Search record\n\n[Other paper](https://papers.example.test/unrecorded)',
+              });
+            return { output, spendMicrousd: 500 };
+          }),
+      };
+  };
+  options.reviewAdmission = async () => ({
+    spendMicrousd: 0,
+    hasPassingReview: false,
+    canRun: true,
+    availableMicrousd: 10_000_000,
+  });
+  const prompts: string[] = [];
+  options.ui.confirm = async (prompt) => {
+    prompts.push(prompt);
+    return true;
+  };
+  options.reviewReadme = async () => ({ verdict: 'approved', spendMicrousd: 50 });
+  assert.equal(await runPublication(options), 0);
+  assert.ok(lines.some((line) => line.includes('Saved draft 1 could not be prepared')));
+  assert.deepEqual(
+    prompts
+      .filter((prompt) => prompt.startsWith('Use saved publication documents'))
+      .map((prompt) => prompt.match(/draft \d+/u)?.[0]),
+    ['draft 2']
+  );
+  assert.equal(records.length, 1);
 });
 
 test('the installed admission path reports unsettled and over-allowance review receipts distinctly', async (t) => {

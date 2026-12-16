@@ -62,6 +62,8 @@ export interface PublicationPackageInput {
   noveltyDate: string;
   /** Client-owned navigation for the selected result. Never an author-supplied citation. */
   runNumber?: number;
+  /** Public search record for this result. It is not an author-written file or a Lean input. */
+  searchEvidence?: string;
   citationUrls?: readonly string[];
   embedsThirdPartyMaterial: boolean;
 }
@@ -88,6 +90,7 @@ export interface PublicationPackage {
 }
 
 export const publicationSourceManifest = 'SOURCE_SHA256SUMS';
+export const publicationSearchRecord = 'evidence/novelty.txt';
 const requiredChecked = [
   'Verification.lean',
   'lean-toolchain',
@@ -226,7 +229,12 @@ function planPublicationSources({ checked }: Pick<PublicationPackageInput, 'chec
 
 function publicationSourcePlan(input: Pick<PublicationPackageInput, 'checked'>): PlannedPackageFile[] {
   const sources = planPublicationSources(input);
-  assertPublicationPaths([...sources, { path: publicationSourceManifest }, { path: proofCertificatePath }]);
+  assertPublicationPaths([
+    ...sources,
+    { path: publicationSourceManifest },
+    { path: proofCertificatePath },
+    { path: publicationSearchRecord },
+  ]);
   return sources.sort(comparePaths);
 }
 
@@ -247,7 +255,8 @@ export function publicationDocumentContents(documents: PublicationPackageInput['
 function planDocuments(
   input: Omit<PublicationPackageInput, 'checked'>,
   sources: readonly { path: string }[],
-  authoredReadme?: string
+  authoredReadme?: string,
+  authoredPriorArt?: string
 ): { title: string; authored: PlannedPackageFile[] } {
   const { documents } = input;
   const allowedDocuments = new Set<string>([...publicationDocuments, 'NOTICE']);
@@ -279,6 +288,7 @@ function planDocuments(
   const generated = [
     attributes,
     textFile(expandedStatementFile, input.proof.statement),
+    ...(input.searchEvidence ? [textFile(publicationSearchRecord, input.searchEvidence)] : []),
     textFile('scripts/export-root.lean', publicationExportRoots),
     textFile('scripts/tree-digest.py', publicationTreeDigest),
     textFile(publicationReplayPath, publicationReplayScript, true),
@@ -294,6 +304,8 @@ function planDocuments(
   assertPublicationPaths(inventory);
   const paths = new Set(inventory.map((file) => file.path));
   const citations = input.citationUrls && new Set(input.citationUrls.map(publicationCitationKey));
+  // A client-owned search record must not hide an unrecorded link in the supplied manuscript.
+  if (authoredPriorArt) validatePublicationDocumentLinks(authoredPriorArt, paths, 'PRIOR_ART.md', citations);
   for (const { path, text } of contents) {
     if (path.endsWith('.md') && path !== 'README.md') validatePublicationDocumentLinks(text, paths, path, citations);
   }
@@ -405,9 +417,10 @@ export async function stagePublicationSources(
 export function validatePublicationDraft(
   snapshot: PublicationSourceSnapshot,
   input: Omit<PublicationPackageInput, 'checked'>,
-  authoredReadme: string
+  authoredReadme: string,
+  authoredPriorArt: string | undefined
 ): void {
-  planDocuments(input, snapshot.files, authoredReadme);
+  planDocuments(input, snapshot.files, authoredReadme, authoredPriorArt);
 }
 
 export async function assemblePublicationPackage(
