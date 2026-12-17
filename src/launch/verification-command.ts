@@ -1,7 +1,13 @@
 import { spendBasis } from './spend-label.ts';
 import type { StageEstimateLine } from './stage-estimates.ts';
 import { macVerificationSpaceAvailable } from './verification-macos.ts';
-import { isVerificationPrefix, verificationHintSelector, verificationPrefixMatches } from './verification-selector.ts';
+import {
+  isVerificationPrefix,
+  namesNoAttempt,
+  noAttemptLine,
+  verificationHintSelector,
+  verificationPrefixMatches,
+} from './verification-selector.ts';
 import {
   archivedCitationEditions,
   citationEditionMatches,
@@ -228,7 +234,8 @@ type Options = {
     Partial<Pick<LocalUi, 'card' | 'outro'>>;
   service: Pick<LaunchService, 'call' | 'getContent' | 'putVerificationChunk'>;
   receipt: string;
-  index: Pick<NoveltyIndex, 'file' | 'readForVerification' | 'upsert'> & Partial<Pick<NoveltyIndex, 'read'>>;
+  index: Pick<NoveltyIndex, 'file' | 'readForVerification' | 'refresh' | 'upsert'> &
+    Partial<Pick<NoveltyIndex, 'read'>>;
   localPaths: () => Promise<ReadonlyMap<string, string>>;
   resultsPathAllowed?: (location: string | null, attemptId: string) => Promise<boolean>;
   /** #112: deliver only the finished check from private state; the saved results folder is not written. */
@@ -424,6 +431,27 @@ async function alreadyCheckedLine(
   );
 }
 
+/**
+ * #179 W8g: why the attempts a selector names offer nothing to verify. A result is checked only where review supported
+ * it against the problem as stated (or one that implies it); an attempt with such a result is already Lean-checked.
+ */
+function nothingToVerifyLine(
+  { selector }: Selection,
+  entries: readonly NoveltyIndexEntry[],
+  named: ReadonlySet<string> | undefined
+) {
+  const mine = selector ? entries.filter((entry) => entry.attemptId === selector || named?.has(entry.attemptId)) : [];
+  if (!mine.length) return 'Nothing to verify';
+  const subject = named?.size ? selector! : 'This attempt';
+  return verificationCandidates(mine.map((entry) => ({ ...entry, verified: [] }))).length
+    ? 'Nothing to verify. Every supported solve of ' +
+        (named?.size ? 'yours on ' + selector : 'this attempt') +
+        ' is already Lean-checked.'
+    : 'Nothing to verify. ' +
+        subject +
+        ' has no result that review supported against the problem as stated, so there is no proof to check.';
+}
+
 async function chooseCandidate(
   selection: Selection,
   candidates: Candidate[],
@@ -440,7 +468,9 @@ async function chooseCandidate(
     ({ attempt }) => !selector || selector === attempt.attemptId || !!named?.has(attempt.attemptId)
   );
   if (matches.length === 0) {
-    await ui.line((await alreadyCheckedLine(selection, entries, named, options)) ?? 'Nothing to verify');
+    await ui.line(
+      (await alreadyCheckedLine(selection, entries, named, options)) ?? nothingToVerifyLine(selection, entries, named)
+    );
     return { code: EXIT.ok };
   }
   if (yes && selector && matches.length === 1) return { chosen: matches[0]! };
@@ -3792,7 +3822,9 @@ async function findOthersResult(
     if (!(error instanceof LaunchServiceError)) throw error;
     if (error.code === 'NOT_FOUND') {
       await ui.line(
-        run ? 'No public run ' + selector + ' was found.' : 'No local attempt or public result has this ID.'
+        run
+          ? 'No public run ' + selector + ' was found.'
+          : 'No public result, and none of your attempts on this machine or on the service, has this ID.'
       );
       // #156: a bare number is a run number; the participant's own attempt on that catalog number is `CH-N`.
       if (run && verificationCandidates(attemptsForTarget(entries, 'CH-' + selector).entries).length)
@@ -3969,7 +4001,16 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     },
   };
   const { signal, ui } = options;
-  const entries = await options.index.readForVerification(await options.localPaths(), signal);
+  let entries = await options.index.readForVerification(await options.localPaths(), signal);
+  // #179 W8g: an attempt made on another machine is missing from this one's index until the service's attempt list is
+  // read again. A selector that names none of the indexed attempts reads it once, as `sync` does, before anything is
+  // said about it. A run number is looked up on the service anyway: the attempt it turns out to be is read then.
+  let refreshed = false;
+  const refreshFor = async (selector: string | null) => {
+    if (refreshed || !selector || !namesNoAttempt(entries, selector)) return;
+    refreshed = true;
+    entries = await options.index.refresh(await options.localPaths(), signal);
+  };
   // #114: the account's verification journals, including each saved run, are checked before any is read or written,
   // for another participant's result too.
   if ((await options.privatePathAllowed?.(options.root)) === false) return EXIT.setup;
@@ -3990,10 +4031,19 @@ export async function runVerificationCommand(selection: Selection, options: Opti
       return EXIT.setup;
     }
   }
+  // An all-digit prefix of 8 or more digits is also a run number: an attempt it names comes first, as without a read.
+  if (
+    selection.selector &&
+    (!verifyTargetQuerySchema.safeParse({ run: selection.selector }).success ||
+      isVerificationPrefix(selection.selector))
+  )
+    await refreshFor(selection.selector);
   const others = await findOthersResult(selection, entries, options);
   if (typeof others === 'number') return others;
-  if (others?.own) selection = { ...selection, selector: others.attemptId };
-  else if (others && selection.proof) {
+  if (others?.own) {
+    selection = { ...selection, selector: others.attemptId };
+    await refreshFor(selection.selector);
+  } else if (others && selection.proof) {
     // #192 W8b: a supplied proof is checked for one of this account's own results, named as the usage says.
     await ui.line(
       'A supplied proof is checked for one of your own results: name it by its CH number or attempt ID. Nothing was started.'
@@ -4007,7 +4057,7 @@ export async function runVerificationCommand(selection: Selection, options: Opti
       return EXIT.usage;
     }
     if (!matches[0]) {
-      await ui.line('This prefix matches no local attempt. Check the ID or use a full attempt ID.');
+      await ui.line(noAttemptLine(selection.selector));
       return EXIT.usage;
     }
     selection = { ...selection, selector: matches[0].attemptId };
@@ -4022,6 +4072,17 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   if (moved) {
     await ui.line(moved);
     return EXIT.usage;
+  }
+  // #179 W8g: a CH number none of the account's attempts is on, here or on the service, says so.
+  if (numbered && !numbered.entries.length && /^CH-/u.test(selection.selector!)) {
+    await ui.line(
+      'Nothing to verify. ' +
+        noAttemptLine(selection.selector!) +
+        ' To verify another participant’s result, name it by its run number: ' +
+        options.commandName +
+        ' verify <run number>'
+    );
+    return EXIT.ok;
   }
   const pending = await pendingVerification(options.root);
   const candidates = await candidatesForVerification(entries, selection.selector, options);

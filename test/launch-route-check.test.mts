@@ -27,6 +27,7 @@ import {
   uncheckedRoutes,
   type RouteCheckRecord,
 } from '../src/launch/route-check.ts';
+import { probeRoute } from '../src/launch/model-access.ts';
 import { saveOutcome } from '../src/providers/storage.ts';
 import { ensureUsageLedger } from '../src/providers/usage-ledger.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
@@ -743,6 +744,67 @@ test('a check task shows only identifiers its output has a field for, and runs u
     assert.ok(limits.maxSearchCalls === null || Number(limits.maxSearchCalls) <= 4, JSON.stringify(limits));
     assert.ok(limits.maxFetchCalls === null || Number(limits.maxFetchCalls) <= 4, JSON.stringify(limits));
   }
+});
+
+test('#179: the plan-access probe asks the model for one short answer at low effort, with no retrieval', async () => {
+  const seen: { text: string; profile: Record<string, any>; task: Record<string, any> }[] = [];
+  const capture = {
+    prepareLaunch: async (request: { task: { profile: Record<string, any> } }) => {
+      seen.push({ text: JSON.stringify(request), profile: request.task.profile, task: request.task });
+      throw Object.assign(new Error('unavailable'), { kind: 'unavailable' });
+    },
+  } as unknown as Parameters<typeof checkRoute>[1];
+  const lane = { outputRole: 'novelty_check', profile: profileFixture('novelty', 'subscription') };
+  const anthropic = { ...lane, profile: { ...lane.profile, model: { ...lane.profile.model, provider: 'anthropic' } } };
+  assert.ok(anthropic.profile.model.capabilities.includes('retrieval'));
+  const route = probeRoute({ provider: 'anthropic', mode: 'subscription', model: 'claude-mythos-5-2' }, [
+    anthropic,
+  ] as never)!;
+  const result = await checkRoute(route, capture, new AbortController().signal);
+  assert.deepEqual(result.route, {
+    provider: 'anthropic',
+    modelId: 'claude-mythos-5-2',
+    effort: 'low',
+    role: 'novelty_check',
+  });
+  const [{ text, profile: sent, task }] = seen as [(typeof seen)[number]];
+  // The novelty lane's retrieval is not offered: neither harness gives the probe a search or fetch tool.
+  assert.equal(task.model.capabilities.includes('retrieval'), false);
+  assert.equal(task.launch.retrievalAllowance, 0);
+  assert.match(text, /This is a model access check, not research\. Do not search, read or call any tool/);
+  assert.doesNotMatch(text, /first call the separate status tool|make one web search/);
+  assert.equal(sent.model.effort, 'low');
+  assert.deepEqual(
+    [sent.limits.deadlineMs, sent.limits.maxToolCalls, sent.limits.maxSearchCalls, sent.limits.maxFetchCalls],
+    [3 * 60_000, 2, 0, 0]
+  );
+  assert.equal(sent.limits.maxOutputTokens, 4096);
+  // A probe that keeps calling tools is stopped at its own limit, and says nothing of the model's access.
+  let calls = 0;
+  const busy = {
+    prepareLaunch: async () => ({ directory: os.tmpdir(), adapterVersion: '1.0.0' }),
+    dispatchLaunch: async (
+      _prepared: unknown,
+      signal: AbortSignal,
+      events: (event: { kind: 'activity'; activity: 'tool'; toolCalls: number }, signal: AbortSignal) => Promise<void>
+    ) => {
+      for (let toolCalls = 1; toolCalls <= 50 && !signal.aborted; toolCalls++) {
+        calls = toolCalls;
+        await events({ kind: 'activity', activity: 'tool', toolCalls }, signal);
+      }
+      return { state: 'failed', failure: 'cancelled', detail: null, research: null, profile: null };
+    },
+  } as unknown as Parameters<typeof checkRoute>[1];
+  const stopped = await checkRoute(route, busy, new AbortController().signal);
+  assert.equal(calls, 3);
+  assert.deepEqual(
+    [stopped.passed, stopped.failure, stopped.modelAccess],
+    [
+      false,
+      'check_task_limit: The model made more than 2 tool calls on a task that needs one, and the check stopped it.',
+      null,
+    ]
+  );
 });
 
 test('a model that keeps calling tools is stopped by the check, as a failing route', async () => {

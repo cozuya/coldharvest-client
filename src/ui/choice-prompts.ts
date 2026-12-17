@@ -26,6 +26,8 @@ interface Io {
   readonly output: Writable;
   readonly signal: AbortSignal;
   readonly message: string;
+  /** A dim line under the question while it is asked: what the answer applies to. */
+  readonly hint?: string;
 }
 
 /** Keep dates and titles in a stable list. Show only the highlighted attempt's history beneath it.
@@ -106,17 +108,23 @@ function draw(
   if (prompt.state === 'submit') return `${head}${styleText('gray', S_BAR)}  ${styleText('dim', answer())}`;
   if (prompt.state === 'cancel') return `${head}${styleText('gray', S_BAR)}`;
   const bar = styleText(prompt.state === 'error' ? 'yellow' : 'cyan', S_BAR);
+  const hint = io.hint ? `${bar}  ${styleText('dim', io.hint)}\n` : '';
+  // The rows the hint takes once wrapped, after the bar and its two spaces.
+  const columns = Math.max(1, ((io.output as { columns?: number }).columns ?? 80) - 3);
+  const hintRows = io.hint ? Math.ceil(io.hint.length / columns) : 0;
   // A list taller than the terminal scrolls with the cursor, wrapped labels counted, as clack's own lists do.
   const lines = limitOptions({
     options: rows,
     cursor,
     output: io.output,
     columnPadding: 3,
+    // The hint's rows are kept beside clack's own padding of 4.
+    ...(hintRows ? { rowPadding: 4 + hintRows } : {}),
     style: (row, active) => `${box(row.selected, active)} ${active ? row.label : styleText('dim', row.label)}`,
   }).map((line) => `${bar}  ${line}`);
   const end = styleText(prompt.state === 'error' ? 'yellow' : 'cyan', S_BAR_END);
   const footer = prompt.state === 'error' ? styleText('yellow', prompt.error) : styleText('dim', instructions);
-  return `${head}${lines.join('\n')}\n${end}  ${footer}`;
+  return `${head}${hint}${lines.join('\n')}\n${end}  ${footer}`;
 }
 
 /**

@@ -7,7 +7,15 @@ import {
   screenRunHint,
   type RunHint,
 } from './run-hint.ts';
-import { modelAccessBody, probedModelNames, probedModelOf, probedModels, probeRoute } from './model-access.ts';
+import {
+  knownAvailable,
+  modelAccessBody,
+  probedModelNames,
+  probedModelOf,
+  probedModels,
+  probeRoute,
+  type ProbedModel,
+} from './model-access.ts';
 import { modelDisplayName } from './model-names.ts';
 
 /** How long the end card waits, in all, to name the solvers of its results: the names are only a label. */
@@ -238,7 +246,9 @@ import {
 
 export type LaunchCommand =
   | { kind: 'helpers'; subfield?: string }
-  | { kind: 'logout' | 'setup' | 'close' | 'target' }
+  | { kind: 'logout' | 'close' | 'target' }
+  /** #179: see `Command` in src/args.ts. */
+  | { kind: 'setup'; recheck?: true }
   /** #192 W8: see `Command` in src/args.ts. */
   | { kind: 'login'; noWait?: true; json?: true }
   | { kind: 'resume'; now?: true }
@@ -1595,7 +1605,11 @@ async function launchOnce(
           // interval the service last asked for. No wait outlasts the grant.
           let first = issued.handedOff;
           while (Date.now() < deadline) {
-            const pause = first ? 0 : Math.min(interval * 1000, Math.max(0, deadline - Date.now()));
+            const remaining = deadline - Date.now();
+            // #179: a wait that the expiry cuts short ends the polling. Its timer can fire a moment before the clock
+            // reaches the expiry, and a poll sent then would come sooner than the interval the service asked for.
+            const expires = !first && interval * 1000 >= remaining;
+            const pause = first ? 0 : Math.min(interval * 1000, Math.max(0, remaining));
             first = false;
             await new Promise<void>((resolve, reject) => {
               const abort = () => {
@@ -1609,7 +1623,7 @@ async function launchOnce(
               signal.addEventListener('abort', abort, { once: true });
               if (signal.aborted) abort();
             });
-            if (Date.now() >= deadline) break;
+            if (expires || Date.now() >= deadline) break;
             const result = await service
               .call(
                 'accountLogin',
@@ -2885,7 +2899,7 @@ async function launchOnce(
         await ui.line(
           `No attempt has been started from this machine, so the routes to check are not known yet. Start with ${name} go: the check is offered there before any model works.`
         );
-        await probeModelAccess(account, service, signal);
+        await probeModelAccess(account, service, signal, 0, null, true);
         return EXIT.ok;
       }
       const store = invocationEvidence(known.localAccountId, known.invocationId);
@@ -2907,7 +2921,14 @@ async function launchOnce(
       const tally: { spend: number; stopped?: true } = { spend: 0 };
       const checked = await routeCheck(plan, account.accountId, signal, [], undefined, tally);
       // A check stopped for its spend admits no further call: the probe is then not run.
-      await probeModelAccess(account, service, signal, tally.stopped ? Number.POSITIVE_INFINITY : tally.spend);
+      await probeModelAccess(
+        account,
+        service,
+        signal,
+        tally.stopped ? Number.POSITIVE_INFINITY : tally.spend,
+        null,
+        true
+      );
       return checked === 'passed' ? EXIT.ok : EXIT.setup;
     }
     if (command.kind === 'resume') {
@@ -4220,7 +4241,14 @@ async function launchOnce(
         disclosures,
       });
       await ui.line('Setup saved. We’ll check provider access as each task starts.');
-      await probeModelAccess(saved, service, signal, 0, narrowed ?? (namedProviders && new Set(namedProviders)));
+      await probeModelAccess(
+        saved,
+        service,
+        signal,
+        0,
+        narrowed ?? (namedProviders && new Set(namedProviders)),
+        command.kind === 'setup' && command.recheck === true
+      );
       if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
       return EXIT.ok;
     } catch (error) {
@@ -4228,7 +4256,8 @@ async function launchOnce(
       if (!(error instanceof LaunchServiceError) || !['SETTINGS_CONFLICT', 'REVISION_CONFLICT'].includes(error.code))
         throw error;
       // The settings moved since this command read them (another setup, or this one's own lost reply).
-      await ui.line(`The settings changed while you were answering. Run ${name} setup again to review them.`);
+      const again = command.kind === 'setup' && command.recheck ? `${name} setup --recheck` : `${name} setup`;
+      await ui.line(`The settings changed while you were answering. Run ${again} again to review them.`);
       return EXIT.setup;
     }
   };
@@ -5298,23 +5327,35 @@ async function launchOnce(
    * go-v2.55: probes each preferred model the account's enabled routes could run (Mythos 5.2 on a Claude
    * subscription) with one small task, and keeps a clear answer with the account; every later start and run preview
    * sends it. An unclear answer keeps the last one. Under COLDHARVEST_CHECK_LIMIT_USD a probe runs only within what is
-   * left of it.
+   * left of it. #179: a model an earlier probe found in the plan is not probed again (`knownAvailable`) unless the
+   * participant asks (`recheck`: `setup --recheck`, and `check`).
    */
   const probeModelAccess = async (
     account: LaunchAccount,
     service: LaunchService,
     signal: AbortSignal,
     spent = 0,
-    only: ReadonlySet<string> | null = null
+    only: ReadonlySet<string> | null = null,
+    recheck = false
   ): Promise<void> => {
     const enabled = account.settings.preferences.providers;
     // go-v2.63: a command using only some of the saved providers spends nothing on the others.
-    const models = probedModels.filter(
+    const offered = probedModels.filter(
       (model) =>
         (!only || only.has(model.provider)) &&
         enabled.some((choice) => choice.provider === model.provider && choice.mode === model.mode)
     );
-    if (!models.length || !account.receipt) return;
+    if (!offered.length || !account.receipt) return;
+    const models: ProbedModel[] = [];
+    for (const model of offered) {
+      const known = recheck ? null : knownAvailable(account.modelAccess, model);
+      if (known)
+        await ui.line(
+          `Your Claude plan includes ${probedModelNames[model.model] ?? model.model} (checked ${known.probedAt.slice(0, 10)}).`
+        );
+      else models.push(model);
+    }
+    if (!models.length) return;
     const limit = checkLimit(context.env);
     if (limit === 'invalid') return;
     let lanes: readonly NoveltyLane[];

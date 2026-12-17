@@ -301,15 +301,22 @@ time ("Maintenance at 14:00 (in 2 h). New runs are paused until it's over so non
 
 ### Preferred models (go-v2.55)
 
-`setup` and `check` ask whether the participant's Claude plan includes Mythos 5.2: one small subscription task, the
-route check's post-solve novelty task with Mythos in place of its model, said beforehand ("one small task, a tiny
-amount of your plan"). Under `COLDHARVEST_CHECK_LIMIT_USD` it runs only within what is left of the limit. The model
-answering reads as available; the harness's typed `model_not_found` before any model output reads as unavailable;
-anything else keeps the last answer. The answer is kept with the account (`modelAccess`, with when it was found) and
-sent with every start and run preview to a go-v2.55 service, which stages Mythos only for a plan that has it and
-Fable 5.2 otherwise. A run whose plan refuses Mythos midway settles that task as `model_unavailable`: the service
-closes the attempt, the client records Mythos as unavailable, and the command ends "Your Claude plan can't use
-Mythos 5.2 right now; run the same command again to start on Fable 5.2." (`resume` cannot change a pinned model.)
+`setup` and `check` ask whether the participant's Claude plan includes Mythos 5.2: one small subscription task, said
+beforehand ("one small task, a tiny amount of your plan"). #179: it is an access probe on the post-solve novelty lane,
+with Mythos in its place at low effort: it asks for the shortest output at once, with no status line and no retrieval
+tools offered, a limit of two tool calls and a 4,096-token output budget (both told, as a subscription harness enforces
+neither; the check stops a probe its adapter reports past the limit) and a three-minute deadline. Earlier clients ran the route check's novelty task at the lane's own
+effort (high), with a status call, a web search and a full assessment, which took a minute or more. Under
+`COLDHARVEST_CHECK_LIMIT_USD` it runs only within what is left of the limit. The model answering reads as available;
+the harness's typed `model_not_found` before any model output reads as unavailable; anything else keeps the last
+answer. The answer is kept with the account on this machine (`modelAccess`, with when it was found) and sent with
+every start and run preview to a go-v2.55 service, which stages Mythos only for a plan that has it and Fable 5.2
+otherwise. #179: once a probe has found Mythos in the plan, `setup` does not probe again and says when it was found;
+it probes again when the client pins another model, when the last answer was unavailable, after a run the plan
+refused (which records unavailable), and with `setup --recheck` (not in the help). `check` always probes. A run whose
+plan refuses Mythos midway settles that task as `model_unavailable`: the service closes the attempt, the client
+records Mythos as unavailable, and the command ends "Your Claude plan can't use Mythos 5.2 right now; run the same
+command again to start on Fable 5.2." (`resume` cannot change a pinned model.)
 
 ### Carried solve files (go-v2.35, client-go U2)
 

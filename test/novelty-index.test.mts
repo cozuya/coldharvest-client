@@ -1250,6 +1250,82 @@ test('rebuild pages all attempts, recovers a missing or malformed file, and keep
   assert.equal(await f.makeIndex(fixtureId(402)).read(), null);
 });
 
+test('#179 W8g: refresh reads an attempt made on another machine into the index once, confirms its number, and keeps a damaged index for sync', async (t) => {
+  const f = await fixture(t);
+  await f.makeIndex().rebuild(new Map(), f.signal);
+  // This machine's index lacks the second attempt, which was made on another one; the first's target is no longer
+  // public, so it keeps a number another target may hold now.
+  const rows = (await fs.readFile(f.file, 'utf8'))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const unlistedAt = '2026-12-10T00:00:00.000Z';
+  await fs.writeFile(
+    f.file,
+    rows
+      .filter((row) => row.attemptId !== f.second.attemptId)
+      .map((row) => JSON.stringify({ ...row, unlistedAt, numberedAt: undefined }))
+      .join('\n') + '\n',
+    { mode: 0o600 }
+  );
+  const index = f.makeIndex();
+  assert.deepEqual(
+    (await index.readForVerification(new Map(), f.signal)).map(({ attemptId }) => attemptId),
+    [f.first.attemptId]
+  );
+  // The service still names the second attempt's target CH-5, and the catalog says so.
+  f.state.numbers.set(f.second.problem.targetId, 5);
+  const reads = f.state.targetReads;
+  const directory = path.join(f.home, 'first-results');
+  const refreshed = await index.refresh(new Map([[f.first.attemptId, directory]]), f.signal);
+  assert.deepEqual(
+    refreshed.map(({ attemptId }) => attemptId),
+    [f.first.attemptId, f.second.attemptId]
+  );
+  assert.equal(refreshed[0]!.resultsPath, directory);
+  // The read does not list the first again as public: its attempts are named only by their IDs.
+  assert.deepEqual([refreshed[0]!.unlistedAt, refreshed[0]!.numberedAt], [unlistedAt, undefined]);
+  // The attempt it took in is numbered once the catalog confirms its number, as any row not read yet is.
+  assert.equal(f.state.targetReads, reads + 1);
+  assert.equal(refreshed[1]!.problem.target, 'CH-5');
+  assert.ok(refreshed[1]!.numberedAt);
+  assert.deepEqual(await index.read(), refreshed);
+  // A command whose index read the service's list already reads it no more.
+  const later = f.makeIndex();
+  await fs.writeFile(f.file, '', { mode: 0o600 });
+  await later.readForVerification(new Map(), f.signal);
+  const lists = f.state.verificationLists;
+  assert.equal((await later.refresh(new Map(), f.signal)).length, 2);
+  assert.equal(f.state.verificationLists, lists);
+  // An automatic read never replaces a damaged index: an explicit `sync` does.
+  await fs.writeFile(f.file, 'not json\n', { mode: 0o600 });
+  await assert.rejects(f.makeIndex().refresh(new Map(), f.signal), { reason: 'corrupt' });
+  assert.equal(await fs.readFile(f.file, 'utf8'), 'not json\n');
+});
+
+test('#179 W8g: a number the service gives an indexed target anew is confirmed before a refresh trusts it', async (t) => {
+  const f = await fixture(t);
+  await f.makeIndex().rebuild(new Map(), f.signal);
+  // The service names the first attempt's target CH-41 now; the second's number is the one this index confirmed.
+  f.setAttempt({ ...f.first, problem: { ...f.first.problem, target: 'CH-41' } });
+  f.state.numbers.set(f.first.problem.targetId, 41);
+  const reads = f.state.targetReads;
+  const refreshed = await f.makeIndex().refresh(new Map(), f.signal);
+  assert.equal(f.state.targetReads, reads + 1);
+  assert.deepEqual(
+    refreshed.map((entry) => [entry.problem.target, !!entry.numberedAt]),
+    [
+      ['CH-41', true],
+      ['CH-5', true],
+    ]
+  );
+  // A target that is no longer public when its new number is read keeps the number, named only by the attempt's ID.
+  f.setAttempt({ ...f.first, problem: { ...f.first.problem, target: 'CH-42' } });
+  f.state.numbers.delete(f.first.problem.targetId);
+  const [first] = await f.makeIndex().refresh(new Map(), f.signal);
+  assert.deepEqual([first!.problem.target, first!.numberedAt, !!first!.unlistedAt], ['CH-42', undefined, true]);
+});
+
 test('#156: rows kept from before a renumbering follow the service’s number once, and a former number names the new one', async (t) => {
   const f = await fixture(t);
   const index = f.makeIndex();

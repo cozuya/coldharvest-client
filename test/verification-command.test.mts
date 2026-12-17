@@ -341,6 +341,10 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
   const chooseReplies: string[] = [];
   const budgetReplies: (string | null)[] = [];
   const entries = fixtureOptions.foreign ? [] : [index];
+  // #179 W8g: attempts only the service lists (made on another machine), taken into the index when it reads that list
+  // again; `refreshes` counts those reads.
+  const remote: (typeof index)[] = [];
+  let refreshes = 0;
   // The results folder each index refresh was asked to record (null: keep the one it names).
   const upserts: (string | null)[] = [];
   // HW-C2: the public proof file of the result's research snapshot, and the snapshot's manifest.
@@ -683,6 +687,11 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     index: {
       file: path.join(root, '.coldharvest'),
       readForVerification: async () => entries,
+      refresh: async () => {
+        refreshes++;
+        entries.push(...remote.splice(0));
+        return entries;
+      },
       upsert: async (_attemptId: string, recorded: string | null) => {
         if (fixtureOptions.foreign) assert.fail('Another participant’s result is not indexed.');
         upserts.push(recorded);
@@ -901,6 +910,8 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     state,
     lanes,
     entries,
+    remote,
+    refreshes: () => refreshes,
     root,
     resultsPath,
     upserts,
@@ -1083,6 +1094,64 @@ test('no eligible candidates, an inexact selector, and ambiguous --yes spend not
   assert.equal(f.startBodies.length, 0);
   assert.equal(f.requests.length, 0);
   await assert.rejects(fs.stat(f.root), { code: 'ENOENT' });
+});
+
+test('#179 W8g: an attempt made on another machine is read from the service once before a selector names nothing', async (t) => {
+  const f = await fixture(t);
+  f.options.routes = [];
+  // Only the service lists the attempt: CH-40, its ID, its prefix and its run number each find it after one read.
+  f.lease.target = { ...f.lease.target, own: true, available: true, refusal: null };
+  for (const selector of ['CH-40', f.index.attemptId, f.index.attemptId.slice(0, 8), '17']) {
+    f.remote.push(...f.entries.splice(0));
+    const before = f.refreshes();
+    f.shown.length = 0;
+    assert.equal(await f.run(selector, true), EXIT.setup, selector + '\n' + f.shown.join('\n'));
+    assert.ok(f.shown.includes(warning), selector);
+    assert.equal(f.refreshes(), before + 1, selector);
+  }
+  // An indexed attempt reads nothing more.
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.equal(f.refreshes(), 4);
+  // Still missing once the list is read: the last line says why, and the list is read once.
+  assert.equal(await f.run('CH-41', true), EXIT.ok);
+  assert.equal(
+    f.shown.at(-1),
+    'Nothing to verify. None of your attempts is on CH-41, on this machine or on the service. To verify another participant’s result, name it by its run number: ch verify <run number>'
+  );
+  assert.equal(await f.run('abcdef01', true), EXIT.usage);
+  assert.equal(
+    f.shown.at(-1),
+    'This prefix matches none of your attempts, on this machine or on the service. Check the ID or use a full attempt ID.'
+  );
+  f.lease.targetMissing = true;
+  assert.equal(await f.run(fixtureId(99), true), EXIT.usage);
+  assert.equal(
+    f.shown.at(-1),
+    'No public result, and none of your attempts on this machine or on the service, has this ID.'
+  );
+  assert.equal(f.refreshes(), 7);
+  // A run number is looked up on the service, not in the attempt list.
+  assert.equal(await f.run('18', true), EXIT.usage);
+  assert.equal(f.refreshes(), 7);
+  // An all-digit prefix is also a run number: an attempt only the service lists comes first, as an indexed one does.
+  f.index.attemptId = '12345678-0000-4000-8000-000000000040';
+  f.remote.push(...f.entries.splice(0));
+  const queries = f.lease.queries.length;
+  assert.equal(await f.run('12345678', true), EXIT.setup, f.shown.join('\n'));
+  assert.ok(f.shown.includes(warning));
+  assert.equal(f.lease.queries.length, queries);
+  assert.equal(f.refreshes(), 8);
+  // Found, with nothing to check: the attempt's result was not supported as stated, or its check already passed.
+  f.entries[0] = { ...f.index, eligibleResultId: null };
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.equal(
+    f.shown.at(-1),
+    'Nothing to verify. CH-40 has no result that review supported against the problem as stated, so there is no proof to check.'
+  );
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok);
+  assert.match(f.shown.at(-1)!, /^Nothing to verify\. This attempt has no result that review supported/);
+  assert.equal(f.refreshes(), 8);
+  assert.equal(f.startBodies.length, 0);
 });
 
 test('CH-55532: a named result whose current check passed says so, with its label and next command', async (t) => {
@@ -1341,7 +1410,7 @@ test('HW-C2: a Windows-backed journal root, a mismatched lookup and an over-larg
   await assert.rejects(f.run('18'), { code: 'INVALID_RESPONSE' });
   // Above the largest safe integer the selector is no run number (the contract's query refuses it).
   assert.equal(await f.run('9007199254740993'), EXIT.usage);
-  assert.match(f.shown.at(-1)!, /This prefix matches no local attempt/);
+  assert.match(f.shown.at(-1)!, /This prefix matches none of your attempts, on this machine or on the service/);
   assert.deepEqual(f.lease.queries, ['?run=18']);
   assert.equal(f.startBodies.length, 0);
 });
@@ -1475,7 +1544,7 @@ test('verify resolves a short attempt ID against the full local index before eli
   assert.equal(await f.run(prefix, true), EXIT.usage);
   assert.match(f.shown.join('\n'), /prefix matches more than one local attempt/);
   assert.equal(await f.run('abcdef01', true), EXIT.usage);
-  assert.match(f.shown.join('\n'), /prefix matches no local attempt/);
+  assert.match(f.shown.join('\n'), /prefix matches none of your attempts/);
   assert.deepEqual(f.phases(), []);
   assert.equal(f.startBodies.length, 0);
 });

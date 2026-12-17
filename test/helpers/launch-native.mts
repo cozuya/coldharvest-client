@@ -138,11 +138,15 @@ export async function nativeBinaries(directory: string) {
     env: { PATH: process.env.PATH, HOME: directory } as NodeJS.ProcessEnv,
     setScenario: (scenario: Record<string, unknown>) =>
       fs.writeFile(path.join(bin, 'scenario.json'), JSON.stringify({ mode: 'success', toolCalls: 1, ...scenario })),
-    audit: async () =>
-      (await fs.readFile(path.join(bin, 'audit.ndjson'), 'utf8').catch(() => ''))
+    // The fixture provider may still be writing its last line: only complete lines are read.
+    audit: async () => {
+      const text = await fs.readFile(path.join(bin, 'audit.ndjson'), 'utf8').catch(() => '');
+      return text
+        .slice(0, text.lastIndexOf('\n') + 1)
         .split('\n')
         .filter(Boolean)
-        .map((line) => JSON.parse(line)),
+        .map((line) => JSON.parse(line));
+    },
   };
 }
 let serial = 0;

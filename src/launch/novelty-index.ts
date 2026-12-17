@@ -292,6 +292,8 @@ export class NoveltyIndex {
   private readonly claimedGuests: ReadonlySet<string>;
   private claimIndexPending: boolean;
   private readonly onClaimIndexReady: (() => Promise<void>) | undefined;
+  /** #179 W8g: this command has read the service's attempt list into the index already (`refresh` reads it once). */
+  private backfilled = false;
   constructor(
     env: Readonly<NodeJS.ProcessEnv>,
     participantId: string,
@@ -426,6 +428,7 @@ export class NoveltyIndex {
       if (!this.claimIndexPending && current.length && current.every((entry) => entry.verified !== null))
         return current;
       const entries = await this.backfill(previous, paths, signal);
+      this.backfilled = true;
       await this.write([...previous.filter((entry) => entry.participantId !== this.participantId), ...entries], signal);
       await this.claimIndexReady();
       return entries;
@@ -443,7 +446,9 @@ export class NoveltyIndex {
     reportPublicationProblems?: (count: number) => void,
     explicit = true,
     /** #156: taking in adopted attempts never replaces a damaged index, which only an explicit `sync` repairs. */
-    preserveDamaged = false
+    preserveDamaged = false,
+    /** #179 W8g: `refresh`'s read, which confirms no target's number by itself (`backfill`). */
+    automatic = false
   ): Promise<NoveltyIndexEntry[]> {
     return this.locked(signal, async () => {
       const previous = await this.readAll(true).catch((error) => {
@@ -456,12 +461,26 @@ export class NoveltyIndex {
           return null;
         throw error;
       });
-      const entries = await this.backfill(previous ?? [], paths, signal, reportPublicationProblems);
+      const entries = await this.backfill(previous ?? [], paths, signal, reportPublicationProblems, automatic);
+      this.backfilled = true;
       const other = previous?.filter((entry) => entry.participantId !== this.participantId) ?? [];
       await this.write([...other, ...entries], signal);
       await this.claimIndexReady();
       return entries;
     });
+  }
+
+  /**
+   * #179 W8g: the service's attempt list, read into the index once as `sync` reads it, for a selector that names none
+   * of the attempts indexed here (one made on another machine, say). It is an automatic read: a damaged index is kept
+   * for an explicit `sync` to replace.
+   */
+  async refresh(paths: ReadonlyMap<string, string>, signal: AbortSignal): Promise<NoveltyIndexEntry[]> {
+    // A backfill this command made already read the same list.
+    const rebuilt = this.backfilled ? null : await this.rebuild(paths, signal, undefined, false, true, true);
+    // The rows it took in are numbered as `readNumbered` numbers any row not read yet: a target no longer public keeps
+    // its number, which may be another target's now, so its attempts are named only by their IDs.
+    return (await this.readNumbered(signal, true)) ?? rebuilt ?? [];
   }
 
   /** Resolve compact publication IDs against all retained identities, not only current rows. */
@@ -568,7 +587,13 @@ export class NoveltyIndex {
     previous: NoveltyIndexEntry[],
     paths: ReadonlyMap<string, string>,
     signal: AbortSignal,
-    reportPublicationProblems?: (count: number) => void
+    reportPublicationProblems?: (count: number) => void,
+    /**
+     * #179 W8g: a read no one asked for (`refresh`). A row no longer public stays so, and a row whose number this
+     * index has not confirmed (a new one among them) is left for `numberTargets`: the attempt names its target by the
+     * number the target holds, which a target no longer public keeps after another takes it.
+     */
+    automatic = false
   ): Promise<NoveltyIndexEntry[]> {
     const previousEntries = new Map(
       previous.filter((entry) => entry.participantId === this.participantId).map((entry) => [entry.attemptId, entry])
@@ -578,12 +603,21 @@ export class NoveltyIndex {
     const attempts: NoveltyIndexEntry[] = [];
     for await (const attempt of readNoveltyAttempts(this.service, this.receipt, signal)) {
       const old = previousEntries.get(attempt.attemptId);
-      const entry = await this.withChecks(
+      const checked = await this.withChecks(
         attempt,
         paths.get(attempt.attemptId) ?? old?.resultsPath ?? null,
         signal,
         old
       );
+      const { numberedAt: _unconfirmed, ...unnumbered } = checked;
+      const entry: NoveltyIndexEntry = !automatic
+        ? checked
+        : old?.unlistedAt
+          ? { ...unnumbered, unlistedAt: old.unlistedAt }
+          : // A number confirmed before is kept only while the service gives the target the same one.
+            old?.numberedAt && old.problem.target === checked.problem.target
+            ? checked
+            : unnumbered;
       const history = receipts.get(attempt.attemptId);
       if (history?.length) {
         const records = new Map(entry.published?.map((record) => [record.githubRepositoryId, record]));

@@ -13,7 +13,9 @@ export type Command =
   | { readonly kind: 'welcome' }
   | { readonly kind: 'help' }
   | { readonly kind: 'version' }
-  | { readonly kind: 'setup' | 'logout' }
+  | { readonly kind: 'logout' }
+  // #179: `--recheck` (not in the help) probes the plan's preferred models again even where a probe found them.
+  | { readonly kind: 'setup'; readonly recheck?: true }
   // #192 W8, for a sign-in without a terminal: `--no-wait` issues the browser sign-in, prints its link and code, keeps
   // it pending and exits; a later plain `login` finishes it. `--json` (with it) prints that hand-off as one line.
   | { readonly kind: 'login'; readonly noWait?: true; readonly json?: true }
@@ -134,6 +136,7 @@ interface Operands {
   readonly verify: boolean;
   readonly publish: boolean;
   readonly relocate: boolean;
+  readonly recheck: boolean;
   readonly choose: boolean;
   readonly now: boolean;
   readonly json: boolean;
@@ -178,6 +181,7 @@ function operands(
   let verify = false;
   let publish = false;
   let relocate = false;
+  let recheck = false;
   let choose = false;
   let now = false;
   let json = false;
@@ -270,6 +274,9 @@ function operands(
     } else if (command === 'resume' && arg === '--now') {
       if (now) return 'The resume command accepts --now only once.';
       now = true;
+    } else if (command === 'setup' && arg === '--recheck') {
+      if (recheck) return 'The setup command accepts --recheck only once.';
+      recheck = true;
     } else if (command === 'sync' && arg === '--relocate') {
       if (relocate) return 'The sync command accepts --relocate only once.';
       relocate = true;
@@ -329,6 +336,7 @@ function operands(
     verify,
     publish,
     relocate,
+    recheck,
     choose,
     now,
     json,
@@ -402,6 +410,7 @@ function commandFor(
     verify,
     publish,
     relocate,
+    recheck,
     choose,
     now,
     json,
@@ -426,9 +435,11 @@ function commandFor(
       if (json && !noWait) return fail('`login --json` is only for a sign-in that does not wait (--no-wait).');
       return ok({ kind: 'login', ...(noWait && { noWait: true as const }), ...(json && { json: true as const }) });
     case 'setup':
+      if (positionals.length) return fail('`setup` takes no arguments.');
+      return ok({ kind: 'setup', ...(recheck && { recheck: true as const }) });
     case 'logout':
-      if (positionals.length) return fail(`\`${first}\` takes no arguments.`);
-      return ok({ kind: first });
+      if (positionals.length) return fail('`logout` takes no arguments.');
+      return ok({ kind: 'logout' });
     case 'publish': {
       if (!positionals.length) return ok({ kind: 'publish', ...(all && { all }), ...(formalizer && { formalizer }) });
       const publishSelector = (value: string | undefined) =>

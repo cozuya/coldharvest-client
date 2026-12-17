@@ -547,6 +547,8 @@ export class LocalUi {
               : fieldsPrompt({
                   ...opts,
                   message: 'Where should we look by default?',
+                  // #179: the fields are the scout's default; a named target is researched whatever they are.
+                  hint: `Used by ${this.context.commandName} go when it picks a problem. ${this.context.commandName} run CH-N is unaffected.`,
                   options,
                   initial,
                 });

@@ -4,6 +4,7 @@ import { profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import { endLine } from '../src/launch/ends.ts';
 import { maintenanceRefusal, maintenanceUnderWay } from '../src/launch/maintenance.ts';
 import {
+  knownAvailable,
   modelAccessBody,
   modelUnavailable,
   modelUnavailableLine,
@@ -82,8 +83,25 @@ test('go-v2.55: the probe runs the route check’s novelty task on a subscriptio
   assert.equal(route?.modelId, mythos.model);
   assert.equal(route?.profile.model.modelId, mythos.model);
   assert.equal(route?.role, 'novelty_check');
+  // #179: an access probe, at the lowest effort: the model only has to answer.
+  assert.equal(route?.access, true);
+  assert.deepEqual([route?.effort, route?.profile.model.effort], ['low', 'low']);
   const openai = { ...lane, profile: { ...lane.profile, model: { ...lane.profile.model, provider: 'openai' } } };
   assert.equal(probeRoute(mythos, [openai] as never), null);
+});
+
+test('#179: a probe that found the model in the plan stands until a run is refused it or the pinned model changes', () => {
+  assert.equal(knownAvailable(undefined, mythos), null);
+  const found = { ...mythos, access: 'available' as const, probedAt: at };
+  assert.deepEqual(knownAvailable([found], mythos), found);
+  // Not in the plan when last probed: probed again (the plan may have changed).
+  assert.equal(knownAvailable([{ ...found, access: 'unavailable' }], mythos), null);
+  // A run the plan refused replaces the finding, as the probe's own answer would.
+  const refused = withModelAccess([found], { ...found, access: 'unavailable', probedAt: '2026-12-14T00:00:00.000Z' });
+  assert.equal(knownAvailable(refused, mythos), null);
+  // Another pinned model, or another mode, is not this one.
+  assert.equal(knownAvailable([{ ...found, model: 'claude-mythos-5-1' }], mythos), null);
+  assert.equal(knownAvailable([{ ...found, mode: 'api_key' }], mythos), null);
 });
 
 test('go-v2.54: maintenance refusals and the under-way notice in the contract’s words', () => {

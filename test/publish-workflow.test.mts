@@ -26,13 +26,15 @@ import {
   publicationRunNumber,
   publicationJournalInventory,
   publicationWorkflowUi,
+  readPublicationSelector,
   resolvePublicationSelector,
+  runPublicationCommand,
 } from '../src/launch/publish/command.ts';
 import { PassThrough } from 'node:stream';
 import { publicationHeadline, suppliedFormalizationLines } from '../src/launch/publish/presentation.ts';
 import { publicationReferences } from '../src/launch/publish/prior-art.ts';
 import { savePublicationHandoff } from '../src/launch/publish/handoff.ts';
-import { publicationRecordSchema } from '../src/launch/publish/record.ts';
+import { PublicationHandoffError, publicationRecordSchema } from '../src/launch/publish/record.ts';
 import {
   announcementDraft,
   publicationAnswer,
@@ -6231,6 +6233,68 @@ test('0.1.11: publish <selector> resolves over the whole index as verify and pub
   );
   assert.equal(
     await resolve('CH-999'),
-    'Nothing to publish for CH-999. No local attempt matches it. Check the CH number or attempt ID, or run ch sync to refresh the local check history.'
+    'Nothing to publish for CH-999. None of your attempts matches it, on this machine or on the service. Check the CH number or attempt ID.'
   );
+  // #179 W8g: an attempt made on another machine is found once the service's attempt list is read again, and only a
+  // selector that names nothing indexed reads it.
+  const elsewhere = row('eeeeeeee-0000-4000-8000-000000000007', 'CH-60', 't-60');
+  let refreshes = 0;
+  const fresh = (selector: string) =>
+    readPublicationSelector(
+      selector,
+      async () => entries,
+      async () => {
+        refreshes++;
+        return [...entries, elsewhere];
+      },
+      'ch'
+    );
+  assert.deepEqual([...((await fresh('CH-60')) as Set<string>)], ['eeeeeeee-0000-4000-8000-000000000007']);
+  assert.deepEqual([...((await fresh('eeeeeeee')) as Set<string>)], ['eeeeeeee-0000-4000-8000-000000000007']);
+  assert.equal(refreshes, 2);
+  assert.equal((await fresh('CH-40')) instanceof Set, true);
+  assert.equal(await fresh('CH-7'), 'CH-7 is now CH-220193. Run ch publish CH-220193');
+  assert.equal(refreshes, 2);
+  assert.match((await fresh('CH-61')) as string, /^Nothing to publish for CH-61\. None of your attempts matches it/);
+  assert.equal(refreshes, 3);
+});
+
+test('#179 W8g: publish reads the service’s attempt list into an empty index before it resolves a prefix', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ch-publish-prefix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const calls: string[] = [];
+  const shown: string[] = [];
+  let listed: unknown[] = [{ attemptId: 'eeeeeeee-0000-4000-8000-000000000007' }];
+  const publish = () =>
+    runPublicationCommand({
+      root,
+      selector: 'eeeeeeee',
+      context: { commandName: 'ch' },
+      signal: new AbortController().signal,
+      localPaths: async () => new Map(),
+      ui: { line: async (text: string) => void shown.push(text) },
+      index: {
+        readForVerification: async () => {
+          calls.push('read');
+          return listed;
+        },
+        // The prefix's uniqueness is checked over the rows that read took in; this one stops the command there.
+        publicationAttemptIds: async () => {
+          calls.push('ids');
+          throw new PublicationHandoffError('Stopped after the prefix check.');
+        },
+        readPublicationHandoff: async () => null,
+      },
+    } as never);
+  assert.equal(await publish(), EXIT.usage);
+  assert.deepEqual(calls, ['read', 'ids']);
+  assert.deepEqual(shown, ['Stopped after the prefix check.']);
+  // The service lists none of the account's attempts: the prefix names nothing, and no index is said to be missing.
+  listed = [];
+  calls.length = shown.length = 0;
+  assert.equal(await publish(), EXIT.usage);
+  assert.deepEqual(calls, ['read']);
+  assert.deepEqual(shown, [
+    'Nothing to publish for eeeeeeee. None of your attempts matches it, on this machine or on the service. Check the CH number or attempt ID.',
+  ]);
 });

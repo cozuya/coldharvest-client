@@ -90,24 +90,36 @@ export function probeVerdict(
   return outcome.launch?.outputCaptured === true || outcome.research !== null ? 'available' : null;
 }
 
+/** #179: the effort a probe runs at, the lowest every launch provider's adapter accepts (`roleEffortValues`). */
+export const probeEffort = 'low';
+
 /**
- * The probe's task for a model: the route check's post-solve novelty task on an offered subscription lane of the same
- * provider and mode, with the probed model in its place. Null when no such lane is offered.
+ * The probe's task for a model: an access probe (`CheckRoute.access`) on an offered subscription lane of the same
+ * provider and mode, with the probed model in its place at `probeEffort`. Null when no such lane is offered.
  */
 export function probeRoute(model: ProbedModel, lanes: readonly NoveltyLane[]): CheckRoute | null {
   const lane = lanes.find(
     ({ profile }) => profile.model.provider === model.provider && profile.model.mode === model.mode
   );
   if (!lane) return null;
-  const profile = { ...lane.profile, model: { ...lane.profile.model, modelId: model.model } };
+  const profile = { ...lane.profile, model: { ...lane.profile.model, modelId: model.model, effort: probeEffort } };
   return {
     provider: model.provider,
     modelId: model.model,
-    effort: profile.model.effort,
+    effort: probeEffort,
     role: lane.outputRole,
     profile,
+    access: true,
   };
 }
+
+/**
+ * #179: what an earlier probe found for this model when it found the model in the plan, kept with the account on this
+ * machine. A probe is not run again while it stands: a run the plan refused replaces it (`recordModelAccess`), and a
+ * changed pinned model has no entry. Null otherwise (nothing kept, or the model was not in the plan then).
+ */
+export const knownAvailable = (stored: StoredModelAccess | undefined, model: ProbedModel): ModelAccessEntry | null =>
+  stored?.find((entry) => sameModel(entry, model) && entry.access === 'available') ?? null;
 
 /** go-v2.55: the participant's words when a run's model was refused by their plan. */
 export const modelUnavailableLine = (model: string) =>

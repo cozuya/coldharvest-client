@@ -54,7 +54,13 @@ import { launchMutation, LaunchServiceError, type LaunchService } from './servic
 import { outcomeWords } from './go-output.ts';
 import type { LaunchTask } from './session.ts';
 import { noveltyDeliverySourceKeys, requestedPaperIncluded } from './novelty-source.ts';
-import { isVerificationPrefix, verificationHintSelector, verificationPrefixMatches } from './verification-selector.ts';
+import {
+  isVerificationPrefix,
+  namesNoAttempt,
+  noAttemptLine,
+  verificationHintSelector,
+  verificationPrefixMatches,
+} from './verification-selector.ts';
 
 type FrozenInput = z.infer<typeof noveltyTaskInputSchema>;
 type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
@@ -120,7 +126,7 @@ export async function selectNoveltyAttempt(
       await ui.line(
         matches.length
           ? 'This prefix matches more than one local attempt. Use a longer prefix or a full attempt ID.'
-          : 'This prefix matches no local attempt. Check the ID or use a full attempt ID.'
+          : noAttemptLine(selector)
       );
       return { code: EXIT.usage };
     }
@@ -142,6 +148,11 @@ export async function selectNoveltyAttempt(
   if (moved) {
     await ui.line(moved);
     return { code: EXIT.usage };
+  }
+  // #179 W8g: by now `runNoveltyCommand` has read the service's attempt list again, so the selector names nothing.
+  if (selector !== null && namesNoAttempt(entries, selector)) {
+    await ui.line('Nothing to check. ' + noAttemptLine(selector));
+    return { code: EXIT.ok };
   }
   if (!eligible.length || (selector !== null && !named)) {
     await ui.line(
@@ -464,8 +475,12 @@ export async function syncPendingNovelty(options: Recovery): Promise<void> {
 export async function runNoveltyCommand(selection: Selection, options: Options): Promise<number> {
   const { ui, service, index, receipt, signal } = options;
   const started = performance.now();
-  const entries =
-    (await index.readNumbered(signal)) ?? (await index.rebuild(await options.localPaths(), signal, undefined, false));
+  const indexed = await index.readNumbered(signal);
+  let entries = indexed ?? (await index.rebuild(await options.localPaths(), signal, undefined, false));
+  // #179 W8g: an attempt made on another machine is missing from this one's index until the service's attempt list is
+  // read again: a selector that names none of the indexed attempts reads it once, as `sync` does (a rebuild just did).
+  if (indexed && selection.selector && namesNoAttempt(entries, selection.selector))
+    entries = await index.refresh(await options.localPaths(), signal);
   // #92 B4: the consent question names the routes that will run (enabled here and offered by the service), read
   // only once an attempt is selected; exactly those routes are then dispatched.
   let confirmed: readonly Route[] | null = null;

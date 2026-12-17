@@ -142,6 +142,11 @@ test('verify takes an optional exact catalog label or attempt ID and --yes', () 
   assert.match(usageError(['verify', '--path=']), /Unknown option/);
 
   assert.match(usageError(['setup', '--path', 'x']), /Unknown option/);
+  // #179: a hidden `setup --recheck` probes the plan's preferred models again; no other command takes it.
+  assert.deepEqual(command(['setup', '--recheck']), { kind: 'setup', recheck: true });
+  assert.match(usageError(['setup', '--recheck', '--recheck']), /--recheck only once/);
+  assert.match(usageError(['logout', '--recheck']), /Unknown option/);
+  assert.match(usageError(['check', '--recheck']), /Unknown option/);
 });
 
 test('run takes exactly one catalog number or canonical problem ID, validated before any service call', () => {

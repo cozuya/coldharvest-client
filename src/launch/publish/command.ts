@@ -1,6 +1,7 @@
 import {
   attemptsForTarget,
   isVerificationPrefix,
+  namesNoAttempt,
   publicationDraftHintSelector,
   targetSelectorLine,
   verificationHintSelector,
@@ -231,15 +232,31 @@ export function resolvePublicationSelector(
     if (new Set([...ids, ...retained]).size > 1)
       return 'This selector matches more than one local attempt. Use a longer prefix or a full attempt ID.';
   } else ids = [];
+  // #179 W8g: `readPublicationSelector` has read the service's attempt list again by now.
   if (!ids.length)
     return (
       'Nothing to publish for ' +
       selector +
-      '. No local attempt matches it. Check the CH number or attempt ID, or run ' +
-      commandName +
-      ' sync to refresh the local check history.'
+      '. None of your attempts matches it, on this machine or on the service. Check the CH number or attempt ID.'
     );
   return new Set(ids);
+}
+
+/**
+ * #179 W8g: `resolvePublicationSelector` over the index, read again from the service's attempt list once when the
+ * selector names none of the indexed attempts: one made on another machine is missing here until then, as after
+ * `sync`.
+ */
+export async function readPublicationSelector(
+  selector: string,
+  read: () => Promise<readonly NoveltyIndexEntry[]>,
+  refresh: () => Promise<readonly NoveltyIndexEntry[]>,
+  commandName: string,
+  retained: readonly string[] = []
+) {
+  let entries = await read();
+  if (namesNoAttempt(entries, selector)) entries = await refresh();
+  return resolvePublicationSelector(selector, entries, commandName, retained);
 }
 
 export async function runPublicationCommand(options: PublicationOptions) {
@@ -251,6 +268,14 @@ export async function runPublicationCommand(options: PublicationOptions) {
   let retained: readonly string[] = [];
   if (options.selector && isVerificationPrefix(options.selector))
     try {
+      // #179 W8g: a machine with no rows for this account reads them from the service first, so a prefix of an
+      // attempt made elsewhere is resolved as after `sync`.
+      const own = await options.index.readForVerification(await options.localPaths(), options.signal);
+      // The service lists none of this account's attempts: the prefix names nothing, and the index is not missing.
+      if (!own.length) {
+        await options.ui.line(resolvePublicationSelector(options.selector, [], options.context.commandName) as string);
+        return EXIT.usage;
+      }
       retained = (
         await publicationDraftPrefixMatches(recoveryParent, options.index, options.selector, options.signal)
       ).map(({ attemptId }) => attemptId);
@@ -397,7 +422,13 @@ async function runLockedPublication(
   // use (unlisted rows, renumbered and uncertain numbers, unique prefixes), before eligibility narrows anything.
   let named: { selector: string; attemptIds: ReadonlySet<string> } | undefined;
   if (options.selector) {
-    const resolved = resolvePublicationSelector(options.selector, await readIndex(), context.commandName, retained);
+    const resolved = await readPublicationSelector(
+      options.selector,
+      readIndex,
+      async () => index.refresh(await options.localPaths(), signal),
+      context.commandName,
+      retained
+    );
     signal.throwIfAborted();
     if (typeof resolved === 'string') {
       await ui.line(resolved);

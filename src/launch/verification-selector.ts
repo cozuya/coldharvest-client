@@ -60,6 +60,29 @@ export function targetSelectorLine(
 }
 
 type Attempt = Numbered & { attemptId: string };
+
+/**
+ * #179 W8g: whether a `CH-N`, attempt ID or prefix names none of these attempts. An attempt made on another machine is
+ * missing from this one's index until the service's attempt list is read again (`NoveltyIndex.refresh`). A number
+ * that moved, or one that cannot be trusted yet, names something: `targetSelectorLine` says which number to use.
+ */
+export function namesNoAttempt(entries: readonly Attempt[], selector: string): boolean {
+  if (entries.some(({ attemptId }) => attemptId === selector)) return false;
+  if (/^CH-/u.test(selector)) {
+    const numbered = attemptsForTarget(entries, selector);
+    return !numbered.entries.length && !numbered.uncertain && !numbered.renumbered;
+  }
+  return !isVerificationPrefix(selector) || !verificationPrefixMatches(entries, selector).length;
+}
+
+/** #179 W8g: why a selector names nothing, once the service's attempt list has been read too. */
+export function noAttemptLine(selector: string): string {
+  if (/^CH-/u.test(selector)) return 'None of your attempts is on ' + selector + ', on this machine or on the service.';
+  return isVerificationPrefix(selector)
+    ? 'This prefix matches none of your attempts, on this machine or on the service. Check the ID or use a full attempt ID.'
+    : 'None of your attempts has this ID, on this machine or on the service.';
+}
+
 export function verificationHintSelector(
   attempt: Attempt,
   entries: readonly (Attempt & { verified: readonly unknown[] | null })[]

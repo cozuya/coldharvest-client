@@ -487,11 +487,15 @@ async function fixture(provider: 'openai' | 'anthropic' = 'openai', mode = 'succ
     timeoutMs,
   };
   const executor = new SubscriptionExecutor(options);
-  const audit = async (): Promise<any[]> =>
-    (await fs.readFile(path.join(bin, 'audit.ndjson'), 'utf8'))
-      .trim()
+  // The fixture provider may still be writing its last line: only complete lines are read.
+  const audit = async (): Promise<any[]> => {
+    const text = await fs.readFile(path.join(bin, 'audit.ndjson'), 'utf8');
+    return text
+      .slice(0, text.lastIndexOf('\n') + 1)
       .split('\n')
+      .filter(Boolean)
       .map((line) => JSON.parse(line));
+  };
   return { root, options, executor, request, research, scenario, setScenario, audit, shared };
 }
 

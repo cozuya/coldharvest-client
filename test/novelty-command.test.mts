@@ -7,7 +7,7 @@ import { parseArguments } from '../src/args.ts';
 import { outputIssues } from '../src/launch/output.ts';
 import { noveltyDelivery } from '../src/launch/novelty-pending.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
-import { selectNoveltyAttempt } from '../src/launch/novelty-command.ts';
+import { runNoveltyCommand, selectNoveltyAttempt } from '../src/launch/novelty-command.ts';
 import type { NoveltyIndexEntry } from '../src/launch/novelty-index.ts';
 import { PromptCancelled } from '../src/ui/local.ts';
 import { verificationHintSelector } from '../src/launch/verification-selector.ts';
@@ -273,6 +273,69 @@ test('#156: novelty selects a renumbered target by its current number; a former 
     assert.deepEqual(await select([renumbered, unread], ui, 'CH-220193'), { code: 2 });
     assert.match(shown.at(-1)!, /^CH-220193 may now be another problem’s number/);
   }
+});
+
+test('#179 W8g: novelty reads the service’s attempt list once before a selector names nothing', async () => {
+  // Made on another machine: only the service lists it until the index reads that list again.
+  const elsewhere = {
+    ...later,
+    problem: { ...later.problem, targetId: fixtureId(77), target: 'CH-77' },
+  };
+  const run = async (selector: string, remote: NoveltyIndexEntry[]) => {
+    const shown: string[] = [];
+    const opened: string[] = [];
+    let refreshes = 0;
+    const options = {
+      commandName: 'ch',
+      signal,
+      localPaths: async () => new Map(),
+      ui: { ...silent, line: async (message: string) => void shown.push(message) },
+      index: {
+        readNumbered: async () => [early],
+        rebuild: async () => assert.fail('An existing index is not rebuilt.'),
+        refresh: async () => {
+          refreshes++;
+          return [early, ...remote];
+        },
+      },
+      // The selected attempt stops here, before anything is read or spent.
+      resultsPathAllowed: async (_location: string | null, attemptId: string) => {
+        opened.push(attemptId);
+        return false;
+      },
+    } as unknown as Parameters<typeof runNoveltyCommand>[1];
+    const code = await runNoveltyCommand({ selector, yes: true }, options);
+    return { code, shown, opened, refreshes };
+  };
+  assert.deepEqual(await run('CH-77', [elsewhere]), {
+    code: 3,
+    shown: [],
+    opened: [elsewhere.attemptId],
+    refreshes: 1,
+  });
+  assert.deepEqual(await run(elsewhere.attemptId, [elsewhere]), {
+    code: 3,
+    shown: [],
+    opened: [elsewhere.attemptId],
+    refreshes: 1,
+  });
+  // An indexed attempt reads nothing more.
+  assert.equal((await run('CH-40', [elsewhere])).refreshes, 0);
+  // Still missing once the list is read: the line says why.
+  assert.deepEqual(await run('CH-78', [elsewhere]), {
+    code: 0,
+    shown: ['Nothing to check. None of your attempts is on CH-78, on this machine or on the service.'],
+    opened: [],
+    refreshes: 1,
+  });
+  assert.deepEqual(await run('abcdef01', []), {
+    code: 2,
+    shown: [
+      'This prefix matches none of your attempts, on this machine or on the service. Check the ID or use a full attempt ID.',
+    ],
+    opened: [],
+    refreshes: 1,
+  });
 });
 
 test('novelty recheck consent identifies the selected solve and its last result without a picker', async () => {

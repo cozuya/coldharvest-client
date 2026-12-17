@@ -53,6 +53,8 @@ export interface CheckRoute {
   effort: string;
   role: CheckRole;
   profile: ExecutionProfile;
+  /** #179: a model access probe (`probeRoute`): the model only has to answer. */
+  access?: true;
 }
 const routeKey = (route: { provider: string; modelId: string; effort: string }) =>
   `${route.provider}\0${route.modelId}\0${route.effort}`;
@@ -135,20 +137,35 @@ type CheckBindings =
  * more than the limit (`checkRoute`). Requests, searches and fetches are bounded by the tool calls.
  */
 export const checkTaskLimits = { requests: 12, toolCalls: 8, searchCalls: 4, fetchCalls: 4, deadlineMs: 10 * 60_000 };
-function checkProfile({ role, profile }: CheckRoute): ExecutionProfile {
+/**
+ * #179: an access probe's limits, as the model is told them: one short answer, through the submit tool, with no
+ * retrieval. The fewest requests a profile may allow are one above its repair reserve (and never fewer than 3). A
+ * subscription harness enforces no token cap (its usage is observed), so the output budget is the one it is told.
+ */
+const accessProbeLimits = (profile: ExecutionProfile) => ({
+  requests: Math.max(3, profile.turns.reservedRequests + 1),
+  toolCalls: 2,
+  searchCalls: 0,
+  fetchCalls: 0,
+  deadlineMs: 3 * 60_000,
+  jointTokens: 4096,
+});
+function checkProfile({ role, profile, access }: CheckRoute): ExecutionProfile {
   const { limits } = profile;
   const least = (own: number | null, most: number) => (own === null ? null : Math.min(own, most));
+  const most = access ? accessProbeLimits(profile) : checkTaskLimits;
   return executionProfileSchema.parse({
     ...profile,
     // Cap-only policies predate publication turns. The canary describes the attempt it will actually make.
     turns: role === 'publish' ? publicationTurns : profile.turns,
     limits: {
       ...limits,
-      requests: Math.min(limits.requests, checkTaskLimits.requests),
-      toolCalls: Math.min(limits.toolCalls, checkTaskLimits.toolCalls),
-      searchCalls: least(limits.searchCalls, checkTaskLimits.searchCalls),
-      fetchCalls: least(limits.fetchCalls, checkTaskLimits.fetchCalls),
-      deadlineMs: Math.min(limits.deadlineMs, checkTaskLimits.deadlineMs),
+      requests: Math.min(limits.requests, most.requests),
+      toolCalls: Math.min(limits.toolCalls, most.toolCalls),
+      searchCalls: least(limits.searchCalls, most.searchCalls),
+      fetchCalls: least(limits.fetchCalls, most.fetchCalls),
+      deadlineMs: Math.min(limits.deadlineMs, most.deadlineMs),
+      ...(access && { jointTokens: least(limits.jointTokens, accessProbeLimits(profile).jointTokens) }),
     },
   });
 }
@@ -235,6 +252,12 @@ const checkTask: Record<CheckRole, { instructions: string; context: Record<strin
     context: { routeCheck: true },
   },
 };
+/**
+ * #179: a model access probe learns only whether the model answers (`probeVerdict`), so it asks for the shortest output
+ * at once, with no retrieval and no deliberation.
+ */
+const accessProbeInstructions =
+  'This is a model access check, not research. Do not search, read or call any tool other than the submit tool, and do not deliberate. Submit at once the shortest output the schema accepts, saying in each text field only that this was an access check.';
 /** The instructions of a check task, built from the contract exactly as the service builds a task's. */
 function checkInstructions(
   route: CheckRoute,
@@ -246,11 +269,13 @@ function checkInstructions(
   const task = route.role === 'scout' ? { inventoryMenu: true } : undefined;
   const grammar = modelOutputGrammar(route.role, route.provider, 'subscription', researchContractRevision, task);
   return {
-    instructions:
-      checkTask[route.role].instructions +
-      (supportsDeclaredStatus(researchContractRevision, route.role, 'subscription')
-        ? ' For this route check, first call the separate status tool once with a brief public activity line, then complete the task.'
-        : ''),
+    // #179: an access probe asks for no status line: each tool call before the answer is one more model turn.
+    instructions: route.access
+      ? accessProbeInstructions
+      : checkTask[route.role].instructions +
+        (supportsDeclaredStatus(researchContractRevision, route.role, 'subscription')
+          ? ' For this route check, first call the separate status tool once with a brief public activity line, then complete the task.'
+          : ''),
     budget: budgetInstructions(profile),
     submit: {
       instructions: submitInstructions,
@@ -418,7 +443,7 @@ export async function checkRoute(
   try {
     const profile = checkProfile(route);
     const task = { id: randomUUID(), profile, targetVersionId, critiqueTarget } as unknown as LaunchTask;
-    const request = await launchRequest(
+    const created = await launchRequest(
       task,
       checkInstructions(route, profile, bindings, now.toISOString().slice(0, 10)),
       randomUUID(),
@@ -427,6 +452,21 @@ export async function checkRoute(
         ? { outputRole: route.role }
         : undefined
     );
+    // #179: an access probe is offered no retrieval tools and needs no retrieval, as a menu scout allowed none is.
+    const request: typeof created = route.access
+      ? {
+          ...created,
+          task: {
+            ...created.task,
+            model: {
+              ...created.task.model,
+              capabilities: created.task.model.capabilities.filter((capability) => capability !== 'retrieval'),
+            },
+            launch: { ...created.task.launch, retrievalAllowance: 0 },
+          },
+        }
+      : created;
+    const toolLimit = route.access ? accessProbeLimits(route.profile).toolCalls : checkTaskLimits.toolCalls;
     const prepared = await executor.prepareLaunch(request, signal);
     dispatched = prepared.directory;
     // The check's own stop: the adapter does not stop a go-v2 execution on its tool calls, and a model that
@@ -435,7 +475,7 @@ export async function checkRoute(
     let statusSeen = false;
     const outcome = await executor.dispatchLaunch(prepared, AbortSignal.any([signal, own.signal]), async (event) => {
       if (event.kind === 'progress' && event.progress.declaredStatus) statusSeen = true;
-      if (event.kind === 'activity' && event.toolCalls > checkTaskLimits.toolCalls) own.abort();
+      if (event.kind === 'activity' && event.toolCalls > toolLimit) own.abort();
     });
     if (signal.aborted) throw signal.reason;
     const submittedFiles = outcome.research?.output.files;
@@ -451,7 +491,7 @@ export async function checkRoute(
       failure: passed
         ? null
         : own.signal.aborted
-          ? `check_task_limit: The model made more than ${checkTaskLimits.toolCalls} tool calls on a task that needs one, and the check stopped it.`
+          ? `check_task_limit: The model made more than ${toolLimit} tool calls on a task that needs one, and the check stopped it.`
           : returned && !statusChecked
             ? 'The public status tool did not return a line.'
             : returned && !formalizeCheck

@@ -146,6 +146,20 @@ model for it. A supplied pass keeps its Lean round in the saved check (under its
 its compiled tree or proof export as for a proof round; a supplied pass checked before 0.1.21 has none and is replayed
 in full, which needs Linux.
 
+#179 W8g: a machine's run index holds the attempts made on it, and others only after `sync` (or a backfill) reads the
+service's attempt list. So when a `CH-N`, attempt ID or prefix given to `verify`, `novelty` or `publish` names none of
+the indexed attempts (a number that moved, or one that cannot be trusted yet, names something and says so), the
+command reads that list into the index once, as `sync` does but never replacing a damaged index, before it says
+anything; `verify` does the same for its own result found by a run number, and for an all-digit prefix before it reads
+the prefix as a run number. That read keeps a row whose target is no longer public so, and leaves a number this index
+has not confirmed (a new row's, or a target's changed number) for the catalog to confirm, as for a row not yet
+numbered. An attempt made on another machine is then
+selected as if made here (one with no results folder here is verified from its published result). A selector still
+naming nothing says why: none of your attempts is on that CH number, matches that prefix or has that ID, on this
+machine or on the service (`verify` adds that another participant's result is named by its run number). A `verify`
+selector that names attempts with nothing to check says which: none has a result review supported against the
+problem as stated, or every one is already Lean-checked.
+
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and
 synced it at the next start (C06); never-answered stayed off. `go` does not prompt. The

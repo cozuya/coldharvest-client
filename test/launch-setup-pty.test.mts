@@ -92,6 +92,11 @@ test('a first setup offers the registries with the defaults preselected', {
   const kept = ask('fields', fields, ['*'], '\r', 'Where should we look by default');
   assert.deepEqual(kept.chosen, ['*']);
   assert.ok(kept.transcript.includes('All fields'));
+  // #179: the question says it is the default of `go` alone.
+  assert.match(
+    kept.transcript,
+    /Where should we look by default\?\n.*Used by ch go when it picks a problem\. ch run CH-N is unaffected\./
+  );
   assert.match(kept.transcript, /Space Choose individual fields.*Enter Keep all/);
   for (const option of fields.slice(1)) assert.ok(!kept.transcript.includes(option.label), option.label);
   // Unchecking it shows the list with nothing selected: space toggles the row, the arrows move.
