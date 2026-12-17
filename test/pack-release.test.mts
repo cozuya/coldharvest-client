@@ -26,11 +26,11 @@ import { publicationApacheLicense } from '../src/launch/publish/apache-license.t
 const root = fileURLToPath(new URL('..', import.meta.url));
 const development = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
-test('the release manifest is the public coldharvest 0.1.20 without development tooling', () => {
+test('the release manifest is the public coldharvest 0.1.21 without development tooling', () => {
   const manifest = releaseManifest(development);
   assert.equal(manifest.name, 'coldharvest');
   assert.equal(manifest.version, RELEASE_VERSION);
-  assert.equal(RELEASE_VERSION, '0.1.20');
+  assert.equal(RELEASE_VERSION, '0.1.21');
   assert.equal(manifest.private, undefined);
   assert.equal(manifest.devDependencies, undefined);
   assert.equal(manifest.packageManager, undefined);
