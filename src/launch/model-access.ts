@@ -79,6 +79,54 @@ export const modelUnavailable = (
   profile: Pick<ExecutionProfile, 'model'>
 ) => settlement.state === 'failed' && modelRefused(outcome) && probedModelOf(profile) !== null;
 
+/**
+ * #179 W8h: Claude Code's own words, on its standard error, refusing the effort argument it was given: an argument
+ * parser's error line (`error: …`) that calls the value invalid and names `--effort` and that value, quoted. Only such
+ * words show that a harness which exited before it started a session refused the argument; an exit without them may
+ * have followed a provider request.
+ */
+export const effortArgumentRefused = (stderr: string, effort: string): boolean =>
+  stderr.split('\n').some(
+    (line) =>
+      /^error:/u.test(line.trim()) &&
+      /\binvalid\b/iu.test(line) &&
+      line.includes('--effort') &&
+      // The refused value is quoted, as argument parsers print it; a list of allowed values is not.
+      new RegExp(`(['"\`])${effort.replaceAll(/[^a-z]/gu, '')}\\1`, 'u').test(line)
+  );
+
+/**
+ * #179 W8h: whether Claude Code refused a setting of the access probe's own (its low effort) before the model answered,
+ * on affirmative evidence: it exited before it started a session saying it refused the effort argument
+ * (`effortArgumentRefused`, from its standard error), or the session began at another effort than the one asked for
+ * the model asked for. It says nothing about the plan: the probe is run once more at its lane's own effort, and never
+ * read as unavailable. A request the provider refused is not such evidence (a typed `model_not_found` can arrive
+ * without its code), so it stays what it was.
+ */
+export function settingRefused(
+  outcome: Pick<LaunchExecutionOutcome, 'failure' | 'detail' | 'launch' | 'research' | 'identity'>,
+  stderr = ''
+): boolean {
+  if (outcome.failure === null || outcome.research !== null || modelRefused(outcome)) return false;
+  const { requestedModel, requestedEffort, effectiveModel, effectiveEffort, sessionId } = outcome.identity;
+  // The adapter ends the session at the init frame that named the other effort; frames the harness wrote meanwhile
+  // do not change why.
+  if (outcome.failure === 'model_rollback')
+    return (
+      effectiveEffort !== null &&
+      effectiveEffort !== requestedEffort &&
+      (effectiveModel === null || effectiveModel === requestedModel)
+    );
+  // A refused argument comes before a model frame, which is the model answering (R4).
+  if (outcome.launch?.outputCaptured === true) return false;
+  return (
+    outcome.failure === 'transport' &&
+    sessionId === null &&
+    effectiveEffort === null &&
+    effortArgumentRefused(stderr, requestedEffort)
+  );
+}
+
 /** What a probe's outcome says: the model answered (available), refused (unavailable), or nothing clear (null). */
 export function probeVerdict(
   outcome: Pick<LaunchExecutionOutcome, 'failure' | 'detail' | 'launch' | 'research'> | null
@@ -95,7 +143,8 @@ export const probeEffort = 'low';
 
 /**
  * The probe's task for a model: an access probe (`CheckRoute.access`) on an offered subscription lane of the same
- * provider and mode, with the probed model in its place at `probeEffort`. Null when no such lane is offered.
+ * provider and mode, with the probed model in its place at `probeEffort`, and the lane's own effort to run at once
+ * more if the harness refuses that one (`settingRefused`). Null when no such lane is offered.
  */
 export function probeRoute(model: ProbedModel, lanes: readonly NoveltyLane[]): CheckRoute | null {
   const lane = lanes.find(
@@ -110,6 +159,7 @@ export function probeRoute(model: ProbedModel, lanes: readonly NoveltyLane[]): C
     role: lane.outputRole,
     profile,
     access: true,
+    ...(lane.profile.model.effort !== probeEffort ? { laneEffort: lane.profile.model.effort } : {}),
   };
 }
 

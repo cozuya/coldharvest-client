@@ -634,6 +634,15 @@ export function gateEnvironment(directory: string, base: NodeJS.ProcessEnv): Nod
   return env;
 }
 /**
+ * The environment of one client command in the gate. Packaged route checks use their own native executor, outside
+ * the part's execution reservations, so a nested route check has no paid reservation of its own: its limit is zero.
+ * #179 W8h: so `setup`'s plan-access probe (go-v2.55), which no subscription route can bound, is not run either.
+ */
+export const gateCommandEnvironment = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
+  ...env,
+  COLDHARVEST_CHECK_LIMIT_USD: '0',
+});
+/**
  * The admission of a part's executions (R7f): before each one is prepared, the executions the part has made
  * so far must all be measured, and their spend plus the reserve of the one to come must fit within what the
  * session had when the part began. `before` is the set of execution directories that existed then.
@@ -749,9 +758,7 @@ export async function gateCommand(
     commandName: 'ch',
     version: '0.0.0-live-gate',
     profile: LOCAL_DEVELOPMENT,
-    // Packaged route checks use their own native executor, outside this part’s execution
-    // reservations. A nested route check has no paid reservation of its own.
-    env: { ...gate.env, COLDHARVEST_CHECK_LIMIT_USD: '0' },
+    env: gateCommandEnvironment(gate.env),
     stdout: { write: (text: string) => void (output += text) },
     stderr: { write: (text: string) => void (output += text) },
   };

@@ -9,7 +9,9 @@ import {
   modelUnavailable,
   modelUnavailableLine,
   probeRoute,
+  effortArgumentRefused,
   probeVerdict,
+  settingRefused,
   withModelAccess,
 } from '../src/launch/model-access.ts';
 import { LaunchServiceError } from '../src/launch/service.ts';
@@ -58,6 +60,83 @@ test('go-v2.55: only the plan clearly refusing the model reads as unavailable', 
   // Any other failure says nothing about the plan.
   for (const failure of ['provider_auth', 'retryable_throttle', 'unsupported_capability'])
     assert.equal(probeVerdict(outcome({ failure, detail: 'no-subagent control' })), null);
+});
+
+test('#179 W8h: a probe setting the harness or provider refused is run again, and never read as unavailable', () => {
+  const identity = (value: Record<string, unknown> = {}) => ({
+    requestedModel: mythos.model,
+    requestedEffort: 'low',
+    effectiveModel: null,
+    effectiveEffort: null,
+    sessionId: null,
+    ...value,
+  });
+  const rejection = "error: option '--effort <level>' argument 'low' is invalid. Allowed choices are medium, high.";
+  const exited = outcome({ failure: 'transport', identity: identity() });
+  // Claude Code exited before it started a session, saying it refused the effort argument.
+  assert.equal(settingRefused(exited, rejection), true);
+  // Without its words, an exit before a session may have followed a provider request: not run again.
+  assert.equal(settingRefused(exited), false);
+  assert.equal(settingRefused(exited, "error: unknown option '--no-chrome'"), false);
+  assert.equal(probeVerdict(exited), null);
+  assert.deepEqual(
+    [
+      effortArgumentRefused(rejection, 'low'),
+      effortArgumentRefused(rejection, 'high'),
+      effortArgumentRefused('Using --effort low for this session', 'low'),
+      effortArgumentRefused("error: option '--effort <level>' argument 'lowest' is invalid", 'low'),
+      effortArgumentRefused("error: connection reset while running claude --effort 'low'", 'low'),
+    ],
+    [true, false, false, false, false]
+  );
+  const refused = [
+    // The session began at another effort than asked, for the model asked (frames written meanwhile included).
+    outcome({
+      failure: 'model_rollback',
+      identity: identity({ effectiveModel: mythos.model, effectiveEffort: 'medium', sessionId: 's' }),
+      launch: { outputCaptured: true },
+    }),
+  ];
+  for (const value of refused) {
+    assert.equal(settingRefused(value), true);
+    assert.equal(probeVerdict(value), null);
+  }
+  const not = [
+    // The plan refusing the model, which is the only unavailable answer.
+    outcome({
+      failure: 'unsupported_capability',
+      detail: 'HTTP 404 (model_not_found)',
+      identity: identity({ sessionId: 's' }),
+    }),
+    // Another model in its place, or the same effort.
+    outcome({
+      failure: 'model_rollback',
+      identity: identity({ effectiveModel: 'claude-fable-5-2', effectiveEffort: 'medium', sessionId: 's' }),
+    }),
+    outcome({
+      failure: 'model_rollback',
+      identity: identity({ effectiveModel: mythos.model, effectiveEffort: 'low', sessionId: 's' }),
+    }),
+    // A control of the adapter's own, which effort cannot change, or a refusal before any session began.
+    outcome({
+      failure: 'unsupported_capability',
+      detail: 'Claude Code 2.1.337: init MCP server inventory',
+      identity: identity({ sessionId: 's', effectiveEffort: 'low' }),
+    }),
+    outcome({ failure: 'unsupported_capability', detail: null, identity: identity() }),
+    // A request the provider refused is not evidence about the settings: a typed `model_not_found` can come uncoded.
+    outcome({ failure: 'unsupported_capability', detail: null, identity: identity({ sessionId: 's' }) }),
+    // A connection lost once the session began, a refusal after the model answered, and an answer.
+    outcome({ failure: 'transport', identity: identity({ sessionId: 's', effectiveEffort: 'low' }) }),
+    outcome({
+      failure: 'unsupported_capability',
+      identity: identity({ sessionId: 's' }),
+      launch: { outputCaptured: true },
+    }),
+    outcome({ failure: null, identity: identity(), research: {} }),
+  ];
+  for (const value of not) assert.equal(settingRefused(value, rejection), false);
+  assert.equal(probeVerdict(not[0]!), 'unavailable');
 });
 
 test('go-v2.55: a refused Mythos run settles as model_unavailable and ends with the same-command step', () => {

@@ -30,6 +30,7 @@ import {
   evaluationOrder,
   evaluationReport,
   evaluationSetSchema,
+  gateCommandEnvironment,
   gateEnvironment,
   GateRefusal,
   readEvaluationSet,
@@ -38,6 +39,8 @@ import {
   startedRow,
   type EvaluationResult,
 } from '../scripts/live-gate-lib.mts';
+import { checkLimit, checkSpendBound, probeWithinLimit } from '../src/launch/route-check.ts';
+import { subscriptionCheckSpendUpperBound } from '../src/providers/subscription.ts';
 import { writeUsageReport } from './helpers/launch-native.mts';
 
 const roots: string[] = [];
@@ -360,6 +363,23 @@ test('the evaluation set is a labelled public fixture, and the report counts ver
   const empty = evaluationLines(set, evaluationReport(set, [])).join('\n');
   assert.match(empty, /No screen has run\./);
   assert.doesNotMatch(empty, /screen that ran|passed as novel/);
+});
+
+test('#179 W8h: the gate’s client commands run under a zero check limit, so setup never runs the plan-access probe', async () => {
+  const env = gateCommandEnvironment(gateEnvironment(await scratch(), { HOME: '/home/someone', PATH: '/bin' }));
+  assert.equal(checkLimit(env), 0);
+  // The subscription adapter guarantees no bound, so the probe `account`'s setup would run is not admitted.
+  const adapter = { checkSpendUpperBound: subscriptionCheckSpendUpperBound };
+  const bound = checkSpendBound(adapter, 'anthropic', 'claude-mythos-5-2');
+  assert.equal(bound, null);
+  assert.equal(probeWithinLimit(0, bound, 0), false);
+  // A participant's own setup has no limit, and runs it; a bounded route runs only within what is left.
+  assert.equal(checkLimit({}), null);
+  assert.equal(probeWithinLimit(null, bound, 0), true);
+  assert.deepEqual(
+    [probeWithinLimit(1_000_000, 400_000, 500_000), probeWithinLimit(1_000_000, 600_000, 500_000)],
+    [true, false]
+  );
 });
 
 test('the gate keeps the client under its own directory, and refuses before anything is started', async () => {

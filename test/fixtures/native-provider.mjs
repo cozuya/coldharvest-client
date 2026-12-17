@@ -440,6 +440,13 @@ async function childAndExit() {
   child.stdout.destroy();
   process.exit(0);
 }
+// #179 W8h: a CLI that does not take an effort value rejects the argument as it rejects an unknown option, before it
+// reads input or emits init.
+if (provider === 'claude' && scenario.rejectEffort !== undefined && args.includes('--print') && option('--effort') === scenario.rejectEffort) {
+  audit({ kind: 'launch_rejected', provider });
+  process.stderr.write(`error: option '--effort <level>' argument '${scenario.rejectEffort}' is invalid. Allowed choices are medium, high, xhigh, max.\n`);
+  process.exit(1);
+}
 if (provider === 'claude' && scenario.mode === 'launch_rejected') {
   // An installed CLI rejecting a launch flag exits before reading input or emitting init.
   audit({ kind: 'launch_rejected', provider });
@@ -520,7 +527,7 @@ if (provider === 'claude') {
     process.exit(scenario.replayExit ?? 0);
   }
   if (prepared) await parallelSolveBarrier(path.join(root, 'audit.ndjson'), prepared.request, scenario.parallelSolves);
-  out({ ...common, type: 'system', subtype: 'init', model: scenario.model, tools: [...['WebSearch', 'WebFetch'].filter((name) => !scenario.withheldTools?.includes(name)), ...(scenario.extraTools ?? []), ...((claudeSettings?.sandbox && scenario.mode !== 'bash_withheld') || scenario.mode === 'bash_unoffered' ? ['Bash'] : []), ...(launch?.submit && !scenario.submitWithheld ? ['mcp__ch__submit',...(launch.context.declaredStatus ? ['mcp__ch__status'] : [])] : [])], ...(launch?.submit && !scenario.submitWithheld ? { mcp_servers: [{ name: 'ch', status: 'connected' }, ...(scenario.foreignMcpServer ? [{ name: 'other', status: 'connected' }] : [])] } : {}), ...(scenario.effort !== undefined ? {effort: scenario.mode === 'effort_echo' ? scenario.system : scenario.effort} : {}) });
+  out({ ...common, type: 'system', subtype: 'init', model: scenario.model, tools: [...['WebSearch', 'WebFetch'].filter((name) => !scenario.withheldTools?.includes(name)), ...(scenario.extraTools ?? []), ...((claudeSettings?.sandbox && scenario.mode !== 'bash_withheld') || scenario.mode === 'bash_unoffered' ? ['Bash'] : []), ...(launch?.submit && !scenario.submitWithheld ? ['mcp__ch__submit',...(launch.context.declaredStatus ? ['mcp__ch__status'] : [])] : [])], ...(launch?.submit && !scenario.submitWithheld ? { mcp_servers: [{ name: 'ch', status: 'connected' }, ...(scenario.foreignMcpServer ? [{ name: 'other', status: 'connected' }] : [])] } : {}), ...(scenario.effort !== undefined ? {effort: scenario.mode === 'effort_echo' ? scenario.system : (scenario.effortTaken?.[scenario.effort] ?? scenario.effort)} : {}) });
   // #57 R3a/R3c: frames a future harness might add (a type, a system subtype, a content block), and its own retry notices.
   if (scenario.unknownFrames) {
     out({ ...common, type: 'telemetry_v9', data: { synthetic: true } });

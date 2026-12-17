@@ -421,7 +421,8 @@ const setupFor = (chosen: 'openai' | 'anthropic'): SetupPrompts => ({
 });
 async function account(gate: Gate, args: readonly string[]): Promise<number> {
   const setup = setupFor(provider(option(args, '--default')));
-  // Neither command calls a provider.
+  // Neither command calls a provider: the gate runs both under a zero check limit (`gateCommandEnvironment`), so setup
+  // does not run its plan-access probe for a Claude subscription (go-v2.55): no subscription route can be bound.
   const login = await gateCommand(gate, { kind: 'login' }, { setup });
   const done = await gateCommand(gate, { kind: 'setup' }, { setup });
   process.stdout.write(login.output + done.output);

@@ -109,7 +109,9 @@ import {
   checkContractRevision,
   verificationRoutePass,
   checkLimit,
+  checkAccess,
   checkRoute,
+  probeWithinLimit,
   checkRoutes,
   noveltyCheckRoutes,
   publicationCheckRoutes,
@@ -5380,15 +5382,31 @@ async function launchOnce(
       const label = probedModelNames[model.model] ?? model.model;
       const route = probeRoute(model, lanes);
       const bound = route && limit !== null ? checkSpendBound(executor, route.provider, route.modelId) : null;
-      if (!route || (limit !== null && (bound === null || bound > limit - spent))) {
+      if (!route || !probeWithinLimit(limit, bound, spent)) {
         await ui.line(
           `Whether your Claude plan includes ${label} was not checked${route ? ' (it could go over the spend limit for checks)' : ''}; the last answer stands.`
         );
         continue;
       }
-      await ui.line(`Checking whether your Claude plan includes ${label}: one small task, a tiny amount of your plan.`);
-      const result = await ui.request(`Checking ${label}…`, 'Checked.', () => checkRoute(route, executor, signal));
+      await ui.line(
+        `Checking whether your Claude plan includes ${label}: one small task, a tiny amount of your plan${route.laneEffort ? ` (and one more at ${route.laneEffort} effort if Claude Code refuses the quick one's settings)` : ''}.`
+      );
+      // #179 W8h: a second run is admitted as the first was, within what is left of a check limit.
+      const result = await ui.request(`Checking ${label}…`, 'Checked.', () =>
+        checkAccess(
+          route,
+          executor,
+          signal,
+          (first) =>
+            limit === null || (first.spend.measured && probeWithinLimit(limit, bound, spent + first.spend.microusd))
+        )
+      );
       spent += result.spend.microusd;
+      // #179 W8h: the harness did not take the quick check as asked; it was run once more as real work runs.
+      if (result.retriedAfter)
+        await ui.line(
+          `Claude Code did not take the quick check at ${route.effort} effort (${result.retriedAfter}); it was checked once more at ${result.route.effort} effort.`
+        );
       const spend = result.spend.measured
         ? `about $${(result.spend.microusd / 1e6).toFixed(2)} API-equivalent`
         : 'its spend could not be measured';

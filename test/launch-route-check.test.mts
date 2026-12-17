@@ -17,6 +17,7 @@ import {
 import {
   changedSince,
   checkLimit,
+  checkAccess,
   checkRoute,
   checkRoutes,
   executionSpend,
@@ -964,6 +965,72 @@ for (const [provider, role] of [
     assert.equal(refused.passed, false);
     assert.match(String(refused.failure), /^invalid_output/);
   });
+
+test('#179 W8h: a probe whose low effort Claude Code refuses is checked once more at its lane’s effort, never read as unavailable', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-route-check-'));
+  roots.push(root);
+  const native = await providerNatives(root);
+  const executor = native.native(path.join(root, 'executions'));
+  const lane = { outputRole: 'novelty_check', profile: profile('novelty', 'anthropic', 'claude-sonnet-5-5', 'high') };
+  const route = probeRoute({ provider: 'anthropic', mode: 'subscription', model: 'claude-mythos-5-2' }, [
+    lane,
+  ] as never)!;
+  assert.deepEqual([route.effort, route.laneEffort], ['low', 'high']);
+  const signal = new AbortController().signal;
+  // The installed CLI does not take the effort value: it exits before it reads input or starts a session.
+  // (The probe reads only whether the model answered: the synthetic model answers in the novelty role's own shape.)
+  executor.scenario = { rejectEffort: 'low' };
+  const rejected = await checkAccess(route, executor, signal);
+  assert.deepEqual(
+    [rejected.modelAccess, rejected.route.effort, rejected.retriedAfter],
+    ['available', 'high', 'transport'],
+    JSON.stringify(rejected)
+  );
+  assert.equal((await native.audits()).filter((row) => row.kind === 'launch_rejected').length, 1);
+  // The session begins at another effort than asked, for the model asked.
+  executor.scenario = { effortTaken: { low: 'medium' } };
+  const changed = await checkAccess(route, executor, signal);
+  assert.deepEqual(
+    [changed.modelAccess, changed.route.effort, changed.retriedAfter],
+    ['available', 'high', 'model_rollback'],
+    JSON.stringify(changed)
+  );
+  // A request the provider refuses says nothing of the settings: unclear, and not run again.
+  executor.scenario = { mode: 'assistant_invalid_request' };
+  const refused = await checkAccess(route, executor, signal);
+  assert.deepEqual(
+    [refused.modelAccess, refused.settingRefused, refused.retriedAfter, refused.route.effort],
+    [null, undefined, undefined, 'low'],
+    JSON.stringify(refused)
+  );
+  // The plan refusing the model is the only unavailable answer, and it is not run again.
+  executor.scenario = { mode: 'model_not_found' };
+  const unavailable = await checkAccess(route, executor, signal);
+  assert.deepEqual(
+    [unavailable.modelAccess, unavailable.settingRefused, unavailable.retriedAfter, unavailable.route.effort],
+    ['unavailable', undefined, undefined, 'low'],
+    JSON.stringify(unavailable)
+  );
+  // A CLI that exits before a session for another reason may have sent a request: unclear, and not run again.
+  executor.scenario = { mode: 'launch_rejected' };
+  const exited = await checkAccess(route, executor, signal);
+  assert.deepEqual(
+    [exited.modelAccess, exited.settingRefused, exited.retriedAfter, exited.route.effort],
+    [null, undefined, undefined, 'low'],
+    JSON.stringify(exited)
+  );
+  // A second run that would not fit what is left of a check limit is not made.
+  executor.scenario = { rejectEffort: 'low' };
+  const held = await checkAccess(route, executor, signal, () => false);
+  assert.deepEqual([held.settingRefused, held.retriedAfter, held.route.effort], [true, undefined, 'low']);
+  // A probe that answered at its own effort runs once.
+  executor.scenario = {};
+  const answered = await checkAccess(route, executor, signal);
+  assert.deepEqual(
+    [answered.modelAccess, answered.retriedAfter, answered.route.effort],
+    ['available', undefined, 'low']
+  );
+});
 
 // Live 2026-12-11 (Codex 0.177.1, the first that runs gpt-6.3-astra on a ChatGPT account): the 6.3 preparation check.
 const recordedRoutes = [

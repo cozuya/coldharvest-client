@@ -307,9 +307,15 @@ with Mythos in its place at low effort: it asks for the shortest output at once,
 tools offered, a limit of two tool calls and a 4,096-token output budget (both told, as a subscription harness enforces
 neither; the check stops a probe its adapter reports past the limit) and a three-minute deadline. Earlier clients ran the route check's novelty task at the lane's own
 effort (high), with a status call, a web search and a full assessment, which took a minute or more. Under
-`COLDHARVEST_CHECK_LIMIT_USD` it runs only within what is left of the limit. The model answering reads as available;
-the harness's typed `model_not_found` before any model output reads as unavailable; anything else keeps the last
-answer. The answer is kept with the account on this machine (`modelAccess`, with when it was found) and sent with
+`COLDHARVEST_CHECK_LIMIT_USD` it runs only on a route bound within what is left of the limit; no subscription route
+has a bound, so under any limit it is not run (the live gate runs every client command under a zero limit, so its
+`account` part never runs it). The model answering reads as available; the harness's typed `model_not_found` before any model
+output reads as unavailable; anything else keeps the last answer. #179 W8h: when Claude Code refuses the probe's own settings before the model answers, on affirmative evidence (its
+standard error refusing the effort argument before a session began, or a session begun at another effort than asked),
+the probe runs once more at its lane's own effort, within what is left of a check limit. The announcement says it may, the
+result says it did, and both runs' spend is counted. An exit before a session without those words may have followed a
+provider request, and a request the provider refused is no evidence about the settings (a typed `model_not_found`
+can arrive without its code), so neither is run again. A refused setting reads as unclear, never as unavailable. The answer is kept with the account on this machine (`modelAccess`, with when it was found) and sent with
 every start and run preview to a go-v2.55 service, which stages Mythos only for a plan that has it and Fable 5.2
 otherwise. #179: once a probe has found Mythos in the plan, `setup` does not probe again and says when it was found;
 it probes again when the client pins another model, when the last answer was unavailable, after a run the plan

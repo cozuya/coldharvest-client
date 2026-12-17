@@ -4,7 +4,7 @@
 // is started on that route. It is a local run of the harness: nothing is dispatched, registered or delivered
 // to the service, and no attempt is involved. The check calls the provider, so it is only ever run when the
 // participant asks for it.
-import { probeVerdict } from './model-access.ts';
+import { probeVerdict, settingRefused } from './model-access.ts';
 import { completedSubmission } from './submit.ts';
 import path from 'node:path';
 import { CONTRACT_SOURCE } from '../service/contracts.ts';
@@ -55,6 +55,8 @@ export interface CheckRoute {
   profile: ExecutionProfile;
   /** #179: a model access probe (`probeRoute`): the model only has to answer. */
   access?: true;
+  /** #179 W8h: an access probe's lane effort, which `checkAccess` runs at once more when its own was refused. */
+  laneEffort?: string;
 }
 const routeKey = (route: { provider: string; modelId: string; effort: string }) =>
   `${route.provider}\0${route.modelId}\0${route.effort}`;
@@ -299,6 +301,10 @@ export interface RouteResult {
   spend: RouteSpend;
   /** go-v2.55: whether the provider served the route's model (it answered), refused it, or neither is clear. */
   modelAccess: 'available' | 'unavailable' | null;
+  /** #179 W8h: an access probe whose own settings the harness or provider refused (`settingRefused`). */
+  settingRefused?: true;
+  /** #179 W8h: why the access probe's first run, at its own effort, was refused (`checkAccess` ran it again). */
+  retriedAfter?: string;
 }
 /**
  * The API-equivalent spend of one check task. `measured` is false when the usage ledger does not cover every
@@ -343,6 +349,16 @@ export function checkSpendBound(
 ): number | null {
   const bound = adapter.checkSpendUpperBound?.(provider, modelId);
   return typeof bound === 'number' && Number.isSafeInteger(bound) && bound >= 0 ? bound : null;
+}
+
+/**
+ * #179 W8h: whether a plan-access probe may run under a check's spend limit (`checkLimit`): always without one;
+ * under one, only on a route whose adapter guarantees a bound (`checkSpendBound`) within what is left of it. No
+ * subscription adapter guarantees one, so under any limit (the live gate runs every command under a zero one) the
+ * probe is not run.
+ */
+export function probeWithinLimit(limit: number | null, bound: number | null, spent: number): boolean {
+  return limit === null || (bound !== null && bound <= limit - spent);
 }
 
 export function unboundedCheckRoute(provider: string): string {
@@ -415,6 +431,55 @@ export async function executionSpend(directory: string, outcome: LaunchExecution
     ...(minimum && { minimumMicrousd: Math.ceil(floor) + billed * searchMicrousd }),
   };
 }
+/**
+ * #179 W8h: the start of a harness's standard error, read only for an access probe whose harness exited before it
+ * started a session (`effortArgumentRefused`). Empty when there is none.
+ */
+async function stderrHead(directory: string, outcome: LaunchExecutionOutcome): Promise<string> {
+  if (outcome.failure !== 'transport' || outcome.identity.sessionId !== null) return '';
+  const handle = await fs.open(path.join(directory, 'stderr.ndjson'), 'r').catch(() => null);
+  if (!handle) return '';
+  try {
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(8192), 0, 8192, 0);
+    return buffer.subarray(0, bytesRead).toString('utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * #179 W8h: a model access probe (`probeRoute`). When the harness or the provider refused the probe's own settings
+ * (`settingRefused`: its low effort), it is run once more at its lane's own effort, which the harness takes for real
+ * work; what that run finds stands, and the spend is both runs'. A setting refused again reads as unclear, never as
+ * the plan refusing the model.
+ */
+export async function checkAccess(
+  route: CheckRoute,
+  executor: LaunchExecutor,
+  signal: AbortSignal,
+  /** Whether the second run fits what is left of a check limit after the first (`probeWithinLimit`). */
+  admitRetry: (first: RouteResult) => boolean = () => true,
+  now = new Date()
+): Promise<RouteResult> {
+  const first = await checkRoute(route, executor, signal, now);
+  if (!first.settingRefused || !route.laneEffort || !admitRetry(first)) return first;
+  const { laneEffort: effort, ...rest } = route;
+  const again = await checkRoute(
+    { ...rest, effort, profile: { ...route.profile, model: { ...route.profile.model, effort } } },
+    executor,
+    signal,
+    now
+  );
+  const spend: RouteSpend = {
+    microusd: first.spend.microusd + again.spend.microusd,
+    measured: first.spend.measured && again.spend.measured,
+  };
+  // A certain minimum only where both runs have one: a measured figure may be an upper bound (`unattributedBound`).
+  if (first.spend.minimumMicrousd !== undefined && again.spend.minimumMicrousd !== undefined)
+    spend.minimumMicrousd = first.spend.minimumMicrousd + again.spend.minimumMicrousd;
+  return { ...again, spend, retriedAfter: first.failure ?? 'refused' };
+}
+
 /**
  * Runs the check task of one route. Never throws for a failing route: the failure is the result. An interrupt
  * is not a failing route: it is thrown as the signal's reason, whichever way the adapter reported it.
@@ -500,6 +565,9 @@ export async function checkRoute(
       harnessVersion: outcome.harnessVersion ?? prepared.adapterVersion ?? null,
       spend: await executionSpend(prepared.directory, outcome),
       modelAccess: own.signal.aborted ? null : probeVerdict(outcome),
+      ...(route.access && !own.signal.aborted && settingRefused(outcome, await stderrHead(prepared.directory, outcome))
+        ? { settingRefused: true as const }
+        : {}),
     };
   } catch (error) {
     if (signal.aborted) throw signal.reason;
