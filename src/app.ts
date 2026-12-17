@@ -101,6 +101,9 @@ export async function run(argv: readonly string[], context: CliContext, options:
             )
           )}\n`
         );
+      // #192 W8: so does `login --json`.
+      if (command.kind === 'login' && command.json)
+        context.stdout.write(`${JSON.stringify({ outcome: 'failed', exitCode: EXIT.setup })}\n`);
       return EXIT.setup;
     }
     if (usesClack(context) && context.stdin?.isTTY) {

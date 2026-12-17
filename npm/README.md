@@ -111,6 +111,61 @@ Replace the example with your problem number and the paper’s DOI. The search r
 
 `coldharvest --help` lists every option.
 
+## Non-interactive use
+
+Scripts, CI and coding agents running on your own machine can run `coldharvest go` without a terminal. A run is the
+same as in a terminal: it uses your own Claude Code or Codex session or API key, so it is billed to your own plan, and
+its research is public.
+
+- `--accept-terms` accepts the [Terms of Use](https://coldharvest.io/terms), and that everything the run uses and
+  produces is public, on behalf of the person running it. Pass it only when that person has read and agreed to them.
+- With `--yes` or `--json`, `go` asks no questions, even in a terminal: what only the person running it decides stops
+  the command instead (below). `--yes` fills missing setup with stated defaults. It never accepts the Terms and never
+  chooses providers: name them with `--provider openai` or `--provider anthropic` (repeatable), or choose them once in
+  `coldharvest setup`.
+- `--json` writes the progress to stderr and ends with one JSON summary on stdout: how the command ended (`outcome`),
+  the problem, the stages, the solve lanes, the results and the next command to run. When only a person can answer,
+  nothing is started and the summary says `"action": "ask_human"`: `needs_terms` carries the Terms to show them, and
+  `needs_provider` the providers to choose from. Run again with their answer.
+- `coldharvest login --no-wait` prints the sign-in link and its 8-letter code and exits (`--json` prints them as one
+  JSON line). Once the person approves the code in their browser, a plain `coldharvest login` finishes signing in.
+  The code expires at the time it shows; an expired code is reported, not replaced, until you start another.
+
+```sh
+coldharvest go --yes --provider anthropic --json
+```
+
+### From a web agent
+
+A web agent, an AI agent working in its own hosted environment (for example, ChatGPT's agent), can run ColdHarvest for
+you when that environment is Linux with a terminal, Node.js 24.12 or later and a signed-in Codex or Claude Code.
+ColdHarvest uses whichever is signed in there, so the run is billed to that person's plan.
+
+1. Sign in, so the run is credited to your account. The agent runs `npx --yes coldharvest@latest login --no-wait` and
+   shows you the link and code; approve the code in your own browser; then the agent runs
+   `npx --yes coldharvest@latest login`. Neither asks the agent anything. Without signing in, the run is a guest's: it
+   is public and shown as "anonymous", and it can be moved to your account only by signing in from that same
+   environment before it is gone.
+2. The agent runs `npx --yes coldharvest@latest go --yes --json --provider openai` (`--provider anthropic` for Claude
+   Code). When the summary says `"action": "ask_human"`, the agent shows you its message and waits for your answer.
+   After `needs_terms` it adds `--accept-terms` only once you have explicitly agreed to the Terms of Use and to your
+   research being public; after `needs_provider` it names the provider you choose with `--provider`.
+3. Keep the agent's session open until the run ends. Where the environment cannot start the computation sandbox,
+   solves run without computation, and the run says so.
+4. At the end the agent runs `npx --yes coldharvest@latest logout`. It signs out and asks the server to end the
+   session; if the server cannot be reached, it says so, and the session expires on its own.
+
+A prompt to give the agent:
+
+```text
+Run ColdHarvest (https://coldharvest.io) for me in your terminal. It needs Linux, Node.js 24.12 or later and a signed-in Codex. Use only the ColdHarvest commands below. If Claude Code is signed in here instead of Codex, use --provider anthropic where they say --provider openai.
+1. Run `npx --yes coldharvest@latest login --no-wait`. Show me the link and the code it prints, then wait until I say I have approved the code.
+2. Run `npx --yes coldharvest@latest login`.
+3. Run `npx --yes coldharvest@latest go --yes --json --provider openai`. Keep this session open until it ends.
+4. If the JSON summary it ends with says "action": "ask_human", show me its message and anything it lists, and wait for my answer. For "needs_terms": never add --accept-terms unless I have explicitly agreed to the ColdHarvest Terms of Use and to my research being public; if I agree, run the same command again with --accept-terms. For "needs_provider": run it again with --provider and the provider I choose; do not choose for me.
+5. When it ends, show me the summary's headline, results and next command. Then run `npx --yes coldharvest@latest logout` and tell me what it printed about the server session.
+```
+
 ## License
 
 Apache-2.0: see the LICENSE file included in this package. Its NOTICE file covers the bundled contract artifact

@@ -340,6 +340,8 @@ if (provider === 'codex' && args[0] === 'sandbox') {
   if (scenario.sandboxMode === 'startup_failure') { process.stderr.write('bwrap: setting up uid map: Permission denied\n'); process.exit(1); }
   // #192: a host that refuses the network namespace bubblewrap builds for a denied network (a Docker container, or a hosted agent's).
   if (scenario.sandboxMode === 'namespace_refused') { process.stderr.write('bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted\n'); process.exit(1); }
+  // Any other failure to start names no host refusal: it is not a reason to run without computation.
+  if (scenario.sandboxMode === 'startup_error') { process.stderr.write('Error: failed to load configuration: Permission denied (os error 13)\n'); process.exit(1); }
   if (scenario.sandboxMode === 'unconfined') {
     // No confinement at all: the client's real probe script must notice and fail closed.
     const child = spawn(command[0], command.slice(1), { stdio: ['ignore', 'inherit', 'inherit'] });
@@ -415,6 +417,11 @@ if (claudeSettings?.sandbox && !args.includes('--system-prompt-file')) {
   if (scenario.sandboxMode === 'unavailable') {
     console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0 }));
     process.stderr.write('Error: sandbox required but unavailable: sandbox is enabled but dependencies are missing\n');
+  } else if (scenario.sandboxMode === 'unavailable_result') {
+    console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, errors: ['sandbox required but unavailable: sandbox is enabled but dependencies are missing'] }));
+  } else if (scenario.sandboxMode === 'execution_error') {
+    console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0 }));
+    process.stderr.write('Error: unexpected startup state\n');
   } else if (scenario.sandboxMode === 'unrecognized') process.stderr.write('Error: unexpected startup state\n');
   else process.stderr.write('Error: Input must be provided either through stdin or as a prompt argument when using --print\n');
   process.exit(1);

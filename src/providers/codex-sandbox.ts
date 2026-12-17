@@ -10,8 +10,8 @@ import { randomUUID } from 'node:crypto';
 import { canonicalTransportJson } from '@coldharvest/contracts/go-v1';
 import { protectRunIndexHome, runIndexLockName } from '../persistence/run-index-file.ts';
 import { codexRuntimeControlsFor, codexUsesBuiltInWeb } from './codex-runtime.ts';
-import { NativeProcess, probe, type MacSolveBinding } from './process.ts';
-import { ProviderError, sandboxStartup } from './types.ts';
+import { NativeProcess, startupProbe, type MacSolveBinding } from './process.ts';
+import { ProviderError, SandboxUnavailableError, sandboxRefused } from './types.ts';
 import { VerificationProofSetupError } from '../launch/verification-scratch.ts';
 import type { VerificationToolchain } from '../launch/verification-toolchain.ts';
 
@@ -618,43 +618,43 @@ export async function checkCodexSandbox(
   });
   try {
     const port = (server.address() as net.AddressInfo).port;
-    const output = await withMacProbeJob((solveDirectory) =>
-      probe(
-        {
-          binary,
-          solveDirectory,
-          macBinding: locations.macBinding,
-          args: [
-            'sandbox',
-            ...args,
-            '-P',
-            codexSolvePermissionProfile,
-            '-C',
-            cwd,
-            '--',
-            // The standalone Codex process reloads configuration. Give our own
-            // absolute Node probe a clean environment even if that config changes.
-            ...(process.platform === 'darwin' ? ['/usr/bin/env', '-i', 'NODE_DISABLE_COMPILE_CACHE=1'] : []),
-            process.execPath,
-            '-e',
-            sandboxProbeScript,
-            nonce,
-            cwd,
-            sentinel,
-            String(port),
-          ],
+    const started = await withMacProbeJob((solveDirectory) =>
+      startupProbe({
+        binary,
+        solveDirectory,
+        macBinding: locations.macBinding,
+        args: [
+          'sandbox',
+          ...args,
+          '-P',
+          codexSolvePermissionProfile,
+          '-C',
           cwd,
-          env: environment,
-          signal,
-        },
-        'unsupported_capability',
-        codexSandboxStartup
-      )
-    ).catch((error) => {
-      // #192: the sandbox did not start at all (a host that refuses bubblewrap's user or network namespace).
-      // The caller may then run the solve without computation; a sandbox that starts but leaks still fails closed.
-      throw error instanceof ProviderError && error.detail === codexSandboxStartup ? sandboxStartup(error) : error;
-    });
+          '--',
+          // The standalone Codex process reloads configuration. Give our own
+          // absolute Node probe a clean environment even if that config changes.
+          ...(process.platform === 'darwin' ? ['/usr/bin/env', '-i', 'NODE_DISABLE_COMPILE_CACHE=1'] : []),
+          process.execPath,
+          '-e',
+          sandboxProbeScript,
+          nonce,
+          cwd,
+          sentinel,
+          String(port),
+        ],
+        cwd,
+        env: environment,
+        signal,
+      })
+    );
+    if (started.exitCode !== 0)
+      // #192: a host that refuses bubblewrap's user or network namespace, recognized by name, cannot sandbox at all; the
+      // caller may then run the solve without computation. Any other failure to start, like a sandbox that starts but
+      // leaks, fails closed.
+      throw sandboxRefused(started.stderr)
+        ? new SandboxUnavailableError(codexSandboxStartup)
+        : new ProviderError('unsupported_capability', codexSandboxStartup);
+    const output = started.stdout;
     let observed: Record<string, unknown> | null = null;
     try {
       observed = JSON.parse(output.trim().split('\n').at(-1) ?? '');

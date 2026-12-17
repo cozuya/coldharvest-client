@@ -1465,6 +1465,47 @@ test('Claude: missing sandbox prerequisites make the solve sandbox unavailable',
   assert.match(answer.available ? '' : answer.detail, /native sandbox prerequisites \(sandbox\.failIfUnavailable\)$/);
 });
 
+test('Codex: only a named host refusal makes the solve sandbox unavailable; any other startup failure fails closed', {
+  skip: !supportsNativeComputation(),
+}, async () => {
+  const f = await emptyCommandFixture();
+  // A configuration error is not a host that cannot sandbox: the solve must not quietly lose its computation.
+  f.scenario.sandboxMode = 'startup_error';
+  await f.setScenario();
+  await assert.rejects(
+    f.executor.solveSandbox(f.request, signal()),
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      !(error instanceof SandboxUnavailableError) &&
+      error.kind === 'unsupported_capability' &&
+      /native sandbox startup \(codex sandbox\)$/.test(error.detail ?? '')
+  );
+  // AppArmor's refusal of the uid map (Ubuntu 24.04) is named, and is.
+  f.scenario.sandboxMode = 'startup_failure';
+  await f.setScenario();
+  assert.deepEqual(await f.executor.solveSandbox(f.request, signal()), {
+    available: false,
+    detail: 'Codex 0.164.0: missing or mismatched native sandbox startup (codex sandbox)',
+  });
+});
+
+test('Claude: an error that does not name the sandbox prerequisites fails closed; the named one in the result counts', {
+  skip: !supportsNativeComputation(),
+}, async () => {
+  const f = await emptyCommandFixture(undefined, 'anthropic');
+  f.scenario.sandboxMode = 'execution_error';
+  await f.setScenario();
+  await assert.rejects(
+    f.executor.solveSandbox(f.request, signal()),
+    (error: unknown) => error instanceof ProviderError && !(error instanceof SandboxUnavailableError)
+  );
+  f.scenario.sandboxMode = 'unavailable_result';
+  await f.setScenario();
+  const answer = await f.executor.solveSandbox(f.request, signal());
+  assert.equal(answer.available, false);
+  assert.match(answer.available ? '' : answer.detail, /native sandbox prerequisites \(sandbox\.failIfUnavailable\)$/);
+});
+
 test('a Claude solve whose binary disappears after the sandbox check saves a pre-spawn rejection', {
   skip: !supportsNativeComputation(),
 }, async () => {

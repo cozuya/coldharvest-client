@@ -63,15 +63,29 @@ fresh scratch directory separate from private evidence, after non-inference sand
 uploaded as the go-v1.4 computation log; critiques receive that evidence in contract order (C05).
 #192: before a solve whose profile authorizes computation is prepared, the client runs that solve's own readiness
 (harness, sign-in, configuration and the sandbox under the real permission profile) in a disposable directory, once
-per provider and command. When the sandbox cannot start at all (Codex's `codex sandbox` exits at startup, as bubblewrap
-does where user or network namespaces are refused, for example under Ubuntu 24.04's AppArmor restriction; or Claude
-Code reports its sandbox prerequisites missing), the solve runs without computation: its request profile authorizes
+per provider and command. When the sandbox cannot start at all, as recognized by name (`codex sandbox` exits at startup with
+bubblewrap reporting that the host refuses its user or network namespace, its uid map, for example under Ubuntu
+24.04's AppArmor restriction, or its /proc mount; or Claude Code names its sandbox prerequisites missing), the solve
+runs without computation: its request profile authorizes
 none, it is an inline solve with no computation instructions, and its preparation records
 `computationOff: sandbox_unavailable`, so a resume or retry keeps the choice. The pinned profile and the digest the
 service binds are unchanged, and the delivered observation carries no computation record; on a go-v2.60 plan or later
-it carries `computationOff: sandbox_unavailable`, which the service records for the run page. A sandbox that starts but
-does not confine (network or filesystem) still fails closed, and the sandbox is never bypassed. The command says so
+it carries `computationOff: sandbox_unavailable`, which the service records for the run page. Any other startup failure (a
+configuration error, a missing binary, an unnamed error) and a sandbox that starts but does not confine (network or
+filesystem) still fail closed, and the sandbox is never bypassed. The command says so
 when the solve starts, and the end card shows `Computation: none … (sandbox unavailable on this machine)`.
+
+#192 W8: `go --yes` and `go --json` never prompt, in a terminal or not, since whoever answers there may not be the
+person. What only the person decides stops the command (`needs_terms`, `needs_provider`, with `action: ask_human` in
+the `--json` summary); `--yes` fills the rest of setup with stated defaults, and only `--accept-terms` accepts the
+terms. `login --no-wait` creates the sign-in, prints its link and code (with `--json`, one line
+`{action: 'ask_human', url, userCode, expiresAt}`), keeps it pending and exits; a plain `login` polls that same code
+at once and then until its original expiry, as issued (a retained guest does not discard it), and a handed-off code
+that expired is reported without starting another. A `login` that hands a sign-in off (`--no-wait`, `--json`) or
+finishes one asks nothing either: its contribution consent and setup are left for `go`.
+`logout` first ends the session on the server when the service supports it (go-v2.62 `sessionRevoke`), best effort:
+when it cannot, the local sign-out still completes and says the server session could not be ended.
+
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and
 synced it at the next start (C06); never-answered stayed off. `go` does not prompt. The

@@ -56,6 +56,7 @@ import {
   supportsResultHeadline,
   supportsVerificationBackTranslation,
   supportsFidelityLabel,
+  supportsSessionRevoke,
   supportsSpendMinimum,
   runPreviewText,
   type NoveltyCheck,
@@ -234,7 +235,9 @@ import {
 
 export type LaunchCommand =
   | { kind: 'helpers'; subfield?: string }
-  | { kind: 'login' | 'logout' | 'setup' | 'close' | 'target' }
+  | { kind: 'logout' | 'setup' | 'close' | 'target' }
+  /** #192 W8: see `Command` in src/args.ts. */
+  | { kind: 'login'; noWait?: true; json?: true }
   | { kind: 'resume'; now?: true }
   | { kind: 'publish'; all?: boolean; draftAttemptId?: string; selector?: string; formalizer?: ClientProvider }
   | { kind: 'check'; novelty?: true; verify?: true; publish?: true }
@@ -292,6 +295,8 @@ export interface LaunchPrompts {
 export interface LaunchOptions {
   /** #192 (W5): receives the parts of `go --json`'s summary as the command reaches them. */
   readonly summary?: (part: RunSummaryPart) => void;
+  /** #192 W8: receives the browser sign-in `login --no-wait` handed to a person (no device code: that stays here). */
+  readonly handOff?: (grant: SignInHandOff) => void;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
   /** #58: the kernel release (`os.release()`), which tells WSL1 from WSL2 and native Linux. */
@@ -479,14 +484,46 @@ export async function launchCommand(
 ): Promise<number> {
   // #156 (B4): one interrupt scope spans a GO and the run that replaces it, so Ctrl+C between them stops both.
   if (!options.signal) return withInterrupt((signal) => launchCommand(command, context, { ...options, signal }));
+  // #192 W8: `go --yes` and `go --json` never ask a question, in a terminal or not: whoever answers a prompt there may
+  // not be the person (an agent working in a terminal). What only the person decides stops the command instead
+  // (`needs_terms`, `needs_provider`), and only `--accept-terms` accepts the terms. Without stdin every prompt is
+  // unavailable, as outside a terminal; the progress still renders for one, and Ctrl+C still interrupts.
+  // A `login` that hands a sign-in to a person (`--no-wait`, `--json`) asks nothing either; nor does one that finishes a
+  // handed-off sign-in (below). The contribution consent and setup are left for `go`, which stops for the person.
+  if (
+    context.stdin &&
+    ((command.kind === 'go' && (command.yes || command.json)) ||
+      (command.kind === 'login' && (command.noWait || command.json)))
+  ) {
+    const { stdin: _unasked, ...unasked } = context;
+    context = unasked;
+  }
+  // #192 W8: `login --no-wait --json` writes its human lines to stderr and one line on stdout: the sign-in a person must
+  // approve (`ask_human`), or how the command ended when it handed nothing off.
+  if (command.kind === 'login' && command.json && !options.handOff) {
+    let handed: SignInHandOff | null = null;
+    let code: number = EXIT.internal;
+    try {
+      code = await launchCommand(
+        command,
+        { ...context, stdout: context.stderr },
+        { ...options, handOff: (grant) => void (handed = grant) }
+      );
+    } finally {
+      context.stdout.write(
+        `${JSON.stringify(handed ? { action: 'ask_human', ...(handed as SignInHandOff) } : { outcome: code === EXIT.ok ? 'signed_in' : 'failed', exitCode: code })}\n`
+      );
+    }
+    return code;
+  }
   // #192 (W5): `go --json` writes its human progress to stderr and ends with one summary line on stdout, whatever the
   // outcome. A failure that escapes the command is summarized as failed before it is reported as usual.
   if (command.kind === 'go' && command.json && !options.summary) {
     const parts: RunSummaryPart = {};
     const write = (code: number) =>
       context.stdout.write(`${JSON.stringify(finalSummary(parts, code, `${context.commandName} login`))}\n`);
-    // Interactive only when stdout is a terminal too: with it redirected (`| jq`, `> summary.json`) nothing prompts,
-    // and no confirmed install or sign-in can write into the summary's stream.
+    // The progress renders for a terminal only when stdout is one too: with it redirected (`| jq`, `> summary.json`)
+    // it is plain lines. Nothing prompts either way (above).
     const progress: OutputStream = context.stdout.isTTY
       ? context.stderr
       : {
@@ -523,6 +560,13 @@ export async function launchCommand(
     return EXIT.interrupted;
   }
   return launchOnce({ kind: 'run', target: next.run, fresh: false }, context, options, {}, next);
+}
+
+/** #192 W8: a browser sign-in handed to a person to approve: its link, its code and when it expires. */
+export interface SignInHandOff {
+  readonly url: string;
+  readonly userCode: string;
+  readonly expiresAt: string;
 }
 
 /**
@@ -738,12 +782,16 @@ async function launchOnce(
    * #192: terms not yet accepted stop the command for a person to read and accept them. The summary says what they
    * accept and what becomes public, never a command that accepts for them.
    */
+  /** #192 W8: what a retry of `go` without `--yes` also needs, since setup outside a terminal is `--yes`'s. */
+  const setupNeedsYes =
+    'Setup without a terminal also needs --yes, which fills the rest of setup with stated defaults.';
   const needsTerms = () =>
     summary({
       outcome: 'needs_terms',
       action: 'ask_human',
       message:
-        'A person must read and accept the ColdHarvest Terms of Use and contribution policy before anything runs. Ask them; do not accept on their behalf.',
+        'A person must read and accept the ColdHarvest Terms of Use and contribution policy before anything runs. Ask them; do not accept on their behalf.' +
+        (command.kind === 'go' && !command.yes ? ' ' + setupNeedsYes : ''),
       terms: {
         url: 'https://coldharvest.io/terms',
         version: termsVersion(context.profile),
@@ -809,7 +857,7 @@ async function launchOnce(
    * provider access is the saved choice or the providers named with `--provider` (never one `--yes` picks; with
    * neither, or a chosen one not installed, setup stops for a person); the launch default work type and every field
    * are stated defaults. Nothing is installed or signed in. The contribution consent is the terms' (`--accept-terms`),
-   * never `--yes`'s. A terminal still asks.
+   * never `--yes`'s. It asks nothing, in a terminal too (#192 W8).
    */
   const setupDefaults: string[] = [];
   const stateDefault = async (text: string) => {
@@ -948,7 +996,9 @@ async function launchOnce(
       version: context.version,
       contractRevision: researchContractRevision,
     };
-    // `logout` is local: it needs no service and works whatever the service's state.
+    // `logout` discards this machine's receipt whatever the service's state. go-v2.62: it first asks the service to end
+    // that session, once and best effort, so a receipt left behind stops working at once; any failure to do so still
+    // signs out here, and says so.
     if (command.kind === 'logout') {
       const active = await accounts.active();
       const guest = await accounts.guestState();
@@ -965,13 +1015,43 @@ async function launchOnce(
         }
         confirmedGuestReceipt = active.receipt;
       }
-      await accounts.logout(confirmedGuestReceipt);
+      const receipt = active?.receipt ?? null;
+      let ended: 'ended' | 'already' | 'unknown' | null = null;
+      if (receipt && supportsSessionRevoke(client.contractRevision)) {
+        try {
+          const reply = await new LaunchService(context.profile, options.httpClient).call(
+            'sessionRevoke',
+            {},
+            { protocol: 'go-v2', client },
+            receipt,
+            signal
+          );
+          ended = reply.alreadyEnded ? 'already' : 'ended';
+        } catch (error) {
+          signal.throwIfAborted();
+          // A receipt the service no longer accepts cannot be used again; anything else (an older service, a
+          // maintenance window, no connection) leaves the session to expire on its own.
+          ended =
+            error instanceof LaunchServiceError &&
+            ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'AUTH_REVOKED'].includes(error.code)
+              ? 'already'
+              : 'unknown';
+        }
+      }
+      await accounts.logout(confirmedGuestReceipt, receipt);
       await ui.line(
         `${releaseBuild ? 'Signed out' : 'Local development receipt removed'}. Provider credentials and retained research remain on this machine.`
       );
-      await ui.line(
-        'The server has no receipt-revocation endpoint in this contract. Pending uploads require the original account.'
-      );
+      if (ended === 'ended') await ui.line('The server ended this session.');
+      else if (ended === 'already') await ui.line('The server session had already ended.');
+      else if (ended === 'unknown')
+        await ui.line(
+          'The server session could not be ended now' +
+            (active?.validUntil
+              ? `; unless used again, it expires at ${active.validUntil}.`
+              : '; it expires on its own.')
+        );
+      if (receipt) await ui.line('Pending uploads require the original account.');
       return EXIT.ok;
     }
     const service = new LaunchService(
@@ -1042,7 +1122,10 @@ async function launchOnce(
     /**
      * `ch login` (and the sign-in it starts): saves the account, reports it and returns it.
      */
-    const signIn = async (): Promise<LaunchAccount> => {
+    // #192 W8: why a sign-in returned no account: handed to a person to approve, or its handed-off code expired.
+    let signInStop: 'handed_off' | 'expired' | null = null;
+    const noWait = command.kind === 'login' && command.noWait === true;
+    const signIn = async (): Promise<LaunchAccount | null> => {
       signingIn = true;
       // A pending request is replayed exactly as it was first sent, with the identity of the build that
       // sent it. If the service refuses that replay for good (the session it created has expired or was
@@ -1062,7 +1145,7 @@ async function launchOnce(
           throw error;
         }
       };
-      const login = async () => {
+      const login = async (): Promise<LaunchAccount | null> => {
         let guest = await accounts.guestState();
         if (guest && !guest.participantId) {
           // A guest enrollment the service is refusing for now (a request budget, or a hosted service with no
@@ -1262,12 +1345,39 @@ async function launchOnce(
         let began = Boolean(authorization);
         for (let start = 0; start < 2; start++) {
           const attempt = await accounts.loginAttempt(client, guestReceipt);
-          if (authorization && retainedGuest && !guest?.claim && browser.claimGuestId !== retainedGuest.accountId) {
+          // A grant handed to a person was issued as it is: without the guest when its proof was refused then.
+          if (
+            authorization &&
+            retainedGuest &&
+            !guest?.claim &&
+            !browser.handedOff &&
+            browser.claimGuestId !== retainedGuest.accountId
+          ) {
             await accounts.saveAuthorization(null, authorization.deviceCode, attempt.idempotencyKey);
             authorization = null;
             await ui.line(
               'The previous browser approval predates guest attachment. Approve a new sign-in to attach this install’s research.'
             );
+          }
+          if (authorization) {
+            // #192 W8: a pending grant keeps the expiry it was issued with. One handed to a person that expired meanwhile
+            // is not replaced by a new code nobody would see: only another sign-in that does not wait starts one.
+            const issued = await accounts.browserAuthorization();
+            const expired = issued.expiresAt !== null && Date.parse(issued.expiresAt) <= Date.now();
+            if (expired || (noWait && issued.expiresAt === null)) {
+              await accounts.saveAuthorization(null, authorization.deviceCode, attempt.idempotencyKey);
+              const code = authorization.userCode;
+              authorization = null;
+              if (expired && issued.handedOff && !noWait) {
+                await ui.line(
+                  `The sign-in code ${code} expired at ${issued.expiresAt} before it was approved. Nothing was signed in; run ${name} login --no-wait to hand over a new code, or ${name} login to sign in here.`
+                );
+                signInStop = 'expired';
+                return null;
+              }
+              if (expired)
+                await ui.line(`The sign-in code ${code} expired before it was approved. Starting a new sign-in.`);
+            }
           }
           if (!authorization) {
             const begin = (receipt: string | null) =>
@@ -1334,9 +1444,34 @@ async function launchOnce(
               ? 'If creating a new account, enter this code during signup. Signing in to an existing account also attaches this install’s guest research.'
               : 'Approve research access in the browser.'
           );
-          const deadline = Date.now() + authorization.expiresIn * 1000;
+          // The grant's own expiry, as recorded when it was issued (a grant from an earlier build: counted from now).
+          const issued = await accounts.browserAuthorization();
+          const expiresAt =
+            issued.pending?.deviceCode === authorization.deviceCode && issued.expiresAt
+              ? issued.expiresAt
+              : new Date(Date.now() + authorization.expiresIn * 1000).toISOString();
+          if (noWait) {
+            // #192 W8: kept pending for a later plain `login`, which polls this same code until that expiry.
+            await accounts.handOffAuthorization(authorization.deviceCode);
+            await ui.line(
+              `The code expires at ${expiresAt}. Once it is approved, run ${name} login to finish signing in.`
+            );
+            options.handOff?.({
+              url: authorization.verificationUriComplete,
+              userCode: authorization.userCode,
+              expiresAt,
+            });
+            signInStop = 'handed_off';
+            return null;
+          }
+          const deadline = Date.parse(expiresAt);
           let interval = authorization.interval;
+          // A handed-off grant may have been approved long ago: its first poll goes at once. Every later one waits the
+          // interval the service last asked for. No wait outlasts the grant.
+          let first = issued.handedOff;
           while (Date.now() < deadline) {
+            const pause = first ? 0 : Math.min(interval * 1000, Math.max(0, deadline - Date.now()));
+            first = false;
             await new Promise<void>((resolve, reject) => {
               const abort = () => {
                 clearTimeout(timer);
@@ -1345,10 +1480,11 @@ async function launchOnce(
               const timer = setTimeout(() => {
                 signal.removeEventListener('abort', abort);
                 resolve();
-              }, interval * 1000);
+              }, pause);
               signal.addEventListener('abort', abort, { once: true });
               if (signal.aborted) abort();
             });
+            if (Date.now() >= deadline) break;
             const result = await service
               .call(
                 'accountLogin',
@@ -1383,12 +1519,25 @@ async function launchOnce(
           }
           // Do not erase a newer terminal's grant.
           await accounts.saveAuthorization(null, authorization.deviceCode, attempt.idempotencyKey);
+          const code = authorization.userCode;
           authorization = null;
+          // #192 W8: a code handed to a person is not followed by a new one nobody would see.
+          if (issued.handedOff) {
+            await ui.line(
+              `The sign-in code ${code} expired before it was approved. Nothing was signed in; run ${name} login --no-wait to hand over a new code, or ${name} login to sign in here.`
+            );
+            signInStop = 'expired';
+            return null;
+          }
           await ui.line('The authorization expired or was rejected. Starting a new browser sign-in.');
         }
         throw new LaunchServiceError('AUTH_EXPIRED');
       };
       const account = await login();
+      if (!account) {
+        signingIn = false;
+        return null;
+      }
       if (account.claimedIndexPending && account.receipt) {
         try {
           const index = indexFor(account.accountId, service, account.receipt, account.claimedGuests, true);
@@ -1425,9 +1574,13 @@ async function launchOnce(
       return account;
     };
     if (command.kind === 'login') {
+      // #192 W8: finishing a sign-in that was handed to a person asks nothing, as handing it off did: whoever is at
+      // this terminal may not be that person. Read after this command's storage checks, from the grant it finishes.
+      if ((await accounts.browserAuthorization()).handedOff) ui.stopAsking();
       // K: the guest this install used before signing in, whose answers an account with none can take over.
       const guestBefore = await accounts.retainedGuest();
       const account = await signIn();
+      if (!account) return signInStop === 'expired' ? EXIT.setup : EXIT.ok;
       // Refreshing a ready account does not repeat setup or alter its stored provider choice.
       if (ready(account)) {
         await ui.line(`Stored setup is ready. Run ${name} go to start the initial research workflow.`);
@@ -1789,6 +1942,19 @@ async function launchOnce(
       command.kind !== 'sync'
     ) {
       await ui.line(`Run ${name} setup to acknowledge the contribution policy and any funding advisory.`);
+      // #192 W8: `go --json` without `--yes` reaches here without asking: the summary says a person must accept. An
+      // acceptance given with `--accept-terms` is applied by `--yes`'s setup, so that is what is missing.
+      if (command.kind === 'go' && command.acceptTerms && !command.yes) {
+        await ui.line(
+          `--accept-terms takes effect with --yes, which also fills the rest of setup with stated defaults.`
+        );
+        summary({
+          outcome: 'needs_setup',
+          message:
+            'Setup without a terminal needs --yes: it applies --accept-terms and fills the rest of setup with stated defaults.',
+          next: null,
+        });
+      } else if (command.kind === 'go') needsTerms();
       return EXIT.setup;
     }
     if (command.kind === 'helpers') {
@@ -2583,6 +2749,17 @@ async function launchOnce(
       const routes = startRoutes(account);
       if (!routes.length) {
         await ui.line(`No providers are enabled. Run ${name} setup`);
+        // #192 W8: as `go --json` reaches here without asking, the summary says a person must choose.
+        if (command.kind === 'go')
+          summary({
+            outcome: 'needs_provider',
+            action: 'ask_human',
+            message:
+              'A person must choose which provider subscriptions ColdHarvest may use on this machine. Ask them which to use; do not choose for them.' +
+              (command.yes ? '' : ' ' + setupNeedsYes),
+            choose: goAgain(...(command.yes ? [] : ['--yes']), '--provider <provider>', '[--provider <provider>]'),
+            next: null,
+          });
         return EXIT.setup;
       }
       // Refused before anything is allocated: a started attempt keeps its routes, and one that cannot run

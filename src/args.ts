@@ -13,7 +13,10 @@ export type Command =
   | { readonly kind: 'welcome' }
   | { readonly kind: 'help' }
   | { readonly kind: 'version' }
-  | { readonly kind: 'login' | 'setup' | 'logout' }
+  | { readonly kind: 'setup' | 'logout' }
+  // #192 W8, for a sign-in without a terminal: `--no-wait` issues the browser sign-in, prints its link and code, keeps
+  // it pending and exits; a later plain `login` finishes it. `--json` (with it) prints that hand-off as one line.
+  | { readonly kind: 'login'; readonly noWait?: true; readonly json?: true }
   // `path` is exactly what the user supplied; resolving it against the invocation cwd is separate.
   // `workTypes`, `fields` and `subfields` are a one-off selection for this attempt (`--work-type KEY`,
   // `--field KEY`, `--subfield DISCIPLINE.SLUG`, each repeatable); a list is present only when its option was given.
@@ -124,6 +127,7 @@ interface Operands {
   readonly now: boolean;
   readonly json: boolean;
   readonly acceptTerms: boolean;
+  readonly noWait: boolean;
   readonly providers: readonly CommandProvider[];
   readonly formalizer?: CommandProvider;
   readonly doi?: string;
@@ -165,6 +169,7 @@ function operands(
   let now = false;
   let json = false;
   let acceptTerms = false;
+  let noWait = false;
   const providers = new Set<CommandProvider>();
   let hint: string | null = null;
   let hintFile: string | null = null;
@@ -215,9 +220,12 @@ function operands(
     } else if (command === 'check' && arg === '--publish') {
       if (publish) return 'The check command accepts --publish only once.';
       publish = true;
-    } else if (command === 'go' && arg === '--json') {
-      if (json) return 'The go command accepts --json only once.';
+    } else if ((command === 'go' || command === 'login') && arg === '--json') {
+      if (json) return `The ${command} command accepts --json only once.`;
       json = true;
+    } else if (command === 'login' && arg === '--no-wait') {
+      if (noWait) return 'The login command accepts --no-wait only once.';
+      noWait = true;
     } else if (command === 'go' && arg === '--accept-terms') {
       if (acceptTerms) return 'The go command accepts --accept-terms only once.';
       acceptTerms = true;
@@ -294,6 +302,7 @@ function operands(
     now,
     json,
     acceptTerms,
+    noWait,
     providers: [...providers],
     workTypes: [...selection['--work-type']],
     fields: [...selection['--field']],
@@ -364,6 +373,7 @@ function commandFor(
     now,
     json,
     acceptTerms,
+    noWait,
     providers,
     formalizer,
     doi,
@@ -377,6 +387,9 @@ function commandFor(
   if (emptyPath(path)) return fail(`\`${first} --path\` needs a non-empty directory.`);
   switch (first) {
     case 'login':
+      if (positionals.length) return fail('`login` takes no arguments.');
+      if (json && !noWait) return fail('`login --json` is only for a sign-in that does not wait (--no-wait).');
+      return ok({ kind: 'login', ...(noWait && { noWait: true as const }), ...(json && { json: true as const }) });
     case 'setup':
     case 'logout':
       if (positionals.length) return fail(`\`${first}\` takes no arguments.`);

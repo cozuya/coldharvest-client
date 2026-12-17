@@ -83,6 +83,9 @@ export function presentHelp(context: CliContext): void {
     context.profile.kind === 'release'
       ? '  login                Sign in with your ColdHarvest account (browser device flow).'
       : '  login                Save an explicit local-development receipt/settings.',
+    '  login --no-wait [--json]',
+    '                       Print the sign-in link and code and exit without waiting; once the code is',
+    '                       approved, run login again to finish. --json prints them as one JSON line.',
     '  setup                Configure provider modes, default, keys and disclosures.',
     '  logout               Remove the local receipt; retain keys and research.',
     '  go [path]            Select, check novelty, solve independently and critique.',
@@ -93,6 +96,12 @@ export function presentHelp(context: CliContext): void {
     '                       narrows its field to the subfields named; other fields count whole.',
     '                       It starts the top-ranked candidate at once; --choose asks first when',
     '                       prompts are interactive (Start, or Show other candidates).',
+    '                       Non-interactive use (scripts, CI, agents): with --yes or --json it asks',
+    '                       nothing, even in a terminal. --yes fills missing setup with stated defaults;',
+    '                       it never accepts the Terms or chooses providers. --provider openai|anthropic',
+    '                       (repeatable) names them. --accept-terms accepts the Terms and public research',
+    '                       for the person running it: pass it only when they have agreed.',
+    '                       --json ends with one JSON summary.',
     '  run <CH-number or problem ID> [--fresh] [--yes] [--hint <text>] [--hint-file <path>]',
     '                       Solve the catalog problem you name, here: any number in the catalog. It first',
     '                       says whether your current models already tried it, and warns if it is rated 5',

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
-import { completionRecordSchema, failureRecordSchema } from '@coldharvest/contracts/go-v2';
+import { completionRecordSchema, failureRecordSchema, researchContractRevision } from '@coldharvest/contracts/go-v2';
 import { LaunchServiceError } from '../../src/launch/service.ts';
 import { LaunchTaskError, runLaunchTask, type LaunchTaskOptions } from '../../src/launch/task.ts';
 import { SubscriptionExecutor } from '../../src/providers/subscription.ts';
@@ -102,7 +102,7 @@ test('a scout is prepared, dispatched, run and delivered; its screen follows and
       const [stored, ...others] = await telemetry.find().toArray();
       assert.deepEqual(others, []);
       assert.equal(stored.taskId, scout.id);
-      assert.equal(stored.contractRevision, 'go-v2.61');
+      assert.equal(stored.contractRevision, researchContractRevision);
       assert.equal(stored.harness.name, 'codex');
       assert.equal(stored.toolCalls.observed, 3);
       const calls = await f.collection('telemetry_tool_calls').find({ executionId: stored.executionId }).toArray();

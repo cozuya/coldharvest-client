@@ -205,6 +205,11 @@ test('WSL blocks writes on drive mounts and allows redirected read-only help', {
   const summary = JSON.parse(json.stdout);
   assert.deepEqual([summary.outcome, summary.exitCode, summary.next], ['needs_setup', EXIT.setup, null]);
   assert.match(summary.message, /WSL Linux filesystem.*Change to a Linux directory/);
+  // #192 W8: so does `login --no-wait --json`, with how the command ended.
+  const login = run(home, ['login', '--no-wait', '--json'], [mountedDrives, mountedCwd], env);
+  assert.equal(login.status, EXIT.setup, login.stderr);
+  assert.deepEqual(JSON.parse(login.stdout), { outcome: 'failed', exitCode: EXIT.setup });
+  assert.match(login.stderr, /Change to a Linux directory/);
   const help = run(home, ['--help'], [mountedDrives, mountedCwd], env);
   assert.equal(help.status, EXIT.ok, help.stderr);
   assert.match(help.stderr, /WSL Linux filesystem/);

@@ -182,7 +182,8 @@ const forOperation = (error: LaunchServiceError, operation: ResearchOperation) =
  * many times; a longer wait, or a refusal after the last try, reaches the caller. Never a tight loop.
  */
 /** go-v2.53 (#162): reads a command can do without; they are never retried or announced (`send`). */
-const advisoryOperations: ReadonlySet<string> = new Set(['readStageEstimates']);
+// go-v2.62: `logout` ends its session once, best effort: a refused budget is an answer, not a wait.
+const advisoryOperations: ReadonlySet<string> = new Set(['readStageEstimates', 'sessionRevoke']);
 export const throttleLimits = Object.freeze({ waitSeconds: 60, retries: 3 });
 /**
  * The seconds a refused request budget asks to wait, or null for any other reply: RATE_LIMITED (go-v2.25), or the

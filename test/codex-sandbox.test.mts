@@ -28,7 +28,7 @@ import {
   retireRuntime,
 } from '../src/providers/claude-sandbox.ts';
 import { codexRuntimeControls } from '../src/providers/codex-runtime.ts';
-import { ProviderError } from '../src/providers/types.ts';
+import { ProviderError, sandboxRefused } from '../src/providers/types.ts';
 import { runIndexData, runIndexLink, runIndexLockName, runIndexName } from '../src/persistence/run-index-file.ts';
 
 const locations = {
@@ -1064,4 +1064,37 @@ test('#192: a Codex home that cannot be written is named before Codex starts; a 
   await checkCodexHome({ HOME: home, CODEX_HOME: path.join(writable, 'codex') });
   await fs.chmod(home, 0o700);
   await checkCodexHome({ HOME: home });
+});
+
+test('#192: only bubblewrap naming a host refusal counts as a sandbox that cannot start', () => {
+  for (const refused of [
+    // Unprivileged user namespaces off (a kernel setting), in the wording of older and newer bubblewrap.
+    'bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces.',
+    'bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.',
+    'bwrap: Creating new namespace failed: Operation not permitted',
+    // Ubuntu 24.04's AppArmor restriction.
+    'bwrap: setting up uid map: Permission denied',
+    // A container that refuses the network namespace or the /proc mount.
+    'bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted',
+    'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted',
+    "bwrap: Can't mount proc on /newroot/proc: Operation not permitted",
+    // Wherever Codex prints it.
+    '2026-12-16T21:00:00Z ERROR codex: sandbox: bwrap: setting up uid map: Permission denied\n',
+  ])
+    assert.equal(sandboxRefused(refused), true, refused);
+  for (const other of [
+    '',
+    'Error: failed to load configuration: Permission denied (os error 13)',
+    'bwrap: execvp /usr/bin/node: No such file or directory',
+    'bwrap: Unknown option --foo',
+    "bwrap: Can't find source path /missing: No such file or directory",
+    'sandbox required but unavailable',
+    'error: No permissions to create a new namespace',
+    // The same operations failing for a reason that is not the host refusing them: these fail closed.
+    'bwrap: Creating new namespace failed: Cannot allocate memory',
+    "bwrap: Can't mount proc on /newroot/proc: No such file or directory",
+    'bwrap: setting up uid map: Invalid argument',
+    'bwrap: loopback: Failed RTM_NEWADDR: No buffer space available',
+  ])
+    assert.equal(sandboxRefused(other), false, other);
 });

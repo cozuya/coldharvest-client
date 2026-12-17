@@ -9,6 +9,7 @@ import type { CliContext } from '../../src/context.ts';
 import { EXIT } from '../../src/exit-codes.ts';
 import { LaunchAccounts } from '../../src/launch/accounts.ts';
 import { LaunchJournal, launchJournalRoot } from '../../src/launch/journal.ts';
+import { LaunchService, LaunchServiceError } from '../../src/launch/service.ts';
 import { LOCAL_DEVELOPMENT } from '../../src/profile.ts';
 import type { SetupPrompts } from '../../src/workflow/setup.ts';
 import { withLaunchCoupled, type LaunchFixture } from '../helpers/launch-coupled.mts';
@@ -113,9 +114,16 @@ test('the installed commands run on go-v2: login, setup, go, run --fresh, resume
     assert.equal(noMatch.code, EXIT.ok, noMatch.stdout);
     assert.match(noMatch.stdout, /Nothing to verify/);
     assert.equal((await c.ch('run', '7', '--bogus')).code, EXIT.usage);
+    // go-v2.62: logout ends the session on the server too, so the receipt it discarded is refused from then on.
+    const receipt = (await c.accounts.active())!.receipt!;
     const out = await c.ch('logout');
     assert.match(out.stdout, /Local development receipt removed\./);
+    assert.match(out.stdout, /The server ended this session\./);
     assert.equal(await c.accounts.active(), null);
+    await assert.rejects(
+      new LaunchService(LOCAL_DEVELOPMENT, f.http).call('session', {}, undefined, receipt, f.signal),
+      (error: unknown) => error instanceof LaunchServiceError && error.code === 'AUTH_REVOKED'
+    );
     await fs.access(path.join(f.scratch, 'state'));
   });
 });

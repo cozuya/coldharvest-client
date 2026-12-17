@@ -133,8 +133,9 @@ This is a restrictive POSIX/WSL file fallback: owned 0700 directory, owned 0600 
 no final symlink/hardlinks, bounded validation, queued atomic writes, file and directory sync.
 Native Windows fails closed until an appropriate credential facility/ACL implementation exists.
 Failed staged writes/locks require reconciliation; never erase them to retry unknown work.
-Logout clears the local receipt and keeps keys/research. There is no server receipt-revocation route
-in this contract. Pending uploads still require their original account.
+Logout first asks the service to end its session (go-v2.62 `sessionRevoke`, once and best effort), then clears the
+local receipt and keeps keys/research. If the service cannot be reached or does not offer that, logout still completes
+and says the session could not be ended. Pending uploads still require their original account.
 
 The first-workflow helper persists the exact request before sending, carries only intentional
 settings plus base revision, and durably pins the authoritative response/plan before continuing.
@@ -2218,9 +2219,10 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `e2d035331245d3e192e85687d5b011b03cd47fb0`, tree
-`1222560c5c3785276f3bee4682239a715956d71a` (go-v2.61: new attempts and guests say whether they were started from a
-terminal, and an operator switch can refuse the others, #192). The previous pins were
+The current launch coupled pin is server `6eb33a1533a56be69660f39751d11804203b8f5e`, tree
+`650a1f4aaf99afbdcddbccebac4e20cfdf3310e9` (go-v2.62: `logout` ends its own session on the server, #192). The previous
+pins were `e2d035331245d3e192e85687d5b011b03cd47fb0` (go-v2.61: new attempts and guests say whether they were started
+from a terminal, and an operator switch can refuse the others, #192),
 `56ee708adcd53f3dec9426b8f68aed10ac49f460` (go-v2.60: a solve authorized to compute reports that it ran without
 computation where the sandbox cannot start, #192), `36645eb303a337fbd442e8faca8455c1ff993d10`
 (go-v2.59: shared run history, prior human suggestions), `0ca0e92a62cb2bb3f6f8dc4459dda47ca34e5678` (go-v2.58: `go --subfield`, #189),

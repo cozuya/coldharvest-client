@@ -662,23 +662,26 @@ export class ProviderError extends Error {
 /** An explicit in-band provider rejection, distinct from a client-enforced budget stop. */
 export class ProviderResponseError extends ProviderError {}
 /**
- * #192: the computation sandbox cannot be started on this host (one that refuses the user or network namespace
- * bubblewrap needs, such as Ubuntu 24.04 with its AppArmor restriction, or Claude Code's sandbox prerequisites
- * missing). A sandbox that starts but does not confine is not
- * this: that still fails closed as a mismatched control.
+ * #192: the computation sandbox cannot be started on this host, as recognized by name: bubblewrap refused the user or
+ * network namespace it needs (see {@link sandboxRefused}), or Claude Code reported its sandbox prerequisites missing.
+ * Any other startup failure is not this, and neither is a sandbox that starts but does not confine: both still fail
+ * closed.
  */
 export class SandboxUnavailableError extends ProviderError {
   constructor(detail: string, observedAt = Date.now()) {
     super('unsupported_capability', detail, observedAt);
   }
 }
-/** A capability failure of the sandbox's startup, as a {@link SandboxUnavailableError}; any other error unchanged. */
-export function sandboxStartup(error: unknown): unknown {
-  return error instanceof ProviderError &&
-    error.kind === 'unsupported_capability' &&
-    !(error instanceof SandboxUnavailableError)
-    ? new SandboxUnavailableError(error.detail ?? 'native sandbox startup', error.observedAt)
-    : error;
+/**
+ * Whether a sandbox's failed startup output names a host that refuses what bubblewrap needs: an unprivileged user
+ * namespace (a kernel setting, or Ubuntu 24.04's AppArmor restriction, which refuses the uid map), the network namespace
+ * for a denied network, or the /proc mount inside a container. Only these say the host cannot sandbox at all; a missing
+ * binary, a configuration error, a crash or anything unrecognized is an ordinary failure.
+ */
+export function sandboxRefused(stderr: string): boolean {
+  return /\bbwrap: (?:No permissions to creat\w* (?:a )?new namespace|(?:Creating new namespace failed|setting up [ug]id map|loopback: Failed (?:to create NETLINK_ROUTE socket|RTM_NEW\w+)|Can't mount proc on \/newroot\/proc): (?:Permission denied|Operation not permitted))\b/.test(
+    stderr
+  );
 }
 /** The contract's verdict on an invalid go-v2 output: schema paths and rule names, never returned text. */
 export class LaunchOutputError extends ProviderError {

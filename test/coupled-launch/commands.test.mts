@@ -1875,6 +1875,20 @@ test('#192: go --yes without a terminal stops for a person: an account’s new c
     );
     assert.equal(terms.summary.terms.contributionPolicy, LAUNCH_CONTRIBUTION_VERSION);
     assert.doesNotMatch(terms.output, /accept-terms/);
+    // #192 W8: `--json` alone asks nothing either, and its summary says the same.
+    const jsonOnly = await summarized({ kind: 'go', path: null, json: true });
+    assert.equal(jsonOnly.code, EXIT.setup, jsonOnly.output);
+    assert.deepEqual(
+      [jsonOnly.summary.outcome, jsonOnly.summary.action, jsonOnly.summary.next],
+      ['needs_terms', 'ask_human', null]
+    );
+    // Setup without a terminal is `--yes`'s: the summary says the retry needs it, and an acceptance given without it
+    // is not mistaken for a missing one.
+    assert.match(jsonOnly.summary.message, /also needs --yes/);
+    const acceptedOnly = await summarized({ kind: 'go', path: null, json: true, acceptTerms: true });
+    assert.equal(acceptedOnly.code, EXIT.setup, acceptedOnly.output);
+    assert.deepEqual([acceptedOnly.summary.outcome, acceptedOnly.summary.next], ['needs_setup', null]);
+    assert.match(acceptedOnly.summary.message, /needs --yes: it applies --accept-terms/);
     // Accepted, but naming one provider where this machine is set up with both: nothing is changed or started.
     const differs = await summarized({
       kind: 'go',

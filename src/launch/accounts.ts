@@ -85,6 +85,15 @@ const stateSchema = z
       .optional(),
     authorization: accountAuthorizationResponseSchema.nullable().optional(),
     authorizationClaimGuestId: idSchema.nullable().optional(),
+    /**
+     * #192 W8: when the pending browser sign-in was issued, so polling it again keeps its original expiry, and whether
+     * it was handed to a person to approve (a sign-in that does not wait). It applies only to the grant with this
+     * device code; one left from an earlier grant means nothing.
+     */
+    authorizationIssued: z
+      .strictObject({ deviceCode: z.string().min(1), expiresAt: instantSchema, handedOff: z.boolean() })
+      .nullable()
+      .optional(),
     browserLogin: z.boolean().optional(),
   })
   .superRefine((state, ctx) => {
@@ -160,6 +169,17 @@ export class LaunchAccounts {
     }));
   }
   /**
+   * Every change to the state. #192 W8: the issued record of a pending grant copies its device code, so it never
+   * outlives that grant, whichever change discards it (sign-in, logout, a guest, a new grant).
+   */
+  private change(apply: (state: State) => void): Promise<void> {
+    return this.store.update((state) => {
+      apply(state);
+      if (state.authorizationIssued && state.authorizationIssued.deviceCode !== state.authorization?.deviceCode)
+        state.authorizationIssued = null;
+    });
+  }
+  /**
    * go-v2.46: every receipt and provider key this store keeps, for every account (signed out or not, the guest
    * included). Text that goes out as public research must hold none of them.
    */
@@ -171,6 +191,7 @@ export class LaunchAccounts {
       state.authorization?.deviceCode,
       state.authorization?.userCode,
       state.authorization?.verificationUriComplete,
+      state.authorizationIssued?.deviceCode,
       // A guest enrollment or login still pending: its key replays the request and recovers its session.
       state.guest?.pending?.idempotencyKey,
       state.loginAttempt?.idempotencyKey,
@@ -191,7 +212,7 @@ export class LaunchAccounts {
     expectedGuestReceipt?: string | null
   ): Promise<NonNullable<State['loginAttempt']>> {
     let attempt!: NonNullable<State['loginAttempt']>;
-    await this.store.update((state) => {
+    await this.change((state) => {
       const activeGuestReceipt =
         state.active && state.active === state.guest?.participantId
           ? (state.accounts.find((value) => value.accountId === state.active)?.receipt ?? null)
@@ -209,7 +230,7 @@ export class LaunchAccounts {
    * the key is taken): replaying it could never succeed, and a new login only means a new session.
    */
   async forgetLogin(idempotencyKey: string): Promise<void> {
-    await this.store.update((state) => {
+    await this.change((state) => {
       if (state.loginAttempt?.idempotencyKey === idempotencyKey) state.loginAttempt = null;
     });
   }
@@ -234,7 +255,7 @@ export class LaunchAccounts {
   ): Promise<{ account: LaunchAccount; guestKeys: GuestKeyOutcome[] }> {
     let account!: LaunchAccount;
     let guestKeys: GuestKeyOutcome[] = [];
-    await this.store.update((state) => {
+    await this.change((state) => {
       guestKeys = [];
       if (
         state.loginAttempt?.idempotencyKey !== reply.idempotencyKey ||
@@ -285,7 +306,7 @@ export class LaunchAccounts {
   }
   /** Only an authoritative atomic index rebuild for this exact association can mark it complete. */
   async claimedIndexReady(accountId: string, expected: readonly string[]) {
-    await this.store.update((state) => {
+    await this.change((state) => {
       const account = state.accounts.find((value) => value.accountId === accountId);
       if (!account || canonicalTransportJson(account.claimedGuests ?? []) !== canonicalTransportJson(expected))
         throw new PrivateStoreError('conflict');
@@ -306,7 +327,7 @@ export class LaunchAccounts {
    */
   /** Forgets a claim the service refused before acting on it (a development server without development claims). */
   async withdrawGuestClaim(accountId: string, idempotencyKey: string) {
-    await this.store.update((state) => {
+    await this.change((state) => {
       const claim = state.guest?.claim;
       if (claim?.accountId === accountId && claim.idempotencyKey === idempotencyKey) delete state.guest!.claim;
     });
@@ -318,7 +339,7 @@ export class LaunchAccounts {
     development = false
   ) {
     let attempt: { guestParticipantId: string; guestReceipt: string; idempotencyKey: string } | null = null;
-    await this.store.update((state) => {
+    await this.change((state) => {
       if (
         state.loginAttempt?.idempotencyKey !== reply.idempotencyKey ||
         (state.authorization?.deviceCode ?? null) !== expectedDeviceCode
@@ -358,7 +379,7 @@ export class LaunchAccounts {
   }
   async activateGuest(): Promise<LaunchAccount | null> {
     let account: LaunchAccount | null = null;
-    await this.store.update((state) => {
+    await this.change((state) => {
       const existing = state.accounts.find((value) => value.accountId === state.guest?.participantId);
       if (existing?.receipt) {
         if (state.active !== existing.accountId) {
@@ -387,7 +408,7 @@ export class LaunchAccounts {
       acceptedTermsVersion?: string | undefined;
       interaction?: z.infer<typeof interactionSchema> | undefined;
     };
-    await this.store.update((state) => {
+    await this.change((state) => {
       state.guest ??= { participantId: null, pending: null };
       if (state.guest.participantId) throw new PrivateStoreError('conflict');
       state.guest.pending ??= {
@@ -401,14 +422,14 @@ export class LaunchAccounts {
     return attempt;
   }
   async forgetGuestAttempt(idempotencyKey: string) {
-    await this.store.update((state) => {
+    await this.change((state) => {
       if (state.guest?.participantId === null && state.guest.pending?.idempotencyKey === idempotencyKey)
         delete state.guest;
     });
   }
   async loggedGuestIn(reply: z.infer<typeof loginResponseSchema>) {
     let account!: LaunchAccount;
-    await this.store.update((state) => {
+    await this.change((state) => {
       if (!state.guest || state.guest.pending?.idempotencyKey !== reply.idempotencyKey)
         throw new PrivateStoreError('conflict');
       const sessionRevision = state.guest.pending.client.contractRevision;
@@ -430,10 +451,18 @@ export class LaunchAccounts {
   }
   async browserAuthorization() {
     const state = await this.store.read();
+    const issued =
+      state.authorization && state.authorizationIssued?.deviceCode === state.authorization.deviceCode
+        ? state.authorizationIssued
+        : null;
     return {
       preferred: state.browserLogin === true,
       pending: state.authorization ?? null,
       claimGuestId: state.authorizationClaimGuestId ?? null,
+      /** When the pending grant expires, if this install recorded it when the grant was issued. */
+      expiresAt: issued?.expiresAt ?? null,
+      /** Whether the pending grant was handed to a person to approve, with no command waiting for it. */
+      handedOff: issued?.handedOff === true,
     };
   }
   async saveAuthorization(
@@ -442,7 +471,7 @@ export class LaunchAccounts {
     expectedAttempt: string,
     claimGuestId: string | null = null
   ) {
-    await this.store.update((state) => {
+    await this.change((state) => {
       if (
         (state.authorization?.deviceCode ?? null) !== expectedDeviceCode ||
         state.loginAttempt?.idempotencyKey !== expectedAttempt
@@ -452,6 +481,22 @@ export class LaunchAccounts {
         throw new PrivateStoreError('conflict');
       state.authorization = authorization;
       state.authorizationClaimGuestId = authorization ? claimGuestId : null;
+      // A new grant's expiry counts from its issue, here; a later poll keeps it.
+      state.authorizationIssued = authorization
+        ? {
+            deviceCode: authorization.deviceCode,
+            expiresAt: new Date(Date.now() + authorization.expiresIn * 1000).toISOString(),
+            handedOff: false,
+          }
+        : null;
+    });
+  }
+  /** #192 W8: this pending grant was handed to a person to approve; the command that issued it did not wait. */
+  async handOffAuthorization(deviceCode: string) {
+    await this.change((state) => {
+      if (state.authorization?.deviceCode !== deviceCode || state.authorizationIssued?.deviceCode !== deviceCode)
+        throw new PrivateStoreError('conflict');
+      state.authorizationIssued.handedOff = true;
     });
   }
   /**
@@ -459,7 +504,7 @@ export class LaunchAccounts {
    * result for it. Nothing else of the account changes; an account that is gone or claimed keeps nothing.
    */
   async recordModelAccess(accountId: string, entry: ModelAccessEntry): Promise<void> {
-    await this.store.update((state) => {
+    await this.change((state) => {
       const account = state.accounts.find((value) => value.accountId === accountId);
       if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
       account.modelAccess = withModelAccess(account.modelAccess, entry);
@@ -473,7 +518,7 @@ export class LaunchAccounts {
     receipt?: LaunchAccount['receipt']
   ): Promise<LaunchAccount> {
     let updated!: LaunchAccount;
-    await this.store.update((state) => {
+    await this.change((state) => {
       const account = state.accounts.find((value) => value.accountId === accountId);
       if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
       if (receipt !== undefined && account.receipt !== receipt) throw new PrivateStoreError('conflict');
@@ -509,7 +554,7 @@ export class LaunchAccounts {
     receipt: LaunchAccount['receipt']
   ): Promise<LaunchAccount> {
     let updated!: LaunchAccount;
-    await this.store.update((state) => {
+    await this.change((state) => {
       const account = state.accounts.find((value) => value.accountId === accountId);
       if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
       if (account.receipt === receipt) {
@@ -520,13 +565,15 @@ export class LaunchAccounts {
     });
     return updated;
   }
-  async logout(confirmedGuestReceipt: string | null = null): Promise<void> {
-    await this.store.update((state) => {
+  /** `expectedReceipt`: the active receipt the command read (and asked the service to end); another sign-in since conflicts. */
+  async logout(confirmedGuestReceipt: string | null = null, expectedReceipt?: string | null): Promise<void> {
+    await this.change((state) => {
       const account = state.accounts.find((value) => value.accountId === state.active);
       const activeGuest = account && account.accountId === state.guest?.participantId;
       if (
         (activeGuest && account.receipt !== confirmedGuestReceipt) ||
-        (confirmedGuestReceipt !== null && (!activeGuest || account.receipt !== confirmedGuestReceipt))
+        (confirmedGuestReceipt !== null && (!activeGuest || account.receipt !== confirmedGuestReceipt)) ||
+        (expectedReceipt !== undefined && (account?.receipt ?? null) !== expectedReceipt)
       )
         throw new PrivateStoreError('conflict');
       if (account) {

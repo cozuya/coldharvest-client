@@ -254,8 +254,9 @@ export async function checkClaudeSandbox(
     emptyInput[emptyInput.indexOf('--input-format') + 1] = 'text';
     return startupProbe({ ...common, args: emptyInput, solveDirectory });
   });
-  if (/sandbox required but unavailable/i.test(stderr) || /"subtype"\s*:\s*"error_during_execution"/.test(stdout))
-    // #192: Claude Code reports that its sandbox cannot start here; the caller may run the solve without computation.
+  // #192: Claude Code names its missing sandbox prerequisites; the caller may then run the solve without computation.
+  // Any other startup error, an unnamed `error_during_execution` included, fails closed.
+  if (/sandbox required but unavailable/i.test(stderr) || /sandbox required but unavailable/i.test(stdout))
     throw new SandboxUnavailableError('native sandbox prerequisites (sandbox.failIfUnavailable)');
   if (exitCode === 0 || stdout.trim() || !/Input must be provided/.test(stderr))
     throw new ProviderError('unsupported_capability', 'native sandbox startup check (empty-input print run)');

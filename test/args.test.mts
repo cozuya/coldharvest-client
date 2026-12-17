@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { COMMANDS, parseArguments, type Command } from '../src/args.ts';
 import type { CliContext } from '../src/context.ts';
@@ -362,8 +363,10 @@ test('#192: go takes --yes, --accept-terms and --json once each, and only go tak
   usageError(['run', 'CH-1', '--provider', 'openai']);
 });
 
-test('#192: help and every command’s usage text leave out the options for a run without a terminal', () => {
-  const hidden = /--accept-terms|--json|--proof|--provider/;
+test('#192: help documents non-interactive use; nothing offers --accept-terms as a command to run', () => {
+  // The owner's rule (2026-12-16): the options for scripts, CI and coding agents are documented, and only the person
+  // running ColdHarvest accepts its terms. The consent stops' own output is checked in the coupled #192 test.
+  const runsAcceptTerms = /(?:\bch|\bcoldharvest(?:@\S+)?) go\b[^\n]*--accept-terms/;
   for (const profile of [LOCAL_DEVELOPMENT, releaseProfile('https://coldharvest.example')]) {
     let help = '';
     const sink = { write: (text: string) => void (help += text) };
@@ -376,11 +379,17 @@ test('#192: help and every command’s usage text leave out the options for a ru
       stdout: sink,
       stderr: sink,
     } as unknown as CliContext);
-    assert.doesNotMatch(help, hidden);
-    // `run`, `verify` and `novelty` document their own --yes; the go entry never shows one.
-    const go = help.slice(help.indexOf('\n  go '), help.indexOf('\n  run '));
-    assert.ok(go.length > 20, help);
-    assert.doesNotMatch(go, /--yes/);
+    for (const option of ['--yes', '--json', '--accept-terms', '--provider', '--no-wait'])
+      assert.ok(help.includes(option), option);
+    assert.doesNotMatch(help, runsAcceptTerms);
+    // Until `verify --proof` ships (#192 W8b), its options stay out of help.
+    assert.doesNotMatch(help, /--proof|--declaration/);
+  }
+  for (const readme of ['README.md', 'npm/README.md']) {
+    const text = readFileSync(new URL(`../${readme}`, import.meta.url), 'utf8');
+    assert.match(text, /## Non-interactive use/, readme);
+    assert.match(text, /### From a web agent/, readme);
+    assert.doesNotMatch(text, runsAcceptTerms, readme);
   }
   const malformed = [
     ['--unknown'],
@@ -395,7 +404,6 @@ test('#192: help and every command’s usage text leave out the options for a ru
     for (const extra of malformed) {
       const result = parseArguments([name, ...extra]);
       if (result.ok) continue;
-      assert.doesNotMatch(result.message, hidden, `${name} ${extra.join(' ')}`);
-      if (name === 'go') assert.doesNotMatch(result.message, /--yes/, `go ${extra.join(' ')}`);
+      assert.doesNotMatch(result.message, /--accept-terms|--proof|--declaration/, `${name} ${extra.join(' ')}`);
     }
 });

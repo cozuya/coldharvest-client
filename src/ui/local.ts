@@ -79,10 +79,15 @@ export class LocalUi {
   private readonly status: StatusBoard;
   // Consecutive step lines sit together; anything else in between is separated by a guide line.
   private stepLine = false;
-  readonly context: CliContext;
+  context: CliContext;
   constructor(context: CliContext, now = () => performance.now()) {
     this.context = context;
     this.status = new StatusBoard(context.stdout, now);
+  }
+  /** #192 W8: from here on nothing is asked, as outside a terminal; what is shown still renders for one. */
+  stopAsking(): void {
+    const { stdin: _unasked, ...unasked } = this.context;
+    this.context = unasked;
   }
   /** Client #41: whether steps redraw in place; otherwise each lane change is a durable line. */
   animates(): boolean {
