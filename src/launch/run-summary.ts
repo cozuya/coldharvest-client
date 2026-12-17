@@ -74,7 +74,12 @@ export interface RunSummary {
    * `needs_provider`: the providers to choose from (whose harness is installed here, or those this machine is set up
    * to use), and how the person's choice is given (a template: its placeholder is theirs to fill).
    */
-  readonly providers?: readonly { readonly provider: string; readonly label: string }[];
+  readonly providers?: readonly {
+    readonly provider: string;
+    readonly label: string;
+    /** go-v2.63: with the providers this machine is set up to use, whether its harness is installed here. */
+    readonly installedHere?: boolean;
+  }[];
   readonly choose?: string;
   /** A guest's research is kept only on this machine until it is claimed by signing in. */
   readonly keepCredit?: { readonly command: string; readonly why: string };
@@ -82,6 +87,11 @@ export interface RunSummary {
   readonly refusal?: { readonly code: string; readonly message: string | null };
   /** `--yes`: the setup answers that were filled in for this machine, each as said on stderr. */
   readonly setupDefaults?: readonly string[];
+  /**
+   * go-v2.63: the run used only the providers named with `--provider`, some of those this machine is set up to use; the
+   * saved choice is unchanged.
+   */
+  readonly providerSubset?: { readonly used: readonly string[]; readonly savedNotUsed: readonly string[] };
 }
 
 export type RunSummaryPart = Partial<Omit<RunSummary, 'format' | 'exitCode'>>;
@@ -127,6 +137,7 @@ export function finalSummary(parts: RunSummaryPart, exitCode: number, loginComma
       : {}),
     ...(parts.refusal ? { refusal: parts.refusal } : {}),
     ...(parts.setupDefaults?.length ? { setupDefaults: parts.setupDefaults } : {}),
+    ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
   };
 }
 

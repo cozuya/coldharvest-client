@@ -74,6 +74,8 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
   let guestProofRefused = false;
   /** One poll is answered `slow_down` with this interval (seconds). */
   let slowDown: number | null = null;
+  /** The grant names a page for typing the code other than its link, as a sign-in without research intent does. */
+  let codePage = false;
   const polledAt: number[] = [];
   const httpClient: HttpClient = {
     async request(url, message) {
@@ -86,8 +88,14 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
         return json(200, {
           deviceCode,
           userCode,
-          verificationUri: 'http://127.0.0.1:3030/cli/authorize',
-          verificationUriComplete: `http://127.0.0.1:3030/cli/authorize?code=${userCode}&research=account&request=${randomUUID()}`,
+          // As the service issues it: a research sign-in names its full link as the page too.
+          ...(() => {
+            const complete = `http://127.0.0.1:3030/cli/authorize?request=${randomUUID()}&research=account`;
+            return {
+              verificationUri: codePage ? 'http://127.0.0.1:3030/cli/authorize' : complete,
+              verificationUriComplete: complete,
+            };
+          })(),
           interval,
           expiresIn,
         });
@@ -123,6 +131,7 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
     login,
     approve: (deviceCode: string) => void (approved = deviceCode),
     refuseGuestProof: () => void (guestProofRefused = true),
+    offerCodePage: () => void (codePage = true),
     slowDown: (seconds: number) => void (slowDown = seconds),
     polledAt,
     stdout: () => stdout,
@@ -134,13 +143,27 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
   };
 }
 
+test('a sign-in whose service names another page for the code offers that page, as given', async (t) => {
+  const f = await fixture(t);
+  f.offerCodePage();
+  assert.equal(await f.login(['--no-wait', '--json']), EXIT.ok);
+  const handed = JSON.parse(f.stdout());
+  assert.equal(handed.codeUrl, 'http://127.0.0.1:3030/cli/authorize');
+  assert.match(
+    f.stderr(),
+    /If the link does not open, go to http:\/\/127\.0\.0\.1:3030\/cli\/authorize and enter the code\./
+  );
+});
+
 test('login --no-wait hands the sign-in to a person and exits; again, it shows the same code', async (t) => {
   const f = await fixture(t);
   assert.equal(await f.login(['--no-wait', '--json']), EXIT.ok);
   const handed = JSON.parse(f.stdout());
+  // A research sign-in keeps its sign-up intent in the link: no other page is offered for the code.
   assert.deepEqual(Object.keys(handed).sort(), ['action', 'expiresAt', 'url', 'userCode']);
   assert.equal(handed.action, 'ask_human');
-  assert.match(handed.url, /^http:\/\/127\.0\.0\.1:3030\/cli\/authorize\?code=/);
+  assert.match(handed.url, /^http:\/\/127\.0\.0\.1:3030\/cli\/authorize\?request=/);
+  assert.doesNotMatch(f.stderr(), /If the link does not open/);
   assert.equal(handed.userCode, 'BCDFGHJB');
   assert.ok(Math.abs(Date.parse(handed.expiresAt) - (Date.now() + 600_000)) < 10_000);
   // The human lines go to stderr; the device code, which signs this machine in, is printed nowhere.

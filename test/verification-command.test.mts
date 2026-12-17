@@ -942,6 +942,51 @@ test('verify checks the selected results location before running a phase', async
   assert.deepEqual(f.phases(), []);
 });
 
+test('go-v2.63: a new check whose provider has no harness here stops before it starts or spends', async (t) => {
+  const f = await fixture(t);
+  const probed: string[][] = [];
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true },
+      { ...f.options, installedHarnesses: async (providers) => (probed.push([...providers]), ['openai']) }
+    ),
+    EXIT.setup
+  );
+  assert.deepEqual(probed, [['openai', 'anthropic']]);
+  // The command to type ends its line, with nothing touching its end.
+  assert.ok(
+    f.shown.includes(
+      'Verification here uses OpenAI and Anthropic, but Anthropic has no harness installed on this machine (installed here: OpenAI). Nothing was started. Install it, or name the providers to use: ch verify CH-40 --provider openai --yes'
+    ),
+    f.shown.join('\n')
+  );
+  assert.deepEqual(f.startBodies, []);
+  assert.deepEqual(f.phases(), []);
+  // An API-key route runs through the same harness; neither installed names a placeholder for the person's choice.
+  f.shown.length = 0;
+  probed.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true },
+      {
+        ...f.options,
+        routes: [
+          { provider: 'openai', mode: 'subscription' },
+          { provider: 'anthropic', mode: 'api_key' },
+        ],
+        installedHarnesses: async (providers) => (probed.push([...providers]), []),
+      }
+    ),
+    EXIT.setup
+  );
+  assert.deepEqual(probed, [['openai', 'anthropic']]);
+  assert.match(
+    f.shown.join('\n'),
+    /have no harness installed on this machine \(installed here: neither\)\. Nothing was started\. Install them, or name the providers to use: ch verify CH-40 --provider <provider> --yes$/m
+  );
+  assert.deepEqual(f.startBodies, []);
+});
+
 test('#106: verify stops, before starting, when the attempt was relocated after it was selected', async (t) => {
   const f = await fixture(t);
   const asked: string[] = [];
@@ -4577,7 +4622,11 @@ test('a failed proof rerun reuses the approved statement and bills only its new 
   // The back-translation and its judge are billed with the review (VF2).
   assert.equal(first.spendMicrousd, 1200);
   f.state.checkId = fixtureId(20);
-  await runVerificationCommand({ selector: 'CH-40', yes: true, formalizer: 'anthropic' }, f.options);
+  // go-v2.63: reusing the approved statement runs no new review, so a missing reviewer harness does not hold it up.
+  await runVerificationCommand(
+    { selector: 'CH-40', yes: true, formalizer: 'anthropic' },
+    { ...f.options, installedHarnesses: async () => ['anthropic'] }
+  );
   const second = f.state.selected.verified?.at(-1);
   assert.equal(second?.reusedApprovalFrom, first.id, f.shown.join('\n'));
   assert.deepEqual(second.review, first.review);

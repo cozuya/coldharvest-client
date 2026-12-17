@@ -1889,25 +1889,6 @@ test('#192: go --yes without a terminal stops for a person: an account’s new c
     assert.equal(acceptedOnly.code, EXIT.setup, acceptedOnly.output);
     assert.deepEqual([acceptedOnly.summary.outcome, acceptedOnly.summary.next], ['needs_setup', null]);
     assert.match(acceptedOnly.summary.message, /needs --yes: it applies --accept-terms/);
-    // Accepted, but naming one provider where this machine is set up with both: nothing is changed or started.
-    const differs = await summarized({
-      kind: 'go',
-      path: null,
-      yes: true,
-      json: true,
-      acceptTerms: true,
-      providers: ['anthropic'],
-    });
-    assert.equal(differs.code, EXIT.setup, differs.output);
-    assert.match(
-      differs.output,
-      /This machine is set up to use (?:OpenAI and Anthropic|Anthropic and OpenAI)\. Run ch setup to change which providers ColdHarvest uses\. Nothing was started\./
-    );
-    assert.deepEqual([differs.summary.outcome, differs.summary.action], ['needs_provider', 'ask_human']);
-    assert.deepEqual(differs.summary.providers.map((entry: { provider: string }) => entry.provider).sort(), [
-      'anthropic',
-      'openai',
-    ]);
     assert.equal((await c.accounts.active())!.disclosures.contribution, null);
     // No provider process ran and nothing was journaled before the person's answers.
     assert.equal((await c.native.audits()).length, audited);
@@ -1924,6 +1905,122 @@ test('#192: go --yes without a terminal stops for a person: an account’s new c
     assert.equal(ran.code, EXIT.ok, ran.output);
     assert.equal((await c.accounts.active())!.disclosures.contribution, LAUNCH_CONTRIBUTION_VERSION);
     assert.match(ran.summary.outcome, /^(?:completed|closed|open)$/);
+  });
+});
+
+test('go-v2.63: naming some of the saved providers runs with only those and saves nothing; one not set up stops', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    // Set up in a terminal with both providers.
+    assert.equal((await c.run({ kind: 'setup' })).code, EXIT.ok);
+    const before = (await c.accounts.active())!.settings;
+    assert.deepEqual(before.preferences.providers.map(({ provider }) => provider).sort(), ['anthropic', 'openai']);
+    const summarized = async (command: LaunchCommand) => {
+      const run = await c.run(command, {}, { terminal: false });
+      return { ...run, summary: JSON.parse(run.output.trimEnd().split('\n').at(-1)!) };
+    };
+    // The provider named is not the saved default, so the service plans its default and screening from it.
+    const named = before.preferences.defaultProvider === 'openai' ? 'anthropic' : 'openai';
+    const other = named === 'openai' ? 'anthropic' : 'openai';
+    const label = { openai: 'OpenAI', anthropic: 'Anthropic' } as const;
+    const audited = (await c.native.audits()).length;
+    const ran = await summarized({ kind: 'go', path: null, yes: true, json: true, providers: [named] });
+    assert.equal(ran.code, EXIT.ok, ran.output);
+    assert.match(
+      ran.output,
+      new RegExp(
+        `This go uses ${label[named]} only, as named\\. This machine is also set up to use ${label[other]}; that is not changed\\.`
+      )
+    );
+    assert.deepEqual(ran.summary.providerSubset, { used: [named], savedNotUsed: [other] });
+    assert.ok(ran.summary.lanes.length > 0, ran.output);
+    for (const lane of ran.summary.lanes) assert.equal(lane.provider, named, ran.output);
+    // Its next command keeps the narrowing: a novelty check on the one provider, or a run naming it.
+    assert.ok(ran.summary.next, ran.output);
+    assert.match(
+      ran.summary.next,
+      new RegExp(`^ch (?:novelty \\S+ --formalizer ${named}|run CH-\\d+ --provider ${named}|login)$`),
+      ran.output
+    );
+    // The service's plan records the saved provider it did not route; that is not called unavailable.
+    assert.doesNotMatch(ran.output, /Not available any more/);
+    assert.ok((await c.native.audits()).length > audited);
+    // Nothing was saved: the account is set up as before, on this machine and on the service.
+    const after = (await c.accounts.active())!.settings;
+    assert.deepEqual(
+      [after.preferences.providers, after.preferences.defaultProvider, after.revision],
+      [before.preferences.providers, before.preferences.defaultProvider, before.revision]
+    );
+
+    // Setup finished inline for a narrowed go (the terms accepted again) checks only the named provider's harness: one
+    // not installed stops before anything is saved, naming the saved one installed here.
+    const renew = async () => {
+      const account = (await c.accounts.active())!;
+      await c.accounts.update(account.accountId, { disclosures: { ...account.disclosures, contribution: null } });
+    };
+    await renew();
+    const native = (root: string) =>
+      Object.assign(Object.create(c.native.native(root)), {
+        harnessStatus: async (provider: 'openai' | 'anthropic') =>
+          provider === named ? { installed: false } : { installed: true, version: '2.1.314' },
+      });
+    const narrowedRenew = { kind: 'go', path: null, yes: true, json: true, acceptTerms: true } as const;
+    const missing = await c.run(
+      { ...narrowedRenew, providers: [named] },
+      { native, harnessRunner: async () => assert.fail('--yes installs nothing') },
+      { terminal: false }
+    );
+    assert.equal(missing.code, EXIT.setup, missing.output);
+    assert.match(
+      missing.output,
+      new RegExp(
+        `${label[named]} is chosen, but its harness is not installed on this machine \\(installed here: ${label[other]}\\)\\. Install it, or name only providers installed here; nothing was saved\\. Nothing was started\\.`
+      )
+    );
+    const missingSummary = JSON.parse(missing.output.trimEnd().split('\n').at(-1)!);
+    assert.deepEqual(missingSummary.providers, [{ provider: other, label: label[other] }]);
+    const unchanged = (await c.accounts.active())!;
+    assert.deepEqual([unchanged.settings, unchanged.disclosures.contribution], [after, null]);
+    // With it installed, the inline setup saves the settings as they were and spends nothing on the provider left
+    // out (no model-access check of Anthropic for an OpenAI-only go).
+    const renewed = await c.run({ ...narrowedRenew, providers: ['openai'] }, {}, { terminal: false });
+    assert.equal(renewed.code, EXIT.ok, renewed.output);
+    assert.doesNotMatch(renewed.output, /your Claude plan includes/);
+    const resaved = (await c.accounts.active())!.settings;
+    assert.deepEqual(
+      [resaved.preferences.providers, resaved.preferences.defaultProvider],
+      [before.preferences.providers, before.preferences.defaultProvider]
+    );
+
+    // Set up with one provider, naming the other stops: none is added, and the summary says what is installed here.
+    const one = await c.run(
+      { kind: 'setup' },
+      {
+        setupPrompts: {
+          ...setupAnswers,
+          select: async (question, _options, initial) =>
+            question === 'access' ? ['openai:subscription'] : [...initial],
+        },
+      }
+    );
+    assert.equal(one.code, EXIT.ok, one.output);
+    const stopped = await summarized({ kind: 'go', path: null, yes: true, json: true, providers: ['anthropic'] });
+    assert.equal(stopped.code, EXIT.setup, stopped.output);
+    assert.match(
+      stopped.output,
+      /This machine is set up to use OpenAI\. Installed here: OpenAI\. Name only providers it is set up to use \(naming some of them uses only those, for this command\), or run ch setup to change which providers ColdHarvest uses\. Nothing was started\./
+    );
+    assert.deepEqual(
+      [stopped.summary.outcome, stopped.summary.action, stopped.summary.providers],
+      ['needs_provider', 'ask_human', [{ provider: 'openai', label: 'OpenAI', installedHere: true }]]
+    );
+    assert.deepEqual(
+      (await c.accounts.active())!.settings.preferences.providers.map(({ provider }) => provider),
+      ['openai']
+    );
   });
 });
 

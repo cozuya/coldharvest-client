@@ -56,6 +56,14 @@ test('#192: a stop for a person carries everything it was given, and a guest is 
     [choice.providers, choice.choose, choice.keepCredit?.command],
     [providers, 'ch go --yes --json --provider <provider>', 'ch login']
   );
+  // go-v2.63: a run that used only some of the providers this machine is set up to use says which, beside the rest.
+  const subset = finalSummary(
+    { outcome: 'completed', providerSubset: { used: ['openai'], savedNotUsed: ['anthropic'] } },
+    EXIT.ok,
+    'ch login'
+  );
+  assert.deepEqual(subset.providerSubset, { used: ['openai'], savedNotUsed: ['anthropic'] });
+  assert.equal('providerSubset' in finalSummary({ outcome: 'completed' }, EXIT.ok, 'ch login'), false);
   const refused = finalSummary(
     { outcome: 'refused', refusal: { code: 'NONINTERACTIVE_CLOSED', message: 'Closed.' } },
     EXIT.setup,

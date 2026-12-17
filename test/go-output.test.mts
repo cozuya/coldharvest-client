@@ -452,6 +452,12 @@ test('difficulty and the record show only when there is something to say', () =>
   });
   assert.equal(runAction('npx coldharvest', '1234abcd', false, null)?.command, 'npx coldharvest novelty 1234abcd');
   assert.equal(runAction('coldharvest', 'CH-61', true, null)?.command, 'coldharvest login');
+  // go-v2.63: an attempt narrowed to one provider keeps it for the novelty check it names; a guest signs in first.
+  assert.equal(
+    runAction('ch', 'CH-61', false, null, ' --formalizer openai')?.command,
+    'ch novelty CH-61 --formalizer openai'
+  );
+  assert.equal(runAction('ch', 'CH-61', true, null, ' --formalizer openai')?.command, 'ch login');
   assert.deepEqual(
     summaryRows({
       ...summary,

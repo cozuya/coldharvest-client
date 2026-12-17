@@ -76,15 +76,30 @@ filesystem) still fail closed, and the sandbox is never bypassed. The command sa
 when the solve starts, and the end card shows `Computation: none … (sandbox unavailable on this machine)`.
 
 #192 W8: `go --yes` and `go --json` never prompt, in a terminal or not, since whoever answers there may not be the
-person. What only the person decides stops the command (`needs_terms`, `needs_provider`, with `action: ask_human` in
-the `--json` summary); `--yes` fills the rest of setup with stated defaults, and only `--accept-terms` accepts the
-terms. `login --no-wait` creates the sign-in, prints its link and code (with `--json`, one line
-`{action: 'ask_human', url, userCode, expiresAt}`), keeps it pending and exits; a plain `login` polls that same code
-at once and then until its original expiry, as issued (a retained guest does not discard it), and a handed-off code
+person. What only the person decides stops the command (`needs_terms`, `needs_provider`, with `action: ask_human` in the
+`--json` summary); `--yes` fills the rest of setup with stated defaults, and only `--accept-terms` accepts the terms.
+`login --no-wait` creates the sign-in, prints its link and code (with `--json`, one line `{action: 'ask_human', url,
+userCode, expiresAt}`), keeps it pending and exits. Only a page the service names for typing the code, other than the
+link (`verificationUri`), is also printed (`codeUrl`); a research sign-in names none; a plain `login` polls that same
+code at once and then until its original expiry, as issued (a retained guest does not discard it), and a handed-off code
 that expired is reported without starting another. A `login` that hands a sign-in off (`--no-wait`, `--json`) or
-finishes one asks nothing either: its contribution consent and setup are left for `go`.
-`logout` first ends the session on the server when the service supports it (go-v2.62 `sessionRevoke`), best effort:
-when it cannot, the local sign-out still completes and says the server session could not be ended.
+finishes one asks nothing either: its contribution consent and setup are left for `go`. `logout` first ends the session
+on the server when the service supports it (go-v2.62 `sessionRevoke`), best effort: when it cannot, the local sign-out
+still completes and says the server session could not be ended.
+
+go-v2.63 (#192): `--provider` (on `go`, `run` and `verify`) naming only some of the providers this machine is set up to
+use runs that command with just those: its routes, readiness (an API-key route of a provider not named needs no key
+here), helper refresh and verification lanes (a check whose default provider is not named names its formalizer among
+them). It says so on a line and in `go --json`'s summary (`providerSubset: {used, savedNotUsed}`), and never changes the
+saved choice; `go`'s run of another candidate keeps them, and `resume` keeps the routes the invocation started with. A
+provider named that is not set up stops with `needs_provider`, whose providers say which have a harness installed here
+(`installedHere`, a local version check). The service takes a start's subset by the client's revision, and a check's by
+its session's: a `verify` whose session was signed in before go-v2.63 stops and asks for a new sign-in. Setup finished
+inline for such a command checks harnesses, asks for keys and checks model access only for the providers named; a named
+one this machine cannot run stops it before anything is saved. Every command printed to be typed again keeps the
+`--provider` options, and `resume` of an attempt that ran on some of the providers names them in its next `run`. A new
+`verify` (not one reusing or re-reviewing an approved statement) stops before anything starts or is spent when a
+provider it would use has no harness installed here, and names the providers installed.
 
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and

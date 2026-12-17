@@ -56,6 +56,7 @@ import {
   supportsResultHeadline,
   supportsVerificationBackTranslation,
   supportsFidelityLabel,
+  supportsProviderSubset,
   supportsSessionRevoke,
   supportsSpendMinimum,
   runPreviewText,
@@ -241,7 +242,15 @@ export type LaunchCommand =
   | { kind: 'resume'; now?: true }
   | { kind: 'publish'; all?: boolean; draftAttemptId?: string; selector?: string; formalizer?: ClientProvider }
   | { kind: 'check'; novelty?: true; verify?: true; publish?: true }
-  | { kind: 'novelty' | 'verify'; selector: string | null; yes: boolean; formalizer?: ClientProvider; doi?: string }
+  | {
+      kind: 'novelty' | 'verify';
+      selector: string | null;
+      yes: boolean;
+      formalizer?: ClientProvider;
+      doi?: string;
+      /** go-v2.63: `verify --provider`, the saved providers this check may use. */
+      providers?: readonly ClientProvider[];
+    }
   | {
       kind: 'go';
       path: string | null;
@@ -263,6 +272,8 @@ export type LaunchCommand =
       yes?: true;
       /** go-v2.46: `--hint` and `--hint-file`, read before anything is asked or started. */
       hint?: { text: string | null; file: string | null };
+      /** go-v2.63: `run --provider`, the saved providers this attempt may use. */
+      providers?: readonly ClientProvider[];
     }
   | { kind: 'seed'; count: number }
   // R2 (go-v2.36): hidden admin command; one more critique of a stored result whose review is unavailable.
@@ -552,19 +563,31 @@ export async function launchCommand(
   const code = await launchOnce(command, context, options, next);
   if (next.run === undefined || code !== EXIT.ok) return code;
   // #192 (W5): the GO is closed; until the run reports its own end, the next step is that run.
-  options.summary?.({ next: `${context.commandName} run CH-${next.run}` });
+  // go-v2.63: the providers named for the GO are named for its run too.
+  const named = command.kind === 'go' && command.providers?.length ? command.providers : null;
+  const runCommand = `${context.commandName} run CH-${next.run}${(named ?? []).map((provider) => ' --provider ' + provider).join('')}`;
+  options.summary?.({ next: runCommand });
   if (options.signal.aborted) {
-    await new LocalUi(context).line(
-      `Interrupted: CH-${next.run} was not started. Run ${context.commandName} run CH-${next.run} to start it.`
-    );
+    await new LocalUi(context).line(`Interrupted: CH-${next.run} was not started. Run ${runCommand} to start it.`);
     return EXIT.interrupted;
   }
-  return launchOnce({ kind: 'run', target: next.run, fresh: false }, context, options, {}, next);
+  return launchOnce(
+    { kind: 'run', target: next.run, fresh: false, ...(named && { providers: named }) },
+    context,
+    options,
+    {},
+    next
+  );
 }
 
 /** #192 W8: a browser sign-in handed to a person to approve: its link, its code and when it expires. */
 export interface SignInHandOff {
   readonly url: string;
+  /**
+   * The page where the code can be typed, when the service names one other than the link (`verificationUri`). A research
+   * sign-in keeps its sign-up intent in the link, so the service names no other page and this is absent.
+   */
+  readonly codeUrl?: string;
   readonly userCode: string;
   readonly expiresAt: string;
 }
@@ -726,13 +749,18 @@ async function launchOnce(
       ? `${choose} ${options.map(([option, key]) => `${option} ${key}`).join(' ')}`
       : `${choose} with the same --work-type${command.subfields?.length ? ', --field and --subfield' : ' and --field'} options`;
   };
+  /** go-v2.63: the command's own `--provider` options, kept in any command it prints to be typed again. */
+  const ownProviders = () =>
+    command.kind === 'go' || command.kind === 'run' || command.kind === 'verify'
+      ? (command.providers ?? []).map((provider) => ' --provider ' + provider).join('')
+      : '';
   const retry = () => {
     switch (command.kind) {
       case 'helpers':
         return 'helpers refresh ' + (command.subfield ? '--subfield ' + command.subfield : '--due');
       case 'run':
         // go-v2.46: a hint's own words are never echoed into a suggested command.
-        return `run ${command.target}${command.fresh ? ' --fresh' : ''}${command.yes ? ' --yes' : ''}${command.hint ? ' with the same --hint/--hint-file options' : ''}`;
+        return `run ${command.target}${command.fresh ? ' --fresh' : ''}${command.yes ? ' --yes' : ''}${ownProviders()}${command.hint ? ' with the same --hint/--hint-file options' : ''}`;
       case 'seed':
         return `seed ${command.count}`;
       case 'recritique':
@@ -762,11 +790,12 @@ async function launchOnce(
           command.doi && '--doi ' + command.doi,
           command.formalizer && '--formalizer ' + command.formalizer,
           command.yes ? '--yes' : null,
+          ownProviders().trim() || null,
         ]
           .filter(Boolean)
           .join(' ');
       default:
-        return `${command.kind}${selected()}`;
+        return `${command.kind}${selected()}${ownProviders()}`;
     }
   };
   /**
@@ -801,8 +830,62 @@ async function launchOnce(
       },
       next: null,
     });
-  /** #192: the providers a person named for this `go` (`--provider`); `--yes` never chooses one itself. */
-  const namedProviders = command.kind === 'go' && command.providers?.length ? command.providers : null;
+  /**
+   * #192: the providers a person named for this `go` (`--provider`); `--yes` never chooses one itself. go-v2.63: `run`
+   * and `verify` take them too.
+   */
+  const namedProviders =
+    (command.kind === 'go' || command.kind === 'run' || command.kind === 'verify') && command.providers?.length
+      ? command.providers
+      : null;
+  /**
+   * go-v2.63: the named providers, when they are a subset of the saved ones: this command uses only those. The saved
+   * choice is never changed by naming providers. Null when every saved provider is used.
+   */
+  let narrowed: ReadonlySet<string> | null = null;
+  /** go-v2.63: the default provider, or the first one named when the saved default is not among those used. */
+  const runDefault = (account: LaunchAccount) => {
+    const saved = account.settings.preferences.defaultProvider;
+    return !narrowed || (saved !== null && narrowed.has(saved)) ? saved : (namedProviders?.[0] ?? saved);
+  };
+  /**
+   * go-v2.63: what a printed next command adds to keep a narrowing: `--provider` for `run` and `verify`, and the one
+   * provider used as `--formalizer` for `novelty` and `publish`. Empty when nothing was narrowed.
+   */
+  const keepProviders = (
+    kind: 'run' | 'verify' | 'novelty' | 'publish',
+    used: readonly string[] | null = narrowed && namedProviders
+  ) =>
+    !used?.length
+      ? ''
+      : kind === 'run' || kind === 'verify'
+        ? used.map((provider) => ' --provider ' + provider).join('')
+        : used.length === 1
+          ? ' --formalizer ' + used[0]
+          : '';
+  /**
+   * go-v2.63: the providers an attempt ran on when its plan routed only some of the saved ones (the rest are excluded
+   * as not routed), whichever command started or resumed it; else this command's own narrowing, or null.
+   */
+  const attemptNarrowedTo = async (
+    workflow: { plan: Parameters<LaunchTransfer['json']>[0] },
+    at?: { transfer: LaunchTransfer; signal: AbortSignal }
+  ): Promise<readonly string[] | null> => {
+    const own = narrowed && namedProviders;
+    if (!at) return own;
+    try {
+      const plan = await at.transfer.json(workflow.plan, invocationPlanSchema, at.signal);
+      if (!plan.excludedSelections.some((entry) => entry.kind === 'provider_mode' && entry.reason === notRouted))
+        return own;
+      return [...new Set(plan.models.map((model) => model.provider))];
+    } catch {
+      if (at.signal.aborted) throw at.signal.reason;
+      return own;
+    }
+  };
+  /** The routes this command starts with: the saved ones, or (go-v2.63) only the named subset of them. */
+  const runRoutes = (account: LaunchAccount) =>
+    startRoutes(account).filter((route) => !narrowed || narrowed.has(route.provider));
   /** Set when `--yes` setup found no saved provider choice and none named: setup stops before saving anything. */
   let providerChoiceNeeded = false;
   /** Set when `--yes` setup took this command's `--accept-terms` as the contribution consent (saved only with setup). */
@@ -816,23 +899,33 @@ async function launchOnce(
    */
   const providerChoice = async (
     available: readonly ClientProvider[],
-    reason: 'none' | 'saved' | 'missing' = 'none',
-    missing: readonly ClientProvider[] = []
+    reason: 'none' | 'saved' | 'stale' | 'missing' = 'none',
+    missing: readonly ClientProvider[] = [],
+    signal?: AbortSignal
   ) => {
     const names = providerList(available);
+    // go-v2.63: beside the saved providers, which of them have a harness installed here (a local version check, no
+    // provider call), so a person can name the ones this machine can run.
+    const installed =
+      signal && (reason === 'saved' || reason === 'stale') ? await installedHarnesses(available, signal) : null;
+    const here = installed ? ` Installed here: ${installed.length ? providerList(installed) : 'neither'}.` : '';
     await ui.line(
       reason === 'saved'
-        ? `This machine is set up to use ${names}. Run ${name} setup to change which providers ColdHarvest uses. Nothing was started.`
-        : reason === 'missing'
-          ? `${providerList(missing)} ${missing.length > 1 ? 'are chosen, but their harnesses are' : 'is chosen, but its harness is'} not installed on this machine (installed here: ${names}). Install it, or run ${name} setup to choose again. Nothing was started.`
-          : `No provider is chosen for ColdHarvest on this machine (installed here: ${names}). Run ${name} setup to choose. Nothing was started.`
+        ? `This machine is set up to use ${names}.${here} Name only providers it is set up to use (naming some of them uses only those, for this command), or run ${name} setup to change which providers ColdHarvest uses. Nothing was started.`
+        : reason === 'stale'
+          ? `This sign-in was made by an earlier version of ${name}, so it cannot use only some of the providers this machine is set up to use (${names}).${here} Run ${name} login, then run this again. Nothing was started.`
+          : reason === 'missing'
+            ? `${providerList(missing)} ${missing.length > 1 ? 'are chosen, but their harnesses are' : 'is chosen, but its harness is'} not installed on this machine (installed here: ${available.length ? names : 'neither'}). ${narrowed ? 'Install it, or name only providers installed here; nothing was saved' : `Install it, or run ${name} setup to choose again`}. Nothing was started.`
+            : `No provider is chosen for ColdHarvest on this machine (installed here: ${names}). Run ${name} setup to choose. Nothing was started.`
     );
     const asked =
       reason === 'saved'
-        ? 'The providers named are not the ones this machine is set up to use. Ask the person which to use; changing them is theirs to do in setup.'
-        : reason === 'missing'
-          ? 'A provider the person chose is not installed on this machine. Ask them to install it or to choose again; do not choose for them.'
-          : 'A person must choose which provider subscriptions ColdHarvest may use on this machine. Ask them which of these to use; do not choose for them.';
+        ? 'A provider named is not one this machine is set up to use. Ask the person which of these to use (naming some of them uses only those, for this run); changing which are set up is theirs to do in setup.'
+        : reason === 'stale'
+          ? 'This sign-in predates using only some of the providers this machine is set up to use. Ask the person to approve a new sign-in (login), then run this again.'
+          : reason === 'missing'
+            ? 'A provider the person chose is not installed on this machine. Ask them to install it or to choose again; do not choose for them.'
+            : 'A person must choose which provider subscriptions ColdHarvest may use on this machine. Ask them which of these to use; do not choose for them.';
     summary({
       outcome: 'needs_provider',
       action: 'ask_human',
@@ -841,7 +934,11 @@ async function launchOnce(
       message: consentAccepted
         ? `${asked} Their acceptance of the terms was not saved either: they accept again when they choose.`
         : asked,
-      providers: available.map((provider) => ({ provider, label: providerNames[provider] ?? provider })),
+      providers: available.map((provider) => ({
+        provider,
+        label: providerNames[provider] ?? provider,
+        ...(installed && { installedHere: installed.includes(provider) }),
+      })),
       // A template for the person's answer: one `--provider` for each provider they choose.
       choose: goAgain(
         ...(available.length > 1 ? ['--provider <provider>', '[--provider <provider>]'] : ['--provider <provider>'])
@@ -1439,6 +1536,13 @@ async function launchOnce(
           await ui.copyable(authorization.verificationUriComplete);
           // The code stands alone on its line, so a double-click copies it without punctuation.
           await ui.line('Terminal code: ' + authorization.userCode);
+          // #192: only a page the service itself names for typing the code is offered; a research sign-in names none (its
+          // link carries the sign-up intent), and no page is made up by taking the link's parameters away.
+          const codeUrl =
+            authorization.verificationUri !== authorization.verificationUriComplete
+              ? authorization.verificationUri
+              : null;
+          if (codeUrl) await ui.line('If the link does not open, go to ' + codeUrl + ' and enter the code.');
           await ui.line(
             new URL(authorization.verificationUriComplete).searchParams.get('research') === 'guest'
               ? 'If creating a new account, enter this code during signup. Signing in to an existing account also attaches this install’s guest research.'
@@ -1458,6 +1562,7 @@ async function launchOnce(
             );
             options.handOff?.({
               url: authorization.verificationUriComplete,
+              ...(codeUrl && { codeUrl }),
               userCode: authorization.userCode,
               expiresAt,
             });
@@ -1596,7 +1701,7 @@ async function launchOnce(
     let account = await accounts.active();
     if (handoff && account?.accountId !== handoff.accountId) {
       await ui.line(
-        `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run} to start it.`
+        `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${ownProviders()} to start it.`
       );
       return EXIT.setup;
     }
@@ -1730,7 +1835,7 @@ async function launchOnce(
       await ui.line('Refreshing the ' + key + ' helper…');
       try {
         const executor = nativeFor(path.join(workRoot(context, account!.accountId, randomUUID()), 'executions'));
-        const access = startRoutes(account!)
+        const access = runRoutes(account!)
           .filter((choice) => choice.mode === 'subscription')
           .map((choice) => choice.provider);
         const written = await refreshHelper(service, receipt, executor, key, runId, signal, route, access);
@@ -1889,14 +1994,34 @@ async function launchOnce(
       return EXIT.setup;
     }
     if (command.kind === 'setup') return setup(accounts, service, account, signal, 'setup');
-    // #192: providers a person named must be exactly the ones this machine is set up to use, checked before setup can
-    // reach any of them; none is added or dropped here. With none set up yet, setup takes the named ones.
-    if (namedProviders && startRoutes(account).length) {
-      const saved = [...new Set(startRoutes(account).map((route) => route.provider))].filter(
+    // #192: providers a person named are ones this machine is set up to use, checked before setup can reach any of
+    // them; none is ever added. With none set up yet, setup takes the named ones. go-v2.63: naming some of the saved
+    // providers uses only those, for this command; the saved choice is not changed.
+    const applyNamed = async (current: LaunchAccount): Promise<number | null> => {
+      if (!namedProviders) return null;
+      const saved = [...new Set(startRoutes(current).map((route) => route.provider))].filter(
         (provider): provider is ClientProvider => provider === 'openai' || provider === 'anthropic'
       );
-      if (saved.length !== namedProviders.length || !namedProviders.every((provider) => saved.includes(provider)))
-        return providerChoice(saved, 'saved');
+      if (!namedProviders.every((provider) => saved.includes(provider)))
+        return providerChoice(saved, 'saved', [], signal);
+      if (saved.length === namedProviders.length) return null;
+      // A start takes a subset by this client's revision; a check, by the revision its session was signed in under.
+      const revision = command.kind === 'verify' ? (current.sessionRevision ?? null) : researchContractRevision;
+      if (!supportsProviderSubset(revision)) return providerChoice(saved, 'stale', [], signal);
+      const used = new Set<string>(namedProviders);
+      narrowed = used;
+      const unused = saved.filter((provider) => !used.has(provider));
+      await ui.line(
+        `This ${command.kind} uses ${providerList(namedProviders)} only, as named. This machine is also set up to use ${providerList(unused)}; that is not changed.`
+      );
+      summary({ providerSubset: { used: [...namedProviders], savedNotUsed: unused } });
+      return null;
+    };
+    // With no provider saved yet, setup below saves one first; the names are then checked against what it saved.
+    const namedBeforeSetup = startRoutes(account).length > 0;
+    if (namedBeforeSetup) {
+      const stopped = await applyNamed(account);
+      if (stopped !== null) return stopped;
     }
     // #134: a research command that finds setup incomplete (the contribution notice not accepted, no provider
     // enabled, or an API-key route without its key here) finishes it inline in an interactive terminal, asking
@@ -1904,7 +2029,7 @@ async function launchOnce(
     // says what to run, as before.
     if (
       ['go', 'run', 'target'].includes(command.kind) &&
-      !ready(account) &&
+      !ready(account, narrowed) &&
       (options.setupPrompts ?? (await ui.setupPrompts(signal)) ?? yesSetup)
     ) {
       await ui.line('Let’s set up ColdHarvest on this machine.');
@@ -1933,6 +2058,10 @@ async function launchOnce(
         return EXIT.setup;
       }
       account = refreshed;
+      if (!namedBeforeSetup && startRoutes(account).length) {
+        const stopped = await applyNamed(account);
+        if (stopped !== null) return stopped;
+      }
     }
     // Research starts only after the participant accepted the contribution notice in `setup`. Closing or syncing
     // work already done starts none, so an acceptance of an older notice does not hold those up.
@@ -2555,8 +2684,38 @@ async function launchOnce(
             },
           });
         }
-        if (command.kind === 'verify')
-          return await runVerificationCommand(command, {
+        if (command.kind === 'verify') {
+          const verifyRoutes = runRoutes(currentAccount).filter(
+            (route) => providerNames[route.provider] && usable(currentAccount, route)
+          );
+          // go-v2.63: a provider named for this check is one it can use here; none is quietly left out.
+          const unusable = (namedProviders ?? []).filter(
+            (provider) => !verifyRoutes.some((route) => route.provider === provider)
+          );
+          if (unusable.length) {
+            const setUp = new Set(currentAccount.settings.preferences.providers.map((route) => route.provider));
+            const notSetUp = unusable.filter((provider) => !setUp.has(provider));
+            await ui.line(
+              notSetUp.length
+                ? `${providerList(notSetUp)} ${notSetUp.length > 1 ? 'are not providers' : 'is not a provider'} this machine is set up to use. Run ${name} setup to add ${notSetUp.length > 1 ? 'them' : 'it'}, or name only providers it is set up to use. Nothing was started.`
+                : `${providerList(unusable)} ${unusable.length > 1 ? 'are' : 'is'} set up with an API key that this machine cannot use yet (its key here, or the API-key notice, is missing). Finish it in ${name} setup, or name only providers this machine can use. Nothing was started.`
+            );
+            return EXIT.setup;
+          }
+          // go-v2.63: a check that uses only some of the saved providers, none of them the default, names its
+          // formalizer among them, so the service never pins the default's lane.
+          const verifySelection =
+            !command.formalizer && runDefault(currentAccount) !== currentAccount.settings.preferences.defaultProvider
+              ? { ...command, formalizer: runDefault(currentAccount) as ClientProvider }
+              : command;
+          return await runVerificationCommand(verifySelection, {
+            installedHarnesses: (providers, probeSignal) =>
+              installedHarnesses(
+                providers.filter(
+                  (provider): provider is ClientProvider => provider === 'openai' || provider === 'anthropic'
+                ),
+                probeSignal
+              ),
             ...standalone,
             // go-v2.28: only a session negotiated at go-v2.28 or later may deliver a labelled spend minimum.
             spendMinimumLabels: supportsSpendMinimum(currentAccount.sessionRevision ?? null),
@@ -2577,15 +2736,15 @@ async function launchOnce(
               )?.relocated ?? null,
             toolchainRoot: verificationToolchainRoot(context.env),
             ...(options.verificationSessionBudget && { sessionBudget: options.verificationSessionBudget }),
-            defaultProvider: currentAccount.settings.preferences.defaultProvider,
-            routes: startRoutes(currentAccount).filter(
-              (route) => providerNames[route.provider] && usable(currentAccount, route)
-            ),
+            defaultProvider: runDefault(currentAccount),
+            routes: verifyRoutes,
+            ...(narrowed && namedProviders && { providersNamed: namedProviders }),
             ...(options.verificationStatementSpike ? { verificationStatementSpike: true } : {}),
             ...(options.onVerificationStatementFrozen
               ? { onFrozenStatement: options.onVerificationStatementFrozen }
               : {}),
           });
+        }
         return await runNoveltyCommand(command, {
           ...standalone,
           root: noveltyRoot,
@@ -2746,7 +2905,7 @@ async function launchOnce(
       // U1c: an attempt paused at a subscription usage limit waits for the reset its provider stated (`--now` tries
       // sooner). The driver decides it after delivering what this machine owes, before any lease or dispatch.
     } else {
-      const routes = startRoutes(account);
+      const routes = runRoutes(account);
       if (!routes.length) {
         await ui.line(`No providers are enabled. Run ${name} setup`);
         // #192 W8: as `go --json` reaches here without asking, the summary says a person must choose.
@@ -2802,14 +2961,14 @@ async function launchOnce(
               : null;
           if (answer !== true) {
             await ui.line(
-              `Nothing was started. Run ${name} run CH-${command.target}${answer === null ? ' --yes' : ''} to start it${answer === null ? ' anyway' : ''}.`
+              `Nothing was started. Run ${name} run CH-${command.target}${answer === null ? ' --yes' : ''}${ownProviders()} to start it${answer === null ? ' anyway' : ''}.`
             );
             return EXIT.ok;
           }
         }
       }
       if (command.kind === 'run' && !handoff) {
-        const runAgain = `${name} run ${command.target}${command.fresh ? ' --fresh' : ''}${command.yes ? ' --yes' : ''}${command.hint ? ' with the same --hint/--hint-file options' : ''}`;
+        const runAgain = `${name} run ${command.target}${command.fresh ? ' --fresh' : ''}${command.yes ? ' --yes' : ''}${ownProviders()}${command.hint ? ' with the same --hint/--hint-file options' : ''}`;
         // go-v2.46: what a hint must not publish: every receipt, key and pending login kept on this machine, read when
         // the hint is screened. A store that cannot be read refuses the hint; an unhinted run does not read it.
         const screen = async (hint: RunHint) => {
@@ -2971,7 +3130,7 @@ async function launchOnce(
           if (answer !== true) {
             await ui.line(
               answer === null && !ui.interactive()
-                ? `Nothing was started. Run ${name} run ${command.target}${command.fresh ? ' --fresh' : ''} --yes${command.hint ? ' with the same --hint/--hint-file options' : ''} to start it anyway.`
+                ? `Nothing was started. Run ${name} run ${command.target}${command.fresh ? ' --fresh' : ''} --yes${ownProviders()}${command.hint ? ' with the same --hint/--hint-file options' : ''} to start it anyway.`
                 : 'Nothing was started.'
             );
             return EXIT.ok;
@@ -3007,7 +3166,7 @@ async function launchOnce(
           await ui.line(refused);
           await ui.path(handoff.destination);
           await ui.line(
-            `CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run} in the directory where its results folder should be made.`
+            `CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${ownProviders()} in the directory where its results folder should be made.`
           );
           return EXIT.usage;
         }
@@ -3600,6 +3759,79 @@ async function launchOnce(
    * What the participant's research works on and with (#51): provider access, then work types and fields, from the
    * service's registries (#156 B2), then the default provider, any key, the funding advisory and the solver seed.
    */
+  /**
+   * c#153: the folder harness probes, a guided install and an interactive sign-in run in. It must be this account's
+   * own, private and on the WSL Linux filesystem, never a shared, linked or Windows-backed one; otherwise the reason,
+   * as a line for setup to say.
+   */
+  const harnessProbeFolder = async (): Promise<{ folder: string } | { refusal: string }> => {
+    const probeRoot = path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'harness-probe');
+    if (isWsl(context.env) && (await isWslWindowsPath(probeRoot, context.env, { within: true })))
+      return {
+        refusal:
+          'ColdHarvest private files must live on the WSL Linux filesystem. Move your configured storage before retrying.',
+      };
+    const notPrivate = {
+      refusal: `The harness check folder ${probeRoot} is not private to this account (a link, shared, another owner's, or not a folder). Remove it, then run ${name} setup again.`,
+    };
+    try {
+      await fs.mkdir(probeRoot, { recursive: true, mode: 0o700 });
+    } catch {
+      // Something already there (a file, a dangling link) is in the way: removing it is the fix.
+      if (
+        await fs.lstat(probeRoot).then(
+          () => true,
+          () => false
+        )
+      )
+        return notPrivate;
+      return {
+        refusal: `The harness check folder ${probeRoot} could not be created. Check that its storage is writable and has free space, then run ${name} setup again.`,
+      };
+    }
+    // The folder's own place too (#156): every folder above it is this account's or the system's, and none is open to
+    // another account's renames, so the folder handed to the terminal is the one checked.
+    let folder: string;
+    try {
+      await privateDirectory(probeRoot);
+      folder = await fs.realpath(probeRoot);
+      await privateDirectory(folder);
+    } catch {
+      return notPrivate;
+    }
+    try {
+      await unreplaceableAncestors(folder);
+    } catch {
+      return {
+        refusal: `A folder above the harness check folder ${folder} can be changed by another account (or could not be checked). Make each folder above it writable only by you, then run ${name} setup again.`,
+      };
+    }
+    return { folder };
+  };
+  /**
+   * go-v2.63: which of these providers have a harness on PATH here: only `--version` runs, no provider call. Null when
+   * that cannot be checked (the probe folder is refused, or a probe fails), so nothing is said about it.
+   */
+  const installedHarnesses = async (
+    providers: readonly ClientProvider[],
+    signal: AbortSignal
+  ): Promise<ClientProvider[] | null> => {
+    const place = await harnessProbeFolder();
+    if ('refusal' in place) return null;
+    const probe = nativeFor(place.folder);
+    const installed: ClientProvider[] = [];
+    for (const provider of providers) {
+      let status: Awaited<ReturnType<typeof probe.harnessStatus>>;
+      try {
+        status = await probe.harnessStatus(provider, signal);
+      } catch {
+        signal.throwIfAborted();
+        return null;
+      }
+      if (status.installed) installed.push(provider);
+    }
+    return installed;
+  };
   const setup = async (
     accounts: LaunchAccounts,
     service: LaunchService,
@@ -3763,59 +3995,20 @@ async function launchOnce(
         providers.push({ provider, mode });
       }
     if (ask.harness) {
-      const probeRoot = path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'harness-probe');
-      // c#153: probes, a guided install and an interactive sign-in run in this folder: it must be this account's own,
-      // private and on the WSL Linux filesystem, never a shared, linked or Windows-backed one.
-      if (isWsl(context.env) && (await isWslWindowsPath(probeRoot, context.env, { within: true }))) {
-        await ui.line(
-          'ColdHarvest private files must live on the WSL Linux filesystem. Move your configured storage before retrying.'
-        );
+      const place = await harnessProbeFolder();
+      if ('refusal' in place) {
+        await ui.line(place.refusal);
         return EXIT.setup;
       }
-      const notPrivate = async () => {
-        await ui.line(
-          `The harness check folder ${probeRoot} is not private to this account (a link, shared, another owner's, or not a folder). Remove it, then run ${name} setup again.`
-        );
-        return EXIT.setup;
-      };
-      try {
-        await fs.mkdir(probeRoot, { recursive: true, mode: 0o700 });
-      } catch {
-        // Something already there (a file, a dangling link) is in the way: removing it is the fix.
-        if (
-          await fs.lstat(probeRoot).then(
-            () => true,
-            () => false
-          )
-        )
-          return notPrivate();
-        await ui.line(
-          `The harness check folder ${probeRoot} could not be created. Check that its storage is writable and has free space, then run ${name} setup again.`
-        );
-        return EXIT.setup;
-      }
-      // The folder's own place too (#156): every folder above it is this account's or the system's, and none is open to
-      // another account's renames, so the folder handed to the terminal is the one checked.
-      let probeFolder: string;
-      try {
-        await privateDirectory(probeRoot);
-        probeFolder = await fs.realpath(probeRoot);
-        await privateDirectory(probeFolder);
-      } catch {
-        return notPrivate();
-      }
-      try {
-        await unreplaceableAncestors(probeFolder);
-      } catch {
-        await ui.line(
-          `A folder above the harness check folder ${probeFolder} can be changed by another account (or could not be checked). Make each folder above it writable only by you, then run ${name} setup again.`
-        );
-        return EXIT.setup;
-      }
+      const probeFolder = place.folder;
       const probe = nativeFor(probeFolder);
-      const chosenProviders = providers.map((choice) => choice.provider);
-      providers = await checkHarnesses(
-        providers,
+      // go-v2.63: a command that uses only some of the stored providers checks only their harnesses here; the others
+      // are kept as stored, unchecked (they may run on another machine).
+      const unused = storedAccess && narrowed ? providers.filter((choice) => !narrowed!.has(choice.provider)) : [];
+      const checked = providers.filter((choice) => !unused.includes(choice));
+      const chosenProviders = checked.map((choice) => choice.provider);
+      const passed = await checkHarnesses(
+        checked,
         {
           env: context.env,
           status: (provider, current) => probe.harnessStatus(provider, current),
@@ -3827,12 +4020,23 @@ async function launchOnce(
         },
         signal
       );
+      providers = providers.filter((choice) => passed.includes(choice) || unused.includes(choice));
       // #192: `--yes` installs nothing, so a provider the person named or saved without an installed harness stops
       // setup for them (when none is installed, too); the rest is never saved in its place.
-      const missing = chosenProviders.filter((provider) => !providers.some((choice) => choice.provider === provider));
+      const missing = chosenProviders.filter((provider) => !passed.some((choice) => choice.provider === provider));
+      // go-v2.63: a named provider this machine cannot run stops setup before anything is saved, naming the saved
+      // providers installed here; the saved choice is not changed for this one command.
+      if (storedAccess && namedProviders && missing.length) {
+        const others =
+          (await installedHarnesses(
+            unused.map((choice) => choice.provider),
+            signal
+          )) ?? [];
+        return providerChoice([...passed.map((choice) => choice.provider), ...others], 'missing', missing);
+      }
       if (ask === yesSetup && !providerChoiceNeeded && missing.length)
         return providerChoice(
-          providers.map((choice) => choice.provider),
+          passed.map((choice) => choice.provider),
           'missing',
           missing
         );
@@ -3860,7 +4064,10 @@ async function launchOnce(
         : (enabled[0] ?? null);
     // Inline setup kept stored access: only the routes a start uses need a key here (`startRoutes` prefers the
     // subscription when a provider has both modes). Both stored modes are still saved.
-    const routes = storedAccess ? startRoutes(account) : providers;
+    // go-v2.63: a command using only some of them needs keys only for those.
+    const routes = storedAccess
+      ? startRoutes(account).filter((route) => !narrowed || narrowed.has(route.provider))
+      : providers;
     const keyed = providers.filter(
       (choice) =>
         choice.mode === 'api_key' &&
@@ -3911,7 +4118,7 @@ async function launchOnce(
         disclosures,
       });
       await ui.line('Setup saved. We’ll check provider access as each task starts.');
-      await probeModelAccess(saved, service, signal);
+      await probeModelAccess(saved, service, signal, 0, narrowed ?? (namedProviders && new Set(namedProviders)));
       if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
       return EXIT.ok;
     } catch (error) {
@@ -4376,7 +4583,9 @@ async function launchOnce(
           () => undefined
         );
         if (chosen !== undefined && stop.workflow.status === 'closed') {
-          await ui.outro(`This attempt was closed for CH-${chosen}. Next: ${name} run CH-${chosen} to start it.`);
+          await ui.outro(
+            `This attempt was closed for CH-${chosen}. Next: ${name} run CH-${chosen}${keepProviders('run', await attemptNarrowedTo(stop.workflow, { transfer, signal }))} to start it.`
+          );
           return EXIT.ok;
         }
         if (next) await ui.outro(next);
@@ -4553,14 +4762,16 @@ async function launchOnce(
         // start, with its own allowances and the account's current routes.
         if (command.kind === 'resume') {
           await ui.outro(
-            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target} to start it.`
+            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target}${keepProviders('run', await attemptNarrowedTo(closed, { transfer, signal }))} to start it.`
           );
           return signal.aborted ? EXIT.interrupted : EXIT.ok;
         }
         await ui.line(`Closed this attempt before any work on its candidate. Starting CH-${target} instead.`);
         // An interrupt after the close starts nothing new; the handoff is published only once it is complete.
         if (signal.aborted) {
-          await ui.line(`Interrupted: CH-${target} was not started. Run ${name} run CH-${target} to start it.`);
+          await ui.line(
+            `Interrupted: CH-${target} was not started. Run ${name} run CH-${target}${keepProviders('run')} to start it.`
+          );
           return EXIT.interrupted;
         }
         Object.assign(next, { run: target, accountId: decide.session.accountId, destination });
@@ -4933,9 +5144,11 @@ async function launchOnce(
   const excludedSelections = async (session: LaunchSession, transfer: LaunchTransfer, signal: AbortSignal) => {
     try {
       const plan = await transfer.json((await session.entry()).workflow!.plan, invocationPlanSchema, signal);
-      if (!plan.excludedSelections.length) return;
+      // go-v2.63: a saved provider this command did not name is not unavailable: the narrowing was said at the start.
+      const unavailable = plan.excludedSelections.filter((entry) => entry.reason !== notRouted);
+      if (!unavailable.length) return;
       const kinds = { work_type: 'work type', field: 'field', provider_mode: 'provider access' } as const;
-      const names = plan.excludedSelections.map(
+      const names = unavailable.map(
         (entry) =>
           `${kinds[entry.kind]} ${sanitizeTerminalText(entry.key)}${entry.mode === null ? '' : ` (${sanitizeTerminalText(entry.mode)})`}`
       );
@@ -4957,11 +5170,15 @@ async function launchOnce(
     account: LaunchAccount,
     service: LaunchService,
     signal: AbortSignal,
-    spent = 0
+    spent = 0,
+    only: ReadonlySet<string> | null = null
   ): Promise<void> => {
     const enabled = account.settings.preferences.providers;
-    const models = probedModels.filter((model) =>
-      enabled.some((choice) => choice.provider === model.provider && choice.mode === model.mode)
+    // go-v2.63: a command using only some of the saved providers spends nothing on the others.
+    const models = probedModels.filter(
+      (model) =>
+        (!only || only.has(model.provider)) &&
+        enabled.some((choice) => choice.provider === model.provider && choice.mode === model.mode)
     );
     if (!models.length || !account.receipt) return;
     const limit = checkLimit(context.env);
@@ -5616,14 +5833,16 @@ async function launchOnce(
       await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }
     if (runless(workflow.command)) return null;
+    // go-v2.63: an attempt that ran on only some of the saved providers keeps them in the next command it names.
+    const used = await attemptNarrowedTo(workflow, at);
     const continuation =
       researched &&
       (workflow.command === 'go' || workflow.command === 'run') &&
       continueTarget &&
       headlinePartial(workflow.results)
-        ? continuationStep(name, continueTarget)
+        ? continuationStep(name, continueTarget + keepProviders('run', used))
         : null;
-    const action = runAction(name, selector, guestResearch, continuation);
+    const action = runAction(name, selector, guestResearch, continuation, keepProviders('novelty', used));
     summary({ next: action?.command ?? null });
     return action;
   };
@@ -5888,8 +6107,9 @@ function usable(account: LaunchAccount, route: { provider: string; mode: string 
  * one a start accepts. An API-key route without its key here is not, so `login` leads such an account into
  * setup instead of calling it ready.
  */
-function ready(account: LaunchAccount): boolean {
-  const routes = startRoutes(account);
+function ready(account: LaunchAccount, only?: ReadonlySet<string> | null): boolean {
+  // go-v2.63: a command that uses only some of the saved providers needs only those ready here.
+  const routes = startRoutes(account).filter((route) => !only || only.has(route.provider));
   return (
     account.disclosures.contribution === LAUNCH_CONTRIBUTION_VERSION &&
     routes.length > 0 &&
@@ -5910,6 +6130,8 @@ function droppedText(dropped: DroppedLessons | undefined) {
   const total = reasons.reduce((sum, [n]) => sum + n, 0);
   return total ? ' ' + total + ' lesson' + (total === 1 ? '' : 's') + ' left out (' + named.join('; ') + ').' : '';
 }
+/** go-v2.63: the reason a plan gives for a saved provider its start did not route. */
+const notRouted = 'not_routed';
 function startRoutes(account: LaunchAccount) {
   const byProvider = new Map<string, { provider: string; mode: string }>();
   for (const choice of account.settings.preferences.providers) {

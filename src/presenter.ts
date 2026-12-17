@@ -99,8 +99,9 @@ export function presentHelp(context: CliContext): void {
     '                       Non-interactive use (scripts, CI, agents): with --yes or --json it asks',
     '                       nothing, even in a terminal. --yes fills missing setup with stated defaults;',
     '                       it never accepts the Terms or chooses providers. --provider openai|anthropic',
-    '                       (repeatable) names them. --accept-terms accepts the Terms and public research',
-    '                       for the person running it: pass it only when they have agreed.',
+    '                       (repeatable) names them; naming some of those set up uses only those, for this',
+    '                       run, and changes no settings. --accept-terms accepts the Terms and public',
+    '                       research for the person running it: pass it only when they have agreed.',
     '                       --json ends with one JSON summary.',
     '  run <CH-number or problem ID> [--fresh] [--yes] [--hint <text>] [--hint-file <path>]',
     '                       Solve the catalog problem you name, here: any number in the catalog. It first',
@@ -111,6 +112,7 @@ export function presentHelp(context: CliContext): void {
     '                       earlier research. --fresh skips earlier work and subfield lessons.',
     '                       Add a public hint at the prompt, with --hint or with --hint-file (one text',
     '                       file up to 100 KB). Press Enter to skip. A hint skips the repeat question.',
+    '                       --provider openai|anthropic (repeatable) uses only those of your providers.',
     '  close                Discard the latest open attempt after confirmation.',
     ...(context.profile.kind === 'release'
       ? []
@@ -133,6 +135,7 @@ export function presentHelp(context: CliContext): void {
     '                       Choose a verification cap and review the proposed Lean statement.',
     '                       --yes requires one exact attempt and accepts the default cap',
     '                       and any needed pinned toolchain installation.',
+    '                       --provider openai|anthropic (repeatable) uses only those of your providers.',
     '  verify <run number or result ID> [--formalizer openai|anthropic] [--yes]',
     '                       Lean-check another participant’s public candidate proof. One verifier',
     '                       at a time holds it; the run page credits you, and only the solver publishes.',

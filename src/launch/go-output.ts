@@ -404,7 +404,9 @@ export function runAction(
   command: string,
   selector: string | null,
   guest: boolean,
-  continuation: NextAction | null
+  continuation: NextAction | null,
+  /** go-v2.63: what the novelty check names to keep an attempt's narrowing (`--formalizer <provider>`), or ''. */
+  noveltyFlags = ''
 ): NextAction | null {
   if (selector && guest)
     return {
@@ -414,6 +416,6 @@ export function runAction(
     };
   if (continuation) return continuation;
   return selector
-    ? { label: 'Search for earlier work on this result', command: `${command} novelty ${selector}` }
+    ? { label: 'Search for earlier work on this result', command: `${command} novelty ${selector}${noveltyFlags}` }
     : null;
 }

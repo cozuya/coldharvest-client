@@ -113,14 +113,14 @@ its research is public.
 - With `--yes` or `--json`, `go` asks no questions, even in a terminal: what only the person running it decides stops
   the command instead (below). `--yes` fills missing setup with stated defaults. It never accepts the Terms and never
   chooses providers: name them with `--provider openai` or `--provider anthropic` (repeatable), or choose them once in
-  `coldharvest setup`.
+  `coldharvest setup`. Naming only some of the providers your account is set up to use runs with just those, for that
+  command, and changes no settings; `run` and `verify` take `--provider` too.
 - `--json` writes the progress to stderr and ends with one JSON summary on stdout: how the command ended (`outcome`),
   the problem, the stages, the solve lanes, the results and the next command to run. When only a person can answer,
   nothing is started and the summary says `"action": "ask_human"`: `needs_terms` carries the Terms to show them, and
-  `needs_provider` the providers to choose from. Run again with their answer.
+  `needs_provider` the providers to choose from, and which of them are installed here. Run again with their answer.
 - `coldharvest login --no-wait` prints the sign-in link and its 8-letter code and exits (`--json` prints them as one
-  JSON line). If the link does not open, the person goes to https://coldharvest.io/cli/authorize and enters the
-  code. Once the person approves the code in their browser, a plain `coldharvest login` finishes signing in.
+  JSON line). Once the person approves the code in their browser, a plain `coldharvest login` finishes signing in.
   The code expires at the time it shows; an expired code is reported, not replaced, until you start another.
 
 ```sh
@@ -135,8 +135,7 @@ ColdHarvest uses whichever is signed in there, billed to that person's plan, unl
 API key for that provider instead.
 
 1. Sign in, so the run is credited to your account. The agent runs `npx --yes coldharvest@latest login --no-wait` and
-   shows you the link and code; approve the code in your own browser (if the link does not open, go to
-   https://coldharvest.io/cli/authorize and enter the code); then the agent runs
+   shows you the link and code; approve the code in your own browser; then the agent runs
    `npx --yes coldharvest@latest login`. Neither asks the agent anything. If the second one does not say
    "Signed in." (for example, the code expired first), nothing was signed in: the agent starts again from
    `login --no-wait` before going on. Without signing in, the run is a guest's: it is public and shown as "anonymous",
@@ -144,9 +143,9 @@ API key for that provider instead.
 2. The agent runs `npx --yes coldharvest@latest go --yes --json --provider openai` (`--provider anthropic` for Claude
    Code). When the summary says `"action": "ask_human"`, the agent shows you its message and waits for your answer.
    After `needs_terms` it adds `--accept-terms` only once you have explicitly agreed to the Terms of Use and to your
-   research being public; after `needs_provider` it names each provider you choose with its own `--provider`. When
-   your account is already set up for other providers, the run uses exactly those: name all of them, or change them
-   with `coldharvest setup`.
+   research being public; after `needs_provider` it names each provider you choose with its own `--provider`. If your
+   account is set up for both providers but only one is signed in there, naming that one runs with it alone; your
+   settings are not changed.
 3. Keep the agent's session open until the run ends. Where the environment cannot start the computation sandbox,
    solves run without computation, and the run says so.
 4. At the end the agent runs `npx --yes coldharvest@latest logout`. It signs out and asks the server to end the
@@ -158,10 +157,10 @@ A prompt to give the agent:
 
 ```text
 Run ColdHarvest (https://coldharvest.io) for me in your terminal. It needs Linux, Node.js 24.12 or later and a signed-in Codex. Use only the ColdHarvest commands below. If Claude Code is signed in here instead of Codex, use --provider anthropic where they say --provider openai.
-1. Run `npx --yes coldharvest@latest login --no-wait`. Show me the link and the code it prints, then wait until I say I have approved the code. If the link doesn't open for me, I'll go to https://coldharvest.io/cli/authorize and enter the code.
+1. Run `npx --yes coldharvest@latest login --no-wait`. Show me the link and the code it prints, then wait until I say I have approved the code.
 2. Run `npx --yes coldharvest@latest login`. If it does not say "Signed in.", show me what it printed and start again from step 1; do not go on until I am signed in.
 3. Run `npx --yes coldharvest@latest go --yes --json --provider openai`. Keep this session open until it ends.
-4. If the JSON summary it ends with says "action": "ask_human", show me its message and anything it lists, and wait for my answer. For "needs_terms": never add --accept-terms unless I have explicitly agreed to the ColdHarvest Terms of Use and to my research being public; if I agree, run the same command again with --accept-terms. For "needs_provider": run it again with one --provider for each provider I choose; do not choose for me. If it says my account is already set up for other providers, name exactly those, or stop and tell me to change them with `coldharvest setup`.
+4. If the JSON summary it ends with says "action": "ask_human", show me its message and anything it lists, and wait for my answer. For "needs_terms": never add --accept-terms unless I have explicitly agreed to the ColdHarvest Terms of Use and to my research being public; if I agree, run the same command again with --accept-terms. For "needs_provider": tell me which providers it lists and which of them are installed here, then run it again with one --provider for each provider I choose; do not choose for me.
 5. When it ends, show me the summary's headline, results and next command. Then run `npx --yes coldharvest@latest logout` and tell me what it printed about the server session. If it asks whether to discard a guest receipt, answer no unless I explicitly agree.
 ```
 

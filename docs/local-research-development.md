@@ -2219,9 +2219,10 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `6eb33a1533a56be69660f39751d11804203b8f5e`, tree
-`650a1f4aaf99afbdcddbccebac4e20cfdf3310e9` (go-v2.62: `logout` ends its own session on the server, #192). The previous
-pins were `e2d035331245d3e192e85687d5b011b03cd47fb0` (go-v2.61: new attempts and guests say whether they were started
+The current launch coupled pin is server `113fc248ffbfdfecd61c15e0d53a35e980847d3b`, tree
+`b7946883b92b99cb7fe157baa1966572f3ba4664` (go-v2.63: a command may use only some of the saved providers, #192). The
+previous pins were `6eb33a1533a56be69660f39751d11804203b8f5e` (go-v2.62: `logout` ends its own session on the server,
+#192), `e2d035331245d3e192e85687d5b011b03cd47fb0` (go-v2.61: new attempts and guests say whether they were started
 from a terminal, and an operator switch can refuse the others, #192),
 `56ee708adcd53f3dec9426b8f68aed10ac49f460` (go-v2.60: a solve authorized to compute reports that it ran without
 computation where the sandbox cannot start, #192), `36645eb303a337fbd442e8faca8455c1ff993d10`

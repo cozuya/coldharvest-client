@@ -244,6 +244,13 @@ type Options = {
   solvedHere?: (attemptId: string) => Promise<boolean>;
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
   stageEstimate?: StageEstimateLine;
+  /**
+   * go-v2.63: which of these providers have a harness installed here (only `--version` runs, no provider call), or null
+   * when that cannot be told. A new check whose subscription routes include one without stops before it starts.
+   */
+  installedHarnesses?: (providers: readonly string[], signal: AbortSignal) => Promise<readonly string[] | null>;
+  /** go-v2.63: the providers named with `--provider` when they are only some of the saved ones. */
+  providersNamed?: readonly string[];
 };
 type ForeignVerification = {
   runNumber: number;
@@ -423,10 +430,12 @@ async function chooseCandidate(
 }
 
 class SavedVerificationRouteUnavailable extends Error {
-  constructor(route: Route, command: string) {
+  constructor(route: Route, command: string, named?: readonly string[]) {
     const access = route.mode === 'subscription' ? 'subscription' : 'API-key';
     super(
-      `This saved verification needs ${providerName(route.provider)} ${access} access. Enable it in ${command} setup, then run ${command} verify again to continue the saved check.`
+      named && !named.includes(route.provider)
+        ? `This saved verification needs ${providerName(route.provider)}, which this command's --provider left out. Run ${command} verify again without --provider, or naming ${providerName(route.provider)} too, to continue the saved check.`
+        : `This saved verification needs ${providerName(route.provider)} ${access} access. Enable it in ${command} setup, then run ${command} verify again to continue the saved check.`
     );
   }
 }
@@ -446,7 +455,7 @@ function checkLanes(lanes: VerificationLanes, options: Options, retained?: reado
     throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
   for (const route of reviewComplete ? [formalizer] : [formalizer, review]) {
     if (includes(options.routes, route)) continue;
-    if (retained) throw new SavedVerificationRouteUnavailable(route, options.commandName);
+    if (retained) throw new SavedVerificationRouteUnavailable(route, options.commandName, options.providersNamed);
     throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
   }
 }
@@ -1354,6 +1363,44 @@ async function prepareStatement(
     if (choice === null || choice === 'cancel') return EXIT.ok;
     if (choice === 'fresh') reuseCandidate = undefined;
   }
+  // go-v2.63: a new statement is reviewed by another provider than its formalizer's whenever another is set up, and
+  // every route (subscription or API key) runs through that provider's harness, so one without its harness here would
+  // stop the check part way, after the statement's spend. It stops first, naming what is installed: a new check before
+  // it starts (a check reusing or re-reviewing an approved statement runs no new review, and is checked only if it
+  // falls back to a new statement, before any provider work).
+  const harnessStop = async (stopped: string): Promise<boolean> => {
+    const needed = [...new Set(options.routes.map(({ provider }) => provider))];
+    const installed = needed.length ? await options.installedHarnesses?.(needed, signal) : null;
+    const missing = installed ? needed.filter((provider) => !installed.includes(provider)) : [];
+    if (!installed || !missing.length) return false;
+    const names = (providers: readonly string[]) => providers.map(providerName).join(' and ');
+    const formalizerKept = formalizer && installed.includes(formalizer) ? ' --formalizer ' + formalizer : '';
+    await ui.line(
+      'Verification here uses ' +
+        names(needed) +
+        ', but ' +
+        names(missing) +
+        (missing.length > 1 ? ' have' : ' has') +
+        ' no harness installed on this machine (installed here: ' +
+        (installed.length ? names(installed) : 'neither') +
+        '). ' +
+        stopped +
+        ' Install ' +
+        (missing.length > 1 ? 'them' : 'it') +
+        ', or name the providers to use: ' +
+        commandName +
+        ' verify ' +
+        (selection.selector ?? chosen.attempt.attemptId) +
+        (installed.length
+          ? installed.map((provider) => ' --provider ' + provider).join('')
+          : ' --provider <provider>') +
+        formalizerKept +
+        (selection.yes ? ' --yes' : '')
+    );
+    return true;
+  };
+  if (!retained && !reuseCandidate && !rereviewCandidate && (await harnessStop('Nothing was started.')))
+    return EXIT.setup;
   const localStart = retained?.start ?? {
     planning: 'observations-v1' as const,
     ...(reuseCandidate && { reuseCandidate }),
@@ -1656,6 +1703,7 @@ async function prepareStatement(
       await ui.line(
         'The prior approved sources or toolchain could not be matched. This check needs a fresh draft and review.'
       );
+      if (await harnessStop('It stops before any provider work.')) return EXIT.setup;
       if (await priceStop(freshLanes)) return EXIT.setup;
     }
   }
@@ -1694,6 +1742,7 @@ async function prepareStatement(
           : 'The statement review of check ' + prior.id + ' cannot be read back.') +
           ' This check drafts, reviews and proves a new statement.'
       );
+      if (await harnessStop('It stops before any provider work.')) return EXIT.setup;
       if (await priceStop(freshLanes)) return EXIT.setup;
     }
   }

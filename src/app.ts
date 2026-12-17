@@ -59,6 +59,7 @@ async function dispatch(command: Command, context: CliContext, options: RunOptio
           fresh: command.fresh,
           ...(command.yes && { yes: true as const }),
           ...(command.hint && { hint: command.hint }),
+          ...(command.providers && { providers: command.providers }),
         },
         context,
         options

@@ -37,7 +37,7 @@ export type Command =
       readonly acceptTerms?: true;
       readonly json?: true;
       // `--provider NAME` (repeatable): the providers the person chose, for a setup that has none saved; `--yes` never
-      // chooses one by itself.
+      // chooses one by itself. go-v2.63: naming some of the saved providers uses only those, for this run.
       readonly providers?: readonly CommandProvider[];
     }
   // A new attempt on one existing catalog target (number or canonical ID), never a search. `fresh` asks for
@@ -50,6 +50,8 @@ export type Command =
       readonly yes?: true;
       // go-v2.46: a human hint given on the command line, published with the run (text, a file path, or both).
       readonly hint?: { readonly text: string | null; readonly file: string | null };
+      // go-v2.63: `--provider NAME` (repeatable): use only these of the saved providers, for this run.
+      readonly providers?: readonly CommandProvider[];
     }
   // go-v1.7: describe a problem in your own words; the text comes only from the interactive editor.
   | { readonly kind: 'target' }
@@ -65,6 +67,8 @@ export type Command =
       readonly yes: boolean;
       readonly formalizer?: CommandProvider;
       readonly doi?: string;
+      // go-v2.63: `verify --provider NAME` (repeatable): use only these of the saved providers, for this check.
+      readonly providers?: readonly CommandProvider[];
     }
   | {
       readonly kind: 'publish';
@@ -229,9 +233,12 @@ function operands(
     } else if (command === 'go' && arg === '--accept-terms') {
       if (acceptTerms) return 'The go command accepts --accept-terms only once.';
       acceptTerms = true;
-    } else if (command === 'go' && (arg === '--provider' || arg.startsWith('--provider='))) {
+    } else if (
+      (command === 'go' || command === 'run' || command === 'verify') &&
+      (arg === '--provider' || arg.startsWith('--provider='))
+    ) {
       const provider = arg === '--provider' ? args[++i] : arg.slice('--provider='.length);
-      if (provider !== 'openai' && provider !== 'anthropic') return 'A go provider is openai or anthropic.';
+      if (provider !== 'openai' && provider !== 'anthropic') return `A ${command} provider is openai or anthropic.`;
       providers.add(provider);
     } else if (command === 'go' && arg === '--choose') {
       if (choose) return 'The go command accepts --choose only once.';
@@ -475,12 +482,16 @@ function commandFor(
               : ' [CH-number, attempt ID or prefix] [--yes].')
         );
       if (first === 'verify' && yes && !selector) return fail('Usage: verify <CH-number or attempt ID> --yes');
+      // go-v2.63: the formalizer is one of the providers this check uses.
+      if (formalizer && providers.length && !providers.includes(formalizer))
+        return fail('A verify --formalizer is one of the providers named with --provider.');
       return ok({
         kind: first,
         selector: catalog ? selector.toUpperCase() : selector,
         yes,
         ...(formalizer && { formalizer }),
         ...(doi && { doi }),
+        ...(providers.length ? { providers } : {}),
       });
     }
     case 'seed': {
@@ -533,6 +544,7 @@ function commandFor(
         fresh,
         ...(yes && { yes: true as const }),
         ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
+        ...(providers.length ? { providers } : {}),
       });
     }
     case 'target':

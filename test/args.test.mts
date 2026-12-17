@@ -360,7 +360,25 @@ test('#192: go takes --yes, --accept-terms and --json once each, and only go tak
     }
   );
   for (const bad of [['--provider'], ['--provider', 'gemini'], ['--provider=']]) usageError(['go', ...bad]);
-  usageError(['run', 'CH-1', '--provider', 'openai']);
+  // go-v2.63: `run` and `verify` name the providers they use too; nothing else takes them.
+  assert.deepEqual(command(['run', 'CH-1', '--provider', 'openai']), {
+    kind: 'run',
+    problem: { kind: 'number', problemNo: 1 },
+    fresh: false,
+    providers: ['openai'],
+  });
+  assert.deepEqual(command(['verify', 'CH-1', '--provider=anthropic', '--yes']), {
+    kind: 'verify',
+    selector: 'CH-1',
+    yes: true,
+    providers: ['anthropic'],
+  });
+  assert.match(usageError(['run', 'CH-1', '--provider', 'gemini']), /A run provider is openai or anthropic\./);
+  assert.match(
+    usageError(['verify', 'CH-1', '--provider', 'openai', '--formalizer', 'anthropic']),
+    /A verify --formalizer is one of the providers named with --provider\./
+  );
+  for (const name of ['novelty', 'publish', 'setup', 'login', 'resume']) usageError([name, '--provider', 'openai']);
 });
 
 test('#192: help documents non-interactive use; nothing offers --accept-terms as a command to run', () => {
