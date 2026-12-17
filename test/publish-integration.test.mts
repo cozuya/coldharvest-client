@@ -18,7 +18,6 @@ import {
   publicationQuestionReference,
   publicationSearchLimits,
   publicationNextCommand,
-  suppliedPublication,
 } from '../src/launch/publish/evidence.ts';
 import { openPublicationHandoff, publicationHandoffEmail } from '../src/launch/publish/handoff.ts';
 import { publicationPrivateInputs } from '../src/launch/publish/evidence-private.ts';
@@ -657,6 +656,17 @@ test('only a pinned Mathlib import can bypass copied-source admission', () => {
       [adopted]
     )
   );
+  // #192 W8f: a supplied project shares only a name with the adopted source, which is not carryover; its bytes still are.
+  assert.ok(
+    !includesRetainedExternalSource(
+      [{ relativePath: file, artifact: { sha256: verificationSha256('edited') } }],
+      [adopted],
+      false
+    )
+  );
+  assert.ok(
+    includesRetainedExternalSource([{ relativePath: 'Supplied.lean', artifact: { sha256: wrapper } }], [adopted], false)
+  );
   const pinned = previous('ColdHarvestStatement1.lean', wrapper, mathlib);
   assert.ok(
     !includesRetainedExternalSource([{ relativePath: pinned.relativePath, artifact: { sha256: wrapper } }], [pinned])
@@ -782,17 +792,17 @@ test('the picker uses only the latest checks bound to the eligible exact result'
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: unsearched }] }).latestNovelty, null);
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: unsearched }] }).missingSearch, false);
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: [] }] }).latestNovelty, null);
-  // #192 W8b: a check of a supplied formalization is never offered (nothing, a GitHub sign-in included, is asked for).
+  // #192 W8f: a check of a supplied formalization is offered as a drafted one is.
   assert.equal(project().publicationBlock, undefined);
   assert.equal(
     publicationNextCommand({ ...entry, noveltyCheck: [{ ...novelty, verdict: 'no_prior_found' }] } as never),
     'publish'
   );
   const supplied = { ...entry, verified: [{ ...verification, formalizer: null }] };
-  assert.equal(project(supplied).publicationBlock, suppliedPublication);
+  assert.equal(project(supplied).publicationBlock, undefined);
   assert.equal(
     publicationNextCommand({ ...supplied, noveltyCheck: [{ ...novelty, verdict: 'no_prior_found' }] } as never),
-    null
+    'publish'
   );
 });
 

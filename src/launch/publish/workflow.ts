@@ -134,6 +134,11 @@ export interface PublicationEvidence {
   formalScope?: NonNullable<VerifiedCheck['statement']>['scope'];
   /** go-v2.57: the checked statement's fidelity label, which the publication carries. Older checks have none. */
   fidelity?: VerifiedCheck['fidelity'];
+  /** #192 W8f: the reviewer of a supplied formalization (no ColdHarvest model wrote it) and its verdict on the question. */
+  suppliedFormalization?: {
+    reviewer: string;
+    verdict: NonNullable<NonNullable<VerifiedCheck['review']>['targetVerdict']> | null;
+  };
   literature?: readonly {
     title: string;
     authors: readonly string[] | null;
@@ -873,6 +878,7 @@ async function publishAttempt(
           publicEvidence: evidence.publicEvidence,
           sourceEvidence,
           historicalAuthorEvidence,
+          ...(evidence.suppliedFormalization && { suppliedFormalization: evidence.suppliedFormalization }),
         },
         github.account.name,
         options.now.getUTCFullYear(),

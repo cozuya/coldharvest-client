@@ -542,7 +542,11 @@ export async function* savedPublicationAuthors(history: PublicationHistory): Asy
   const profileDigest = await transportDigest(lane.profile);
   const current: (Pick<PublicationModelRequest, 'instructions'> & { context?: object })[] = history.draft
     ? [history.draft]
-    : [publicationDraftingTemplate(), publicationDraftingTemplate(true), publicationDraftingTemplate(false, true)];
+    : [false, true].flatMap((supplied) => [
+        publicationDraftingTemplate(false, false, supplied),
+        publicationDraftingTemplate(true, false, supplied),
+        publicationDraftingTemplate(false, true, supplied),
+      ]);
   // Reconstruct the 0.1.10–0.1.12 instructions before applying any older substitutions.
   const historical = history.draft
     ? [...current, ...publicationRecoveryContexts(history.draft).map((context) => ({ ...history.draft!, context }))]

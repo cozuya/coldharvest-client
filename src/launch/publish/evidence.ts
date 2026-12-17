@@ -8,6 +8,7 @@ import {
   readVerificationRound,
   repairSeedStop,
   sourceAuditStop,
+  suppliedCheckRound,
 } from '../verification-delivery.ts';
 import { scopeConfirmed, verificationScopeDetails } from '../verify-output.ts';
 import * as fs from 'node:fs/promises';
@@ -83,6 +84,7 @@ import { publicationOutreachSources, readPublicationPapers } from './paper.ts';
 import { sourceUrl } from './links.ts';
 import { publicationScanner, publicationTextCheck, type PublicationExclusions } from './privacy.ts';
 import { publicationPoserAttribution } from './poser.ts';
+import { modelDisplayName } from '../model-names.ts';
 import {
   publicationReviewHistory,
   publicationProofInventory,
@@ -377,8 +379,6 @@ export function publicationAttempts(entries: readonly NoveltyIndexEntry[]): Publ
             ? publicationNovelty(novelty)
             : null,
         earlierRepos: entry.published?.map(({ repo }) => repo) ?? [],
-        // #192 W8b: never offered, so nothing (a GitHub sign-in included) is asked for first.
-        ...(verification?.formalizer === null && { publicationBlock: suppliedPublication }),
       },
     ];
   });
@@ -397,10 +397,6 @@ export function publicationNextCommand(entry: NoveltyIndexEntry): 'publish' | nu
   return ready ? 'publish' : null;
 }
 
-/** #192 W8b: a check of a supplied formalization (no formalizer, no proof rounds) is public research with its check. */
-export const suppliedPublication =
-  'This check is of a formalization you supplied. Its source is public with the check; publishing it as a repository is not supported yet.';
-
 export const externalPublicationSource =
   'The checked project adopted external Lean source without recorded redistribution permission. A separately verified proof is required.';
 
@@ -408,7 +404,9 @@ type RecordedStatement = NonNullable<VerificationCheck['statement']>;
 
 export function includesRetainedExternalSource(
   files: readonly { relativePath: string; artifact: { sha256: string } }[],
-  earlier: readonly RecordedStatement[]
+  earlier: readonly RecordedStatement[],
+  /** #192 W8f: false for a supplied project, built from only its two files, where a shared name is not carryover. */
+  byPath = true
 ) {
   const paths = new Set<string>();
   const digests = new Set<string>();
@@ -419,7 +417,7 @@ export function includesRetainedExternalSource(
   }
   return files.some(
     ({ relativePath, artifact }) =>
-      relativePath.endsWith('.lean') && (paths.has(relativePath) || digests.has(artifact.sha256))
+      relativePath.endsWith('.lean') && ((byPath && paths.has(relativePath)) || digests.has(artifact.sha256))
   );
 }
 
@@ -824,9 +822,6 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const check = await verificationCheckSchema.parseAsync(
     await readArtifactJson(service, receipt, verifyRef, z.unknown(), signal)
   );
-  // #192 W8b: a check of a supplied formalization (no formalizer, no proof rounds) is public research with its check,
-  // source included; publishing it as a repository is not supported yet.
-  if (check.formalizer === null) throw new Error(suppliedPublication);
   const { check: noveltyRef } = await service.call(
     'readNoveltyCheck',
     { checkId: selection.noveltyCheckId },
@@ -881,6 +876,12 @@ export async function publicationEvidence(options: EvidenceOptions) {
   if ((await fs.realpath(evidencePath)) !== evidencePath) throw new Error('The verified evidence path is unsafe.');
   const platformPin = verifiedPlatformPin(manifest, check.toolchain.toolchainSha256);
   const verifiedFiles = new Map(manifest.files.map(({ relativePath, artifact }) => [relativePath, artifact]));
+  // #192 W8f: a supplied formalization is published as it was checked: its main file is the exact source it supplied.
+  const suppliedOrigin = check.statement.origin.kind === 'supplied' ? check.statement.origin : null;
+  if (suppliedOrigin && verifiedFiles.get(check.statement.relativePath)?.sha256 !== suppliedOrigin.sourceSha256)
+    throw new Error('The checked main file differs from the supplied source, so this check cannot be published.');
+  if (suppliedOrigin && (check.formalizer !== null || !check.review))
+    throw new Error('The recorded check of the supplied formalization is incomplete.');
   // The public reader can resolve existing theorems only through the pinned Mathlib import wrapper.
   if (
     check.statement.origin.kind === 'existing' &&
@@ -953,31 +954,43 @@ export async function publicationEvidence(options: EvidenceOptions) {
       yield bytes;
     },
   }));
-  const { approval, frozen, earlier, approvedNote, journalDirectory, reviewOrigin, reviewedInput } =
-    await retainedPublicationApproval(
-      await resolvedVerificationRoot(options.verificationRoot),
-      { check, manifest, context, provenance },
-      { service, receipt, signal }
-    ).catch((error: unknown) => {
-      signal.throwIfAborted();
-      if (error instanceof PublicationLineageUnavailable)
-        throw new Error(
-          error.message +
-            ' This passing check cannot be published without its original approval lineage. Its saved evidence is kept. ' +
-            verifyAgain +
-            ' to check the exact result again.',
-          { cause: error }
-        );
-      throw error;
-    });
+  const {
+    approval,
+    frozen,
+    earlier,
+    approvedNote,
+    journalDirectory,
+    reviewOrigin,
+    reviewedInput,
+    scope: retainedScope,
+  } = await retainedPublicationApproval(
+    await resolvedVerificationRoot(options.verificationRoot),
+    { check, manifest, context, provenance },
+    { service, receipt, signal }
+  ).catch((error: unknown) => {
+    signal.throwIfAborted();
+    if (error instanceof PublicationLineageUnavailable)
+      throw new Error(
+        error.message +
+          ' This passing check cannot be published without its original approval lineage. Its saved evidence is kept. ' +
+          verifyAgain +
+          ' to check the exact result again.',
+        { cause: error }
+      );
+    throw error;
+  });
   for (const past of entry.verified ?? []) {
     if (past.id !== check.id && past.statement) earlier.push(past.statement);
   }
   const finalExecution = check.proofExecutions.at(-1);
-  const finalRound = path.join(journalDirectory, 'proof-' + check.proofExecutions.length);
+  // #192 W8f: a supplied check has no proof rounds; its one Lean round is kept under its saved scope's draft id, which a
+  // renewal at delivery may have succeeded (the lineage above reaches the published check from it).
+  const roundExecutionId = suppliedOrigin ? retainedScope.draft.id : finalExecution?.executionId;
+  const finalRound = suppliedOrigin
+    ? path.join(journalDirectory, suppliedCheckRound)
+    : path.join(journalDirectory, 'proof-' + check.proofExecutions.length);
   const actualSha256 = verificationSha256(canonicalTransportJson(verificationInventory(actual)));
-  const bound = (directory: string) =>
-    readBoundRound(directory, finalExecution!.executionId, actualSha256).catch(() => null);
+  const bound = (directory: string) => readBoundRound(directory, roundExecutionId!, actualSha256).catch(() => null);
   // V3: a round checked again against the module-form table keeps its passing verdict beside the first, and so does a
   // round checked again after an earlier audit's restatement comparison (CH-55532).
   let recheck = path.join(finalRound, typeMatchRecheck);
@@ -986,14 +999,12 @@ export async function publicationEvidence(options: EvidenceOptions) {
     recheck = path.join(finalRound, moduleFormRecheck);
     rechecked = finalExecution ? await bound(recheck) : null;
   }
-  const round = rechecked ?? (finalExecution ? await bound(finalRound) : null);
+  const round = rechecked ?? (roundExecutionId ? await bound(finalRound) : null);
   // V3: a proof held to the client's module-form table (not the frozen one) carries that derivation, so the package's
   // reader compares exactly with it. Unknown when the round is unreadable, so carried then too when one exists.
   const local =
     round &&
-    (await readVerificationRound(rechecked ? recheck : finalRound, finalExecution!.executionId, actualSha256).catch(
-      () => null
-    ));
+    (await readVerificationRound(rechecked ? recheck : finalRound, roundExecutionId!, actualSha256).catch(() => null));
   const passingTable = local && retainedMainTable(local);
   const moduleStatement =
     !passingTable || verificationSha256(passingTable) !== frozen.typeRepresentationSha256
@@ -1006,7 +1017,7 @@ export async function publicationEvidence(options: EvidenceOptions) {
       check.checker.kernelReplay?.log.sha256
       ? round.proofExportSha256
       : undefined;
-  if (includesRetainedExternalSource(files, earlier)) throw new Error(externalPublicationSource);
+  if (includesRetainedExternalSource(files, earlier, !suppliedOrigin)) throw new Error(externalPublicationSource);
   // The original manifest also inventories earlier proof attempts. This package has a separate,
   // final-proof inventory with an explicit link to the original verification receipt.
   const { source: originalStatementSource, ...statementEvidence } = check.statement;
@@ -1239,6 +1250,15 @@ export async function publicationEvidence(options: EvidenceOptions) {
     subjects: card.fields.map(({ label }) => label),
     // Presentation receives the same selected records as the author; it never reopens a verification.
     formalScope,
+    // #192 W8f: no ColdHarvest model wrote a supplied formalization; the publication names its reviewer and the
+    // reviewer's verdict on the original question (`targetVerdict`; `verdict` compares with the solve's claim).
+    ...(suppliedOrigin &&
+      check.review && {
+        suppliedFormalization: {
+          reviewer: modelDisplayName(check.review.route.modelId),
+          verdict: check.review.targetVerdict ?? null,
+        },
+      }),
     ...(check.fidelity && { fidelity: check.fidelity }),
     literature: novelty.providers.flatMap(
       ({ delivery }) =>

@@ -29,7 +29,7 @@ import {
   resolvePublicationSelector,
 } from '../src/launch/publish/command.ts';
 import { PassThrough } from 'node:stream';
-import { publicationHeadline } from '../src/launch/publish/presentation.ts';
+import { publicationHeadline, suppliedFormalizationLines } from '../src/launch/publish/presentation.ts';
 import { publicationReferences } from '../src/launch/publish/prior-art.ts';
 import { savePublicationHandoff } from '../src/launch/publish/handoff.ts';
 import { publicationRecordSchema } from '../src/launch/publish/record.ts';
@@ -75,6 +75,7 @@ import {
   type PublicationRoute,
   PublicationMeasuredError,
   PublicationStopError,
+  suppliedFormalizationInstruction,
 } from '../src/launch/publish/model.ts';
 import { publicationAbout } from '../src/launch/publish/metadata.ts';
 import { formatRetainedPublicationOutreach } from '../src/launch/publish/outreach.ts';
@@ -366,6 +367,58 @@ test('publication drafts checked documents within the same cap for each dedicate
     }
   }
   assert.deepEqual(publicationRoute(route.provider, [route]), route);
+});
+
+test('#192 W8f: a supplied formalization is published as checked; its README says no ColdHarvest model wrote it', async (t) => {
+  const { options, input, github, requests } = await fixture(t);
+  input.suppliedFormalization = { reviewer: 'Claude Opus 5.5', verdict: 'faithful' };
+  const publish = github.publish.bind(github);
+  let checkedReadme = '';
+  github.publish = async (parent, checked, suggest, prompt, preflight) => {
+    checkedReadme = await readFile(join(checked.root, 'README.md'), 'utf8');
+    // The supplied files are packaged as checked.
+    for (const file of ['Synthetic/Supporting.lean', 'Verification.lean'])
+      assert.equal(
+        await readFile(join(checked.root, file), 'utf8'),
+        await (async () => {
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of input.package.checked.find(({ path }) => path === file)!.open()) chunks.push(chunk);
+          return Buffer.concat(chunks).toString('utf8');
+        })()
+      );
+    return publish(parent, checked, suggest, prompt, preflight);
+  };
+  assert.equal(await runPublication(options), 0);
+  assert.match(
+    checkedReadme,
+    /\*\*By .+, with AI assistance in proof development\. The Lean formalization was supplied, not written by a ColdHarvest model\.\*\*/
+  );
+  assert.doesNotMatch(checkedReadme, /proof development and formalization/);
+  assert.match(
+    checkedReadme,
+    /Claude Opus 5\.5 reviewed whether the supplied Lean statement expresses the original question and found that it states the original question faithfully\./
+  );
+  assert.doesNotMatch(checkedReadme, /A model reviewed whether the Lean statement/);
+  // The author is told, with the reviewer and verdict in its evidence.
+  assert.ok(requests[0]!.instructions.includes(suppliedFormalizationInstruction));
+  assert.deepEqual((requests[0]!.context as { suppliedFormalization?: unknown }).suppliedFormalization, {
+    reviewer: 'Claude Opus 5.5',
+    verdict: 'faithful',
+  });
+});
+
+test('#192 W8f: each review verdict of a supplied formalization is said in the README', () => {
+  const found = (verdict: NonNullable<PublicationEvidence['suppliedFormalization']>['verdict']) =>
+    suppliedFormalizationLines({ reviewer: 'GPT-5.5', verdict }, 'A', '[the paper](<https://x.test>)')!.review;
+  assert.match(found('weaker'), /found that it is weaker than the original question\./);
+  assert.match(found('stronger'), /found that it is stronger than the original question\./);
+  assert.match(found('different'), /found that it differs from the original question\./);
+  assert.match(
+    found(null),
+    /^GPT-5\.5 reviewed the supplied Lean statement; no verdict on the original question is recorded\. Compare /
+  );
+  // A drafted formalization keeps the drafted lines.
+  assert.equal(suppliedFormalizationLines(undefined, 'A', 'x'), null);
 });
 
 test('refutation publication links the edition and keeps a partial checked witness scoped', async (t) => {

@@ -66,6 +66,8 @@ type ModelEvidence = PackageEvidence & {
   /** Public summaries, references and provenance for this exact result. */
   publicEvidence: readonly string[];
   sourceEvidence?: Awaited<ReturnType<typeof publicationSourceExcerpts>>;
+  /** #192 W8f: the Lean formalization was supplied, not written by a ColdHarvest model: its reviewer and verdict. */
+  suppliedFormalization?: { reviewer: string; verdict: string | null };
   /** Derived from the exact checked bytes; never used for a new dispatch. */
   historicalAuthorEvidence?: {
     readableStatement?: string;
@@ -189,7 +191,11 @@ export const publicationStandaloneGuidance = [
   'Write inline math between single dollar signs, such as $n \\ge 3$, in every .md document. GitHub renders neither \\( … \\) nor \\[ … \\], and submit refuses them.',
 ] as const;
 
-export function publicationDraftingTemplate(refutation = false, standingRecord = false) {
+/** #192 W8f: what the author is told of a formalization the participant supplied. */
+export const suppliedFormalizationInstruction =
+  'The checked Lean formalization was supplied by the participant: no ColdHarvest model wrote or proved it, and the evidence records no formalizer. Say so in PROVENANCE.md and VERIFICATION_REPORT.md, credit no model for the formalization, and name the recorded reviewer of its statement with its verdict on the original question, given in suppliedFormalization.';
+
+export function publicationDraftingTemplate(refutation = false, standingRecord = false, supplied = false) {
   return {
     instructions: [
       'Author the publication documents for the supplied checked claim and suggest a descriptive hyphenated repository slug.',
@@ -220,6 +226,7 @@ export function publicationDraftingTemplate(refutation = false, standingRecord =
             'Identify the exact published assertion and cite its edition and locator. Describe the checked Lean disproof or witness and its hypotheses. State which cases were checked and what the disproof establishes. Treat an incomplete or narrower argument as partial.',
           ]
         : []),
+      ...(supplied ? [suppliedFormalizationInstruction] : []),
     ],
   };
 }
@@ -299,6 +306,7 @@ export async function publicationModelRequest(
     embedsThirdPartyMaterial: evidence.embedsThirdPartyMaterial,
     publicEvidence: [...evidence.publicEvidence],
     sourceEvidence: evidence.sourceEvidence ?? null,
+    ...(evidence.suppliedFormalization && { suppliedFormalization: evidence.suppliedFormalization }),
   };
   const recoveryInputs: { statement: string; replaceClaimStatement: boolean }[] = [];
   if (evidence.historicalAuthorEvidence) {
@@ -328,7 +336,8 @@ export async function publicationModelRequest(
     maxSpendMicrousd: publicationCapMicrousd,
     ...publicationDraftingTemplate(
       evidence.originalQuestion.assertion !== undefined,
-      evidence.originalQuestion.record !== undefined
+      evidence.originalQuestion.record !== undefined,
+      !!evidence.suppliedFormalization
     ),
     outputSchema: projectGrammar(z.toJSONSchema(authoredOutput, { target: 'draft-7' }), route.provider, route.mode),
     context,

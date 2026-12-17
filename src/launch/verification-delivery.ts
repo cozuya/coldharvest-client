@@ -243,8 +243,6 @@ export function repairSeedStop(check: {
  * that did, is not suggested again (the owner's CH-220193, 2026-12-13).
  */
 export function verifiedNextStep(entry: NoveltyIndexEntry, publishesElsewhere: boolean): 'publish' | 'novelty' | null {
-  // #192 W8b: a supplied formalization is not published from here, so no step leads there.
-  if (entry.verified?.at(-1)?.formalizer === null) return null;
   const publish = publishesElsewhere ? null : publicationNextCommand(entry);
   if (publish) return publish;
   return entry.noveltyCheck.length ? null : 'novelty';
@@ -571,6 +569,9 @@ export async function archiveVerificationProof(
     await retainEvidenceFile(directory, { relativePath, bytes, sha256: verificationSha256(bytes) })
   );
 }
+
+/** #192 W8f: a supplied check's passing Lean round, kept in its saved check under the check's own id. */
+export const suppliedCheckRound = 'supplied-round';
 
 export async function retainVerificationRound(
   directory: string,
@@ -1096,8 +1097,8 @@ async function publishVerificationResult(
         const elsewhere =
           options.folderless && options.solvedHere ? !(await options.solvedHere(check.attemptId)) : false;
         if (elsewhere && publicationNextCommand(entry)) await ui.line(solvedElsewhere);
-        // #192 W8b: a supplied formalization is not published from here yet.
-        const next = verifiedNextStep(entry, !!check.inheritedProof || check.formalizer === null || elsewhere);
+        // #192 W8f: a supplied formalization is published as a drafted one is.
+        const next = verifiedNextStep(entry, !!check.inheritedProof || elsewhere);
         if (next === 'novelty')
           await ui.outro?.({
             label: 'Search for earlier work on this result',

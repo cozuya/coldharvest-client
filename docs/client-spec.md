@@ -137,8 +137,14 @@ with the check before its start, and its start record marks it supplied, so a re
 saved unfinished check of anything else is set aside in its place only when the person says so (never with `--yes`,
 where the stop says how to continue it or set it aside), and only once the supplied proof passes its local check. As
 a supplied check runs only its review, a provider without its harness on this machine is left out of it (said, and no
-setting changed) where the session has go-v2.63 provider subsets and another provider is installed. A supplied pass is not offered for publishing as a
-repository yet, and no next step leads there.
+setting changed) where the session has go-v2.63 provider subsets and another provider is installed. #192 W8f: a supplied pass is published as a drafted one
+is (same flow, layout and next steps): the package holds its main file and Verification.lean exactly as checked (the
+main file's digest is the origin's `sourceSha256`; a module-form copy is what was checked when one was supplied). The
+README's byline says the formalization was supplied, not written by a ColdHarvest model, and its review line names the
+model that reviewed the statement and its verdict on the original question; the author is told the same and credits no
+model for it. A supplied pass keeps its Lean round in the saved check (under its scope's draft id), so publish reuses
+its compiled tree or proof export as for a proof round; a supplied pass checked before 0.1.21 has none and is replayed
+in full, which needs Linux.
 
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and

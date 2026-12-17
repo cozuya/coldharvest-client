@@ -227,6 +227,42 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
   return { checked, omissions, hypotheses, title, status, fidelityNote, description, numbered };
 }
 
+/**
+ * #192 W8f: a supplied formalization's two README lines: the byline says no ColdHarvest model wrote it, and the review
+ * line names the model that reviewed its statement and what it found. Null for a formalization a model drafted.
+ */
+export function suppliedFormalizationLines(
+  supplied: PublicationEvidence['suppliedFormalization'],
+  author: string,
+  citation: string
+): { byline: string; review: string } | null {
+  if (!supplied) return null;
+  const found =
+    supplied.verdict === 'faithful'
+      ? 'that it states the original question faithfully'
+      : supplied.verdict === 'weaker'
+        ? 'that it is weaker than the original question'
+        : supplied.verdict === 'stronger'
+          ? 'that it is stronger than the original question'
+          : supplied.verdict === 'different'
+            ? 'that it differs from the original question'
+            : null;
+  return {
+    byline:
+      '**By ' +
+      author +
+      ', with AI assistance in proof development. The Lean formalization was supplied, not written by a ColdHarvest model.**',
+    review:
+      supplied.reviewer +
+      (found
+        ? ' reviewed whether the supplied Lean statement expresses the original question and found ' + found + '.'
+        : ' reviewed the supplied Lean statement; no verdict on the original question is recorded.') +
+      ' Compare the checked Lean statement and its hypotheses with ' +
+      citation +
+      '. Lean checks the formal proof; this comparison is a separate judgment.',
+  };
+}
+
 export function publicationPresentation(
   documents: PublicationPackageInput['documents'],
   draft: ReturnType<typeof announcementDraft> | null,
@@ -442,6 +478,14 @@ export function publicationPresentation(
   // A subject line is part of the reviewed manuscript. Old proposed claims and titles
   // never enter this path. With no approved manuscript, only the recorded identity ships.
   const title = result.numbered && draft?.topic ? result.title + ' — ' + draft.topic : result.title;
+  const supplied = suppliedFormalizationLines(
+    evidence.suppliedFormalization && {
+      ...evidence.suppliedFormalization,
+      reviewer: literal(evidence.suppliedFormalization.reviewer),
+    },
+    literal(author),
+    citation
+  );
   const toolchainReceipt = proof.verifiedPlatform
     ? 'Verified on ' +
       proof.verifiedPlatform +
@@ -455,7 +499,7 @@ export function publicationPresentation(
     [
       '# ' + literal(title),
       draft?.definitions,
-      '**By ' + literal(author) + ', with AI assistance in proof development and formalization.**',
+      supplied?.byline ?? '**By ' + literal(author) + ', with AI assistance in proof development and formalization.**',
       '> [' +
         result.status +
         '](' +
@@ -475,9 +519,10 @@ export function publicationPresentation(
       recordedAxioms + axiomNote,
       nativeNote,
       witness,
-      'A model reviewed whether the Lean statement expresses the original question. Compare the checked Lean statement and its hypotheses with ' +
-        citation +
-        '. Lean checks the formal proof; this comparison is a separate judgment.',
+      supplied?.review ??
+        'A model reviewed whether the Lean statement expresses the original question. Compare the checked Lean statement and its hypotheses with ' +
+          citation +
+          '. Lean checks the formal proof; this comparison is a separate judgment.',
       '## ' + announcementSections[3],
       proof.verifiedPlatform === 'macOS arm64' &&
         'The passing receipt records the Mac check. The Linux scripts let readers test reproduction on Linux x86-64.',

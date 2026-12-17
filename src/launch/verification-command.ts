@@ -157,6 +157,8 @@ import {
   verificationJournalStartSchema,
   verificationLocalScopeSchema as scopeSchema,
   missingBackTranslationEvidence,
+  retainVerificationRound,
+  suppliedCheckRound,
   verifiedNextStep,
 } from './verification-delivery.ts';
 import {
@@ -403,11 +405,9 @@ async function alreadyCheckedLine(
         ? 'proves more than asked'
         : null;
   // A re-reviewed pass has no local approval to publish from; an attempt solved elsewhere cannot be published here.
-  // #192 W8b: a supplied formalization is not published from here yet.
+  // #192 W8f: a supplied formalization is published as a drafted one is.
   const elsewhere =
-    !!check.inheritedProof ||
-    check.formalizer === null ||
-    (options.solvedHere ? !(await options.solvedHere(entry.attemptId)) : false);
+    !!check.inheritedProof || (options.solvedHere ? !(await options.solvedHere(entry.attemptId)) : false);
   const next = verifiedNextStep(entry, elsewhere);
   const name = verificationHintSelector(entry, entries);
   const subject = name === entry.problem.target ? name : entry.problem.target + ' (' + name + ')';
@@ -1247,6 +1247,18 @@ async function checkSuppliedProof(
     await ui.line((checked.cause ?? 'Lean checking paused.') + ' Run verify again to check the supplied proof.');
     await ui.path(directory, 'Saved verification:');
     return EXIT.setup;
+  }
+  // #192 W8f: a pass keeps its Lean round, as a proof round does, so publish can reuse its compiled tree or proof export
+  // instead of a full replay (which macOS cannot run). The latest pass is the one delivered; publish uses a round only
+  // when its logs are the delivered check's.
+  if (checked.status === 'passed') {
+    const kept = path.join(directory, suppliedCheckRound);
+    await fs.rm(kept, { recursive: true, force: true });
+    await privateDirectory(kept, true);
+    const inventory = inputs
+      .map(({ relativePath, bytes }) => ({ relativePath, sha256: verificationSha256(bytes) }))
+      .sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+    await retainVerificationRound(kept, scope.draft.id, verificationSha256(canonicalTransportJson(inventory)), checked);
   }
   const spend = verificationSpend([
     approval.review,

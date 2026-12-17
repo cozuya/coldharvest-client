@@ -34,6 +34,7 @@ import { archivedCitationEditions, readCitationSources } from '../src/launch/ver
 import { LookupUnavailable } from '../src/launch/novelty-http.ts';
 import { readInformalProofFiles } from '../src/launch/verification-archive.ts';
 import { catalogResolution } from './helpers/launch-native.mts';
+import { modelDisplayName } from '../src/launch/model-names.ts';
 import { recordCandidate, recordLeanPlan } from './helpers/standing-record.mts';
 import { EXIT } from '../src/exit-codes.ts';
 import type { HttpClient } from '../src/http.ts';
@@ -51,6 +52,7 @@ import {
   nextCheckerDiagnostics,
   readVerificationRound,
   retainVerificationRound,
+  suppliedCheckRound,
 } from '../src/launch/verification-delivery.ts';
 import {
   publicationEvidence,
@@ -153,6 +155,8 @@ const fidelityFor = (verdict: string) =>
   );
 
 type FixtureOptions = {
+  /** The target's recorded sources (none by default), which a publication of the check cites. */
+  sources?: NoveltyIndexEntry['problem']['sources'];
   /** go-v2.42 (VF): the reviewer's fidelity review; by default the one its verdict implies. */
   fidelity?: ReturnType<typeof fidelity> | null;
   /** go-v2.43 (VF2): the back-translation judge's verdict; by default the reviewer's target verdict. */
@@ -247,7 +251,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
       statement: 'Every natural number equals itself.',
       assumptions: null,
       successStandard: 'Prove the equality.',
-      sources: [],
+      sources: fixtureOptions.sources ?? [],
       ...(recordPaths && { standingRecord: recordCandidate().standingRecord }),
     },
     result: 'standard_met',
@@ -430,6 +434,8 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
       availability: 'upload_pending' | 'centrally_available';
     }
   >();
+  // #192 W8f: the delivered bytes, so publication can read a check back as the service would serve it.
+  const uploadedBytes = new Map<string, Buffer>();
   const http: HttpClient = {
     async request(url, request) {
       const uploadRoot = '/v2/verify/checks/' + state.checkId + '/artifacts';
@@ -514,6 +520,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
           assert.ok(request.body instanceof Uint8Array);
           assert.equal(verificationSha256(request.body), artifact.sha256);
           artifact.receivedBytes = request.body.byteLength;
+          uploadedBytes.set(id!, Buffer.from(request.body));
         } else {
           assert.equal(action, 'finalize');
           assert.equal(artifact.receivedBytes, artifact.byteLength);
@@ -633,6 +640,19 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
       }
       if (storedCheck && url.pathname === '/v2/artifacts/' + storedCheckId + '/content')
         return { ...json({}), body: storedCheck, mediaType: 'application/octet-stream' };
+      const uploaded = /^\/v2\/artifacts\/([^/]+)\/content$/.exec(url.pathname)?.[1];
+      const uploadedBody =
+        uploaded !== undefined &&
+        uploads.get(uploaded)?.availability === 'centrally_available' &&
+        uploadedBytes.get(uploaded);
+      if (uploadedBody) {
+        const offset = Number(url.searchParams.get('offset'));
+        return {
+          ...json({}),
+          body: uploadedBody.subarray(offset, offset + Number(url.searchParams.get('bytes'))),
+          mediaType: 'application/octet-stream',
+        };
+      }
       assert.equal(url.pathname, '/v2/artifacts/' + ref.id + '/content');
       assert.equal(Number(url.searchParams.get('offset')), 0);
       assert.equal(Number(url.searchParams.get('bytes')), bytes.length);
@@ -899,6 +919,12 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     saved,
     savedDiagnostics,
     existingLead,
+    deliveredCheck: () =>
+      storedCheck && {
+        id: storedCheckId,
+        bytes: storedCheck,
+        ref: { id: storedCheckId, sha256: verificationSha256(storedCheck), byteLength: storedCheck.byteLength },
+      },
   };
 }
 
@@ -1112,6 +1138,19 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   assert.equal(await f.run('CH-40', true), EXIT.ok);
   assert.equal(f.shown.at(-1), 'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked).');
   f.index.noveltyCheck = [];
+  // #192 W8f: a supplied formalization's pass leads on as a drafted one does (here, to the novelty check first).
+  f.index.verified = [
+    {
+      ...passed,
+      formalizer: null,
+      fidelity: { label: 'matches', unread: [], redraft: null },
+    } as unknown as typeof passed,
+  ];
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.equal(
+    f.shown.at(-1),
+    'CH-40 is already Lean-checked (passed 2026-12-15, matches the problem as stated). Run ch novelty CH-40 before publishing it.'
+  );
   // A second attempt on CH-40: the hint names this attempt, never the number another attempt shares.
   f.index.verified = [passed];
   f.entries.push({ ...f.index, attemptId: fixtureId(13), verified: [], completedAt: '2026-12-16T00:00:00.000Z' });
@@ -9307,7 +9346,10 @@ test('#192 W8b: a supplied proof is checked locally first, then only its stateme
     confirm: async () => assert.fail('Use the verified fixture installation.'),
   });
   assert.ok(toolchain);
-  const f = await fixture(t, { toolchain });
+  const f = await fixture(t, {
+    toolchain,
+    sources: [{ role: 'original', url: 'https://example.org/paper', title: 'Fixture paper', locator: 'Question 1' }],
+  });
   delete f.options.onStatementCheckpoint;
   f.options.suppliedProofs = true;
   // Without its witness, Lean refuses it locally: nothing is started, recorded or spent.
@@ -9357,4 +9399,176 @@ test('#192 W8b: a supplied proof is checked locally first, then only its stateme
   );
   // The results' own Lean workspace is left as it was.
   await assert.rejects(fs.stat(path.join(f.resultsPath, 'lean', 'Main.lean')), { code: 'ENOENT' });
+
+  // #192 W8f: the pass is published as it was checked, read back as the service serves it.
+  const stored = f.deliveredCheck();
+  assert.ok(stored);
+  const passed = await verificationCheckSchema.parseAsync(JSON.parse(stored.bytes.toString('utf8')));
+  const objects = new Map<string, Buffer>();
+  const retain = (id: number, value: object) => {
+    const bytes = Buffer.from(canonicalTransportJson(value));
+    const ref = { id: fixtureId(id), sha256: verificationSha256(bytes), byteLength: bytes.byteLength };
+    objects.set(ref.id, bytes);
+    return ref;
+  };
+  const novelty = noveltyCheckSchema.parse({
+    id: fixtureId(110),
+    attemptId: passed.attemptId,
+    targetId: passed.targetId,
+    resultRevisionId: passed.resultRevisionId,
+    checkedAt: fixtureTime,
+    verdict: 'inconclusive',
+    input: {
+      problem: f.context.attempt.problem,
+      claim: f.context.claim,
+      lookups: [],
+      lean: [],
+      currentDate: '2026-12-05',
+    },
+    providers: [
+      {
+        outputRole: 'novelty_check',
+        profile: profileFixture('novelty', 'subscription'),
+        instructions: 'Synthetic review.',
+        delivery: {
+          provider: profileFixture('novelty', 'subscription').model.provider,
+          output: null,
+          failure: 'Synthetic unavailable review.',
+          spendMicrousd: 0,
+        },
+      },
+    ],
+  });
+  const noveltyRef = retain(111, novelty);
+  const resultRef = retain(
+    112,
+    resultViewSchema.parse({
+      id: passed.resultRevisionId,
+      runId: fixtureId(8),
+      outcome: 'standard_met',
+      claimKind: 'proof',
+      summary: 'Fixture proof.',
+      claim: f.context.claim.statement,
+      scope: f.context.claim.scope,
+      unresolvedObjections: [],
+      unverifiedDependencies: [],
+      findingIds: [],
+      verdict: 'supports',
+      targetMatch: 'exact',
+      createdAt: fixtureTime,
+    })
+  );
+  const card = targetCardSchema.parse({
+    ...catalogResolution().card,
+    targetId: passed.targetId,
+    versionId: passed.targetVersionId,
+  });
+  const cardRef = retain(115, card);
+  const { service, receipt, signal } = f.options;
+  const call = service.call.bind(service);
+  const getContent = service.getContent.bind(service);
+  let checkRef = stored.ref;
+  service.call = (async (...args: Parameters<typeof call>) => {
+    switch (args[0]) {
+      case 'readVerificationCheck':
+        assert.equal((args[1] as { checkId: string }).checkId, passed.id);
+        return { check: checkRef };
+      case 'readNoveltyCheck':
+        return { check: noveltyRef };
+      case 'getTargetHistory':
+        return { results: [{ id: passed.resultRevisionId, record: resultRef }], nextCursor: null };
+      case 'getTask':
+      case 'getSnapshot':
+        throw new LaunchServiceError('NOT_FOUND');
+      default:
+        return call(...args);
+    }
+  }) as typeof call;
+  service.getContent = async (query, r, s) => {
+    const bytes = objects.get(query.params.artifactId);
+    const offset = Number(query.query.offset);
+    return bytes ? bytes.subarray(offset, offset + Number(query.query.bytes)) : getContent(query, r, s);
+  };
+  const entry = {
+    ...f.state.selected,
+    noveltyCheck: [{ ...novelty, headline: 'Synthetic review', lean: [] }],
+  } as unknown as NoveltyIndexEntry;
+  const publication = {
+    entry,
+    selection: { attemptId: passed.attemptId, verifyCheckId: passed.id, noveltyCheckId: novelty.id },
+    session: { service, receipt } as LaunchSession,
+    transfer: {
+      json: async (ref: typeof cardRef) => {
+        assert.deepEqual(ref, cardRef);
+        return card;
+      },
+    } as unknown as LaunchTransfer,
+    workflow: { id: passed.attemptId, runId: fixtureId(8), targetCard: cardRef } as LaunchWorkflow,
+    verificationRoot: f.root,
+    exclusions: { privateFileSha256: [], privateTexts: [] },
+    commandName: 'coldharvest',
+    signal,
+    paperLookup: async (url: URL) => ({ url, status: 404, headers: {}, body: Buffer.alloc(0) }),
+  };
+  const published = await publicationEvidence(publication);
+  assert.equal(published.check.id, passed.id);
+  assert.deepEqual(published.evidence.suppliedFormalization, {
+    reviewer: modelDisplayName(passed.review!.route.modelId),
+    // The reviewer's verdict on the original question, not its comparison with the solve's claim ('matches').
+    verdict: 'faithful',
+  });
+  // The supplier's two files, exactly as checked.
+  const packaged = new Map(published.evidence.package.checked.map(({ path, sha256 }) => [path, sha256]));
+  assert.equal(packaged.get('Main.lean'), sourceSha256);
+  assert.equal(
+    packaged.get('Verification.lean'),
+    verificationSha256(Buffer.from(suppliedRestatement + suppliedWitness))
+  );
+  assert.equal(passed.review!.verdict, 'matches');
+  // Its Lean round is kept, so publish reuses the compiled tree or proof export instead of a full replay.
+  assert.equal(published.round?.status, 'passed');
+  assert.match(published.round?.compiledSha256 ?? '', /^[0-9a-f]{64}$/u);
+  // Its proof export is bound to the delivered kernel log: on macOS, publish reuses it instead of a replay it cannot run.
+  assert.match(published.verifiedProofExport ?? '', /^[0-9a-f]{64}$/u);
+  assert.equal(published.verifiedProofExport, published.round?.proofExportSha256);
+  // A renewal at delivery succeeds the draft the round was kept under; publish finds it through the scope's lineage.
+  const journal = f.state.lastDirectory;
+  const rewrite = (name: string, value: unknown) =>
+    fs.writeFile(path.join(journal, name), canonicalTransportJson(value) + '\n', { mode: 0o600 });
+  const savedScope = JSON.parse(await fs.readFile(path.join(journal, 'scope.json'), 'utf8'));
+  const { idempotencyKey: startKey } = JSON.parse(await fs.readFile(path.join(journal, 'start.json'), 'utf8'));
+  const renewal = verificationSha256(JSON.stringify([startKey, 'renew-expired-scope', fixtureId(120)]));
+  const initialDraft = {
+    ...savedScope.draft,
+    id: fixtureId(120),
+    context: { ...savedScope.draft.context, id: fixtureId(121) },
+  };
+  await rewrite('scope.json', { ...savedScope, draft: initialDraft });
+  await rewrite('renewal-' + initialDraft.id + '.json', {
+    ...savedScope.draft,
+    idempotencyKey: [
+      renewal.slice(0, 8),
+      renewal.slice(8, 12),
+      '4' + renewal.slice(13, 16),
+      '8' + renewal.slice(17, 20),
+      renewal.slice(20, 32),
+    ].join('-'),
+  });
+  const keptRound = path.join(suppliedCheckRound, 'checked.json');
+  const kept = JSON.parse(await fs.readFile(path.join(journal, keptRound), 'utf8'));
+  assert.equal(kept.executionId, passed.id);
+  await fs.rm(path.join(journal, keptRound));
+  await rewrite(keptRound, { ...kept, executionId: initialDraft.id });
+  const renewed = await publicationEvidence(publication);
+  assert.equal(renewed.check.id, passed.id);
+  assert.equal(renewed.round?.status, 'passed');
+  assert.equal(renewed.verifiedProofExport, published.verifiedProofExport);
+  // A check whose main file is not the supplied source is not published.
+  const altered = JSON.parse(stored.bytes.toString('utf8'));
+  altered.statement.origin.sourceSha256 = 'f'.repeat(64);
+  checkRef = retain(116, altered);
+  await assert.rejects(
+    publicationEvidence(publication),
+    /^Error: The checked main file differs from the supplied source, so this check cannot be published\.$/
+  );
 });
