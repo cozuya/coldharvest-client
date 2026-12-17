@@ -559,7 +559,16 @@ if (provider === 'claude') {
   }
   else if (scenario.mode === 'assistant_auth') out({ ...common, type: 'assistant', error: 'authentication_failed', message: { model: '<synthetic>', content: [] } });
   else if (scenario.mode === 'native_retry') out({ ...common, type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 1, error: 'server_error' });
-  else if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model });
+  // #179 W8j: `retry_refusal` is a refused request the harness retries, as Claude Code's own retry would. With
+  // `refusalContinues`, a harness still running a moment after either refusal marks that it was.
+  else if (scenario.mode === 'refusal' || scenario.mode === 'retry_refusal') {
+    if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model });
+    else out({ ...common, type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, error: 'synthetic refusal' });
+    if (scenario.refusalContinues) {
+      await new Promise((resolve) => setTimeout(resolve, scenario.refusalContinues.afterMs));
+      fs.writeFileSync(scenario.refusalContinues.marker, 'continued\n');
+    }
+  }
   else if (scenario.mode === 'fallback') out({ ...common, type: 'system', subtype: 'model_refusal_fallback', original_model: scenario.model, fallback_model: 'replacement-model', direction: 'retry' });
   else if (scenario.mode === 'turn_limit') out({ ...common, type: 'result', subtype: 'error_max_turns', is_error: true });
   else if (scenario.mode === 'native_limit') {
@@ -725,6 +734,10 @@ if (provider === 'claude') {
     if (scenario.mode === 'usage_disconnect' || scenario.omitTerminal) process.exit(1);
     if (scenario.genericError) { out({...common, type: 'error', error: scenario.genericError}); process.exit(1); }
     if (scenario.errorBeforeTerminal) out({...common, type: 'assistant', error: scenario.errorBeforeTerminal});
+    // #179 W8j: the same error as a standalone frame, written on its own before the result.
+    if (scenario.standaloneErrorBeforeTerminal) out({...common, type: 'error', error: scenario.standaloneErrorBeforeTerminal});
+    // #179 W8j: a harness that writes its result frame a moment after its stated error, as a busy host can.
+    if (scenario.terminalDelayMs) await new Promise((resolve) => setTimeout(resolve, scenario.terminalDelayMs));
     const terminal = { ...common, session_id: scenario.terminalSession === null ? undefined : scenario.terminalSession ?? common.session_id, type: 'result', subtype: scenario.terminalStatus ?? 'success', is_error: scenario.terminalIsError ?? (scenario.terminalStatus ? scenario.terminalStatus !== 'success' : false), ...(scenario.terminalError ? {errors: [scenario.terminalError]} : {}), ...(scenario.finalText !== undefined ? {result: scenario.finalText} : args.includes('--json-schema') ? {structured_output: scenario.research} : {result: JSON.stringify(scenario.research)}), usage: scenario.finalUsage, total_cost_usd: scenario.finalCostUsd, modelUsage: scenario.noUsage ? undefined : scenario.modelUsage ?? { [replacement]: { inputTokens: 10, outputTokens: 20, costUSD: 0.0123 }, ...(scenario.mode === 'helper_usage' ? { 'native-retrieval-helper': { inputTokens: 42, outputTokens: 21, costUSD: 0.00001 } } : {}) } };
     if (scenario.errorAlongsideTerminal) {
       process.stdout.write(JSON.stringify({ ...common, type: 'error', error: scenario.errorAlongsideTerminal }) + '\n' +
@@ -958,6 +971,14 @@ if (provider === 'claude') {
       if (scenario.checkpoint && !scenario.checkpoint.late) checkpoint();
       if (scenario.mode.startsWith('buffered')) out({ method: 'model/safetyBuffering/updated', params: { threadId: session, turnId: turn, model: scenario.mode === 'buffered_replacement' ? 'replacement-model' : scenario.model, useCases: [], reasons: [], showBufferingUi: true, fasterModel: 'offered-model' } });
       if (scenario.mode === 'native_retry' || scenario.mode === 'retry_connection_refused') out({ method: 'error', params: { threadId: session, turnId: turn, error: scenario.mode === 'native_retry' ? { message: 'synthetic reconnect', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } } } : { message: 'connect ECONNREFUSED 127.0.0.1:8080' }, willRetry: true } });
+      // #179 W8j: a refused request the harness will retry; a harness still running a moment later marks that it was.
+      if (scenario.mode === 'retry_refusal') {
+        out({ method: 'error', params: { threadId: session, turnId: turn, error: { message: 'synthetic usage policy refusal' }, willRetry: true } });
+        if (scenario.refusalContinues) {
+          await new Promise((resolve) => setTimeout(resolve, scenario.refusalContinues.afterMs));
+          fs.writeFileSync(scenario.refusalContinues.marker, 'continued\n');
+        }
+      }
       if (scenario.mode === 'deltas') for (let i = 0; i < 12000; i++) out({ method: 'item/reasoning/textDelta', params: { threadId: session, turnId: turn, itemId: 'reasoning-1', delta: 'x' } });
       // #42 live shape: a model with its own reserved web.run refuses a custom web.run function, before any work.
       // Live, either control presents web search as a custom web.run: the standalone tool, or `web` among the
@@ -1128,6 +1149,8 @@ if (provider === 'claude') {
         if (scenario.mode === 'received_disconnect' || scenario.omitTerminal) process.exit(1);
         if (scenario.genericError) { out({method: 'error', params: {threadId: session, turnId: turn, error: scenario.genericError, willRetry: false}}); process.exit(1); }
         if (scenario.errorBeforeTerminal) out({method: 'error', params: {threadId: session, turnId: turn, error: scenario.errorBeforeTerminal, willRetry: false}});
+        // #179 W8j: a harness that completes its turn a moment after its stated error, as a busy host can.
+        if (scenario.terminalDelayMs) await new Promise((resolve) => setTimeout(resolve, scenario.terminalDelayMs));
         const terminal = { method: 'turn/completed', params: { threadId: scenario.terminalSession === null ? undefined : scenario.terminalSession ?? session, turn: { id: scenario.terminalRequest ?? turn, status: scenario.terminalStatus ?? (scenario.mode === 'received_failure' ? 'failed' : 'completed'), error: scenario.terminalError ?? (scenario.mode === 'received_failure' ? { code: 'rate_limit_error' } : null) } } };
         if (scenario.completionFrames) {
           if (scenario.holdAfterCompletion) {

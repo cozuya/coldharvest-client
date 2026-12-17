@@ -14,6 +14,7 @@ import {
   nativeCliEnvironment,
   probe,
   resolveExecutable,
+  statedFailureDrain,
 } from './process.ts';
 import { NativeRetrieval } from './native-retrieval.ts';
 import {
@@ -1285,14 +1286,17 @@ export async function dispatchCodex(
     /contextWindowExceeded/.test(JSON.stringify(error ?? null))
       ? 'input_too_large'
       : failure;
-  const stop = (stated: FailureKind, capability?: string, local = true) => {
+  const stop = (stated: FailureKind, capability?: string, local = true, awaitEnd = false) => {
     // #156 K4-6: a length refusal after the model's own output is the session out of room, not its input.
     const kind: FailureKind = stated === 'input_too_large' && run.launch?.outputs ? 'output_limit' : stated;
     if (local && run.localStop === 'none') run.localStop = localStopReason(kind);
     if (kind === 'unsupported_capability' && capability && !run.failure) run.detail ??= named(capability);
     run.failure ??= kind;
     budget?.stopped(kind);
-    rpc.process.stop(kind);
+    // #179 W8j: an error that will not be retried is followed by the harness's own completed turn, which carries the
+    // usage. Any other stop, a policy's included, signals at once.
+    if (awaitEnd) rpc.process.stopAfterStatement(kind, statedFailureDrain.ms);
+    else rpc.process.stop(kind);
     emit({ kind: 'stop', reason: kind });
   };
   const setTurn = (id: unknown) => {
@@ -1368,8 +1372,11 @@ export async function dispatchCodex(
               budget?.roundTrips?.observe(message);
               // A provider error starts teardown, but a following bound terminal is still evidence.
               // Do not resolve RPCs, handle host requests, or consume tools/research during draining.
-              if (message.id === undefined && message.method === 'turn/completed')
+              if (message.id === undefined && message.method === 'turn/completed') {
                 observeTerminal(record(message.params));
+                // #179 W8j: the end a stated failure waited for has been read.
+                rpc.process.stop();
+              }
               // U1c: a usage report that follows the limit's error still states when the window resets.
               if (run.launch && message.id === undefined && message.method === 'account/rateLimits/updated') {
                 const reset = codexUsageReset(message.params);
@@ -1730,7 +1737,7 @@ export async function dispatchCodex(
           emit({ kind: 'activity', activity: 'retrying', toolCalls });
         } else if (params.willRetry === true && ['transport', 'rate_limited'].includes(failure) && ++retries <= 8)
           emit({ kind: 'activity', activity: 'retrying', toolCalls });
-        else stop(failure, undefined, false);
+        else stop(failure, undefined, false, params.willRetry === false);
       } else if (method === 'turn/completed') {
         const turn = record(params.turn);
         if (controlled) observeTerminal(params);

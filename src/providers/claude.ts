@@ -15,6 +15,7 @@ import {
   nativeCliEnvironment,
   probe,
   resolveExecutable,
+  statedFailureDrain,
 } from './process.ts';
 import { record, type NativeRun } from './codex.ts';
 import { NativeRetrieval } from './native-retrieval.ts';
@@ -667,7 +668,7 @@ export async function dispatchClaude(
   const commands = new Set<string>();
   const named = (capability: string) =>
     `Claude Code ${run.harness?.initializedVersion ?? run.harness?.version ?? 'version unavailable'}: missing or mismatched ${capability}`;
-  const stop = (stated: FailureKind, capability?: string, local = true) => {
+  const stop = (stated: FailureKind, capability?: string, local = true, awaitEnd = false) => {
     // #156 K4-6: a request refused for its length after the model produced output is the session out of room, not
     // its input: only a refusal before any model frame is the request's length.
     const reason: FailureKind = stated === 'input_too_large' && run.launch?.frames ? 'output_limit' : stated;
@@ -675,7 +676,10 @@ export async function dispatchClaude(
     if (reason === 'unsupported_capability' && capability && !run.failure) run.detail ??= named(capability);
     run.failure ??= reason;
     budget?.stopped(reason);
-    native.stop(reason);
+    // #179 W8j: an error frame that ends the exchange is followed by the harness's own result frame, which carries
+    // the usage. Any other stop, a policy's included, signals at once.
+    if (awaitEnd) native.stopAfterStatement(reason, statedFailureDrain.ms);
+    else native.stop(reason);
     emit({ kind: 'stop', reason });
   };
   const observeModel = (model: unknown) => {
@@ -837,6 +841,8 @@ export async function dispatchClaude(
             if (message.type === 'result') {
               observeTerminal(message);
               observeTerminalCost(message);
+              // #179 W8j: the end a stated failure waited for has been read.
+              native.stop();
             }
             // U1c: a usage report that follows the limit's error still states when the window resets.
             if (run.launch && message.type === 'rate_limit_event') {
@@ -979,7 +985,7 @@ export async function dispatchClaude(
                 message.api_error_status ?? error?.status ?? error?.statusCode ?? message.status ?? message.statusCode;
               run.detail = status === 404 ? 'HTTP 404 (model_not_found)' : 'model_not_found';
             }
-            stop(failure, undefined, false);
+            stop(failure, undefined, false, !(failure === 'refusal' && stopOnSafetyRefusal(launch)));
           }
           return;
         }
@@ -1284,8 +1290,11 @@ export async function dispatchClaude(
         const reset = claudeUsageReset(message.rate_limit_info);
         if (run.launch && reset) run.launch.usageResetsAt = reset;
         if (record(message.rate_limit_info).status === 'rejected') stop('allowance_exhausted');
-      } else if (message.type === 'error') stop(classifyFailure(message), undefined, false);
-      else if (message.type === 'stream_event') {
+      } else if (message.type === 'error') {
+        // #179 W8j: a standalone error frame is followed by the harness's own result frame, as an assistant one is.
+        const failure = classifyFailure(message);
+        stop(failure, undefined, false, !(failure === 'refusal' && stopOnSafetyRefusal(launch)));
+      } else if (message.type === 'stream_event') {
         // R4: a streamed model event is provider output, like a complete assistant frame.
         if (run.launch && modelFrame(message)) run.launch.frames++;
         const event = record(message.event);

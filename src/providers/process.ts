@@ -162,6 +162,9 @@ export interface ProcessOptions {
   // Evidence only during the existing bounded drain: never authorize more work.
   onDrainMessage?: (message: unknown) => void;
 }
+/** #179 W8j: how long a harness that stated a failure has to write its own end (its result or completed turn). */
+export const statedFailureDrain = { ms: 3_000 };
+
 export class NativeProcess {
   readonly child: ChildProcessWithoutNullStreams;
   readonly done: Promise<void>;
@@ -183,6 +186,8 @@ export class NativeProcess {
   private readonly streams: Promise<void>[];
   private deadline: NodeJS.Timeout;
   private killDeadline: NodeJS.Timeout | undefined;
+  /** #179 W8j: the bounded wait after a failure the harness stated, before it is signalled. */
+  private statedStop: NodeJS.Timeout | undefined;
   private readonly abort: () => void;
   private capturing: boolean;
   private partialStdoutBytes = 0;
@@ -308,6 +313,7 @@ export class NativeProcess {
     this.done = new Promise<void>((resolve) => this.child.once('close', () => resolve())).then(async () => {
       // All child pipes have closed; a slow durable flush is not a forced stream cutoff.
       if (this.killDeadline) clearTimeout(this.killDeadline);
+      clearTimeout(this.statedStop);
       await Promise.all(this.streams);
       // The run has ended: a deadline or cancellation during the group recheck cannot relabel it.
       clearTimeout(this.deadline);
@@ -367,6 +373,7 @@ export class NativeProcess {
     this.terminate(true);
   }
   private terminate(completedTurn = false): void {
+    clearTimeout(this.statedStop);
     if (this.stopped) return;
     this.stopped = true;
     this.stoppedAt = Date.now();
@@ -405,14 +412,26 @@ export class NativeProcess {
     this.failure ??= reason ?? null;
     this.terminate();
   }
+  /**
+   * #179 W8j: an error the harness stated that ends its exchange, which it closes with its own terminal frame and its
+   * usage. Frames after it are drained as after any stop and nothing more is written to the harness, but it has
+   * `graceMs` to write that end before it is signalled: a stop at once could cut the frame off. The adapter's drain
+   * observer stops it as soon as the end is read; with no observer the end could not be read, so it stops at once.
+   */
+  stopAfterStatement(reason: FailureKind, graceMs: number): void {
+    this.failure ??= reason;
+    if (!this.options.onDrainMessage) return this.terminate();
+    if (this.stopped || this.statedStop) return;
+    this.statedStop = setTimeout(() => this.terminate(), graceMs);
+  }
   send(value: unknown, beforeWrite?: () => void): void {
-    if (this.stopped) throw new ProviderError(this.failure ?? 'transport', null, this.stoppedAt);
+    if (this.stopped || this.statedStop) throw new ProviderError(this.failure ?? 'transport', null, this.stoppedAt);
     const line = `${JSON.stringify(value)}\n`;
     beforeWrite?.();
     this.child.stdin.write(line);
   }
   end(text = ''): void {
-    if (this.stopped) throw new ProviderError(this.failure ?? 'transport');
+    if (this.stopped || this.statedStop) throw new ProviderError(this.failure ?? 'transport');
     this.child.stdin.end(text);
   }
   async beginCapture(): Promise<void> {

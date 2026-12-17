@@ -5457,6 +5457,8 @@ for (const provider of ['openai', 'anthropic'] as const)
     'invalid_status',
     'generic_error',
     'error_then_failed',
+    // #179 W8j: the terminal frame arrives a moment after the stated error, and is still the run's end.
+    'error_then_failed_late',
     'error_then_wrong_session',
     'malformed_then_terminal',
     'truncated',
@@ -5480,9 +5482,10 @@ for (const provider of ['openai', 'anthropic'] as const)
         ...(provider === 'openai'
           ? { execCommands: [{ write: 'report.md', writeText: report }] }
           : { bashCommands: [{ write: 'report.md', writeText: report }] }),
-        ...(['failed', 'error_then_failed', 'error_then_wrong_session'].includes(mode)
+        ...(['failed', 'error_then_failed', 'error_then_failed_late', 'error_then_wrong_session'].includes(mode)
           ? { terminalStatus: provider === 'openai' ? 'failed' : 'error_during_execution', terminalError: error }
           : {}),
+        ...(mode === 'error_then_failed_late' ? { terminalDelayMs: 400 } : {}),
         ...(mode === 'missing' ? { omitTerminal: true } : {}),
         ...(['wrong_session', 'error_then_wrong_session'].includes(mode) ? { terminalSession: randomUUID() } : {}),
         ...(mode.startsWith('error_then_') ? { errorBeforeTerminal: error } : {}),
@@ -5497,7 +5500,13 @@ for (const provider of ['openai', 'anthropic'] as const)
       f.scenario.user = prepared.request.user;
       await f.setScenario();
       const outcome = await f.executor.dispatch(prepared, signal());
-      const settled = ['failed', 'error_then_failed', 'malformed_then_terminal', 'truncated'].includes(mode);
+      const settled = [
+        'failed',
+        'error_then_failed',
+        'error_then_failed_late',
+        'malformed_then_terminal',
+        'truncated',
+      ].includes(mode);
       if (mode === 'malformed_then_terminal') assert.equal(outcome.failure, 'invalid_output');
       assert.equal(outcome.state, settled ? 'interrupted' : 'unknown');
       assert.equal(outcome.profile!.control!.localProcess, 'stopped');
@@ -5581,6 +5590,36 @@ for (const provider of ['openai', 'anthropic'] as const)
       assert.deepEqual(await f.executor.recoverKnown(prepared), outcome);
       assert.deepEqual(await f.executor.dispatch(prepared, signal()), outcome);
       assert.deepEqual(await f.audit(), before);
+    }
+  );
+
+for (const shape of ['assistant', 'error'] as const)
+  shard()(
+    `#179 W8j: a result frame the harness writes a moment after its stated error (${shape} frame) is kept in raw evidence`,
+    async () => {
+      const f = await profiledFixture('anthropic');
+      const profile = { ...f.request.task.profile!, format: 'execution-profile-v4' as const, computation: null };
+      Object.assign(f.request.task, { profile, model: profile.model });
+      const error = { message: 'Incomplete response returned, reason: max_output_tokens' };
+      Object.assign(f.scenario, {
+        model: profile.model.modelId,
+        effort: profile.model.effort,
+        terminalIsError: true,
+        ...(shape === 'assistant' ? { errorBeforeTerminal: error } : { standaloneErrorBeforeTerminal: error }),
+        terminalDelayMs: 400,
+      });
+      await f.setScenario();
+      const prepared = await f.executor.prepare(f.request, signal());
+      const outcome = await f.executor.dispatch(prepared, signal());
+      assert.equal(outcome.state, 'unknown');
+      assert.equal(outcome.failure, 'output_limit');
+      const raw = await fs.readFile(path.join(prepared.directory, 'stdout.ndjson'), 'utf8');
+      const frames = raw
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      assert(frames.some((value) => value.type === shape && value.error));
+      assert(frames.some((value) => value.type === 'result' && value.subtype === 'success' && value.is_error === true));
     }
   );
 

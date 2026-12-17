@@ -177,6 +177,13 @@ are settled even if they close output descriptors. A separate supervisor watches
 connection and kills its process group when the client dies, including SIGKILL. Native output
 pipes are inherited directly, so the client can still drain buffered output after native exit.
 Draining remains bounded to one second after shutdown begins; a forced cutoff is a failure.
+An error the harness states that ends its exchange (a Claude Code error frame, assistant or standalone; a Codex
+`error` that says it will not be retried) is the run's failure at once; later frames are drained as after any stop, and nothing more is written to the
+harness. It then has up to three seconds to write its own end (the `result` frame or the completed turn, with its
+usage) before it is signalled, and a run that reads that end stops it then (#179 W8j): stopping at once could cut the
+frame off, so a busy host lost the run's terminal usage from the retained capture. A run with no drain reader for that
+end (one without a compact profile) is signalled at once. So is every stop the client decides on, including a refusal
+that a verification, novelty-check, publication or helper role stops at, a budget stop and a capability stop.
 After all output pipes close, flushing captured bytes to disk is not subject to that pipe-drain timer.
 Group termination covers descendants that remain in the owned POSIX group, not independent
 daemons that detach themselves. Their inherited pipes cannot hold the client open indefinitely.

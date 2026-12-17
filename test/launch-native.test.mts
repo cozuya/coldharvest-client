@@ -454,6 +454,78 @@ test('openai: a context window exceeded after only input echoes is the input ref
   }
 });
 
+// #179 W8j: only an error that ends the exchange waits for the harness's own end. A refusal a role stops on is the
+// client's policy: the harness is signalled at once, before it can continue past the refusal or retry the request.
+for (const [provider, mode] of [
+  ['anthropic', 'refusal'],
+  ['anthropic', 'retry_refusal'],
+  ['openai', 'retry_refusal'],
+] as const)
+  test(`${provider}: a ${mode} on a role that stops at a refusal signals the harness at once (#179 W8j)`, async () => {
+    const f = await nativeFixture(roots, provider);
+    f.request.task.launch!.outputRole = 'novelty_check';
+    const marker = path.join(f.root, 'continued');
+    Object.assign(f.scenario, { mode, refusalContinues: { afterMs: 1500, marker } });
+    await f.setScenario();
+    const outcome = await f.executor.dispatchLaunch(await f.executor.prepareLaunch(f.request, signal()), signal());
+    assert.equal(outcome.failure, 'refusal');
+    // The process group has ended by the time dispatch returns: a harness left running would have marked it.
+    await assert.rejects(fs.access(marker), { code: 'ENOENT' });
+  });
+
+// #179 W8j: an error frame that states a refusal, on a role that stops at one, is that policy's stop too: the
+// harness is signalled at once and never writes the result it would have written a moment later.
+for (const shape of ['assistant', 'error'] as const)
+  test(`anthropic: a refusal stated in an ${shape} frame on a role that stops at one signals at once (#179 W8j)`, async () => {
+    const f = await nativeFixture(roots, 'anthropic');
+    f.request.task.launch!.outputRole = 'novelty_check';
+    const error = { message: 'synthetic usage policy refusal' };
+    Object.assign(f.scenario, {
+      ...(shape === 'assistant' ? { errorBeforeTerminal: error } : { standaloneErrorBeforeTerminal: error }),
+      terminalDelayMs: 1500,
+    });
+    await f.setScenario();
+    const prepared = await f.executor.prepareLaunch(f.request, signal());
+    const outcome = await f.executor.dispatchLaunch(prepared, signal());
+    assert.equal(outcome.failure, 'refusal');
+    const frames = (await fs.readFile(path.join(prepared.directory, 'stdout.ndjson'), 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert(frames.some((value) => value.type === shape && value.error));
+    assert(!frames.some((value) => value.type === 'result'));
+  });
+
+// #179 W8j: while a harness writes the end of an error it stated, nothing more is written to it.
+test('a process draining after a stated error accepts no more input, and stops at once with no drain reader', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-stated-stop-'));
+  roots.push(directory);
+  const spawn = (drain: boolean) =>
+    new NativeProcess({
+      binary: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      cwd: directory,
+      env: { PATH: process.env.PATH },
+      signal: signal(),
+      timeoutMs: 20_000,
+      json: true,
+      ...(drain ? { onDrainMessage: () => {} } : {}),
+    });
+  const draining = spawn(true);
+  const started = Date.now();
+  draining.stopAfterStatement('output_limit', 600);
+  assert.throws(() => draining.send({ synthetic: true }), ProviderError);
+  assert.throws(() => draining.end('prompt'), ProviderError);
+  await draining.done.catch(() => {});
+  assert(Date.now() - started >= 500);
+  assert.equal(draining.failure, 'output_limit');
+  const unread = spawn(false);
+  const at = Date.now();
+  unread.stopAfterStatement('output_limit', 10_000);
+  await unread.done.catch(() => {});
+  assert(Date.now() - at < 5_000);
+});
+
 test('a length refusal after the model has produced output is the session out of room (#156 K4-6)', async () => {
   const codex = await nativeFixture(roots, 'openai');
   Object.assign(codex.scenario, {
