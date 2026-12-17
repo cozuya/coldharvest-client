@@ -400,8 +400,9 @@ test('#192: help documents non-interactive use; nothing offers --accept-terms as
     for (const option of ['--yes', '--json', '--accept-terms', '--provider', '--no-wait'])
       assert.ok(help.includes(option), option);
     assert.doesNotMatch(help, runsAcceptTerms);
-    // Until `verify --proof` ships (#192 W8b), its options stay out of help.
-    assert.doesNotMatch(help, /--proof|--declaration/);
+    // #192 W8b: `verify --proof` is in help; `--declaration` stays out of it.
+    assert.match(help, /verify <CH-number or attempt ID> --proof MAIN\.lean --proof Verification\.lean \[--yes\]/);
+    assert.doesNotMatch(help, /--declaration/);
   }
   for (const readme of ['README.md', 'npm/README.md']) {
     const text = readFileSync(new URL(`../${readme}`, import.meta.url), 'utf8');
@@ -422,6 +423,62 @@ test('#192: help documents non-interactive use; nothing offers --accept-terms as
     for (const extra of malformed) {
       const result = parseArguments([name, ...extra]);
       if (result.ok) continue;
-      assert.doesNotMatch(result.message, /--accept-terms|--proof|--declaration/, `${name} ${extra.join(' ')}`);
+      assert.doesNotMatch(result.message, /--accept-terms|--declaration/, `${name} ${extra.join(' ')}`);
     }
+});
+
+test('#192 W8b: verify --proof takes the main file and its Verification.lean for one named result', () => {
+  assert.deepEqual(
+    command(['verify', 'ch-40', '--proof', 'work/Kourovka1478.lean', '--proof=work/Verification.lean', '--yes']),
+    {
+      kind: 'verify',
+      selector: 'CH-40',
+      yes: true,
+      proof: ['work/Kourovka1478.lean', 'work/Verification.lean'],
+    }
+  );
+  assert.deepEqual(
+    command([
+      'verify',
+      'CH-40',
+      '--proof',
+      'Verification.lean',
+      '--proof',
+      'Main.lean',
+      '--declaration',
+      'Formation.main',
+    ]),
+    {
+      kind: 'verify',
+      selector: 'CH-40',
+      yes: false,
+      proof: ['Verification.lean', 'Main.lean'],
+      declaration: 'Formation.main',
+    }
+  );
+  const twoFiles = /verify --proof takes two files: the main Lean file with the proof, and its Verification\.lean/;
+  assert.match(usageError(['verify', 'CH-40', '--proof', 'Main.lean']), twoFiles);
+  assert.match(usageError(['verify', 'CH-40', '--proof', 'Main.lean', '--proof', 'Other.lean']), twoFiles);
+  assert.match(
+    usageError(['verify', 'CH-40', '--proof', 'a/Verification.lean', '--proof', 'b/Verification.lean']),
+    twoFiles
+  );
+  // `\\` is part of a file name here, as the command reads it: never a Verification.lean the command would not find.
+  assert.match(usageError(['verify', 'CH-40', '--proof', 'Main.lean', '--proof', 'work\\Verification.lean']), twoFiles);
+  assert.match(usageError(['verify', 'CH-40', '--proof', 'Main.txt']), /verify --proof needs a Lean file/);
+  assert.match(usageError(['verify', 'CH-40', '--proof', '--yes']), /verify --proof needs a Lean file/);
+  assert.match(
+    usageError(['verify', '--proof', 'Main.lean', '--proof', 'Verification.lean']),
+    /Usage: verify <CH-number or attempt ID> --proof MAIN\.lean --proof Verification\.lean/
+  );
+  assert.match(
+    usageError(['verify', 'CH-40', '--proof', 'Main.lean', '--proof', 'Verification.lean', '--formalizer', 'openai']),
+    /A supplied proof is checked without a formalizer/
+  );
+  assert.match(usageError(['verify', 'CH-40', '--declaration', 'Main.thm']), /verify --declaration goes with --proof/);
+  assert.match(
+    usageError(['verify', 'CH-40', '--proof', 'M.lean', '--proof', 'Verification.lean', '--declaration', '../x']),
+    /verify --declaration needs the Lean name/
+  );
+  for (const name of ['novelty', 'publish', 'run', 'go']) usageError([name, '--proof', 'Main.lean']);
 });

@@ -377,6 +377,8 @@ export function publicationAttempts(entries: readonly NoveltyIndexEntry[]): Publ
             ? publicationNovelty(novelty)
             : null,
         earlierRepos: entry.published?.map(({ repo }) => repo) ?? [],
+        // #192 W8b: never offered, so nothing (a GitHub sign-in included) is asked for first.
+        ...(verification?.formalizer === null && { publicationBlock: suppliedPublication }),
       },
     ];
   });
@@ -388,12 +390,16 @@ export function publicationAttempts(entries: readonly NoveltyIndexEntry[]): Publ
  */
 export function publicationNextCommand(entry: NoveltyIndexEntry): 'publish' | null {
   const ready = publicationAttempts([entry]).some(
-    ({ latestVerification: verify, latestNovelty: novelty }) =>
-      !!verify?.passed && !verify.needsRecheck && !!novelty && novelty.verdict !== 'prior_found'
+    ({ latestVerification: verify, latestNovelty: novelty, publicationBlock }) =>
+      !publicationBlock && !!verify?.passed && !verify.needsRecheck && !!novelty && novelty.verdict !== 'prior_found'
   );
   // `publish <selector>` offers a named result whether or not it was published before.
   return ready ? 'publish' : null;
 }
+
+/** #192 W8b: a check of a supplied formalization (no formalizer, no proof rounds) is public research with its check. */
+export const suppliedPublication =
+  'This check is of a formalization you supplied. Its source is public with the check; publishing it as a repository is not supported yet.';
 
 export const externalPublicationSource =
   'The checked project adopted external Lean source without recorded redistribution permission. A separately verified proof is required.';
@@ -818,6 +824,9 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const check = await verificationCheckSchema.parseAsync(
     await readArtifactJson(service, receipt, verifyRef, z.unknown(), signal)
   );
+  // #192 W8b: a check of a supplied formalization (no formalizer, no proof rounds) is public research with its check,
+  // source included; publishing it as a repository is not supported yet.
+  if (check.formalizer === null) throw new Error(suppliedPublication);
   const { check: noveltyRef } = await service.call(
     'readNoveltyCheck',
     { checkId: selection.noveltyCheckId },

@@ -15,3 +15,9 @@ test('a passed check suggests the novelty check only when the service holds none
   for (const verdict of ['no_prior_found', 'prior_found', 'inconclusive'])
     assert.equal(verifiedNextStep(entry([{ id: 'n1', verdict }]), false), null, verdict);
 });
+
+test('#192 W8b: a passed check of a supplied formalization suggests no step toward publishing', () => {
+  const supplied = { ...entry([]), verified: [{ status: 'passed', formalizer: null }] } as unknown as NoveltyIndexEntry;
+  assert.equal(verifiedNextStep(supplied, false), null);
+  assert.equal(verifiedNextStep(supplied, true), null);
+});

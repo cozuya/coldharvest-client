@@ -37,7 +37,7 @@ const byToken = new RegExp(`(?<!${identifierPart}|\\.)by(?!${identifierPart})`, 
 export const moduleConversion = 'module-v1';
 const modulePackages = /^(?:Mathlib|Batteries|Aesop|Qq|Plausible|ProofWidgets|ImportGraph|LeanSearchClient)(?:\.|$)/u;
 
-function codeOf(source: string): string | null {
+export function codeOf(source: string): string | null {
   try {
     const { code } = auditVerificationSource(Buffer.from(source), true);
     // Comments and literals are blanked in place, so offsets agree with the source.
@@ -77,13 +77,17 @@ function headerEnd(code: string): { end: number; commands: HeaderCommand[] } {
  * public, and the rest of the file goes in `@[expose] public section`, which keeps every definition public and
  * unfoldable for Verification.lean. Comments and line endings are kept. Any other approved file is used as it is.
  */
-export function proofMainSource(statement: string): string {
+export function proofMainSource(statement: string, anyImports = false): string {
   const code = codeOf(statement);
   if (code === null) return statement;
   const { end, commands } = headerEnd(code);
-  if (!commands.length || commands.some(({ text }) => text === 'module')) return statement;
+  if (commands.some(({ text }) => text === 'module')) return statement;
+  // #192 W8b: a supplied legacy file with no imports (the prelude alone) gains its module header too.
+  if (!commands.length) return anyImports ? 'module\n\n@[expose] public section\n\n' + statement : statement;
   const imports = commands.map(({ text }) => /^(?:public )?(?:meta )?import (\S+)$/u.exec(text)?.[1] ?? '');
-  if (!imports.some((name) => modulePackages.test(name))) return statement;
+  // #192 W8b: a supplied file in legacy form is converted whatever it imports (its Verification.lean imports the
+  // main module), and only into a copy for the person to review.
+  if (!anyImports && !imports.some((name) => modulePackages.test(name))) return statement;
   const newline = statement.slice(0, end).endsWith('\r\n') ? '\r\n' : '\n';
   let converted = '';
   let at = 0;

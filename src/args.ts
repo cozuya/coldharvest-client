@@ -69,6 +69,13 @@ export type Command =
       readonly doi?: string;
       // go-v2.63: `verify --provider NAME` (repeatable): use only these of the saved providers, for this check.
       readonly providers?: readonly CommandProvider[];
+      /**
+       * #192 W8b (go-v2.61): `verify --proof FILE.lean` (twice): a finished formalization the person supplies, its main
+       * Lean file and its Verification.lean, as given (paths from the working directory). No model drafts or proves it.
+       */
+      readonly proof?: readonly string[];
+      /** #192 W8b: the main declaration of a supplied proof, when not its main file's last top-level theorem. */
+      readonly declaration?: string;
     }
   | {
       readonly kind: 'publish';
@@ -140,6 +147,8 @@ interface Operands {
   readonly subfields: readonly string[];
   readonly hint: string | null;
   readonly hintFile: string | null;
+  readonly proof: readonly string[];
+  readonly declaration: string | null;
 }
 /** The most keys one selection may name, and a key's longest length, in the research contract. */
 const SELECTION_KEYS = 100;
@@ -177,6 +186,8 @@ function operands(
   const providers = new Set<CommandProvider>();
   let hint: string | null = null;
   let hintFile: string | null = null;
+  const proof: string[] = [];
+  let declaration: string | null = null;
   let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
@@ -240,6 +251,19 @@ function operands(
       const provider = arg === '--provider' ? args[++i] : arg.slice('--provider='.length);
       if (provider !== 'openai' && provider !== 'anthropic') return `A ${command} provider is openai or anthropic.`;
       providers.add(provider);
+    } else if (command === 'verify' && (arg === '--proof' || arg.startsWith('--proof='))) {
+      // #192 W8b: a supplied formalization, its main Lean file and its Verification.lean.
+      const value = arg === '--proof' ? args[++i] : arg.slice('--proof='.length);
+      if (!value || value.startsWith('-') || !value.endsWith('.lean'))
+        return 'verify --proof needs a Lean file (FILE.lean): the main file, then again for its Verification.lean.';
+      proof.push(value);
+    } else if (command === 'verify' && (arg === '--declaration' || arg.startsWith('--declaration='))) {
+      if (declaration !== null) return 'The verify command accepts --declaration only once.';
+      const value = arg === '--declaration' ? args[++i] : arg.slice('--declaration='.length);
+      // A Lean name (the local check looks it up): one word, never a path or an option.
+      if (!value || value.length > 500 || !/^[^\s\-/\\][^\s/\\]*$/u.test(value))
+        return 'verify --declaration needs the Lean name of the supplied main theorem.';
+      declaration = value;
     } else if (command === 'go' && arg === '--choose') {
       if (choose) return 'The go command accepts --choose only once.';
       choose = true;
@@ -316,6 +340,8 @@ function operands(
     subfields: [...selection['--subfield']],
     hint,
     hintFile,
+    proof,
+    declaration,
   } satisfies Operands;
 }
 
@@ -389,6 +415,8 @@ function commandFor(
     subfields,
     hint,
     hintFile,
+    proof,
+    declaration,
   }: Operands
 ): ParseResult {
   if (emptyPath(path)) return fail(`\`${first} --path\` needs a non-empty directory.`);
@@ -485,13 +513,29 @@ function commandFor(
       // go-v2.63: the formalizer is one of the providers this check uses.
       if (formalizer && providers.length && !providers.includes(formalizer))
         return fail('A verify --formalizer is one of the providers named with --provider.');
+      // #192 W8b: a supplied proof is checked for one named result, written by no model of ColdHarvest's.
+      if (declaration !== null && !proof.length) return fail('verify --declaration goes with --proof.');
+      if (proof.length) {
+        // As the command reads the files: `/` is the only separator (Linux, WSL and macOS).
+        const base = (file: string) => file.split('/').at(-1)!;
+        const verification = proof.filter((file) => base(file) === 'Verification.lean');
+        if (!selector || !(catalog || prefix || idSchema.safeParse(selector).success))
+          return fail('Usage: verify <CH-number or attempt ID> --proof MAIN.lean --proof Verification.lean');
+        if (formalizer) return fail('A supplied proof is checked without a formalizer: leave out --formalizer.');
+        if (proof.length !== 2 || verification.length !== 1 || base(proof[0]!) === base(proof[1]!))
+          return fail(
+            'verify --proof takes two files: the main Lean file with the proof, and its Verification.lean (a restatement of the main theorem and, when it has hypotheses, a witness that they can hold).'
+          );
+      }
       return ok({
         kind: first,
-        selector: catalog ? selector.toUpperCase() : selector,
+        selector: catalog ? selector!.toUpperCase() : selector,
         yes,
         ...(formalizer && { formalizer }),
         ...(doi && { doi }),
         ...(providers.length ? { providers } : {}),
+        ...(proof.length ? { proof } : {}),
+        ...(declaration !== null && { declaration }),
       });
     }
     case 'seed': {

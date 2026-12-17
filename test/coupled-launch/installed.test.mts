@@ -1576,6 +1576,66 @@ test('go-v2.52: installed verify passes a stronger statement whose catalog claim
   );
 });
 
+test('#192 W8b: installed verify --proof checks a supplied formalization: Lean first, then only its review, no formalizer', {
+  timeout: 8 * 60_000,
+  skip: installedLean ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to the pinned Lean fixture.',
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const client = await recoveryClient(f);
+      assert.match(await client.run(['go']), ended);
+      await installRecordLean(client);
+      const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
+      const [attempt] = (await index.read())!;
+      assert.ok(attempt?.eligibleResultId);
+      const type = '(List.range 20).length = 20';
+      await client.scenario(
+        recordVerificationScenario({
+          header: 'module\nimport Mathlib.Data.Nat.Basic\n',
+          type,
+          proof: 'by decide',
+          summary: 'The list has twenty entries.',
+          hypotheses: 'None.',
+          moduleSyntax: true,
+        })
+      );
+      const folder = await fs.mkdtemp(path.join(scratch, 'supplied-'));
+      const main = path.join(folder, 'Ranges.lean');
+      const verification = path.join(folder, 'Verification.lean');
+      const mainSource =
+        'module\n\npublic import Mathlib.Data.Nat.Basic\n\npublic theorem rangeLength : ' + type + ' := by decide\n';
+      await fs.writeFile(main, mainSource);
+      await fs.writeFile(
+        verification,
+        'module\n\npublic import Ranges\n\ntheorem restated : ' + type + ' := rangeLength\n'
+      );
+      const output = await client.run(
+        ['verify', attempt.attemptId, '--proof', main, '--proof', verification, '--yes'],
+        {
+          timeoutMs: 300_000,
+        }
+      );
+      assert.match(output, /Supplied proof accepted by Lean · rangeLength/);
+      // The real service accepted its checkpoint and finish: a supplied origin, no formalizer, no model drafting or proof.
+      const passed = (await index.read())![0]!.verified!.at(-1)!;
+      assert.equal(passed.status, 'passed', passed.cause ?? undefined);
+      assert.equal(passed.formalizer, null);
+      assert.deepEqual(passed.statement?.origin, {
+        kind: 'supplied',
+        sourceSha256: verificationSha256(mainSource),
+        declaration: 'rangeLength',
+      });
+      assert.deepEqual([passed.estimate, passed.statementExecution, passed.proofExecutions], [null, null, []]);
+      assert.ok(passed.review && passed.backTranslation && passed.fidelity);
+      const report = await fs.readFile(path.join(attempt.resultsPath!, 'verify.md'), 'utf8');
+      assert.match(report, /Formalization supplied by the participant\./);
+    },
+    pricedVerificationFixture
+  );
+});
+
 // Twelve installed verify runs, most of them Lean builds of 40-60 s each: alone on a 23 GB host this case took 595 s.
 test('installed verify publishes exact client-attested Lean evidence and rebuilds history', {
   timeout: 15 * 60_000,

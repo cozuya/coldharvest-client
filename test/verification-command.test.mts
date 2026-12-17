@@ -8708,3 +8708,135 @@ test('an archived API-key reviewer recovers its token and tool estimates without
   assert.equal(dispatches, 1);
   assert.equal(recoveries, 1);
 });
+
+/** #192 W8b: a supplied main file and its Verification.lean, written beside the results. */
+async function suppliedFiles(f: Awaited<ReturnType<typeof fixture>>, main: string, verification: string) {
+  const folder = path.join(path.dirname(f.resultsPath), 'supplied');
+  await fs.mkdir(folder, { recursive: true });
+  const files = { main: path.join(folder, 'Main.lean'), verification: path.join(folder, 'Verification.lean') };
+  await fs.writeFile(files.main, main);
+  await fs.writeFile(files.verification, verification);
+  return files;
+}
+const suppliedMain =
+  'module\n\npublic import Mathlib.Data.Nat.Basic\n\npublic theorem exactClaim (n : Nat) : n = n := rfl\n';
+const suppliedRestatement = 'module\n\npublic import Main\n\ntheorem restatement (n : Nat) : n = n := exactClaim n\n';
+const suppliedWitness = 'theorem nonvacuity : ∃ _n : Nat, True := ⟨0, trivial⟩\n';
+
+test('#192 W8b: a supplied proof that cannot be checked as it is stops before anything starts', async (t) => {
+  const f = await fixture(t);
+  const legacy = 'import Mathlib.Data.Nat.Basic\n\ntheorem exactClaim (n : Nat) : n = n := rfl\n';
+  const proof = await suppliedFiles(f, legacy, suppliedRestatement + suppliedWitness);
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, f.options), EXIT.setup);
+  const copy = path.join(path.dirname(proof.main), 'module-form', 'Main.lean');
+  assert.match(f.shown.join('\n'), /Main\.lean has the legacy header, so a converted copy was written to/);
+  assert.equal(f.shown.at(-1), `  --proof ${copy} --proof ${proof.verification}`);
+  assert.match(await fs.readFile(copy, 'utf8'), /^module\npublic import Mathlib\.Data\.Nat\.Basic\n/);
+  // A file that cannot be read stops the same way.
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true, proof: { ...proof, main: path.join(path.dirname(proof.main), 'Gone.lean') } },
+      f.options
+    ),
+    EXIT.setup
+  );
+  assert.match(f.shown.join('\n'), /Gone\.lean could not be read \(ENOENT\)\. Nothing was started or recorded/);
+  // A sign-in from before go-v2.61 cannot record the check: nothing runs, the review included.
+  await fs.writeFile(proof.main, suppliedMain);
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, f.options), EXIT.setup);
+  assert.equal(
+    f.shown.at(-1),
+    'This sign-in was made by an earlier version of ch, which cannot record a check of a supplied proof. Run ch login, then ch verify again. Nothing was started.'
+  );
+  f.options.suppliedProofs = true;
+  // A provider without its harness here stops before the local check, naming the supplied files to type again.
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true, proof },
+      { ...f.options, installedHarnesses: async () => ['openai'] }
+    ),
+    EXIT.setup
+  );
+  assert.ok(
+    f.shown.includes(
+      `Verification here uses OpenAI and Anthropic, but Anthropic has no harness installed on this machine (installed here: OpenAI). Nothing was started. Install it, or name the providers to use: ch verify CH-40 --provider openai --proof ${proof.main} --proof ${proof.verification} --yes`
+    ),
+    f.shown.join('\n')
+  );
+  assert.deepEqual(f.startBodies, []);
+  assert.deepEqual(f.phases(), []);
+  assert.deepEqual(
+    (await fs.readdir(f.root).catch(() => [])).filter((name) => name.startsWith('verify-')),
+    [],
+    'no check was recorded'
+  );
+});
+
+test('#192 W8b: a supplied proof is never checked for another participant’s result', async (t) => {
+  const f = await fixture(t, { foreign: true });
+  f.options.suppliedProofs = true;
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  assert.equal(await runVerificationCommand({ selector: fixtureId(5), yes: true, proof }, f.options), EXIT.usage);
+  assert.equal(
+    f.shown.at(-1),
+    'A supplied proof is checked for one of your own results: name it by its CH number or attempt ID. Nothing was started.'
+  );
+  assert.deepEqual([f.startBodies, f.lease.heartbeats, f.phases()], [[], [], []]);
+});
+
+test('#192 W8b: a supplied proof is checked locally first, then only its statement is reviewed, with no formalizer', {
+  skip: !toolchainRoot,
+  timeout: 15 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain });
+  delete f.options.onStatementCheckpoint;
+  f.options.suppliedProofs = true;
+  // Without its witness, Lean refuses it locally: nothing is started, recorded or spent.
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement);
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, f.options), EXIT.setup);
+  assert.match(
+    f.shown.join('\n'),
+    /The supplied proof does not pass the Lean check: .*Nothing was started or recorded/
+  );
+  assert.deepEqual(f.startBodies, []);
+  assert.deepEqual(f.phases(), []);
+  // Complete, it passes on its review and back-translation and Lean's final check of the exact files.
+  await fs.writeFile(proof.verification, suppliedRestatement + suppliedWitness);
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, f.options),
+    EXIT.ok,
+    f.shown.join('\n')
+  );
+  assert.ok(f.shown.includes('Supplied proof accepted by Lean · exactClaim'), f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  assert.equal(f.startBodies.length, 1);
+  const checkpoint = JSON.parse(f.state.checkpointBodies.at(-1)!);
+  assert.equal(checkpoint.estimate, null);
+  assert.equal(checkpoint.statementExecution, null);
+  const finish = JSON.parse(f.state.finishBodies.at(-1)!);
+  const sourceSha256 = verificationSha256(Buffer.from(suppliedMain));
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.equal(finish.formalizer, null);
+  assert.deepEqual(finish.statement.origin, { kind: 'supplied', sourceSha256, declaration: 'exactClaim' });
+  assert.deepEqual([finish.estimate, finish.statementExecution, finish.proofExecutions], [null, null, []]);
+  const delivered = await f.saved('delivery.json');
+  const file = (name: string) =>
+    delivered.files.find(({ relativePath }: { relativePath: string }) => relativePath === name);
+  assert.equal(file('Main.lean')?.sha256, sourceSha256);
+  assert.equal(
+    file('Verification.lean')?.sha256,
+    verificationSha256(Buffer.from(suppliedRestatement + suppliedWitness))
+  );
+  // The results' own Lean workspace is left as it was.
+  await assert.rejects(fs.stat(path.join(f.resultsPath, 'lean', 'Main.lean')), { code: 'ENOENT' });
+});

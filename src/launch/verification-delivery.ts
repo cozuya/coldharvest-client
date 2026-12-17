@@ -104,6 +104,8 @@ export const verificationJournalStartSchema = researchOperations.startVerificati
   /** go-v2.42 (VF): the earlier passing check whose frozen statement this check re-reviews. */
   rereviewCandidate: z.string().uuid().optional(),
   planning: z.literal('observations-v1').optional(),
+  /** #192 W8b: the check is of a supplied proof (saved beside it), never one a model drafts. */
+  supplied: z.literal(true).optional(),
 });
 
 export const verificationLocalScopeSchema = z.strictObject({
@@ -241,6 +243,8 @@ export function repairSeedStop(check: {
  * that did, is not suggested again (the owner's CH-220193, 2026-12-13).
  */
 export function verifiedNextStep(entry: NoveltyIndexEntry, publishesElsewhere: boolean): 'publish' | 'novelty' | null {
+  // #192 W8b: a supplied formalization is not published from here, so no step leads there.
+  if (entry.verified?.at(-1)?.formalizer === null) return null;
   const publish = publishesElsewhere ? null : publicationNextCommand(entry);
   if (publish) return publish;
   return entry.noveltyCheck.length ? null : 'novelty';
@@ -1092,7 +1096,8 @@ async function publishVerificationResult(
         const elsewhere =
           options.folderless && options.solvedHere ? !(await options.solvedHere(check.attemptId)) : false;
         if (elsewhere && publicationNextCommand(entry)) await ui.line(solvedElsewhere);
-        const next = verifiedNextStep(entry, !!check.inheritedProof || elsewhere);
+        // #192 W8b: a supplied formalization is not published from here yet.
+        const next = verifiedNextStep(entry, !!check.inheritedProof || check.formalizer === null || elsewhere);
         if (next === 'novelty')
           await ui.outro?.({
             label: 'Search for earlier work on this result',

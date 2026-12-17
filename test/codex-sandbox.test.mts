@@ -1052,6 +1052,8 @@ test('#192: a Codex home that cannot be written is named before Codex starts; a 
   await fs.mkdir(writable);
   const refused = (error: unknown) =>
     error instanceof ProviderError && error.kind === 'unsupported_capability' && error.detail === codexHomeCapability;
+  // An agent relays it plainly: Codex cannot be used here, and what would make it usable.
+  assert.match(codexHomeCapability, /Codex is not usable by ColdHarvest in this environment: set CODEX_HOME/);
   // A read-only ~/.codex is refused with what to set, and so is a missing one under a read-only home.
   await fs.chmod(path.join(home, '.codex'), 0o500);
   await assert.rejects(checkCodexHome({ HOME: home }), refused);

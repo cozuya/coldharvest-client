@@ -769,10 +769,11 @@ async function checkProfileSurface(
  * #192: Codex keeps its sessions and logs in its home (CODEX_HOME, else ~/.codex). Where that cannot be written (a
  * read-only home directory), say what to set before Codex starts rather than let it
  * fail inside a run. A home that does not exist yet passes when its nearest existing parent can be written (Codex
- * creates it); any other problem is left to Codex's own checks.
+ * creates it); any other problem is left to Codex's own checks. It says plainly that Codex cannot be used here, so an
+ * agent running ColdHarvest relays it as that rather than as a setting to fix (many agent environments ship such a Codex).
  */
 export const codexHomeCapability =
-  'writable Codex home (set CODEX_HOME to a writable directory where Codex is signed in)';
+  'writable Codex home (Codex is not usable by ColdHarvest in this environment: set CODEX_HOME to a writable directory where Codex is signed in)';
 export async function checkCodexHome(env: Readonly<NodeJS.ProcessEnv>): Promise<void> {
   const configured = env.CODEX_HOME;
   let location =

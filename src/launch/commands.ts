@@ -56,6 +56,7 @@ import {
   supportsResultHeadline,
   supportsVerificationBackTranslation,
   supportsFidelityLabel,
+  supportsSuppliedProof,
   supportsProviderSubset,
   supportsSessionRevoke,
   supportsSpendMinimum,
@@ -166,6 +167,7 @@ import {
   savedVerificationAttempts,
   type OnFrozenVerificationStatement,
 } from './verification-command.ts';
+import { shellWord } from './verification-supplied.ts';
 import { publicationSyncCursor, syncPublications } from './publish/sync.ts';
 import {
   journalPublicationHandoffs,
@@ -250,6 +252,10 @@ export type LaunchCommand =
       doi?: string;
       /** go-v2.63: `verify --provider`, the saved providers this check may use. */
       providers?: readonly ClientProvider[];
+      /** #192 W8b: `verify --proof`: a supplied formalization, its main Lean file and its Verification.lean. */
+      proof?: readonly string[];
+      /** #192 W8b: the supplied main declaration, when not the main file's last top-level theorem. */
+      declaration?: string;
     }
   | {
       kind: 'go';
@@ -789,6 +795,14 @@ async function launchOnce(
           command.selector,
           command.doi && '--doi ' + command.doi,
           command.formalizer && '--formalizer ' + command.formalizer,
+          // #192 W8b: a supplied proof is named again by its files (as typed), or the same words would start a check
+          // whose statement a model drafts.
+          ...(command.kind === 'verify' && command.proof?.length
+            ? [
+                ...command.proof.map((file) => '--proof ' + shellWord(file)),
+                command.declaration && '--declaration ' + shellWord(command.declaration),
+              ]
+            : []),
           command.yes ? '--yes' : null,
           ownProviders().trim() || null,
         ]
@@ -2479,6 +2493,18 @@ async function launchOnce(
         );
         return EXIT.setup;
       }
+      // #192 W8b (go-v2.61): the service records a supplied proof's check only for a session signed in since then, so
+      // its review is never paid for under an older one (a saved supplied check is held to this when it continues).
+      if (
+        command.kind === 'verify' &&
+        command.proof?.length &&
+        !supportsSuppliedProof(currentAccount.sessionRevision ?? null)
+      ) {
+        await ui.line(
+          `This sign-in was made by an earlier version of ${name}, which cannot record a check of a supplied proof. Run ${name} login, then ${name} verify again. Nothing was started.`
+        );
+        return EXIT.setup;
+      }
       // go-v2.57: the service hands a labelled Lean check only to a session signed in since then, so publishing one
       // through an older sign-in would read as an out-of-date client. Sign in again first.
       if (command.kind === 'publish' && !supportsFidelityLabel(currentAccount.sessionRevision ?? null)) {
@@ -2704,10 +2730,43 @@ async function launchOnce(
           }
           // go-v2.63: a check that uses only some of the saved providers, none of them the default, names its
           // formalizer among them, so the service never pins the default's lane.
-          const verifySelection =
-            !command.formalizer && runDefault(currentAccount) !== currentAccount.settings.preferences.defaultProvider
-              ? { ...command, formalizer: runDefault(currentAccount) as ClientProvider }
-              : command;
+          // #192 W8b: the supplied files are read where the command was typed.
+          const proofFiles = (command.proof ?? []).map((file) =>
+            path.isAbsolute(file)
+              ? file
+              : context.invocationCwd === null
+                ? null
+                : path.resolve(context.invocationCwd, file)
+          );
+          if (proofFiles.includes(null)) {
+            await ui.line(
+              'The current directory no longer exists. Change directory or give the --proof files as absolute paths.'
+            );
+            return EXIT.usage;
+          }
+          const [verificationFile] = proofFiles.filter((file) => path.basename(file!) === 'Verification.lean');
+          const [mainFile] = proofFiles.filter((file) => path.basename(file!) !== 'Verification.lean');
+          const { proof: _typed, declaration, ...selection } = command;
+          const proof =
+            mainFile && verificationFile
+              ? { main: mainFile, verification: verificationFile, ...(declaration && { declaration }) }
+              : undefined;
+          // Never a check whose statement a model drafts in place of the files named.
+          if (command.proof?.length && !proof) {
+            await ui.line(
+              'verify --proof takes two files: the main Lean file with the proof, and its Verification.lean. Nothing was started.'
+            );
+            return EXIT.usage;
+          }
+          // A supplied proof has no formalizer: this names only the lane the service pins for the check's start.
+          const verifySelection = {
+            ...selection,
+            ...(proof && { proof }),
+            ...(!command.formalizer &&
+              runDefault(currentAccount) !== currentAccount.settings.preferences.defaultProvider && {
+                formalizer: runDefault(currentAccount) as ClientProvider,
+              }),
+          };
           return await runVerificationCommand(verifySelection, {
             installedHarnesses: (providers, probeSignal) =>
               installedHarnesses(
@@ -2719,6 +2778,8 @@ async function launchOnce(
             ...standalone,
             // go-v2.28: only a session negotiated at go-v2.28 or later may deliver a labelled spend minimum.
             spendMinimumLabels: supportsSpendMinimum(currentAccount.sessionRevision ?? null),
+            // #192 W8b: a saved supplied check continues only under a session that can record it.
+            suppliedProofs: supportsSuppliedProof(currentAccount.sessionRevision ?? null),
             privateTexts: [
               receipt,
               ...Object.values(currentAccount.keys).filter((key): key is string => typeof key === 'string'),

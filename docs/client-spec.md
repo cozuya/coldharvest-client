@@ -101,6 +101,25 @@ one this machine cannot run stops it before anything is saved. Every command pri
 `verify` (not one reusing or re-reviewing an approved statement) stops before anything starts or is spent when a
 provider it would use has no harness installed here, and names the providers installed.
 
+#192 W8b (go-v2.61 `supportsSuppliedProof`): `verify <CH-number or attempt ID> --proof MAIN.lean --proof
+Verification.lean` checks a formalization the person supplies, for one named result. Its main declaration is the main
+file's last top-level theorem (a hidden `--declaration NAME` names another), and is said before anything is spent. The
+files are read as given and pass the privacy check first; a legacy header with no `module` then gets a converted copy
+beside them, private to its owner, in `module-form/`, to review and supply instead (nothing is converted silently). A
+session signed in before go-v2.61 starts nothing, and a saved supplied check continues only under a newer one. Before anything is started,
+recorded or spent, they are checked locally with the pinned Lean and Mathlib: the main file alone is frozen under the
+final check's source audit (its own instances allowed), then both files are checked as the final check does
+(restatement, a witness when the theorem has hypotheses, axioms, kernel replay). A failure stops there and says what to
+fix; a check Lean did not finish says to run it again. Only then does the check start: its statement origin is `{kind: 'supplied', sourceSha256, declaration}`, it names no
+formalizer and runs no estimate, drafting, reuse or proof rounds; the statement review and blind back-translation (and
+their spend) are the only model work, after which Lean checks both files again in a project of their own, and the check
+is delivered with the exact supplied source (an early stop delivers both files too). A pass needs its known review
+spend within the cap: above it, the person may raise the cap to what was spent, or the check stays incomplete. The supplied files never become the results' Lean project sources (their
+check's evidence is copied beside them, as every check's is). The supplied files are saved
+with the check before its start, and its start record marks it supplied, so a resumed check is always that proof; a
+saved check of anything else is continued or set aside first. A supplied pass is not offered for publishing as a
+repository yet, and no next step leads there.
+
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and
 synced it at the next start (C06); never-answered stayed off. `go` does not prompt. The

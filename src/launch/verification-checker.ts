@@ -153,6 +153,11 @@ type CheckOptions = {
   /** V3: the client-derived module-form table (`ReferenceTables`), accepted exactly like the frozen one. */
   moduleTypeRepresentation?: string | undefined;
   onProgress?: (phase: 'build' | 'declaration audit' | 'kernel replay') => Promise<void>;
+  /**
+   * #192 W8b: a formalization the person supplied is frozen under the final check's source audit (its own instances
+   * allowed, `sorry` refused), not the drafted statement's.
+   */
+  suppliedSource?: boolean;
 };
 
 export const auditReport = z.strictObject({
@@ -646,7 +651,7 @@ export async function withVerificationDraft<T>(
 ): Promise<T> {
   options = { ...options, macBinding: options.macBinding ?? { unconfirmed: false } };
   verifyDeclarationSchema.parse(declaration);
-  const { sources, module, cause } = await prepareSources(options, relativePath, true);
+  const { sources, module, cause } = await prepareSources(options, relativePath, !options.suppliedSource);
   if (cause) throw new VerificationDraftError(cause);
   const source = sources.find((file) => file.module === module);
   if (!source) throw new VerificationDraftError('The main Lean file is missing.');

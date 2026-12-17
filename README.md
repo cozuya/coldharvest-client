@@ -115,6 +115,10 @@ its research is public.
   chooses providers: name them with `--provider openai` or `--provider anthropic` (repeatable), or choose them once in
   `coldharvest setup`. Naming only some of the providers your account is set up to use runs with just those, for that
   command, and changes no settings; `run` and `verify` take `--provider` too.
+- `coldharvest verify CH-123 --proof Main.lean --proof Verification.lean` checks a Lean formalization you wrote: the
+  main file with its proof (its last theorem is the main one), and a Verification.lean that imports it, restates that
+  theorem using only Lean and Mathlib definitions, and, when it has hypotheses, proves they can all hold. It is checked
+  locally with the pinned Lean and Mathlib before anything is started or spent; only the statement review is paid for.
 - `--json` writes the progress to stderr and ends with one JSON summary on stdout: how the command ended (`outcome`),
   the problem, the stages, the solve lanes, the results and the next command to run. When only a person can answer,
   nothing is started and the summary says `"action": "ask_human"`: `needs_terms` carries the Terms to show them, and

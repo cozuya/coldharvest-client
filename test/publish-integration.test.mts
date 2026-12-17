@@ -17,6 +17,8 @@ import {
   matchesPublicationResult,
   publicationQuestionReference,
   publicationSearchLimits,
+  publicationNextCommand,
+  suppliedPublication,
 } from '../src/launch/publish/evidence.ts';
 import { openPublicationHandoff, publicationHandoffEmail } from '../src/launch/publish/handoff.ts';
 import { publicationPrivateInputs } from '../src/launch/publish/evidence-private.ts';
@@ -780,6 +782,18 @@ test('the picker uses only the latest checks bound to the eligible exact result'
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: unsearched }] }).latestNovelty, null);
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: unsearched }] }).missingSearch, false);
   assert.equal(project({ noveltyCheck: [{ ...novelty, providers: [] }] }).latestNovelty, null);
+  // #192 W8b: a check of a supplied formalization is never offered (nothing, a GitHub sign-in included, is asked for).
+  assert.equal(project().publicationBlock, undefined);
+  assert.equal(
+    publicationNextCommand({ ...entry, noveltyCheck: [{ ...novelty, verdict: 'no_prior_found' }] } as never),
+    'publish'
+  );
+  const supplied = { ...entry, verified: [{ ...verification, formalizer: null }] };
+  assert.equal(project(supplied).publicationBlock, suppliedPublication);
+  assert.equal(
+    publicationNextCommand({ ...supplied, noveltyCheck: [{ ...novelty, verdict: 'no_prior_found' }] } as never),
+    null
+  );
 });
 
 test('one unreadable recorded original does not discard authors from the other originals', async (t) => {

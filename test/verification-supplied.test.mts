@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  lastTopLevelTheorem,
+  readSuppliedProof,
+  SuppliedProofStop,
+  suppliedPreflight,
+} from '../src/launch/verification-supplied.ts';
+import { verificationSha256 } from '../src/launch/verification-snapshot.ts';
+import { ensureVerificationToolchain } from '../src/launch/verification-toolchain.ts';
+
+const toolchainRoot = process.env.COLDHARVEST_TEST_LEAN_ROOT;
+
+async function folder(t: { after: (fn: () => Promise<void>) => void }) {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-supplied-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+async function stopped(promise: Promise<unknown>): Promise<readonly string[]> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof SuppliedProofStop) return error.lines;
+    throw error;
+  }
+  return assert.fail('The supplied proof was not stopped.');
+}
+
+test('#192 W8b: the main declaration is the last top-level theorem, named within its namespaces', () => {
+  const source = [
+    'module',
+    '',
+    'public import Mathlib',
+    '',
+    '/-! A doc comment mentioning theorem fake : True. -/',
+    '@[expose] public section',
+    '',
+    'theorem helper : True := trivial -- theorem notThis : True',
+    'namespace Formation',
+    'section basic',
+    'variable {G : Type}',
+    'theorem of_surjective : True := trivial',
+    'end basic',
+    'instance res_normal : Inhabited Nat := ⟨0⟩',
+    '@[simp] theorem shift_apply : True := trivial',
+    'theorem kourovka.{u} (F : Type u) : True :=',
+    '  trivial',
+    '  -- theorem indented : True',
+    'end Formation',
+    'namespace Cover.Inner',
+    'private lemma no_cover : True := trivial',
+    'end Cover.Inner',
+    'namespace Formation',
+    'theorem kourovka_14_78 : True := trivial',
+    'end Formation',
+    '',
+  ].join('\n');
+  assert.equal(lastTopLevelTheorem(source), 'Formation.kourovka_14_78');
+  // A private theorem is found by another name than the one written: never the main theorem.
+  assert.equal(
+    lastTopLevelTheorem(source.split('namespace Formation\ntheorem kourovka_14_78')[0]!),
+    'Formation.kourovka'
+  );
+  // Indented commands, a name on the next line, and a `mutual` block (its `end` closes no namespace).
+  assert.equal(
+    lastTopLevelTheorem(
+      [
+        'module',
+        'namespace A',
+        '  mutual',
+        '  theorem even_odd : True := trivial',
+        '  theorem odd_even : True := trivial',
+        '  end',
+        '  @[simp]',
+        '  public theorem',
+        '    lastOne (n : Nat) : n = n := rfl',
+        'end A',
+        '',
+      ].join('\n')
+    ),
+    'A.lastOne'
+  );
+  assert.equal(lastTopLevelTheorem('module\nnamespace A\ntheorem _root_.top : True := trivial\nend A\n'), 'top');
+  assert.equal(
+    lastTopLevelTheorem('module\nnamespace A\ntheorem «weird name» : True := trivial\nend A\n'),
+    'A.weird name'
+  );
+  assert.equal(lastTopLevelTheorem('module\ndef notATheorem : Nat := 0\n'), null);
+  // A comment between the keyword and the name is skipped, for a namespace too.
+  assert.equal(
+    lastTopLevelTheorem(
+      'module\nnamespace /- outer -/ N\npublic theorem /- main result -/ claim : True := trivial\nend N\n'
+    ),
+    'N.claim'
+  );
+});
+
+test('#192 W8b: supplied files are read as given; a legacy header gets a module-form copy and nothing else', async (t) => {
+  const directory = await folder(t);
+  const main = path.join(directory, 'Main.lean');
+  const verification = path.join(directory, 'Verification.lean');
+  const moduleMain = 'module\n\npublic import Mathlib.Data.Nat.Basic\n\npublic theorem main (n : Nat) : n = n := rfl\n';
+  await fs.writeFile(main, moduleMain);
+  await fs.writeFile(verification, 'module\n\npublic import Main\n\ntheorem restatement (n : Nat) : n = n := main n\n');
+  const read = await readSuppliedProof({ main, verification });
+  assert.deepEqual(
+    [read.main.relativePath, read.verification.relativePath, read.declaration, read.sourceSha256],
+    ['Main.lean', 'Verification.lean', 'main', verificationSha256(Buffer.from(moduleMain))]
+  );
+  assert.equal((await readSuppliedProof({ main, verification, declaration: 'Other.thm' })).declaration, 'Other.thm');
+
+  // A legacy main file: the converted copy is written beside it, the module-form Verification.lean is named as it is.
+  const legacy = 'import Mathlib.Data.Nat.Basic\n\ntheorem main (n : Nat) : n = n := rfl\n';
+  await fs.writeFile(main, legacy);
+  const lines = await stopped(readSuppliedProof({ main, verification }));
+  assert.match(lines[0]!, /must start with `module` and `public import` lines\. Main\.lean has the legacy header/);
+  assert.match(lines[0]!, /Nothing was started or recorded, and nothing was spent\./);
+  const copy = path.join(directory, 'module-form', 'Main.lean');
+  assert.deepEqual(lines.slice(1), [
+    'Review the converted copy, then supply it:',
+    `  --proof ${copy} --proof ${verification}`,
+  ]);
+  assert.equal((await fs.stat(copy)).mode & 0o777, 0o600, 'a converted copy is private until it is supplied');
+  const converted = await fs.readFile(copy, 'utf8');
+  assert.match(converted, /^module\npublic import Mathlib\.Data\.Nat\.Basic\n/);
+  assert.match(converted, /@\[expose\] public section\n+theorem main/);
+  assert.equal(await fs.readFile(main, 'utf8'), legacy, 'the input itself is never changed');
+  // Again: the same copy stands; a different file in its place is never overwritten.
+  assert.deepEqual(await stopped(readSuppliedProof({ main, verification })), lines);
+  await fs.writeFile(copy, 'something else\n');
+  assert.match((await stopped(readSuppliedProof({ main, verification })))[0]!, /already holds something else/);
+  assert.equal(await fs.readFile(copy, 'utf8'), 'something else\n');
+
+  // A legacy file with no imports at all is converted too.
+  const bare = path.join(directory, 'bare');
+  await fs.mkdir(bare);
+  await fs.writeFile(path.join(bare, 'Main.lean'), 'theorem main : True := trivial\n');
+  await fs.copyFile(verification, path.join(bare, 'Verification.lean'));
+  await stopped(
+    readSuppliedProof({ main: path.join(bare, 'Main.lean'), verification: path.join(bare, 'Verification.lean') })
+  );
+  assert.equal(
+    await fs.readFile(path.join(bare, 'module-form', 'Main.lean'), 'utf8'),
+    'module\n\n@[expose] public section\n\ntheorem main : True := trivial\n'
+  );
+  // A copy made readable by others is not reused, and a module-form link is never written through.
+  await fs.chmod(path.join(bare, 'module-form', 'Main.lean'), 0o644);
+  assert.match(
+    (
+      await stopped(
+        readSuppliedProof({ main: path.join(bare, 'Main.lean'), verification: path.join(bare, 'Verification.lean') })
+      )
+    )[0]!,
+    /already holds something else \(or is not a private file of yours\)/
+  );
+  const elsewhere = path.join(directory, 'elsewhere');
+  await fs.mkdir(elsewhere);
+  await fs.rm(path.join(bare, 'module-form'), { recursive: true });
+  await fs.symlink(elsewhere, path.join(bare, 'module-form'));
+  assert.match(
+    (
+      await stopped(
+        readSuppliedProof({ main: path.join(bare, 'Main.lean'), verification: path.join(bare, 'Verification.lean') })
+      )
+    )[0]!,
+    /module-form is not a folder of yours/
+  );
+  assert.deepEqual(await fs.readdir(elsewhere), []);
+  // A folder that cannot be written stops with what to do.
+  await fs.rm(path.join(bare, 'module-form'));
+  await fs.chmod(bare, 0o500);
+  try {
+    if (process.getuid?.() !== 0)
+      assert.match(
+        (
+          await stopped(
+            readSuppliedProof({
+              main: path.join(bare, 'Main.lean'),
+              verification: path.join(bare, 'Verification.lean'),
+            })
+          )
+        )[0]!,
+        /could not be written to .*module-form \(EACCES\)\. Copy the files to a folder you can write to/
+      );
+  } finally {
+    await fs.chmod(bare, 0o700);
+  }
+
+  // The privacy check runs before anything is written: a refused file leaves no converted copy.
+  await fs.rm(path.join(directory, 'module-form'), { recursive: true });
+  await assert.rejects(
+    readSuppliedProof({ main, verification }, (text) => {
+      if (text.includes('theorem main')) throw new Error('private material');
+    }),
+    /private material/
+  );
+  await assert.rejects(fs.stat(path.join(directory, 'module-form')), { code: 'ENOENT' });
+  // The copy's command keeps a --declaration given, each word quoted as the shell needs.
+  const spaced = path.join(directory, 'my dir');
+  await fs.mkdir(spaced);
+  await fs.copyFile(main, path.join(spaced, 'Main.lean'));
+  await fs.copyFile(verification, path.join(spaced, 'Verification.lean'));
+  assert.equal(
+    (
+      await stopped(
+        readSuppliedProof({
+          main: path.join(spaced, 'Main.lean'),
+          verification: path.join(spaced, 'Verification.lean'),
+          declaration: "main'",
+        })
+      )
+    ).at(-1),
+    `  --proof '${spaced}/module-form/Main.lean' --proof '${spaced}/Verification.lean' --declaration 'main'\\'''`
+  );
+
+  // A main file whose name is not a Lean module, one with no theorem, and one that cannot be read.
+  const dashed = path.join(directory, 'my-main.lean');
+  await fs.writeFile(dashed, moduleMain);
+  assert.match(
+    (await stopped(readSuppliedProof({ main: dashed, verification })))[0]!,
+    /must be a Lean module name .*my-main\.lean is not/
+  );
+  await fs.writeFile(main, 'module\n\npublic def onlyADef : Nat := 0\n');
+  assert.match((await stopped(readSuppliedProof({ main, verification })))[0]!, /has no top-level theorem to check/);
+  assert.match(
+    (await stopped(readSuppliedProof({ main: path.join(directory, 'Missing.lean'), verification })))[0]!,
+    /Missing\.lean could not be read \(ENOENT\)/
+  );
+});
+
+test('#192 W8b: the local check passes a complete supplied proof and stops one Lean refuses, saying what to fix', {
+  skip: !toolchainRoot,
+  timeout: 10 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the pinned fixture.'),
+  });
+  assert.ok(toolchain);
+  const directory = await folder(t);
+  const root = path.join(directory, 'private');
+  await fs.mkdir(root);
+  const main = path.join(directory, 'Main.lean');
+  const verification = path.join(directory, 'Verification.lean');
+  // Its instance is its own: a supplied file is audited as a final source, not as a drafted statement.
+  await fs.writeFile(
+    main,
+    'module\n\npublic import Mathlib.Data.Nat.Basic\n\n@[expose] public section\n\nnamespace Demo\n' +
+      'def Good (n : Nat) : Prop := 1 ≤ n\n' +
+      'instance : Inhabited (Fin 1) := ⟨0⟩\n' +
+      'theorem helper : True := trivial\n' +
+      'theorem good_succ (n : Nat) (hn : Good n) : Good (n + 1) := Nat.le_succ_of_le hn\n' +
+      'end Demo\n'
+  );
+  const restatement =
+    'module\n\npublic import Main\n\n' +
+    'theorem good_succ_unfolded (n : Nat) (hn : 1 ≤ n) : 1 ≤ n + 1 := Demo.good_succ n hn\n';
+  await fs.writeFile(
+    verification,
+    restatement + 'theorem witness : ∃ n : Nat, ∃ _h : 1 ≤ n, True := ⟨1, by decide, trivial⟩\n'
+  );
+  const sources = await readSuppliedProof({ main, verification });
+  assert.equal(sources.declaration, 'Demo.good_succ');
+  const passed = await suppliedPreflight(sources, { root, toolchain, signal: t.signal });
+  assert.equal(passed.checked.status, 'passed', passed.checked.cause ?? undefined);
+  assert.equal(passed.frozen.declaration, 'Demo.good_succ');
+  assert.equal(passed.frozen.relativePath, 'Main.lean');
+  // Nothing is left behind but the stable (empty) recovery folder another check may share.
+  assert.deepEqual(await fs.readdir(root), ['supplied-preflight']);
+  assert.deepEqual(
+    await fs.readdir(path.join(root, 'supplied-preflight')),
+    [],
+    'the local check leaves nothing behind'
+  );
+
+  // Without its witness, the check stops locally with what Verification.lean must hold.
+  await fs.writeFile(verification, restatement);
+  const lines = await stopped(
+    suppliedPreflight(await readSuppliedProof({ main, verification }), { root, toolchain, signal: t.signal })
+  );
+  assert.match(lines[0]!, /^The supplied proof does not pass the Lean check: /);
+  assert.match(lines[0]!, /prove a witness that they can all hold\. Nothing was started or recorded/);
+  assert.match(lines[0]!, new RegExp(`pinned Lean ${toolchain.evidence.lean.replaceAll('.', '\\.')}`));
+
+  // A restatement over the main file's own definition is not one: the stop says the type must match once unfolded.
+  await fs.writeFile(
+    verification,
+    'module\n\npublic import Main\n\n' +
+      'theorem good_succ_again (n : Nat) (hn : Demo.Good n) : Demo.Good (n + 1) := Demo.good_succ n hn\n' +
+      'theorem witness : ∃ n : Nat, ∃ _h : 1 ≤ n, True := ⟨1, by decide, trivial⟩\n'
+  );
+  const unrestated = await stopped(
+    suppliedPreflight(await readSuppliedProof({ main, verification }), { root, toolchain, signal: t.signal })
+  );
+  assert.match(unrestated[0]!, /restatement is missing or has a different theorem type/);
+  assert.match(
+    unrestated[1]!,
+    /^Lean must find the restatement's type definitionally equal to the type of Demo\.good_succ/
+  );
+});
