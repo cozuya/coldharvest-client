@@ -138,10 +138,11 @@ coldharvest go --yes --provider anthropic --json
 
 ### From a web agent
 
-A web agent, an AI agent working in its own hosted environment (for example, ChatGPT's agent), can run ColdHarvest for
-you when that environment is Linux with a terminal, Node.js 24.12 or later and a signed-in Codex or Claude Code.
-ColdHarvest uses whichever is signed in there, billed to that person's plan, unless their ColdHarvest setup chose an
-API key for that provider instead.
+A web agent, an AI agent working in its own hosted environment, can run ColdHarvest for you only where that
+environment already has Codex or Claude Code signed in, at a version ColdHarvest supports, on Linux with a terminal and
+Node.js 24.12 or later. Many agent environments ship neither, or one ColdHarvest cannot use. ColdHarvest uses whichever
+is signed in there, billed to that person's plan, unless their ColdHarvest setup chose an API key for that provider
+instead.
 
 1. Sign in, so the run is credited to your account. The agent runs `npx --yes coldharvest@latest login --no-wait` and
    shows you the link and code; approve the code in your own browser; then the agent runs
