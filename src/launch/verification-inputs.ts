@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  safeRelativePathSchema,
   transportPathKey,
   verificationContextSchema,
   verifyLeanSourcePathSchema,
@@ -10,6 +11,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
 import { publishImmutable } from '../persistence/atomic-file.ts';
+import { carriedPathAllowed } from './carried.ts';
 import { readArtifactBytes, type ContentRef } from './artifacts.ts';
 import { readPublicLookup, type LookupReader } from './novelty-http.ts';
 import type { NoveltyIndexEntry } from './novelty-index.ts';
@@ -26,6 +28,7 @@ import {
 import {
   assertVerificationSourceInventory,
   captureVerificationSources,
+  maxVerificationSourceDepth,
   verificationSha256,
   VerificationSourceTreeError,
   verificationModuleName,
@@ -369,9 +372,18 @@ export async function verificationObservations(
 
 export async function writeVerificationSource(leanPath: string, relativePath: string, bytes: Buffer) {
   verificationModuleName(relativePath);
+  await publishInWorkspace(
+    leanPath,
+    relativePath,
+    bytes,
+    'The Lean source path is outside the verification workspace.'
+  );
+}
+
+async function publishInWorkspace(root: string, relativePath: string, bytes: Buffer, outside: string) {
   const components = relativePath.split('/');
   const name = components.pop()!;
-  let directory = leanPath;
+  let directory = root;
   for (const part of ['', ...components]) {
     directory = path.join(directory, part);
     if (part) {
@@ -380,7 +392,61 @@ export async function writeVerificationSource(leanPath: string, relativePath: st
       });
     }
     if ((await fs.realpath(directory)) !== directory || !(await fs.lstat(directory)).isDirectory())
-      throw new Error('The Lean source path is outside the verification workspace.');
+      throw new Error(outside);
   }
   await publishImmutable(directory, name, bytes);
+  return path.join(directory, name);
+}
+
+/**
+ * #179 W8i (CH-55352): the folder of a proof workspace that holds copies of the selected result's produced files, as its
+ * public research snapshot records them. Its name is dot-named, so nothing in it is a project source: the final check,
+ * the submit audit and the capture's source rule all pass over it.
+ */
+export const stagedResultDirectory = '.result';
+export type StagedResultFile = { relativePath: string; bytes: Buffer };
+/** #179 W8i: how much of a result is staged: files, bytes per file (the capture's per-file limit) and bytes in all. */
+export const maxStagedResultFiles = 64;
+export const maxStagedResultFileBytes = 4 * 1024 * 1024;
+export const maxStagedResultBytes = 32 * 1024 * 1024;
+/**
+ * #179 W8i: a staged path's UTF-8 bytes, so it fits below a private scratch on every supported system (macOS allows
+ * 1,024 in all). The contract already bounds each name.
+ */
+const maxStagedResultPathBytes = 512;
+
+/**
+ * #179 W8i: whether a snapshot path may be staged at all: not hidden; no harness instruction file, compared as a
+ * case-insensitive volume would (`carriedPathAllowed`); not nested too deeply; and short enough to write.
+ */
+export function stageableResultPath(relativePath: string): 'hidden' | 'instructions' | 'depth' | 'length' | null {
+  const parts = relativePath.split('/');
+  if (parts.some((part) => part.startsWith('.'))) return 'hidden';
+  if (!carriedPathAllowed(relativePath)) return 'instructions';
+  // Below `.result/`, its folder stays at a Lean source's depth limit, well inside the depth the capture traverses.
+  if (parts.length > maxVerificationSourceDepth) return 'depth';
+  return Buffer.byteLength(relativePath) > maxStagedResultPathBytes ? 'length' : null;
+}
+
+/** #179 W8i: the proof instruction for a round given the result's files (`resultFiles` in its input). */
+export const stagedResultInstruction =
+  '\nThe selected result’s produced files are staged as copies in ' +
+  stagedResultDirectory +
+  '/, from its public research snapshot: resultFiles lists each with its SHA-256, and resultFiles.unavailable names any left out and why (count: past ' +
+  maxStagedResultFiles +
+  ' files or the read limit; size: over 4 MiB; total: past 32 MiB in all or the download limit; depth: nested too deeply; length: its path too long to write; instructions: a harness instruction file; unreadable; private: its contents held private material). resultFiles.withheld counts files left out whose path itself held private material. Use them as the result’s data rather than rebuilding it. Nothing in ' +
+  stagedResultDirectory +
+  '/ is checked as a Lean source: a Lean module you write from them belongs in the project.';
+
+/** #179 W8i: one staged result file, written below `.result/` in the workspace and left read-only. */
+export async function writeStagedResultFile(scratch: string, { relativePath, bytes }: StagedResultFile) {
+  if (!safeRelativePathSchema.safeParse(relativePath).success || stageableResultPath(relativePath))
+    throw new Error('A staged result file has an unsafe path.');
+  const written = await publishInWorkspace(
+    scratch,
+    stagedResultDirectory + '/' + relativePath,
+    bytes,
+    'A staged result file is outside the verification workspace.'
+  );
+  await fs.chmod(written, 0o400);
 }

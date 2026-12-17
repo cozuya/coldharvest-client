@@ -122,7 +122,11 @@ import type { ValidationIssue } from '../launch/output.ts';
 import { refusedOutputFile } from '../launch/repair.ts';
 import { readSubmissions, submitServerName, submitServerRecord, type Submissions } from '../launch/submit.ts';
 import { commandAllowanceProfile, compactProfile } from './profile-format.ts';
-import { writeVerificationSource } from '../launch/verification-inputs.ts';
+import {
+  writeStagedResultFile,
+  writeVerificationSource,
+  type StagedResultFile,
+} from '../launch/verification-inputs.ts';
 import {
   proofScratchUnavailable,
   seedVerificationScratch,
@@ -143,6 +147,8 @@ export interface SubscriptionOptions {
   solveUploadDirectory?: () => Promise<string>;
   verificationSources?: readonly VerificationSource[];
   verificationToolchain?: VerificationToolchain;
+  /** #179 W8i: copies of the result's files, staged below `.result/` in a formalizer's workspace. */
+  stagedResultFiles?: readonly StagedResultFile[];
 }
 /**
  * Client #41: a display queue for live progress. The newest update waits for the one being shown; older waiting ones
@@ -297,6 +303,7 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
   private readonly timeoutMs: number;
   private readonly verificationSources: readonly VerificationSource[] | undefined;
   private readonly verificationToolchain: VerificationToolchain | undefined;
+  private readonly stagedResultFiles: readonly StagedResultFile[];
   private readonly active = new Map<string, NativeProcess>();
   private readonly cancellations = new Map<string, AbortController>();
   private readonly reserveSpace: typeof reserveScratchSpace;
@@ -309,6 +316,7 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
     this.key = options.key;
     this.verificationSources = options.verificationSources;
     this.verificationToolchain = options.verificationToolchain;
+    this.stagedResultFiles = options.stagedResultFiles ?? [];
     this.env = options.env ?? process.env;
     this.binaries = options.binaries ?? { codex: 'codex', claude: 'claude' };
     this.timeoutMs = options.timeoutMs ?? compactSolveDeadlineMs;
@@ -646,6 +654,19 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
         if (launchOf(prepared.request)?.outputRole !== 'formalize') throw new ProviderError('storage');
         for (const source of this.verificationSources ?? [])
           await writeVerificationSource(locations.scratch, source.relativePath, source.bytes);
+        // #179 W8i: the result's own files, claimed under the shared admission as carried files are.
+        const staged = this.stagedResultFiles.reduce((sum, { bytes }) => sum + bytes.byteLength, 0);
+        // A refusal is a proof setup failure, which pauses the check, not a capacity stop of the session.
+        const grant = staged
+          ? await this.reserveSolveUpload(locations.scratch, staged).catch((error: unknown) => {
+              throw error instanceof ScratchAdmissionError ? new ProviderError('storage') : error;
+            })
+          : undefined;
+        try {
+          for (const file of this.stagedResultFiles) await writeStagedResultFile(locations.scratch, file);
+        } finally {
+          await grant?.release();
+        }
       }
       if (openai) await fs.mkdir(sandboxTemporary(locations), { mode: 0o700 });
       if (toolchain) await seedVerificationScratch(locations.scratch, toolchain);

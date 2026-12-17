@@ -679,7 +679,26 @@ An existing run that began under go-v2.6 keeps its model estimate and spend. Ver
 `.markdown`, `.txt` or `.tex`, outside hidden folders such as `.coldharvest/`; files named `proof` or `solution`
 first; CH-220218's was `non-tight-cover.md`), up to eight files and 64 KiB total. When a critique names a snapshot, verification must read its manifest before a provider uses it. Rerun verification after a missing manifest or a temporary storage outage, including while retrieving a selected proof file. A missing or incompletely uploaded individual file counts as an omission. Files that fail the public-evidence privacy check are omitted
 when selecting new inputs. The same proof evidence accompanies statement drafting and
-proof rounds. An exact novelty lead requires the retained
+proof rounds.
+
+#179 W8i (CH-55352): a proof round's workspace also holds copies of the result's own produced files, from the same
+public research snapshot, below `.result/` (outside hidden folders such as `.coldharvest/`). They are chosen when the
+check's first proof round under this client starts and kept with the check (`result-files.json`, with the bytes
+digest-bound in `result-files/`), so later rounds and a resumed check stage the same files. Up to 64 files are staged,
+each up to 4 MiB and 32 MiB in all, and choosing them reads at most 128 files and 64 MiB. A file whose path fails the
+public-evidence privacy check is counted (`withheld`), never named. Other files left out are named with why: past those
+bounds, nested more than 24 parts deep, a path too long to write everywhere (over 512 bytes), a
+harness instruction file (`AGENTS.md`, `CLAUDE.md` and their variants, compared as a case-insensitive volume would), not
+readable (missing, unfinished, or served with the wrong length or digest), or with private material in its contents (read as UTF-8 text, byte for byte when it is not, and without NUL
+bytes). The proof input lists each staged file with its SHA-256 (`resultFiles`), and the instruction says where they
+are. A kept choice is checked again before each use: its bytes against their digests, its paths and contents against
+the current privacy check, and what each saved proof round of the check was told; a check whose choice no longer holds,
+or is no longer kept after a round was told it, is refused rather than choosing again. A round prepared before its check
+staged them is dispatched as it was prepared. The folder is dot-named, so nothing in it is a project source: the final
+check, the submit audit and the capture's source rule pass over it. This needs no contract or service change: the proof
+input is the client's own, published with the check's phase evidence.
+
+An exact novelty lead requires the retained
 declaration and a commit-pinned GitHub file or digest-checked CH artifact. An
 exact Mathlib source that matches the installed pin uses the declaration directly
 through an audited import. Other sources must elaborate with the pinned

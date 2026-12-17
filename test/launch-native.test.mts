@@ -24,7 +24,7 @@ import { launchObservation, launchSettlement, launchRequest } from '../src/launc
 import { acceptedPublicationSubmission, capturePublicationCall } from '../src/launch/publish/author.ts';
 import { publicationManuscript } from './helpers/publication-announcement.mts';
 import { ScratchAdmissionError } from '../src/providers/scratch-space.ts';
-import { executionMayHaveStarted, loadLaunchPrepared } from '../src/providers/storage.ts';
+import { executionMayHaveStarted, executionScratchDirectory, loadLaunchPrepared } from '../src/providers/storage.ts';
 import { NativeProcess } from '../src/providers/process.ts';
 import { ProfileBudget } from '../src/providers/profile-budget.ts';
 import { SubscriptionExecutor } from '../src/providers/subscription.ts';
@@ -919,6 +919,42 @@ async function emptyCommandFixture(
 ) {
   return computingFixture(roots, provider, scratchBytes, deadlineMs, undefined, paid);
 }
+
+test('#179 W8i: a formalizer session starts with the result’s files staged read-only in .result/', {
+  skip: !supportsNativeComputation(),
+}, async () => {
+  const f = await emptyCommandFixture();
+  const request = await launchRequest(
+    f.task,
+    launchInstructions(f.profile),
+    f.request.executionId,
+    { selectedFieldKeys: [] },
+    { outputRole: 'formalize' }
+  );
+  const staged = [
+    { relativePath: 'files/solve-1/verify.py', bytes: Buffer.from('print(1)\n') },
+    { relativePath: 'files/solve-1/data/small.json', bytes: Buffer.from('[1]\n') },
+  ];
+  const executor = new SubscriptionExecutor({ ...f.options, verificationSources: [], stagedResultFiles: staged });
+  const prepared = await executor.prepareLaunch(request, signal());
+  const output = outputFixtures().formalize;
+  Object.assign(f.scenario, roleScenario(f.task), {
+    system: prepared.request.system,
+    user: prepared.request.user,
+    research: output,
+    submissions: [output],
+    execCommands: [{ arguments: { cmd: 'true' }, write: 'Main.lean', writeText: 'example : True := trivial\n' }],
+  });
+  await f.setScenario();
+  const outcome = await executor.dispatchLaunch(prepared, signal());
+  assert.equal(outcome.failure, null, outcome.detail ?? undefined);
+  const scratch = executionScratchDirectory(f.options.root, request.executionId);
+  for (const { relativePath, bytes } of staged) {
+    const at = path.join(scratch, '.result', ...relativePath.split('/'));
+    assert.deepEqual(await fs.readFile(at), bytes);
+    assert.equal((await fs.stat(at)).mode & 0o777, 0o400);
+  }
+});
 
 test('Codex reloads an acknowledged ordinary solve without changing its filesystem argv', {
   skip: !supportsNativeComputation(),

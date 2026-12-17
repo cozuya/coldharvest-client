@@ -338,12 +338,13 @@ async function gateOf(directory: string, signal: AbortSignal, expected: GatePoli
   return {
     directory,
     env,
-    executor: (_task, root, verificationSources, verificationToolchain) =>
+    executor: (_task, root, verificationSources, verificationToolchain, stagedResultFiles) =>
       new SubscriptionExecutor({
         root,
         env,
         ...(verificationSources && { verificationSources }),
         ...(verificationToolchain && { verificationToolchain }),
+        ...(stagedResultFiles?.length && { stagedResultFiles }),
       }),
     options: {},
     signal,

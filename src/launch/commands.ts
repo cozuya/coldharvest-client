@@ -2585,8 +2585,14 @@ async function launchOnce(
         });
       }
       try {
-        const executor: VerificationPhaseExecutor = (task, directory, verificationSources, verificationToolchain) =>
-          options.executor?.(task, directory, verificationSources, verificationToolchain) ??
+        const executor: VerificationPhaseExecutor = (
+          task,
+          directory,
+          verificationSources,
+          verificationToolchain,
+          stagedResultFiles
+        ) =>
+          options.executor?.(task, directory, verificationSources, verificationToolchain, stagedResultFiles) ??
           new SubscriptionExecutor({
             root: directory,
             env: context.env,
@@ -2594,6 +2600,7 @@ async function launchOnce(
               usable(currentAccount, { provider, mode: 'api_key' }) ? (currentAccount.keys[provider] ?? null) : null,
             ...(verificationSources ? { verificationSources } : {}),
             ...(verificationToolchain ? { verificationToolchain } : {}),
+            ...(stagedResultFiles?.length ? { stagedResultFiles } : {}),
           });
         // #92 B4/B5: an attempt run from this machine has its results folder rebuilt after a check, so it holds
         // novelty.md and verify.md.

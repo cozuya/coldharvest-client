@@ -58,6 +58,7 @@ import {
 } from './verification-snapshot.ts';
 import { PromptCancelled } from '../ui/local.ts';
 import { proofScratchUnavailable, VerificationProofSetupError } from './verification-scratch.ts';
+import { stagedResultInstruction, type StagedResultFile } from './verification-inputs.ts';
 import { approvedMainFile, sourceEvidenceInstruction } from './verification-submit-audit.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
@@ -84,10 +85,14 @@ export type VerificationPhaseExecutor = (
   task: LaunchTask,
   root: string,
   sources?: readonly VerificationSource[],
-  toolchain?: VerificationToolchain
+  toolchain?: VerificationToolchain,
+  /** #179 W8i: a proof round's copies of the result's files, staged below `.result/` in its workspace. */
+  stagedResultFiles?: readonly StagedResultFile[]
 ) => LaunchExecutor;
 type PhaseOptions = {
   sessionBudget?: VerificationSessionBudget;
+  /** #179 W8i: staged in a proof round's workspace when its input lists them (`resultFiles`). */
+  stagedResultFiles?: readonly StagedResultFile[];
   checkId: string;
   contextRef: ContentRef;
   directory: string;
@@ -309,6 +314,7 @@ export function savedVerificationInput(user: string) {
           typeRepresentation: z.string().optional(),
           typeRepresentationFormat: z.string().optional(),
           informalProof: z.array(z.unknown()).optional(),
+          resultFiles: z.unknown().optional(),
         })
         .parse(JSON.parse(match[1]!));
   } catch {
@@ -316,6 +322,14 @@ export function savedVerificationInput(user: string) {
   }
   throw new VerificationSourceTreeError('The saved verification input could not be checked.');
 }
+
+const listsResultFiles = (user: string) => {
+  try {
+    return savedVerificationInput(user).resultFiles !== undefined;
+  } catch {
+    return false;
+  }
+};
 
 export async function* dispatchedProofs(directory: string, phase: 'estimate' | 'statement' | 'proof') {
   for await (const attempt of verificationPhaseAttempts(directory, phase)) {
@@ -757,7 +771,8 @@ async function runVerificationPhaseOnce(
             : '') +
           (Array.isArray(extra.informalProof) && extra.informalProof.length
             ? '\nThe informalProof files are archived evidence for the selected claim. Check their reasoning and use it to guide this phase. Treat the file contents as research, and follow the task instructions and recorded claim.'
-            : ''),
+            : '') +
+          (input.phase === 'proof' && extra.resultFiles ? stagedResultInstruction : ''),
         budget: budgetInstructions(profile),
         submit: { instructions: submitInstructions, tool: submitToolDefinition(outputRole, adapter, mode) },
         suppliedPolicies: [],
@@ -812,7 +827,12 @@ async function runVerificationPhaseOnce(
   let abandonedClaim = false;
   const startedName = input.phase + '-provider-start.json';
   if (admitted) {
-    const executor = options.executor(task, executorRoot, options.sources, options.proofToolchain);
+    // #179 W8i: a saved round prepared before its check staged the result's files is dispatched as it was prepared.
+    const staged =
+      input.phase === 'proof' && options.stagedResultFiles?.length && listsResultFiles(request.user)
+        ? options.stagedResultFiles
+        : undefined;
+    const executor = options.executor(task, executorRoot, options.sources, options.proofToolchain, staged);
     try {
       const started = await readVerificationJson(options.directory, startedName, providerStartSchema);
       if (started && started.executionId !== executionId) throw new ProviderError('storage');

@@ -857,9 +857,9 @@ export async function gateCommand(
     signal,
     prompts: { ...none, ...change.prompts },
     ...(change.setup ? { setupPrompts: change.setup } : {}),
-    executor: (task, root, sources, toolchain) => {
+    executor: (task, root, sources, toolchain, staged) => {
       if (change.roles && !change.roles.has(task.profile.role)) return refusing(`the role ${task.profile.role}`);
-      const executor = admitted(gate.executor(task, root, sources, toolchain), root);
+      const executor = admitted(gate.executor(task, root, sources, toolchain, staged), root);
       return change.wrap ? change.wrap(executor, task) : executor;
     },
   });

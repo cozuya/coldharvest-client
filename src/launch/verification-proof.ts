@@ -4,6 +4,7 @@ import { providerName } from '../ui/names.ts';
 import { displayPath } from '../text.ts';
 import { VerificationProofSetupError } from './verification-scratch.ts';
 import type { InformalProof } from './verification-archive.ts';
+import type { StagedResultFiles } from './verification-result-files.ts';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -272,6 +273,8 @@ type ProofOptions = {
   lane: VerificationLane;
   installation: VerificationToolchain;
   informalProof?: InformalProof;
+  /** #179 W8i: the result's own files, staged in each proof round's workspace and listed in its input. */
+  resultFiles?: StagedResultFiles;
   commandName?: string;
   attemptSelector?: () => Promise<string>;
 };
@@ -1180,6 +1183,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
               : carried && { status: carried.status, cause: carried.cause, diagnostics: carried.diagnostics },
             existingLean,
             ...(options.informalProof ? { informalProof: options.informalProof } : {}),
+            ...(options.resultFiles ? { resultFiles: options.resultFiles.inventory } : {}),
             // V3: the approved main file in full, and why the client restored it, if it did.
             approvedMain: {
               relativePath: approvedMain.relativePath,
@@ -1198,6 +1202,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
               source: approvedMain.source,
             },
             proofToolchain: installation,
+            ...(options.resultFiles ? { stagedResultFiles: options.resultFiles.staged } : {}),
             beforeDispatch: async (preparedDirectory) => {
               await options.sessionBudget?.admit(reserve, preparedDirectory);
               if (!showRetainedBudget) return;

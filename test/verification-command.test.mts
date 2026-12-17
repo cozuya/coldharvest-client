@@ -2831,6 +2831,110 @@ test('V1 (CH-119): rerunning a verify whose returned proof had only a minimum sp
   assert.match(f.shown.slice(shown).join('\n'), /a minimum: the provider’s usage record is incomplete/);
 });
 
+test('#179 W8i: a proof round finds the result’s own files staged in .result/, listed with their digests', {
+  skip: !toolchainRoot,
+  timeout: 180_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { formalizer: 'anthropic', toolchain });
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  const saved = f.state.lastDirectory;
+  delete f.options.onStatementCheckpoint;
+  // CH-55352: the solve's data files exist only in its public research snapshot.
+  const { service } = f.options;
+  const call = service.call.bind(service);
+  const content = service.getContent.bind(service);
+  const objects = new Map<string, Buffer>();
+  const ref = (id: number, bytes: Buffer) => {
+    const artifact = { id: fixtureId(id), sha256: verificationSha256(bytes), byteLength: bytes.length };
+    objects.set(artifact.id, bytes);
+    return artifact;
+  };
+  const verifyPy = Buffer.from('import json\nprint(len(json.load(open("small.json"))))\n');
+  const small = Buffer.from('[1, 2, 3]\n');
+  const entries = [
+    { relativePath: '.coldharvest/solve.json', artifact: ref(91, Buffer.from('{}')) },
+    { relativePath: 'files/solve-1/small.json', artifact: ref(92, small) },
+    { relativePath: 'files/solve-1/verify.py', artifact: ref(93, verifyPy) },
+  ];
+  const manifest = ref(94, Buffer.from(JSON.stringify({ entries })));
+  const task = {
+    id: fixtureId(81),
+    role: 'critique',
+    runId: fixtureId(8),
+    targetVersionId: f.index.problem.targetVersionId,
+  };
+  const solve = { id: f.context.claim.resultRevisionId };
+  service.call = (async (...args: Parameters<typeof call>) => {
+    switch (args[0]) {
+      case 'getWorkflow':
+        return { workflow: { id: f.index.attemptId, runId: task.runId, results: [solve], tasks: [task] } };
+      case 'getTask':
+        return {
+          task: {
+            ...task,
+            workflowId: f.index.attemptId,
+            profile: { role: 'critique' },
+            critiqueTarget: { resultId: solve.id, snapshotId: fixtureId(82) },
+          },
+        };
+      case 'getSnapshot':
+        return { manifest };
+      default:
+        return call(...args);
+    }
+  }) as typeof call;
+  service.getContent = async (query, receipt, signal) => {
+    const bytes = objects.get(query.params.artifactId);
+    if (!bytes) return content(query, receipt, signal);
+    const offset = Number(query.query.offset);
+    return bytes.subarray(offset, offset + Number(query.query.bytes));
+  };
+  const executor = f.options.executor;
+  let staged: unknown;
+  f.options.executor = (...args) => {
+    const original = executor(...args);
+    if (args[4]) staged = args[4];
+    return {
+      ...original,
+      async dispatchLaunch(prepared, ...rest) {
+        if (prepared.request.task.launch.outputRole === 'formalize')
+          throw new Error('Synthetic interruption without final usage.');
+        return original.dispatchLaunch(prepared, ...rest);
+      },
+    };
+  };
+  assert.equal(await f.run('CH-40'), EXIT.setup);
+  // The executor stages the copies; hidden harness records are left out.
+  assert.deepEqual(
+    (staged as { relativePath: string; bytes: Buffer }[]).map(({ relativePath, bytes }) => [
+      relativePath,
+      bytes.toString(),
+    ]),
+    [
+      ['files/solve-1/small.json', small.toString()],
+      ['files/solve-1/verify.py', verifyPy.toString()],
+    ]
+  );
+  const proofRequest = f.requests.find(({ task }) => task.launch.outputRole === 'formalize');
+  assert.ok(proofRequest);
+  const input = JSON.parse(/Task input \(JSON\):\n(.+)$/u.exec(proofRequest.user)![1]!);
+  assert.deepEqual(input.resultFiles, {
+    directory: '.result',
+    files: [
+      { relativePath: 'files/solve-1/small.json', sha256: verificationSha256(small), byteLength: small.length },
+      { relativePath: 'files/solve-1/verify.py', sha256: verificationSha256(verifyPy), byteLength: verifyPy.length },
+    ],
+  });
+  assert.match(proofRequest.system, /produced files are staged as copies in \.result\//u);
+  assert.ok(await fs.stat(path.join(saved, 'result-files.json')));
+});
+
 test('an unresolved proof offers a separate verification under the current provider', {
   skip: !toolchainRoot,
   timeout: 180_000,

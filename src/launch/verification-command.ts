@@ -85,6 +85,7 @@ import type { LookupReader } from './novelty-http.ts';
 import { launchMutation, LaunchServiceError, type LaunchService } from './service.ts';
 import { outcomeWords } from './go-output.ts';
 import { archivedProof, archiveSchema, checkArchiveMembership, checkInformalProof } from './verification-archive.ts';
+import { dispatchedResultFiles, retainedResultFiles } from './verification-result-files.ts';
 import {
   checkVerificationProject,
   verificationAuditFormat,
@@ -1183,6 +1184,14 @@ async function continueApproved(
   const archive = await retainedInformalProof(directory, scope, options);
   installation ??= await install(selection, options);
   if (!installation) return EXIT.ok;
+  // #179 W8i (CH-55352): the proof workspace holds the result's own files, not only the Lean project. They are read
+  // before a saved cap pause is cleared, so a check that cannot stage them keeps its saved partial work.
+  const resultFiles = await retainedResultFiles(
+    directory,
+    scope.context,
+    options,
+    await dispatchedResultFiles(directory)
+  );
   await clearVerificationCapPause(directory);
   const proof = await runVerificationProof(approval, {
     ...options,
@@ -1197,6 +1206,7 @@ async function continueApproved(
     checkId: scope.draft.id,
     lane: scope.draft.lanes.proof,
     ...(archive ? { informalProof: archive.files } : {}),
+    ...(resultFiles ? { resultFiles } : {}),
   });
   if ('unsettledProof' in proof && proof.unsettledProof) return { code: proof.code, unsettledProof: true };
   if ('code' in proof) return proof.code!;

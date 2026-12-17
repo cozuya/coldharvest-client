@@ -42,7 +42,7 @@ export const archiveSchema = z.strictObject({
 
 type Archive = z.infer<typeof archiveSchema>;
 export type InformalProof = Archive['files'];
-type ArchiveOptions = {
+export type ArchiveOptions = {
   service: Pick<LaunchService, 'call' | 'getContent'>;
   receipt: string;
   signal: AbortSignal;
@@ -64,7 +64,11 @@ function missingContent(error: unknown): null {
   return missingArchive(error);
 }
 
-async function proofManifest(context: VerificationContext, { service, receipt, signal, foreign }: ArchiveOptions) {
+/** The selected result's public research snapshot (the solve's files), or null where none is recorded. */
+export async function proofManifest(
+  context: VerificationContext,
+  { service, receipt, signal, foreign }: ArchiveOptions
+) {
   if (foreign) {
     if (!foreign.snapshotId) return null;
     const record = await service.call('getSnapshot', { snapshotId: foreign.snapshotId }, undefined, receipt, signal);
