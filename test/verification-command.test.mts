@@ -388,6 +388,8 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     checkpointRefusal: null as string | null,
     chargeFailedEstimate: false,
     interruptEstimate: null as AbortController | null,
+    /** #192 W8c: interrupts the run as its review is prepared, before any provider work. */
+    interruptReview: null as AbortController | null,
     replaceResultsOwnerOnFinish: false,
     install: false,
     changeDuringReview: false,
@@ -700,6 +702,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
           ) as typeof initial;
         if (
           !message.startsWith('Continue the saved verification of ') &&
+          !message.startsWith('Set aside the saved verification of ') &&
           !message.startsWith('Use the statement approved in check ')
         )
           return initial;
@@ -742,6 +745,11 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
       return {
         async prepareLaunch(request) {
           launchRequestSchema.parse(request);
+          if (request.task.launch.outputRole === 'verify_review' && state.interruptReview) {
+            state.interruptReview.abort();
+            state.interruptReview = null;
+            throw new DOMException('This operation was aborted', 'AbortError');
+          }
           requests.push(request);
           const directory = path.join(phaseRoot, request.executionId);
           await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -5033,9 +5041,13 @@ test('a disabled saved formalizer or reviewer names the required subscription an
       f.options.routes = routes.filter(({ provider }) => provider !== disabled);
       f.options.defaultProvider = f.options.routes[0]!.provider;
       assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+      // #192 W8c: said before anything is asked, with what continuing it takes.
+      const name = disabled === 'openai' ? 'OpenAI' : 'Anthropic';
       assert.match(
-        f.shown.join('\n'),
-        new RegExp('saved verification needs ' + disabled + ' subscription access.*ch setup.*ch verify', 'i')
+        f.shown.at(-1)!,
+        new RegExp(
+          `^This saved check uses OpenAI and Anthropic; ${name} \\(subscription\\) is not set up on this machine\\. Nothing was started\\. Enable it in ch setup, then run ch verify CH-40 again to continue it, or run ch verify CH-40 in an interactive terminal, without --yes, to set it aside and start a new check with ${disabled === 'openai' ? 'Anthropic' : 'OpenAI'}\\.$`
+        )
       );
       assert.deepEqual(f.phases(), []);
       f.options.routes = routes;
@@ -8751,7 +8763,9 @@ test('#192 W8b: a supplied proof that cannot be checked as it is stops before an
     'This sign-in was made by an earlier version of ch, which cannot record a check of a supplied proof. Run ch login, then ch verify again. Nothing was started.'
   );
   f.options.suppliedProofs = true;
-  // A provider without its harness here stops before the local check, naming the supplied files to type again.
+  // A provider without its harness here stops before the local check, naming the supplied files to type again (the
+  // Lean toolchain, not installed here, is only looked for: nothing asks to install it first).
+  f.options.toolchain = async () => null;
   f.shown.length = 0;
   assert.equal(
     await runVerificationCommand(
@@ -8773,6 +8787,371 @@ test('#192 W8b: a supplied proof that cannot be checked as it is stops before an
     [],
     'no check was recorded'
   );
+});
+
+test('#192 W8c: a supplied proof is reviewed with the providers whose harness is installed here', async (t) => {
+  const f = await fixture(t);
+  f.options.suppliedProofs = true;
+  f.options.toolchain = async () => null;
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  const probed: (readonly string[])[] = [];
+  const installedHere = (installed: string[]) => async (providers: readonly string[]) => {
+    probed.push(providers);
+    return installed.filter((provider) => providers.includes(provider));
+  };
+  // A session from before go-v2.63 cannot leave a provider out: it stops as before.
+  const before = { ...f.options, installedHarnesses: installedHere(['openai']) };
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, before), EXIT.setup);
+  assert.match(f.shown.at(-1)!, /^Verification here uses OpenAI and Anthropic, but Anthropic has no harness installed/);
+  // Since go-v2.63, the check goes on with the installed one (here to the Lean toolchain question), and says so.
+  f.shown.length = 0;
+  probed.length = 0;
+  const subsets = { ...f.options, providerSubsets: true, installedHarnesses: installedHere(['openai']) };
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, subsets), EXIT.ok);
+  assert.ok(
+    f.shown.includes(
+      'Anthropic has no harness installed on this machine, so the supplied proof is reviewed with OpenAI alone. No settings were changed.'
+    ),
+    f.shown.join('\n')
+  );
+  assert.ok(f.shown.includes('Lean toolchain installation skipped.'), f.shown.join('\n'));
+  // One probe, under a live line between the introduction and the first Lean step.
+  assert.deepEqual(probed, [['openai', 'anthropic']]);
+  const intro = f.shown.indexOf(verificationWarning);
+  assert.deepEqual(f.shown.slice(intro, intro + 4), [
+    verificationWarning,
+    'Subscription usage is shown at equivalent API prices.',
+    'Preparing the check…',
+    'Check prepared · the Lean toolchain is not installed yet',
+  ]);
+  // With neither installed there is nothing to review with: it stops, naming both.
+  f.shown.length = 0;
+  const neither = { ...subsets, installedHarnesses: installedHere([]) };
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, neither), EXIT.setup);
+  assert.match(
+    f.shown.at(-1)!,
+    /^Verification here uses OpenAI and Anthropic, but OpenAI and Anthropic have no harness/
+  );
+  assert.deepEqual(f.startBodies, []);
+});
+
+test('#192 W8c: a saved unfinished check is set aside for a supplied proof only when the person says so', async (t) => {
+  const f = await fixture(t);
+  f.options.suppliedProofs = true;
+  f.options.toolchain = async () => null;
+  // A check of the result, saved at the toolchain question.
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 1);
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  // With --yes nothing is set aside, and the stop says how to go on either way.
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, f.options), EXIT.setup);
+  assert.equal(
+    f.shown.at(-1),
+    `A saved verification of CH-40 has not finished. Nothing was started. To continue it, run ch verify CH-40 without --proof. To set it aside and check the supplied proof, run ch verify CH-40 --proof ${proof.main} --proof ${proof.verification} in an interactive terminal, without --yes.`
+  );
+  // The providers named stay on the command to type again.
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true, proof },
+      { ...f.options, providersNamed: ['openai', 'anthropic'] }
+    ),
+    EXIT.setup
+  );
+  assert.match(f.shown.at(-1)!, / --provider openai --provider anthropic in an interactive terminal, without --yes\.$/);
+  // Asked: Cancel leaves it; setting it aside goes on with the supplied proof (here to the Lean toolchain question).
+  const replies: string[] = [];
+  const asked: string[] = [];
+  const choose = f.options.ui.choose;
+  f.options.ui.choose = (message, choices, initial, signal) => {
+    if (!message.startsWith('A saved verification of ')) return choose(message, choices, initial, signal);
+    asked.push(message + ' ' + choices.map(({ value }) => value).join('/'));
+    return Promise.resolve((replies.shift() ?? initial) as typeof initial);
+  };
+  replies.push('cancel');
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, f.options), EXIT.ok);
+  assert.deepEqual(asked, [
+    'A saved verification of CH-40 has not finished. Set it aside and check the supplied proof? aside/cancel',
+  ]);
+  f.shown.length = 0;
+  replies.push('aside');
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, f.options), EXIT.ok);
+  assert.ok(f.shown.includes('Lean toolchain installation skipped.'), f.shown.join('\n'));
+  // Nothing is set aside before the supplied proof passes its local check.
+  await assert.rejects(f.saved('closed.json'), { code: 'ENOENT' });
+  assert.equal(f.startBodies.length, 1);
+});
+
+test('#192 W8c: a saved check that needs a provider left out says so before asking, and is set aside only when asked', async (t) => {
+  const f = await fixture(t);
+  f.options.toolchain = async () => null;
+  // A check started with OpenAI and Anthropic, saved at the toolchain question.
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(
+    f.options.routes.map(({ provider }) => provider),
+    ['openai', 'anthropic']
+  );
+  const savedCheck = f.state.lastDirectory;
+  // The owner's case: `--provider openai` while Anthropic is set up here too.
+  const named = {
+    ...f.options,
+    routes: [{ provider: 'openai', mode: 'subscription' }],
+    providersNamed: ['openai'],
+    savedRoutes: f.options.routes,
+  };
+  const why = 'This saved check uses OpenAI and Anthropic; you named only OpenAI.';
+  const stop = (resume: string) =>
+    `${why} Nothing was started. ${resume}, or run ch verify CH-40 --provider openai in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI.`;
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true }, named), EXIT.setup);
+  assert.equal(f.shown.at(-1), stop('Run ch verify CH-40 again without --provider to continue it'));
+  // Asked: no Continue that cannot work. The card says why first; Cancel leaves the saved check as it is.
+  f.shown.length = 0;
+  f.prompts.length = 0;
+  f.chooseReplies.push('cancel');
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false }, named), EXIT.ok);
+  // The owner's transcript shape, with why it cannot continue in place of "Continuing keeps the original providers".
+  assert.deepEqual(f.shown, [
+    verificationWarning,
+    'Subscription usage is shown at equivalent API prices.',
+    'Verification saved before the first phase finished',
+    why,
+  ]);
+  assert.deepEqual(f.prompts, ['Set aside the saved verification of CH-40 and start a new check with OpenAI?']);
+  assert.deepEqual(
+    f.picks.at(-1)!.map(({ value }) => value),
+    ['aside', 'cancel']
+  );
+  assert.ok(!f.shown.some((line) => line.includes('Enable it in')), f.shown.join('\n'));
+  await assert.rejects(fs.stat(path.join(savedCheck, 'closed.json')), { code: 'ENOENT' });
+  // Without a terminal to ask in, the stop is the same as with --yes.
+  const choose = named.ui.choose;
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: false },
+      {
+        ...named,
+        ui: {
+          ...named.ui,
+          choose: (message, choices, initial, signal) =>
+            message.startsWith('Set aside the saved verification of ')
+              ? Promise.resolve(null)
+              : choose(message, choices, initial, signal),
+        },
+      }
+    ),
+    EXIT.usage
+  );
+  assert.equal(f.shown.at(-1), stop('Run ch verify CH-40 again without --provider to continue it'));
+  // A provider not set up here is sent to setup, never one that is.
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true },
+      { ...named, savedRoutes: [{ provider: 'openai', mode: 'subscription' }] }
+    ),
+    EXIT.setup
+  );
+  assert.equal(
+    f.shown.at(-1),
+    'This saved check uses OpenAI and Anthropic; Anthropic (subscription) is not set up on this machine. Nothing was started. Enable it in ch setup, then run ch verify CH-40 again without --provider to continue it, or run ch verify CH-40 --provider openai in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI.'
+  );
+  // Set aside: a new check starts with only the provider named (the service reviews it with that provider too).
+  f.state.lanes = lanesFor('openai', true);
+  f.state.checkId = fixtureId(21);
+  f.chooseReplies.push('aside');
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false }, named), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(savedCheck, 'closed.json'), 'utf8')), {
+    reason: 'participant started a separate run',
+  });
+  assert.equal(f.startBodies.length, 2);
+  const start = f.startBodies.at(-1) as { routes: { provider: string }[] };
+  assert.deepEqual(
+    start.routes.map(({ provider }) => provider),
+    ['openai']
+  );
+});
+
+test('#192 W8c: a saved check ready to send is never set aside for a supplied proof', async (t) => {
+  const f = await legacyFixture(t);
+  const controller = new AbortController();
+  f.state.chargeFailedEstimate = true;
+  f.state.estimateSpend = 40_000;
+  f.state.rejectEstimateBeforeDispatch = true;
+  f.state.interruptEstimate = controller;
+  await assert.rejects(
+    runVerificationCommand({ selector: 'CH-40', yes: true }, { ...f.options, signal: controller.signal }),
+    { name: 'AbortError' }
+  );
+  const prior = f.state.lastDirectory;
+  const staged = await f.saved('delivery.json');
+  f.state.rejectEstimateBeforeDispatch = false;
+  f.options.suppliedProofs = true;
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  for (const yes of [false, true]) {
+    f.shown.length = 0;
+    f.prompts.length = 0;
+    assert.equal(await runVerificationCommand({ selector: 'CH-40', yes, proof }, f.options), EXIT.setup);
+    assert.equal(
+      f.shown.at(-1),
+      'A saved check of CH-40 is ready to send. Nothing was started. Run ch verify CH-40 without --proof to send it, then run this again to check the supplied proof.'
+    );
+    assert.deepEqual(f.prompts, []);
+  }
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(prior, 'delivery.json'), 'utf8')), staged);
+  await assert.rejects(fs.stat(path.join(prior, 'closed.json')), { code: 'ENOENT' });
+});
+
+test('#192 W8c: work paused at its cap can be sent before a supplied proof sets it aside, and its spend is said', async (t) => {
+  const f = await legacyFixture(t);
+  f.state.estimateSpend = 30_000_000;
+  f.budgetReplies.push('');
+  assert.equal(await f.run('CH-40'), EXIT.setup);
+  const paused = f.state.lastDirectory;
+  f.options.suppliedProofs = true;
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  const asked: string[][] = [];
+  const choose = f.options.ui.choose;
+  f.options.ui.choose = (message, choices, initial, signal) => {
+    if (!message.startsWith('A saved verification of ')) return choose(message, choices, initial, signal);
+    asked.push(choices.map(({ value }) => value));
+    return Promise.resolve('cancel' as typeof initial);
+  };
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, f.options), EXIT.ok);
+  assert.deepEqual(asked, [['aside', 'publish', 'cancel']]);
+  assert.match(f.shown.at(-1)!, /\$30\.00/);
+  await assert.rejects(fs.stat(path.join(paused, 'closed.json')), { code: 'ENOENT' });
+});
+
+test('#192 W8c: a saved check set aside for a supplied proof, reviewed with the one provider installed here', {
+  skip: !toolchainRoot,
+  timeout: 15 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain });
+  delete f.options.onStatementCheckpoint;
+  // A drafted check of the result, saved at the toolchain question.
+  const real = f.options.toolchain!;
+  f.options.toolchain = async () => null;
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  const saved = f.state.lastDirectory;
+  f.options.toolchain = real;
+  const reviewer = f.lanes.review.profile.model.provider;
+  const options = {
+    ...f.options,
+    suppliedProofs: true,
+    providerSubsets: true,
+    installedHarnesses: async (providers: readonly string[]) => providers.filter((provider) => provider === reviewer),
+  };
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  const choose = options.ui.choose;
+  options.ui = {
+    ...options.ui,
+    choose: (message, choices, initial, signal) =>
+      message.startsWith('A saved verification of ')
+        ? Promise.resolve('aside' as typeof initial)
+        : choose(message, choices, initial, signal),
+  };
+  f.budgetReplies.push('');
+  f.shown.length = 0;
+  // The default provider (OpenAI) is the one left out: the check names its formalizer among the providers kept, and the
+  // service pins its lanes there (go-v2.63).
+  f.state.lanes = lanesFor(reviewer as 'openai' | 'anthropic', true);
+  f.state.checkId = fixtureId(21);
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, options),
+    EXIT.ok,
+    f.shown.join('\n')
+  );
+  // The saved check is set aside once the supplied proof passed its local check; the new one routes the reviewer only.
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(saved, 'closed.json'), 'utf8')), {
+    reason: 'participant started a separate run',
+  });
+  const start = f.startBodies.at(-1) as { routes: { provider: string }[]; formalizer?: string };
+  assert.deepEqual(
+    start.routes.map(({ provider }) => provider),
+    [reviewer]
+  );
+  assert.equal(start.formalizer, reviewer);
+  const finish = JSON.parse(f.state.finishBodies.at(-1)!);
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.equal(finish.formalizer, null);
+});
+
+test('#192 W8c: a saved check of the same supplied proof that needs a provider left out is set aside when asked', {
+  skip: !toolchainRoot,
+  timeout: 15 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain });
+  delete f.options.onStatementCheckpoint;
+  f.options.suppliedProofs = true;
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  // The owner's first run: started with OpenAI and Anthropic (Anthropic reviews), stopped before its first phase.
+  const controller = new AbortController();
+  f.state.interruptReview = controller;
+  await assert.rejects(
+    runVerificationCommand({ selector: 'CH-40', yes: true, proof }, { ...f.options, signal: controller.signal }),
+    { name: 'AbortError' }
+  );
+  assert.equal(f.startBodies.length, 1);
+  assert.equal(f.lanes.review.profile.model.provider, 'anthropic');
+  const savedCheck = f.state.lastDirectory;
+  // Then `--provider openai`, the same supplied files.
+  const named = {
+    ...f.options,
+    routes: [{ provider: 'openai', mode: 'subscription' }],
+    providersNamed: ['openai'],
+    savedRoutes: f.options.routes,
+  };
+  const why = 'This saved check uses OpenAI and Anthropic; you named only OpenAI.';
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, named), EXIT.setup);
+  assert.equal(
+    f.shown.at(-1),
+    `${why} Nothing was started. Run ch verify CH-40 again without --provider to continue it, or run ch verify CH-40 --proof ${proof.main} --proof ${proof.verification} --provider openai in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI.`
+  );
+  // Asked, it is set aside; the new check of the same files is reviewed by OpenAI, the provider named.
+  f.state.lanes = lanesFor('openai', true);
+  f.state.checkId = fixtureId(21);
+  f.chooseReplies.push('aside');
+  f.budgetReplies.push('');
+  f.shown.length = 0;
+  f.prompts.length = 0;
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, named),
+    EXIT.ok,
+    f.shown.join('\n')
+  );
+  const intro = f.shown.indexOf(verificationWarning);
+  assert.deepEqual(f.shown.slice(intro + 2, intro + 4), ['Verification saved before the first phase finished', why]);
+  assert.equal(f.prompts[0], 'Set aside the saved verification of CH-40 and start a new check with OpenAI?');
+  assert.ok(!f.shown.some((line) => line.includes('Enable it in')), f.shown.join('\n'));
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(savedCheck, 'closed.json'), 'utf8')), {
+    reason: 'participant started a separate run',
+  });
+  const start = f.startBodies.at(-1) as { routes: { provider: string }[]; formalizer?: string };
+  assert.equal(f.startBodies.length, 2);
+  assert.deepEqual(
+    start.routes.map(({ provider }) => provider),
+    ['openai']
+  );
+  const finish = JSON.parse(f.state.finishBodies.at(-1)!);
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.equal(finish.formalizer, null);
 });
 
 test('#192 W8b: a supplied proof is never checked for another participant’s result', async (t) => {
@@ -8818,6 +9197,14 @@ test('#192 W8b: a supplied proof is checked locally first, then only its stateme
     f.shown.join('\n')
   );
   assert.ok(f.shown.includes('Supplied proof accepted by Lean · exactClaim'), f.shown.join('\n'));
+  // #192 W8c: a live line from the introduction to the first Lean step, which follows it at once.
+  const preparing = f.shown.indexOf('Preparing the check…');
+  assert.ok(preparing > f.shown.indexOf(verificationWarning), f.shown.join('\n'));
+  assert.deepEqual(f.shown.slice(preparing, preparing + 3), [
+    'Preparing the check…',
+    'Check prepared',
+    'Checking the supplied proof with Lean…',
+  ]);
   assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
   assert.equal(f.startBodies.length, 1);
   const checkpoint = JSON.parse(f.state.checkpointBodies.at(-1)!);

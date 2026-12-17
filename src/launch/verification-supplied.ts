@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { terminalShowsVerbatim } from '../text.ts';
 import { publishImmutable, settlePublishedFile } from '../persistence/atomic-file.ts';
 import { privateDirectory, readPrivateBytes } from '../providers/storage.ts';
 import {
@@ -131,8 +132,10 @@ export function lastTopLevelTheorem(source: string): string | null {
         .replace(/«|»/gu, '') ?? null
     );
   };
+  // A command may follow `open … in` or `set_option … in` prefixes on its line. Each prefix ends at its first ` in `,
+  // so a line of many prefixes is read once, never in every way of splitting it.
   const command =
-    /^[ \t]*(?:@\[[^\]]*\]\s*)*((?:(?:public|private|protected|noncomputable|nonrec|partial|unsafe)\s+)*)(namespace|section|mutual|end|theorem|lemma)(?=\s|$)/gmu;
+    /^[ \t]*(?:(?:open|set_option)[ \t](?:(?![ \t]in[ \t])[^\n])*[ \t]in[ \t]+)*(?:@\[[^\]]*\]\s*)*((?:(?:public|private|protected|noncomputable|nonrec|partial|unsafe)\s+)*)(namespace|section|mutual|end|theorem|lemma)(?=\s|$)/gmu;
   for (const match of code.matchAll(command)) {
     const at = match.index + match[0].length;
     const keyword = match[2];
@@ -239,6 +242,15 @@ export async function readSuppliedProof(
   };
 }
 
+/** #192 W8c: a supplied statement whose type a terminal cannot show verbatim cannot be shown for review. */
+export function suppliedDisplayStop(declaration: string, elaboratedType: string): SuppliedProofStop | null {
+  return terminalShowsVerbatim(elaboratedType)
+    ? null
+    : new SuppliedProofStop([
+        `The type of ${declaration} contains characters a terminal cannot show verbatim, so it cannot be shown for review. Restate it without them (or name another theorem with --declaration). ${nothing}`,
+      ]);
+}
+
 /** The Lean errors of a failed command, for the person to fix: its `error:` lines, at most a dozen. */
 function leanErrors(runs: readonly (VerificationCommandRun | null | undefined)[]): string[] {
   const lines = runs
@@ -314,6 +326,10 @@ export async function suppliedPreflight(
         ...leanErrors(error.commands),
       ]);
     }
+    // #192 W8c: its statement is shown for review verbatim, so one a terminal cannot show stops here, before the check
+    // starts (a check started with it would only pause, recorded).
+    const unshown = suppliedDisplayStop(sources.declaration, read.frozen.elaboratedType);
+    if (unshown) throw unshown;
     const project = path.join(scratch, 'check');
     await fs.mkdir(project);
     await writeVerificationSource(project, sources.main.relativePath, sources.main.bytes);

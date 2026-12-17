@@ -99,17 +99,23 @@ inline for such a command checks harnesses, asks for keys and checks model acces
 one this machine cannot run stops it before anything is saved. Every command printed to be typed again keeps the
 `--provider` options, and `resume` of an attempt that ran on some of the providers names them in its next `run`. A new
 `verify` (not one reusing or re-reviewing an approved statement) stops before anything starts or is spent when a
-provider it would use has no harness installed here, and names the providers installed.
+provider it would use has no harness installed here, and names the providers installed. #192 W8c: a saved check that needs a route this
+command does not use (one `--provider` left out, or one not set up here) is never offered to continue: before anything
+is asked it says which providers the saved check uses and why it cannot go on (only a provider not set up here is sent
+to setup), and offers to set it aside and start a new check with the providers this command uses, a saved check of the
+same supplied proof included. With `--yes` or without a terminal it stops with how to continue it or set it aside.
 
 #192 W8b (go-v2.61 `supportsSuppliedProof`): `verify <CH-number or attempt ID> --proof MAIN.lean --proof
 Verification.lean` checks a formalization the person supplies, for one named result. Its main declaration is the main
 file's last top-level theorem (a hidden `--declaration NAME` names another), and is said before anything is spent. The
 files are read as given and pass the privacy check first; a legacy header with no `module` then gets a converted copy
-beside them, private to its owner, in `module-form/`, to review and supply instead (nothing is converted silently). A
+beside them, owner-only where the filesystem keeps permissions (a Windows drive does not), in `module-form/`, to review and supply instead (nothing is converted silently). A
 session signed in before go-v2.61 starts nothing, and a saved supplied check continues only under a newer one. Before anything is started,
 recorded or spent, they are checked locally with the pinned Lean and Mathlib: the main file alone is frozen under the
 final check's source audit (its own instances allowed), then both files are checked as the final check does
-(restatement, a witness when the theorem has hypotheses, axioms, kernel replay). A failure stops there and says what to
+(restatement, a witness when the theorem has hypotheses, axioms, kernel replay); its type must also show verbatim in
+a terminal, as it is shown for review. A live `Preparing the check…` step covers the provider harness and installed-toolchain
+checks between the introduction and the first Lean step (nothing in it asks), so no stretch of the command is silent. A failure stops there and says what to
 fix; a check Lean did not finish says to run it again. Only then does the check start: its statement origin is `{kind: 'supplied', sourceSha256, declaration}`, it names no
 formalizer and runs no estimate, drafting, reuse or proof rounds; the statement review and blind back-translation (and
 their spend) are the only model work, after which Lean checks both files again in a project of their own, and the check
@@ -117,7 +123,10 @@ is delivered with the exact supplied source (an early stop delivers both files t
 spend within the cap: above it, the person may raise the cap to what was spent, or the check stays incomplete. The supplied files never become the results' Lean project sources (their
 check's evidence is copied beside them, as every check's is). The supplied files are saved
 with the check before its start, and its start record marks it supplied, so a resumed check is always that proof; a
-saved check of anything else is continued or set aside first. A supplied pass is not offered for publishing as a
+saved unfinished check of anything else is set aside in its place only when the person says so (never with `--yes`,
+where the stop says how to continue it or set it aside), and only once the supplied proof passes its local check. As
+a supplied check runs only its review, a provider without its harness on this machine is left out of it (said, and no
+setting changed) where the session has go-v2.63 provider subsets and another provider is installed. A supplied pass is not offered for publishing as a
 repository yet, and no next step leads there.
 
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`

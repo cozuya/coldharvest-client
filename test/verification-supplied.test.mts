@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   lastTopLevelTheorem,
   readSuppliedProof,
+  suppliedDisplayStop,
   SuppliedProofStop,
   suppliedPreflight,
 } from '../src/launch/verification-supplied.ts';
@@ -90,6 +91,24 @@ test('#192 W8b: the main declaration is the last top-level theorem, named within
     'A.weird name'
   );
   assert.equal(lastTopLevelTheorem('module\ndef notATheorem : Nat := 0\n'), null);
+  // A theorem after `open … in` or `set_option … in` on its line.
+  assert.equal(
+    lastTopLevelTheorem('module\nnamespace A\nopen Nat in theorem viaOpen : True := trivial\nend A\n'),
+    'A.viaOpen'
+  );
+  assert.equal(
+    lastTopLevelTheorem('module\nset_option maxHeartbeats 400000 in\n@[simp] theorem viaOption : True := trivial\n'),
+    'viaOption'
+  );
+  assert.equal(
+    lastTopLevelTheorem('module\nopen A in set_option x 1 in open B C in private theorem hidden : True := trivial\n'),
+    null
+  );
+  assert.equal(lastTopLevelTheorem('module\nopen A in open B in theorem nested : True := trivial\n'), 'nested');
+  // Many prefixes before a command that is not a theorem are read in linear time.
+  const started = performance.now();
+  assert.equal(lastTopLevelTheorem('module\n' + 'open A in '.repeat(60) + 'def notATheorem : Nat := 0\n'), null);
+  assert.ok(performance.now() - started < 1000);
   // A comment between the keyword and the name is skipped, for a namespace too.
   assert.equal(
     lastTopLevelTheorem(
@@ -97,6 +116,13 @@ test('#192 W8b: the main declaration is the last top-level theorem, named within
     ),
     'N.claim'
   );
+});
+
+test('#192 W8c: a supplied type a terminal cannot show verbatim stops before the check starts', () => {
+  assert.equal(suppliedDisplayStop('Demo.shown', '∀ (n : ℕ), n = n'), null);
+  assert.deepEqual(suppliedDisplayStop('Demo.hidden', 'x = \u202Ey')?.lines, [
+    'The type of Demo.hidden contains characters a terminal cannot show verbatim, so it cannot be shown for review. Restate it without them (or name another theorem with --declaration). Nothing was started or recorded, and nothing was spent.',
+  ]);
 });
 
 test('#192 W8b: supplied files are read as given; a legacy header gets a module-form copy and nothing else', async (t) => {

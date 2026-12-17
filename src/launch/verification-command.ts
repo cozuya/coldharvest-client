@@ -214,6 +214,8 @@ type Options = {
   spendMinimumLabels?: boolean;
   /** #192 W8b (go-v2.61): the session can record a check of a supplied proof. */
   suppliedProofs?: boolean;
+  /** go-v2.63: the session can start a check with only some of the account's providers. */
+  providerSubsets?: boolean;
   ui: StageUi &
     Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
     Partial<Pick<LocalUi, 'card' | 'outro'>>;
@@ -271,8 +273,10 @@ type Options = {
    * when that cannot be told. A new check whose subscription routes include one without stops before it starts.
    */
   installedHarnesses?: (providers: readonly string[], signal: AbortSignal) => Promise<readonly string[] | null>;
-  /** go-v2.63: the providers named with `--provider` when they are only some of the saved ones. */
+  /** go-v2.63: the providers named with `--provider`, whenever any were (#192 W8c). */
   providersNamed?: readonly string[];
+  /** #192 W8c: every route this machine is set up to use, whether or not this command uses it. */
+  savedRoutes?: readonly Route[];
 };
 type ForeignVerification = {
   runNumber: number;
@@ -468,15 +472,78 @@ async function savedSupplied(directory: string) {
 const suppliedSession = (command: string) =>
   `This sign-in was made by an earlier version of ${command}, which cannot record a check of a supplied proof. Run ${command} login, then ${command} verify again. Nothing was started.`;
 
+const includesRoute = (routes: readonly Route[], route: Route) =>
+  routes.some(({ provider, mode }) => provider === route.provider && mode === route.mode);
+
+const providersText = (routes: readonly Route[]) =>
+  [...new Set(routes.map(({ provider }) => provider))].map(providerName).join(' and ');
+
+/**
+ * #192 W8c: why a saved check cannot continue with the routes this command uses, and what continuing it takes. A
+ * provider this machine is set up to use is never sent to setup: `--provider` left it out, or it cannot be used here.
+ */
+function savedRoutesStop(saved: readonly Route[], missing: readonly Route[], options: Options, selector?: string) {
+  const command = options.commandName;
+  const verify = command + ' verify ' + (selector ? selector + ' ' : '');
+  const uses = 'This saved check uses ' + providersText(saved);
+  const named = options.providersNamed;
+  const setUp = missing.every((route) => includesRoute(options.savedRoutes ?? [], route));
+  const plural = missing.length > 1;
+  const routes = missing.map(routeText).join(' and ') + (plural ? ' are' : ' is');
+  if (setUp && named && missing.some(({ provider }) => !named.includes(provider)))
+    return {
+      why: uses + '; you named only ' + named.map(providerName).join(' and ') + '.',
+      resume: 'Run ' + verify + 'again without --provider to continue it',
+    };
+  if (setUp)
+    return {
+      why: uses + '; ' + routes + ' set up, but this machine cannot use ' + (plural ? 'them' : 'it') + ' yet.',
+      resume: 'Finish it in ' + command + ' setup, then run ' + verify + 'again to continue it',
+    };
+  return {
+    why: uses + '; ' + routes + ' not set up on this machine.',
+    resume:
+      'Enable ' +
+      (plural ? 'them' : 'it') +
+      ' in ' +
+      command +
+      ' setup, then run ' +
+      verify +
+      'again' +
+      (named ? ' without --provider' : '') +
+      ' to continue it',
+  };
+}
+
 class SavedVerificationRouteUnavailable extends Error {
-  constructor(route: Route, command: string, named?: readonly string[]) {
-    const access = route.mode === 'subscription' ? 'subscription' : 'API-key';
-    super(
-      named && !named.includes(route.provider)
-        ? `This saved verification needs ${providerName(route.provider)}, which this command's --provider left out. Run ${command} verify again without --provider, or naming ${providerName(route.provider)} too, to continue the saved check.`
-        : `This saved verification needs ${providerName(route.provider)} ${access} access. Enable it in ${command} setup, then run ${command} verify again to continue the saved check.`
-    );
+  constructor(route: Route, saved: readonly Route[], options: Options) {
+    const { why, resume } = savedRoutesStop(saved, [route], options);
+    super(why + ' ' + resume + '.');
   }
+}
+
+/**
+ * #192 W8c: the routes continuing a saved check runs on: none once it is ready to send or a supplied proof's review is
+ * approved, the formalizer's once the review is approved, and otherwise the lanes still to run (while its lanes are not
+ * saved: every saved route of a drafted check, which uses them all, and none known yet of a supplied one).
+ */
+async function savedRoutesNeeded(
+  directory: string,
+  start: z.infer<typeof verificationJournalStartSchema>,
+  ready: boolean
+): Promise<readonly Route[]> {
+  if (ready) return [];
+  const approved = await readVerificationJson(directory, 'approval.json', verificationApproval).catch(() => null);
+  if (approved && start.supplied) return [];
+  const scope = await readVerificationJson(directory, 'scope.json', scopeSchema).catch(() => null);
+  // A supplied check runs only its review, on one of these routes; which is known once its lanes are saved.
+  if (!scope) return start.supplied ? [] : start.routes;
+  const { proof, review } = scope.draft.lanes;
+  return approved
+    ? [proof.profile.model]
+    : start.supplied
+      ? [review.profile.model]
+      : [proof.profile.model, review.profile.model];
 }
 
 function checkLanes(
@@ -501,7 +568,7 @@ function checkLanes(
     throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
   for (const route of reviewComplete ? [formalizer] : supplied ? [review] : [formalizer, review]) {
     if (includes(options.routes, route)) continue;
-    if (retained) throw new SavedVerificationRouteUnavailable(route, options.commandName, options.providersNamed);
+    if (retained) throw new SavedVerificationRouteUnavailable(route, retained, options);
     throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
   }
 }
@@ -973,12 +1040,14 @@ async function retainedInformalProof(directory: string, scope: Scope, options: O
   return archive;
 }
 
-async function install(selection: Selection, options: Options) {
+/** The pinned Lean toolchain, installed after asking; with `ask` false only one already installed (null otherwise). */
+async function install(selection: Selection, options: Options, ask = true) {
   const { ui, signal, toolchainRoot } = options;
   const installation = await (options.toolchain ?? ensureVerificationToolchain)({
     root: toolchainRoot,
     signal,
     confirm: async ({ lean, mathlib, directory: destination, installedGiB }) => {
+      if (!ask) return false;
       await ui.line('Install pinned Lean ' + lean + ' and the Mathlib cache at ' + mathlib + '.');
       await ui.line('The download is about 5 GB and uses about ' + installedGiB + ' GiB installed.');
       await ui.path(destination, 'Toolchain path:');
@@ -1579,9 +1648,14 @@ async function prepareStatement(
   // stop the check part way, after the statement's spend. It stops first, naming what is installed: a new check before
   // it starts (a check reusing or re-reviewing an approved statement runs no new review, and is checked only if it
   // falls back to a new statement, before any provider work).
-  const harnessStop = async (stopped: string): Promise<boolean> => {
-    const needed = [...new Set(options.routes.map(({ provider }) => provider))];
-    const installed = needed.length ? await options.installedHarnesses?.(needed, signal) : null;
+  const neededProviders = () => [...new Set(options.routes.map(({ provider }) => provider))];
+  const probeHarnesses = async () => {
+    const needed = neededProviders();
+    return needed.length ? ((await options.installedHarnesses?.(needed, signal)) ?? null) : null;
+  };
+  const harnessStop = async (stopped: string, probed?: readonly string[] | null): Promise<boolean> => {
+    const needed = neededProviders();
+    const installed = probed === undefined ? await probeHarnesses() : probed;
     const missing = installed ? needed.filter((provider) => !installed.includes(provider)) : [];
     if (!installed || !missing.length) return false;
     const names = (providers: readonly string[]) => providers.map(providerName).join(' and ');
@@ -1610,14 +1684,60 @@ async function prepareStatement(
     );
     return true;
   };
-  if (!retained && !reuseCandidate && !rereviewCandidate && (await harnessStop('Nothing was started.')))
-    return EXIT.setup;
+  // #192 W8c: a new check's provider harnesses (and a supplied proof's installed Lean toolchain) are checked under one
+  // live line, so nothing runs silently between the introduction and the first step. Nothing in it asks.
+  const fresh = !retained && !reuseCandidate && !rereviewCandidate;
+  let probed: readonly string[] | null | undefined;
+  let suppliedToolchain: Awaited<ReturnType<typeof install>> = null;
+  if (fresh && (supplied || options.installedHarnesses)) {
+    const prepared = await runStage(
+      ui,
+      'Preparing the check…',
+      async () => ({
+        harnesses: await probeHarnesses(),
+        toolchain: supplied ? await install(selection, options, false) : null,
+      }),
+      ({ toolchain }) =>
+        supplied && !toolchain ? 'Check prepared · the Lean toolchain is not installed yet' : 'Check prepared'
+    );
+    probed = prepared.harnesses;
+    suppliedToolchain = prepared.toolchain;
+  }
+  // #192 W8c: a supplied proof runs only its statement review, so a provider without its harness here is left out of
+  // this check (as `--provider` would leave it out, go-v2.63) rather than stopping it, while another one is installed.
+  if (supplied && !retained && options.providerSubsets && options.routes.length > 1) {
+    const needed = neededProviders();
+    const installed = probed;
+    const routes = installed ? options.routes.filter(({ provider }) => installed.includes(provider)) : [];
+    if (installed && routes.length && routes.length < options.routes.length) {
+      const names = (providers: readonly string[]) => providers.map(providerName).join(' and ');
+      const left = needed.filter((provider) => !installed.includes(provider));
+      await ui.line(
+        names(left) +
+          (left.length > 1 ? ' have' : ' has') +
+          ' no harness installed on this machine, so the supplied proof is reviewed with ' +
+          names([...new Set(routes.map(({ provider }) => provider))]) +
+          ' alone. No settings were changed.'
+      );
+      // As with `--provider` (go-v2.63), a check whose default provider is left out names its formalizer among the
+      // providers kept, so the service never pins the default's lane and the lanes it returns are checked against it.
+      const keeps = (provider: string | null | undefined) => routes.some((route) => route.provider === provider);
+      if (formalizer && !keeps(formalizer)) formalizer = undefined;
+      if (keeps(options.defaultProvider)) options = { ...options, routes };
+      else {
+        const kept = routes[0]!.provider as NonNullable<typeof formalizer>;
+        options = { ...options, routes, defaultProvider: kept };
+        formalizer ??= kept;
+      }
+    }
+  }
+  if (fresh && (await harnessStop('Nothing was started.', probed))) return EXIT.setup;
   // #192 W8b: a supplied proof is checked with Lean here, before the check starts, so nothing is recorded or spent for
   // one Lean refuses: the stop says what to add or fix.
   let preflight: Awaited<ReturnType<typeof suppliedPreflight>> | null = null;
-  let suppliedToolchain: Awaited<ReturnType<typeof install>> = null;
   if (supplied && !retained) {
-    suppliedToolchain = await install(selection, options);
+    // One not installed yet is installed here, after asking.
+    suppliedToolchain ??= await install(selection, options);
     if (!suppliedToolchain) {
       await ui.line('Lean toolchain installation skipped.');
       return EXIT.ok;
@@ -4005,18 +4125,69 @@ async function runChosen(
       !(await verificationFinishedLocally(retained.directory)) &&
       !(await sameSuppliedProof(retained.directory, selection.supplied))
     ) {
-      await ui.line(
-        'A saved verification of ' +
-          chosen.attempt.problem.target +
-          ' has not finished. Run ' +
-          options.commandName +
-          ' verify ' +
-          (selection.selector ?? chosen.attempt.attemptId) +
-          ' without --proof to continue it or set it aside, then supply the proof again. Nothing was started.'
-      );
-      return EXIT.setup;
+      // #192 W8c: asked, the saved check is set aside and the supplied proof checked in its place; never with --yes, and
+      // never one that is ready to send, or one this folder can only send.
+      const command = options.commandName + ' verify ' + (selection.selector ?? chosen.attempt.attemptId);
+      const named = (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('');
+      if (
+        options.retainedOnly ||
+        options.foreign?.deliveryOnly ||
+        (await retainedVerificationDelivery(retained.directory).catch(() => null))
+      ) {
+        await ui.line(
+          'A saved check of ' +
+            chosen.attempt.problem.target +
+            ' is ready to send. Nothing was started. Run ' +
+            command +
+            ' without --proof to send it' +
+            (options.retainedOnly || options.foreign?.deliveryOnly
+              ? '.'
+              : ', then run this again to check the supplied proof.')
+        );
+        return EXIT.setup;
+      }
+      const unfinished = 'A saved verification of ' + chosen.attempt.problem.target + ' has not finished.';
+      // What it spent is said before it is set aside, and work paused at its cap can still be sent as it stands.
+      const progress = selection.yes ? null : await savedVerificationProgress(retained.directory);
+      if (progress && (progress.restored || progress.unknownSpend)) await ui.line(savedSpendText(progress, usdText));
+      const partial = selection.yes ? null : await retainedVerificationCapPause(retained.directory);
+      const choice = selection.yes
+        ? null
+        : await ui.choose(
+            unfinished + ' Set it aside and check the supplied proof?',
+            [
+              { value: 'aside', label: 'Set it aside and check the supplied proof' },
+              ...(partial ? [{ value: 'publish', label: 'Send the saved work as an incomplete check' }] : []),
+              { value: 'cancel', label: 'Cancel' },
+            ],
+            'aside',
+            signal
+          );
+      if (choice === 'cancel') return EXIT.ok;
+      if (choice === 'publish' && partial) {
+        signal.throwIfAborted();
+        await retainVerificationJson(retained.directory, 'delivery.json', partial);
+        const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
+        return typeof outcome === 'number' ? outcome : outcome.code;
+      }
+      if (choice !== 'aside') {
+        await ui.line(
+          unfinished +
+            ' Nothing was started. To continue it, run ' +
+            command +
+            ' without --proof. To set it aside and check the supplied proof, run ' +
+            command +
+            (selection.proof ? suppliedArguments(selection.proof) : ' with the same --proof files') +
+            named +
+            ' in an interactive terminal, without --yes.'
+        );
+        return choice === null && !selection.yes ? EXIT.usage : EXIT.setup;
+      }
+      signal.throwIfAborted();
+      setAside = retained.directory;
     }
     if (
+      !setAside &&
       retained?.start.resultRevisionId === chosen.resultRevisionId &&
       !(await verificationFinishedLocally(retained.directory))
     ) {
@@ -4032,19 +4203,38 @@ async function runChosen(
       const partial = selection.yes ? null : await retainedVerificationCapPause(retained.directory);
       // A saved finish of another participant's result that refuses a new check can only be delivered (HW-C2).
       const deliveryOnly = options.retainedOnly || !!options.foreign?.deliveryOnly;
-      if (!selection.yes) {
-        const title = delivery
-          ? 'Saved check ready to send'
-          : last
-            ? 'Verification saved after the ' + last
-            : 'Verification saved before the first phase finished';
-        const rows: string[] = [];
-        if (progress.restored || progress.unknownSpend) rows.push(savedSpendText(progress, usdText));
-        rows.push(
-          delivery
-            ? 'Continuing sends the saved check to ColdHarvest without more provider work.'
-            : 'Continuing keeps the original providers' + (saved ? ' · ' + saved : '.')
-        );
+      // #192 W8c: a saved check that needs a route this command does not use (one `--provider` left out, or one not
+      // set up here) cannot continue. That is said before anything is asked, and setting it aside is what is offered.
+      const missing = (await savedRoutesNeeded(retained.directory, retained.start, !!delivery)).filter(
+        (route) => !includesRoute(options.routes, route)
+      );
+      if (missing.length) {
+        const selector = selection.selector ?? chosen.attempt.attemptId;
+        const { why, resume } = savedRoutesStop(retained.start.routes, missing, options, selector);
+        const used = options.routes.length ? ' with ' + providersText(options.routes) : '';
+        const stop =
+          why +
+          ' Nothing was started. ' +
+          resume +
+          (deliveryOnly
+            ? '.'
+            : ', or run ' +
+              options.commandName +
+              ' verify ' +
+              (selection.selector ?? chosen.attempt.attemptId) +
+              (selection.proof ? suppliedArguments(selection.proof) : '') +
+              (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
+              ' in an interactive terminal, without --yes, to set it aside and start a new check' +
+              used +
+              '.');
+        if (selection.yes || deliveryOnly) {
+          await ui.line(stop);
+          return EXIT.setup;
+        }
+        const title = last
+          ? 'Verification saved after the ' + last
+          : 'Verification saved before the first phase finished';
+        const rows = [...(progress.restored || progress.unknownSpend ? [savedSpendText(progress, usdText)] : []), why];
         if (ui.card)
           await ui.card({
             compact: true,
@@ -4053,78 +4243,128 @@ async function runChosen(
             title,
             rows,
           });
-        else {
-          await ui.line(title);
-          for (const row of rows) await ui.line(row);
-        }
-      }
-      const resume = selection.yes
-        ? 'continue'
-        : await ui.choose(
-            'Continue the saved verification of ' + chosen.attempt.problem.target + '?',
-            [
-              { value: 'continue', label: delivery ? 'Send the saved check' : 'Continue where you left off' },
-              // #112: from a Windows-backed folder only the saved check can be published; nothing new starts.
-              ...(partial && !deliveryOnly
-                ? [{ value: 'publish', label: 'Send the saved work as an incomplete check' }]
-                : []),
-              ...(deliveryOnly ? [] : [{ value: 'aside', label: 'Set this check aside and start a new one' }]),
-              { value: 'cancel', label: 'Cancel' },
-            ],
-            'continue',
-            signal
-          );
-      if (resume === null) {
-        await ui.line(
-          'Use an interactive terminal or ' +
-            options.commandName +
-            ' verify <target or attempt ID>' +
-            (selection.proof ? suppliedArguments(selection.proof) : '') +
-            ' --yes'
+        else for (const line of [title, ...rows]) await ui.line(line);
+        const choice = await ui.choose(
+          'Set aside the saved verification of ' +
+            chosen.attempt.problem.target +
+            ' and start a new check' +
+            used +
+            '?',
+          [
+            { value: 'aside', label: 'Set it aside and start a new check' + used },
+            ...(partial ? [{ value: 'publish', label: 'Send the saved work as an incomplete check' }] : []),
+            { value: 'cancel', label: 'Cancel' },
+          ],
+          'aside',
+          signal
         );
-        return EXIT.usage;
-      }
-      if (resume === 'cancel') return EXIT.ok;
-      if (resume === 'continue') {
+        if (choice === null) {
+          await ui.line(stop);
+          return EXIT.usage;
+        }
+        if (choice === 'cancel') return EXIT.ok;
         signal.throwIfAborted();
-        // The saved phases collapse to one line; each is used without being repeated.
-        if (ui.card && progress.restored)
-          await runStage(
-            ui,
-            'Restoring the saved verification…',
-            async () => progress,
-            () =>
-              'Restored ' +
-              progress.restored +
-              ' saved phase' +
-              (progress.restored === 1 ? '' : 's') +
-              ' · ' +
-              usdText(progress.spentMicrousd) +
-              (progress.minimum ? spendMinimumLabel : '') +
-              (progress.unknownSpend ? ' settled, the rest unavailable' : '')
+        if (choice === 'publish' && partial) {
+          await retainVerificationJson(retained.directory, 'delivery.json', partial);
+          const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
+          return typeof outcome === 'number' ? outcome : outcome.code;
+        }
+        setAside = retained.directory;
+      } else {
+        if (!selection.yes) {
+          const title = delivery
+            ? 'Saved check ready to send'
+            : last
+              ? 'Verification saved after the ' + last
+              : 'Verification saved before the first phase finished';
+          const rows: string[] = [];
+          if (progress.restored || progress.unknownSpend) rows.push(savedSpendText(progress, usdText));
+          rows.push(
+            delivery
+              ? 'Continuing sends the saved check to ColdHarvest without more provider work.'
+              : 'Continuing keeps the original providers' + (saved ? ' · ' + saved : '.')
           );
-        const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
-        if (typeof outcome === 'number') return outcome;
-        if (deliveryOnly) return outcome.code;
-        if (selection.yes) {
-          await ui.line('Run verify interactively to start a separate verification with a new cap.');
-          return outcome.code;
+          if (ui.card)
+            await ui.card({
+              compact: true,
+              tone: 'info',
+              subject: 'Verify · ' + chosen.attempt.problem.target,
+              title,
+              rows,
+            });
+          else {
+            await ui.line(title);
+            for (const row of rows) await ui.line(row);
+          }
         }
-        if (
-          (await ui.confirm(
-            'Set aside this saved run and start a separate verification with your current provider settings and a new cap?',
-            signal
-          )) !== true
-        ) {
-          return outcome.code;
+        const resume = selection.yes
+          ? 'continue'
+          : await ui.choose(
+              'Continue the saved verification of ' + chosen.attempt.problem.target + '?',
+              [
+                { value: 'continue', label: delivery ? 'Send the saved check' : 'Continue where you left off' },
+                // #112: from a Windows-backed folder only the saved check can be published; nothing new starts.
+                ...(partial && !deliveryOnly
+                  ? [{ value: 'publish', label: 'Send the saved work as an incomplete check' }]
+                  : []),
+                ...(deliveryOnly ? [] : [{ value: 'aside', label: 'Set this check aside and start a new one' }]),
+                { value: 'cancel', label: 'Cancel' },
+              ],
+              'continue',
+              signal
+            );
+        if (resume === null) {
+          await ui.line(
+            'Use an interactive terminal or ' +
+              options.commandName +
+              ' verify <target or attempt ID>' +
+              (selection.proof ? suppliedArguments(selection.proof) : '') +
+              ' --yes'
+          );
+          return EXIT.usage;
         }
-      } else if (resume === 'publish' && partial) {
-        signal.throwIfAborted();
-        await retainVerificationJson(retained.directory, 'delivery.json', partial);
-        const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
-        return typeof outcome === 'number' ? outcome : outcome.code;
-      } else signal.throwIfAborted();
-      setAside = retained.directory;
+        if (resume === 'cancel') return EXIT.ok;
+        if (resume === 'continue') {
+          signal.throwIfAborted();
+          // The saved phases collapse to one line; each is used without being repeated.
+          if (ui.card && progress.restored)
+            await runStage(
+              ui,
+              'Restoring the saved verification…',
+              async () => progress,
+              () =>
+                'Restored ' +
+                progress.restored +
+                ' saved phase' +
+                (progress.restored === 1 ? '' : 's') +
+                ' · ' +
+                usdText(progress.spentMicrousd) +
+                (progress.minimum ? spendMinimumLabel : '') +
+                (progress.unknownSpend ? ' settled, the rest unavailable' : '')
+            );
+          const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
+          if (typeof outcome === 'number') return outcome;
+          if (deliveryOnly) return outcome.code;
+          if (selection.yes) {
+            await ui.line('Run verify interactively to start a separate verification with a new cap.');
+            return outcome.code;
+          }
+          if (
+            (await ui.confirm(
+              'Set aside this saved run and start a separate verification with your current provider settings and a new cap?',
+              signal
+            )) !== true
+          ) {
+            return outcome.code;
+          }
+        } else if (resume === 'publish' && partial) {
+          signal.throwIfAborted();
+          await retainVerificationJson(retained.directory, 'delivery.json', partial);
+          const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
+          return typeof outcome === 'number' ? outcome : outcome.code;
+        } else signal.throwIfAborted();
+        setAside = retained.directory;
+      }
     }
     const outcome = await prepareStatement(
       chosen,

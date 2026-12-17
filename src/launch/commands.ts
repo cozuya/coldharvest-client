@@ -2780,6 +2780,8 @@ async function launchOnce(
             spendMinimumLabels: supportsSpendMinimum(currentAccount.sessionRevision ?? null),
             // #192 W8b: a saved supplied check continues only under a session that can record it.
             suppliedProofs: supportsSuppliedProof(currentAccount.sessionRevision ?? null),
+            // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.
+            providerSubsets: supportsProviderSubset(currentAccount.sessionRevision ?? null),
             privateTexts: [
               receipt,
               ...Object.values(currentAccount.keys).filter((key): key is string => typeof key === 'string'),
@@ -2799,7 +2801,10 @@ async function launchOnce(
             ...(options.verificationSessionBudget && { sessionBudget: options.verificationSessionBudget }),
             defaultProvider: runDefault(currentAccount),
             routes: verifyRoutes,
-            ...(narrowed && namedProviders && { providersNamed: namedProviders }),
+            // #192 W8c: the names typed, whether or not they narrowed anything, and every route set up here, so a
+            // saved check that needs another says why it cannot continue.
+            ...(namedProviders && { providersNamed: namedProviders }),
+            savedRoutes: startRoutes(currentAccount),
             ...(options.verificationStatementSpike ? { verificationStatementSpike: true } : {}),
             ...(options.onVerificationStatementFrozen
               ? { onFrozenStatement: options.onVerificationStatementFrozen }
