@@ -8824,9 +8824,14 @@ test('#192 W8c: a supplied proof is reviewed with the providers whose harness is
     'Preparing the check…',
     'Check prepared · the Lean toolchain is not installed yet',
   ]);
-  // With neither installed there is nothing to review with: it stops, naming both.
+  // With neither installed there is nothing to review with: it stops, naming both, and the installed Lean toolchain
+  // is not audited first (#179).
   f.shown.length = 0;
-  const neither = { ...subsets, installedHarnesses: installedHere([]) };
+  const neither = {
+    ...subsets,
+    installedHarnesses: installedHere([]),
+    toolchain: async () => assert.fail('The toolchain is audited only for a check that can go on.'),
+  };
   assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, neither), EXIT.setup);
   assert.match(
     f.shown.at(-1)!,
@@ -8879,6 +8884,77 @@ test('#192 W8c: a saved unfinished check is set aside for a supplied proof only 
   assert.ok(f.shown.includes('Lean toolchain installation skipped.'), f.shown.join('\n'));
   // Nothing is set aside before the supplied proof passes its local check.
   await assert.rejects(f.saved('closed.json'), { code: 'ENOENT' });
+  assert.equal(f.startBodies.length, 1);
+});
+
+test('#179: a saved check on an API-key route that verify does not choose says which route it uses instead', async (t) => {
+  // Saved with Anthropic's API key; Anthropic's subscription is now set up too, and verify uses that one.
+  const f = await legacyFixture(t, {}, 'api_key');
+  assert.equal(f.lanes.review.profile.model.provider, 'anthropic');
+  const subscriptions = [
+    { provider: 'openai', mode: 'subscription' },
+    { provider: 'anthropic', mode: 'subscription' },
+  ];
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true },
+      {
+        ...f.options,
+        routes: subscriptions,
+        savedRoutes: [...subscriptions, { provider: 'anthropic', mode: 'api_key' }],
+        availableRoutes: subscriptions,
+      }
+    ),
+    EXIT.setup
+  );
+  assert.equal(
+    f.shown.at(-1),
+    'This saved check uses OpenAI and Anthropic; Anthropic (API key) is set up, but verify uses Anthropic (subscription) here. Nothing was started. Turn off Anthropic (subscription) in ch setup, then run ch verify CH-40 again to continue it, or run ch verify CH-40 in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI and Anthropic.'
+  );
+  assert.deepEqual(f.startBodies, []);
+});
+
+test('#179: without a terminal, the one attempt named reaches what its saved check needs, and nothing new starts', async (t) => {
+  const f = await fixture(t);
+  // No terminal: every question returns null, the attempt picker's included.
+  const noTerminal = {
+    ...f.options,
+    ui: { ...f.options.ui, choose: (async () => null) as typeof f.options.ui.choose },
+  };
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false }, noTerminal), EXIT.usage);
+  assert.equal(f.shown.at(-1), 'Use an interactive terminal or ch verify CH-40 --yes');
+  assert.deepEqual([f.startBodies, f.phases()], [[], []]);
+  // A formalizer named stays on the command to type again.
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: false, formalizer: 'anthropic' }, noTerminal),
+    EXIT.usage
+  );
+  assert.equal(f.shown.at(-1), 'Use an interactive terminal or ch verify CH-40 --formalizer anthropic --yes');
+  // A saved check that needs a provider left out says so, as with --yes.
+  f.options.toolchain = async () => null;
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: false },
+      {
+        ...noTerminal,
+        routes: [{ provider: 'openai', mode: 'subscription' }],
+        providersNamed: ['openai'],
+        savedRoutes: f.options.routes,
+      }
+    ),
+    EXIT.usage
+  );
+  assert.equal(
+    f.shown.at(-1),
+    'This saved check uses OpenAI and Anthropic; you named only OpenAI. Nothing was started. Run ch verify CH-40 again without --provider to continue it, or run ch verify CH-40 --provider openai in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI.'
+  );
+  // One it could continue cannot be asked about: the command to type again is said, naming the attempt.
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false }, noTerminal), EXIT.usage);
+  assert.equal(f.shown.at(-1), 'Use an interactive terminal or ch verify CH-40 --yes');
   assert.equal(f.startBodies.length, 1);
 });
 
@@ -8956,6 +9032,20 @@ test('#192 W8c: a saved check that needs a provider left out says so before aski
   assert.equal(
     f.shown.at(-1),
     'This saved check uses OpenAI and Anthropic; Anthropic (subscription) is not set up on this machine. Nothing was started. Enable it in ch setup, then run ch verify CH-40 again without --provider to continue it, or run ch verify CH-40 --provider openai in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI.'
+  );
+  // #179: each missing route by its own cause: Anthropic left out, OpenAI set up here only with an API key.
+  f.shown.length = 0;
+  const apiKey = { provider: 'openai', mode: 'api_key' };
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true },
+      { ...named, routes: [apiKey], savedRoutes: [apiKey, { provider: 'anthropic', mode: 'subscription' }] }
+    ),
+    EXIT.setup
+  );
+  assert.equal(
+    f.shown.at(-1),
+    'This saved check uses OpenAI and Anthropic; you named only OpenAI; OpenAI (subscription) is not set up on this machine. Nothing was started. Enable it in ch setup, then run ch verify CH-40 again without --provider to continue it, or run ch verify CH-40 --provider openai in an interactive terminal, without --yes, to set it aside and start a new check with OpenAI.'
   );
   // Set aside: a new check starts with only the provider named (the service reviews it with that provider too).
   f.state.lanes = lanesFor('openai', true);
@@ -9152,6 +9242,47 @@ test('#192 W8c: a saved check of the same supplied proof that needs a provider l
   const finish = JSON.parse(f.state.finishBodies.at(-1)!);
   assert.equal(finish.status, 'passed', finish.cause);
   assert.equal(finish.formalizer, null);
+});
+
+test('#179: a supplied check started under the automatic subset is resumed with the provider it kept', {
+  skip: !toolchainRoot,
+  timeout: 15 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain });
+  delete f.options.onStatementCheckpoint;
+  // Only Anthropic's harness is installed here, and OpenAI is the default: the check keeps Anthropic, names it as
+  // formalizer, and the service pins its lanes there.
+  const options = {
+    ...f.options,
+    suppliedProofs: true,
+    providerSubsets: true,
+    installedHarnesses: async (providers: readonly string[]) =>
+      providers.filter((provider) => provider === 'anthropic'),
+  };
+  f.state.lanes = lanesFor('anthropic', true);
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  const controller = new AbortController();
+  f.state.interruptReview = controller;
+  await assert.rejects(
+    runVerificationCommand({ selector: 'CH-40', yes: true, proof }, { ...options, signal: controller.signal }),
+    { name: 'AbortError' }
+  );
+  const start = f.startBodies.at(-1) as { routes: { provider: string }[]; formalizer?: string };
+  assert.deepEqual([start.routes.map(({ provider }) => provider), start.formalizer], [['anthropic'], 'anthropic']);
+  // Resumed without --proof: the saved supplied files and the route it kept, with no new start.
+  f.shown.length = 0;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true }, options), EXIT.ok, f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 1);
+  const finish = JSON.parse(f.state.finishBodies.at(-1)!);
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.equal(finish.formalizer, null);
+  assert.equal(finish.statement.origin.kind, 'supplied');
 });
 
 test('#192 W8b: a supplied proof is never checked for another participant’s result', async (t) => {

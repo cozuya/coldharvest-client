@@ -110,7 +110,11 @@ provider it would use has no harness installed here, and names the providers ins
 command does not use (one `--provider` left out, or one not set up here) is never offered to continue: before anything
 is asked it says which providers the saved check uses and why it cannot go on (only a provider not set up here is sent
 to setup), and offers to set it aside and start a new check with the providers this command uses, a saved check of the
-same supplied proof included. With `--yes` or without a terminal it stops with how to continue it or set it aside.
+same supplied proof included. With `--yes` or without a terminal it stops with how to continue it or set it aside. Each
+route it needs is named by its own cause (left out by `--provider`, set up but not usable here, or not set up). #179:
+without a terminal and without `--yes`, the one attempt a selector names is taken without the attempt picker: a saved
+check of it says what it needs as with `--yes`, and nothing new starts (the command to type again names the attempt).
+The `Preparing the check…` step audits the installed Lean toolchain only for a check its harnesses let go on.
 
 #192 W8b (go-v2.61 `supportsSuppliedProof`): `verify <CH-number or attempt ID> --proof MAIN.lean --proof
 Verification.lean` checks a formalization the person supplies, for one named result. Its main declaration is the main

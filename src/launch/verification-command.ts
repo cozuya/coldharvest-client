@@ -203,6 +203,11 @@ type Selection = {
   proof?: SuppliedProof;
   /** #192 W8b: that proof as read, before anything is started. */
   supplied?: SuppliedSources;
+  /**
+   * #179: the one attempt named, taken without a terminal to ask in and without `--yes`. Nothing new starts; a saved
+   * check of it says how to go on, as with `--yes`.
+   */
+  unattended?: boolean;
 };
 type Route = { provider: string; mode: string };
 const retainedDeliveryGone =
@@ -277,6 +282,11 @@ type Options = {
   providersNamed?: readonly string[];
   /** #192 W8c: every route this machine is set up to use, whether or not this command uses it. */
   savedRoutes?: readonly Route[];
+  /**
+   * #179: the routes this command would use without `--provider` (one per provider, a subscription before an API key),
+   * so a route set up but never chosen is told apart from one `--provider` left out. Defaults to `savedRoutes`.
+   */
+  availableRoutes?: readonly Route[];
 };
 type ForeignVerification = {
   runNumber: number;
@@ -456,8 +466,27 @@ async function chooseCandidate(
     signal
   );
   if (id !== null) return { chosen: matches.find(({ attempt }) => attempt.attemptId === id)! };
+  // #179: with no terminal to ask in, the one attempt named needs no choosing; what its saved check needs is said.
+  if (selector && matches.length === 1) return { chosen: matches[0]!, unattended: true };
   await ui.line('Use an interactive terminal or ' + commandName + ' verify <target or attempt ID>' + kept + ' --yes');
   return { code: EXIT.usage };
+}
+
+/** #179: the command to type again in an interactive terminal, or with `--yes`. */
+function unattendedLine(selection: Selection, options: Options, chosen: Candidate) {
+  return (
+    'Use an interactive terminal or ' +
+    options.commandName +
+    ' verify ' +
+    (selection.selector ?? chosen.attempt.attemptId) +
+    (selection.proof
+      ? suppliedArguments(selection.proof)
+      : selection.formalizer
+        ? ' --formalizer ' + selection.formalizer
+        : '') +
+    (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
+    ' --yes'
+  );
 }
 
 /** #192 W8b: the supplied proof a saved check started with; a check started as one never continues without it. */
@@ -485,33 +514,53 @@ const providersText = (routes: readonly Route[]) =>
 function savedRoutesStop(saved: readonly Route[], missing: readonly Route[], options: Options, selector?: string) {
   const command = options.commandName;
   const verify = command + ' verify ' + (selector ? selector + ' ' : '');
-  const uses = 'This saved check uses ' + providersText(saved);
   const named = options.providersNamed;
-  const setUp = missing.every((route) => includesRoute(options.savedRoutes ?? [], route));
-  const plural = missing.length > 1;
-  const routes = missing.map(routeText).join(' and ') + (plural ? ' are' : ' is');
-  if (setUp && named && missing.some(({ provider }) => !named.includes(provider)))
-    return {
-      why: uses + '; you named only ' + named.map(providerName).join(' and ') + '.',
-      resume: 'Run ' + verify + 'again without --provider to continue it',
-    };
-  if (setUp)
-    return {
-      why: uses + '; ' + routes + ' set up, but this machine cannot use ' + (plural ? 'them' : 'it') + ' yet.',
-      resume: 'Finish it in ' + command + ' setup, then run ' + verify + 'again to continue it',
-    };
+  // #179: each missing route by its own cause: left out by `--provider`; set up, but another route of its provider is
+  // the one this command uses; set up but not usable here; or not set up.
+  const configured = options.savedRoutes ?? [];
+  const available = options.availableRoutes ?? configured;
+  const leftOut = missing.filter(
+    (route) => includesRoute(available, route) && named && !named.includes(route.provider)
+  );
+  const rest = missing.filter((route) => !leftOut.includes(route) && includesRoute(configured, route));
+  const instead = (route: Route) =>
+    available.find(({ provider, mode }) => provider === route.provider && mode !== route.mode);
+  const shadowed = rest.filter((route) => instead(route));
+  const unusable = rest.filter((route) => !instead(route));
+  const absent = missing.filter((route) => !leftOut.includes(route) && !rest.includes(route));
+  const are = (routes: readonly Route[]) => routes.map(routeText).join(' and ') + (routes.length > 1 ? ' are' : ' is');
+  const causes = [
+    ...(leftOut.length && named ? ['you named only ' + named.map(providerName).join(' and ')] : []),
+    ...shadowed.map(
+      (route) => routeText(route) + ' is set up, but verify uses ' + routeText(instead(route)!) + ' here'
+    ),
+    ...(unusable.length
+      ? [are(unusable) + ' set up, but this machine cannot use ' + (unusable.length > 1 ? 'them' : 'it') + ' yet']
+      : []),
+    ...(absent.length ? [are(absent) + ' not set up on this machine'] : []),
+  ];
+  const kinds = [absent, unusable].filter((routes) => routes.length).length + (shadowed.length ? 1 : 0);
+  const them = (routes: readonly Route[]) =>
+    kinds > 1 ? routes.map(routeText).join(' and ') : routes.length > 1 ? 'them' : 'it';
+  const fixes = [
+    ...(absent.length ? ['enable ' + them(absent)] : []),
+    ...(unusable.length ? ['finish ' + them(unusable)] : []),
+    ...(shadowed.length ? ['turn off ' + shadowed.map((route) => routeText(instead(route)!)).join(' and ')] : []),
+  ].join(' and ');
+  const unnamed = !!named && missing.some(({ provider }) => !named.includes(provider));
   return {
-    why: uses + '; ' + routes + ' not set up on this machine.',
-    resume:
-      'Enable ' +
-      (plural ? 'them' : 'it') +
-      ' in ' +
-      command +
-      ' setup, then run ' +
-      verify +
-      'again' +
-      (named ? ' without --provider' : '') +
-      ' to continue it',
+    why: 'This saved check uses ' + providersText(saved) + '; ' + causes.join('; ') + '.',
+    resume: fixes
+      ? fixes[0]!.toUpperCase() +
+        fixes.slice(1) +
+        ' in ' +
+        command +
+        ' setup, then run ' +
+        verify +
+        'again' +
+        (unnamed ? ' without --provider' : '') +
+        ' to continue it'
+      : 'Run ' + verify + 'again without --provider to continue it',
   };
 }
 
@@ -525,19 +574,22 @@ class SavedVerificationRouteUnavailable extends Error {
 /**
  * #192 W8c: the routes continuing a saved check runs on: none once it is ready to send or a supplied proof's review is
  * approved, the formalizer's once the review is approved, and otherwise the lanes still to run (while its lanes are not
- * saved: every saved route of a drafted check, which uses them all, and none known yet of a supplied one).
+ * saved: every saved route of a drafted check, which uses them all; for a supplied one, which reviews on one of them,
+ * none while one is used here).
  */
 async function savedRoutesNeeded(
   directory: string,
   start: z.infer<typeof verificationJournalStartSchema>,
-  ready: boolean
+  ready: boolean,
+  routes: readonly Route[]
 ): Promise<readonly Route[]> {
   if (ready) return [];
   const approved = await readVerificationJson(directory, 'approval.json', verificationApproval).catch(() => null);
   if (approved && start.supplied) return [];
   const scope = await readVerificationJson(directory, 'scope.json', scopeSchema).catch(() => null);
-  // A supplied check runs only its review, on one of these routes; which is known once its lanes are saved.
-  if (!scope) return start.supplied ? [] : start.routes;
+  // A supplied check runs only its review, on one of these routes; which is known once its lanes are saved. #179: with
+  // none of them used here, it is known to be missing whichever it is.
+  if (!scope) return start.supplied && start.routes.some((route) => includesRoute(routes, route)) ? [] : start.routes;
   const { proof, review } = scope.draft.lanes;
   return approved
     ? [proof.profile.model]
@@ -1693,12 +1745,27 @@ async function prepareStatement(
     const prepared = await runStage(
       ui,
       'Preparing the check…',
-      async () => ({
-        harnesses: await probeHarnesses(),
-        toolchain: supplied ? await install(selection, options, false) : null,
-      }),
-      ({ toolchain }) =>
-        supplied && !toolchain ? 'Check prepared · the Lean toolchain is not installed yet' : 'Check prepared'
+      async () => {
+        const harnesses = await probeHarnesses();
+        // #179: the installed toolchain is audited only for a check its harnesses let go on: every one needed is
+        // installed (or that cannot be told), or a supplied proof keeps one that is (below).
+        const proceeds =
+          !harnesses ||
+          neededProviders().every((provider) => harnesses.includes(provider)) ||
+          (!!supplied &&
+            !!options.providerSubsets &&
+            options.routes.length > 1 &&
+            options.routes.some(({ provider }) => harnesses.includes(provider)));
+        return {
+          harnesses,
+          proceeds,
+          toolchain: supplied && proceeds ? await install(selection, options, false) : null,
+        };
+      },
+      ({ toolchain, proceeds }) =>
+        supplied && proceeds && !toolchain
+          ? 'Check prepared · the Lean toolchain is not installed yet'
+          : 'Check prepared'
     );
     probed = prepared.harnesses;
     suppliedToolchain = prepared.toolchain;
@@ -3963,6 +4030,7 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   const named = numbered ? new Set(numbered.entries.map(({ attemptId }) => attemptId)) : undefined;
   const choice = await chooseCandidate(selection, candidates, options, named, entries);
   if (!choice.chosen) return choice.code;
+  if (choice.unattended) selection = { ...selection, unattended: true };
   if (
     (await options.resultsPathAllowed?.(choice.chosen.attempt.resultsPath, choice.chosen.attempt.attemptId)) === false
   ) {
@@ -4067,7 +4135,7 @@ async function runChosen(
       ? async () => String(foreign.runNumber)
       : async () => verificationHintSelector(attempt, (await index.read?.().catch(() => null)) ?? []),
   };
-  if (selection.yes) await ui.line(candidateLabel(chosen) + ' · ' + candidateDetail(chosen));
+  if (selection.yes || selection.unattended) await ui.line(candidateLabel(chosen) + ' · ' + candidateDetail(chosen));
   // #92 B5: what verification does is said on every path, including a resumed run that skips the pre-run card; the
   // routes, estimate and history are that card, shown before the cap question.
   await ui.line(verificationWarning);
@@ -4205,7 +4273,7 @@ async function runChosen(
       const deliveryOnly = options.retainedOnly || !!options.foreign?.deliveryOnly;
       // #192 W8c: a saved check that needs a route this command does not use (one `--provider` left out, or one not
       // set up here) cannot continue. That is said before anything is asked, and setting it aside is what is offered.
-      const missing = (await savedRoutesNeeded(retained.directory, retained.start, !!delivery)).filter(
+      const missing = (await savedRoutesNeeded(retained.directory, retained.start, !!delivery, options.routes)).filter(
         (route) => !includesRoute(options.routes, route)
       );
       if (missing.length) {
@@ -4314,13 +4382,7 @@ async function runChosen(
               signal
             );
         if (resume === null) {
-          await ui.line(
-            'Use an interactive terminal or ' +
-              options.commandName +
-              ' verify <target or attempt ID>' +
-              (selection.proof ? suppliedArguments(selection.proof) : '') +
-              ' --yes'
-          );
+          await ui.line(unattendedLine(selection, options, chosen));
           return EXIT.usage;
         }
         if (resume === 'cancel') return EXIT.ok;
@@ -4365,6 +4427,11 @@ async function runChosen(
         } else signal.throwIfAborted();
         setAside = retained.directory;
       }
+    }
+    // #179: without a terminal or `--yes`, nothing new starts.
+    if (selection.unattended && !setAside) {
+      await ui.line(unattendedLine(selection, options, chosen));
+      return EXIT.usage;
     }
     const outcome = await prepareStatement(
       chosen,

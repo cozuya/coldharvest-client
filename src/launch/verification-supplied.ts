@@ -136,7 +136,23 @@ export function lastTopLevelTheorem(source: string): string | null {
   // so a line of many prefixes is read once, never in every way of splitting it.
   const command =
     /^[ \t]*(?:(?:open|set_option)[ \t](?:(?![ \t]in[ \t])[^\n])*[ \t]in[ \t]+)*(?:@\[[^\]]*\]\s*)*((?:(?:public|private|protected|noncomputable|nonrec|partial|unsafe)\s+)*)(namespace|section|mutual|end|theorem|lemma)(?=\s|$)/gmu;
-  for (const match of code.matchAll(command)) {
+  // #179: commands are matched where a quoted name's text is filled in, so an ` in ` or a keyword within one starts
+  // nothing. A quoted name's text is kept in the code (its «» blanked); a comment's or a literal's is not, so a span
+  // whose text is not all kept is left as it is. One forward pass: a « with no » on its line ends nothing on it.
+  const units = code.split('');
+  for (let at = source.indexOf('«'); at !== -1; ) {
+    let end = at + 1;
+    while (end < source.length && source[end] !== '»' && source[end] !== '\n') end++;
+    if (
+      source[end] === '»' &&
+      source.slice(at + 1, end).trim() &&
+      code.slice(at + 1, end) === source.slice(at + 1, end)
+    )
+      for (let i = at + 1; i < end; i++) units[i] = '_';
+    at = end < source.length ? source.indexOf('«', end + 1) : -1;
+  }
+  const scan = units.join('');
+  for (const match of scan.matchAll(command)) {
     const at = match.index + match[0].length;
     const keyword = match[2];
     if (keyword === 'namespace') scopes.push(nameAt(at));

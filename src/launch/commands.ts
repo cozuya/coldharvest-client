@@ -2818,10 +2818,18 @@ async function launchOnce(
             ...(options.verificationSessionBudget && { sessionBudget: options.verificationSessionBudget }),
             defaultProvider: runDefault(currentAccount),
             routes: verifyRoutes,
-            // #192 W8c: the names typed, whether or not they narrowed anything, and every route set up here, so a
-            // saved check that needs another says why it cannot continue.
+            // #192 W8c: the names typed, whether or not they narrowed anything, and the routes set up here, so a saved
+            // check that needs another says why it cannot continue.
             ...(namedProviders && { providersNamed: namedProviders }),
-            savedRoutes: startRoutes(currentAccount),
+            // #179: every route set up, an API-key one beside a subscription for the same provider included.
+            savedRoutes: currentAccount.settings.preferences.providers.map(({ provider, mode }) => ({
+              provider,
+              mode,
+            })),
+            // #179: and the routes it would use without --provider, so a route set up but never chosen is told apart.
+            availableRoutes: startRoutes(currentAccount).filter(
+              (route) => providerNames[route.provider] && usable(currentAccount, route)
+            ),
             ...(options.verificationStatementSpike ? { verificationStatementSpike: true } : {}),
             ...(options.onVerificationStatementFrozen
               ? { onFrozenStatement: options.onVerificationStatementFrozen }

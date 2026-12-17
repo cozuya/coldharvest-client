@@ -105,6 +105,30 @@ test('#192 W8b: the main declaration is the last top-level theorem, named within
     null
   );
   assert.equal(lastTopLevelTheorem('module\nopen A in open B in theorem nested : True := trivial\n'), 'nested');
+  // #179: a quoted name is read whole: an ` in ` inside it starts no command.
+  assert.equal(
+    lastTopLevelTheorem('module\ntheorem real : True := trivial\nopen «foo in theorem another test»\n'),
+    'real'
+  );
+  assert.equal(lastTopLevelTheorem('module\nopen «a in b» in theorem quoted : True := trivial\n'), 'quoted');
+  // Quoted text in a comment is not a quoted name: the command after it is still found.
+  assert.equal(
+    lastTopLevelTheorem(
+      'module\ntheorem earlier : True := trivial\n/- «foo bar» -/ theorem actual : True := trivial\n'
+    ),
+    'actual'
+  );
+  // Many unclosed « on a line are scanned once.
+  const scanned = performance.now();
+  assert.equal(lastTopLevelTheorem('module\n-- ' + '«'.repeat(120_000) + '\ntheorem last : True := trivial\n'), 'last');
+  assert.ok(performance.now() - scanned < 1000);
+  // A comment keeps its words out of the scan, and a quoted name with characters outside the BMP keeps its offsets.
+  assert.equal(
+    lastTopLevelTheorem(
+      'module\n-- open A in theorem commented : True\nopen «𝔽 in x» in theorem astral : True := trivial\n'
+    ),
+    'astral'
+  );
   // Many prefixes before a command that is not a theorem are read in linear time.
   const started = performance.now();
   assert.equal(lastTopLevelTheorem('module\n' + 'open A in '.repeat(60) + 'def notATheorem : Nat := 0\n'), null);
