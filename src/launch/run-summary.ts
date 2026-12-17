@@ -141,6 +141,29 @@ export function finalSummary(parts: RunSummaryPart, exitCode: number, loginComma
   };
 }
 
+/**
+ * #179: what a stop of a started attempt reports, as its end card would: open (or ended) by its status, with its target
+ * (when its card could be read), the stages it reached and its lanes. A stop that exits as setup is then never said
+ * to have started nothing.
+ */
+export function startedParts(
+  workflow: {
+    readonly status: string;
+    readonly closeReason?: string | null;
+    readonly tasks: readonly { readonly role: string }[];
+  },
+  card: { readonly targetNo?: number | null; readonly title: string } | null,
+  lanes: readonly RunLane[]
+): RunSummaryPart {
+  return {
+    outcome: workflowOutcome(workflow.status),
+    closeReason: workflow.closeReason ?? null,
+    target: card ? { id: card.targetNo ? `CH-${card.targetNo}` : null, title: card.title } : null,
+    stages: [...new Set(workflow.tasks.map((task) => task.role))],
+    lanes,
+  };
+}
+
 /** The attempt's status as a summary outcome. */
 export function workflowOutcome(status: string): RunOutcome {
   if (status === 'completed' || status === 'closed') return status;

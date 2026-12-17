@@ -95,16 +95,24 @@ export const nothingLeftToRank = (workflow: Pick<Ended, 'status' | 'closeReason'
   (workflow.closeReason === 'inventory_exhausted' || workflow.closeReason === 'inventory_work_types') &&
   !scoutFailed(workflow);
 
-/** The line that ends an attempt's report: complete, or why it ended without a research result. */
-export function endLine(workflow: Ended, name = 'coldharvest', oneOff = false): string {
+/**
+ * The line that ends an attempt's report: complete, or why it ended without a research result. `again` is the `go` to
+ * type again with the options it was given (a work type, fields, subfields, `--choose`, providers), when it had any
+ * and they can be spelled out (#179); without it a one-off selection is told to repeat its selection, since a bare
+ * `go` would scout the saved fields instead.
+ */
+export function endLine(workflow: Ended, name = 'coldharvest', oneOff = false, again?: string): string {
   const what =
     workflow.command === 'seed' ? 'Collection' : workflow.command === 'recritique' ? 'Re-critique' : 'Attempt';
   const reason = workflow.closeReason;
+  const goAgain = again ? `\`${again}\`` : oneOff ? `\`${name} go\` with the same selection` : `\`${name} go\``;
   if (scoutFailed(workflow))
-    return `${what} ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run \`${name} go\` again to start a new attempt.`;
+    return `${what} ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run ${goAgain} again to start a new attempt.`;
   // #189: a one-off selection is never broadened, and its own options, not the settings, are what to change.
   if (oneOff && workflow.status === 'completed' && reason === 'inventory_exhausted')
     return `Nothing eligible matches your selection: no open problem in the selected fields and subfields is left in the seed inventory for this attempt. Nothing else was searched. Run \`${name} go\` with a wider selection.`;
+  if ((oneOff || again) && workflow.status === 'completed' && reason === 'inventory_unreadable')
+    return `Attempt ended without a research result: the seed inventory for ${oneOff ? 'the selected' : 'your'} fields could not be read. Try ${goAgain} again later.`;
   if (workflow.status === 'completed' && reason !== null && Object.hasOwn(nothingLeft, reason))
     return nothingLeft[reason]!(name);
   // go-v2.55: the plan refused the run's model (Mythos 5.2); this client has recorded it, so the same command again is

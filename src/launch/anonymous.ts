@@ -10,13 +10,16 @@ export const LAUNCH_CONTRIBUTION_NOTICE = contribution.join(' ');
 
 /**
  * #157: the one screen a signed-out first run shows before it starts as a guest. It folds in the whole contribution
- * policy, so continuing accepts it. It names both ways to sign in, the same however this CLI was launched;
- * `coldharvest login` works after a global install whether or not the optional `ch` shortcut was made.
+ * policy, so continuing accepts it. From npm it names both ways to sign in, the same however this CLI was launched;
+ * `coldharvest login` works after a global install whether or not the optional `ch` shortcut was made. #179: a
+ * standalone archive carries its own Node.js and may run where there is no npm, so it names its own command (`name`).
  */
-export const ANONYMOUS_NOTICE = `Your runs are public.\nUntil you sign in they are shown as "anonymous": create an account at coldharvest.io, then run \`npx coldharvest login\` (or \`coldharvest login\` after \`npm install -g coldharvest\`).
+export const anonymousNotice = (standalone = false, name = 'coldharvest') =>
+  `Your runs are public.\nUntil you sign in they are shown as "anonymous": create an account at coldharvest.io, then run ${standalone ? `\`${name} login\`` : '\`npx coldharvest login\` (or \`coldharvest login\` after \`npm install -g coldharvest\`)'}.
 
 ${contribution.join('\n\n')}
 
 By continuing, you accept the Terms of Use at coldharvest.io/terms and the Privacy Policy at coldharvest.io/privacy.`;
+export const ANONYMOUS_NOTICE = anonymousNotice();
 
 // The Terms version continuing past the notice accepts is the build's: `termsVersion` in src/profile.ts.

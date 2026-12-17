@@ -66,6 +66,23 @@ test('#164: an ended sign-in or a lasting refusal ends the wait at once', async 
     { kind: 'refused', error: refusal }
   );
   assert.equal(asked, 1);
+  // #179: nor is a request the service will not take as sent, or a setup the account lacks, waited out.
+  for (const code of ['SETUP_REQUIRED', 'INVALID_REQUEST', 'BAD_REQUEST', 'CAPABILITY_UNAVAILABLE'] as const) {
+    asked = 0;
+    const lasting = new LaunchServiceError(code);
+    assert.deepEqual(
+      await awaitService(
+        async () => {
+          asked++;
+          throw lasting;
+        },
+        signal,
+        fast
+      ),
+      { kind: 'refused', error: lasting }
+    );
+    assert.equal(asked, 1, code);
+  }
   // A defect of this client is not taken for an outage.
   await assert.rejects(
     awaitService(

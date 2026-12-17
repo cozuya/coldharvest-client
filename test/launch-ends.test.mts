@@ -100,6 +100,40 @@ test('C3: an empty menu after the scout failed says the scout failed, not that t
   );
 });
 
+test('#179: a one-off selection whose scout failed or whose inventory could not be read is named again', () => {
+  const failed = {
+    ...end('completed', 'inventory_exhausted', 'go'),
+    tasks: [{ role: 'scout', state: 'failed' }] as const,
+  };
+  const again = 'ch go --field math --subfield math.CO --provider openai';
+  assert.equal(
+    endLine(failed, 'ch', true, again),
+    'Attempt ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run `ch go --field math --subfield math.CO --provider openai` again to start a new attempt.'
+  );
+  assert.equal(
+    endLine(end('completed', 'inventory_unreadable', 'go'), 'ch', true, again),
+    'Attempt ended without a research result: the seed inventory for the selected fields could not be read. Try `ch go --field math --subfield math.CO --provider openai` again later.'
+  );
+  // A selection that cannot be spelled out is told to repeat it; a bare `go` would scout the saved fields.
+  assert.match(endLine(failed, 'ch', true), /Run `ch go` with the same selection again to start a new attempt\.$/);
+  assert.match(
+    endLine(end('completed', 'inventory_unreadable', 'go'), 'ch', true),
+    /Try `ch go` with the same selection again later\.$/
+  );
+  // A `go` given only a work type or providers is named again with them too.
+  assert.match(
+    endLine(failed, 'ch', false, 'ch go --work-type open_problem --provider openai'),
+    /Run `ch go --work-type open_problem --provider openai` again to start a new attempt\.$/
+  );
+  assert.equal(
+    endLine(end('completed', 'inventory_unreadable', 'go'), 'ch', false, 'ch go --provider openai'),
+    'Attempt ended without a research result: the seed inventory for your fields could not be read. Try `ch go --provider openai` again later.'
+  );
+  // Without any options the words are as before.
+  assert.match(endLine(failed, 'ch', false), /Run `ch go` again to start a new attempt\.$/);
+  assert.match(endLine(end('completed', 'inventory_unreadable', 'go'), 'ch'), /Try `ch go` again later\.$/);
+});
+
 test('C4: a release end card links the target’s public page without promising a delay', () => {
   assert.deepEqual(publicPageRows(releaseProfile('https://coldharvest.example'), 137), [
     { label: 'Public page', value: 'https://coldharvest.example/catalog/137', exact: true },

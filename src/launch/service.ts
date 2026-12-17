@@ -387,7 +387,9 @@ export class LaunchService {
     body: LaunchBody<K>,
     receipt: string | null,
     signal: AbortSignal,
-    query: unknown = {}
+    query: unknown = {},
+    /** #179: a refused request budget is not waited on past this time (ms): its refusal is the answer. */
+    resendUntil?: number
   ): Promise<LaunchResponse<K>> {
     if (operation === 'devLogin' && this.release) throw new LaunchServiceError('DEV_MODE_UNAVAILABLE', null, operation);
     const login = operation === 'devLogin' || operation === 'guestLogin' || operation === 'accountLogin';
@@ -430,7 +432,8 @@ export class LaunchService {
         },
       },
       signal,
-      advisoryOperations.has(operation)
+      advisoryOperations.has(operation),
+      resendUntil
     );
     try {
       return decodeLaunchMessage(message, reply);
@@ -455,7 +458,8 @@ export class LaunchService {
     message: Parameters<HttpClient['request']>[1],
     signal: AbortSignal,
     /** go-v2.53 (#162): an optional read is sent once; a refused budget is its answer, waited on and told of by no one. */
-    advisory = false
+    advisory = false,
+    resendUntil?: number
   ): Promise<HttpReply> {
     for (let retry = 0; ; retry++) {
       const reply = await client.request(url, message, signal);
@@ -469,7 +473,13 @@ export class LaunchService {
         await this.options.outdated?.(reply.contractHeader!);
       }
       const seconds = throttledFor(reply);
-      if (seconds === null || advisory || seconds > throttleLimits.waitSeconds || retry === throttleLimits.retries)
+      if (
+        seconds === null ||
+        advisory ||
+        seconds > throttleLimits.waitSeconds ||
+        retry === throttleLimits.retries ||
+        (resendUntil !== undefined && (this.options.now ?? Date.now)() + seconds * 1000 >= resendUntil)
+      )
         return reply;
       if (!this.throttleTold) {
         this.throttleTold = true;

@@ -78,11 +78,18 @@ when the solve starts, and the end card shows `Computation: none … (sandbox un
 #192 W8: `go --yes` and `go --json` never prompt, in a terminal or not, since whoever answers there may not be the
 person. What only the person decides stops the command (`needs_terms`, `needs_provider`, with `action: ask_human` in the
 `--json` summary); `--yes` fills the rest of setup with stated defaults, and only `--accept-terms` accepts the terms.
+#179: a started attempt's stop (an ended sign-in, a lost lease, work active elsewhere, saved receipts, a pause, a
+refused reconnection) is `open` (or ended) in that summary, with its stages, its target and its lanes, never
+`needs_setup`; where the service cannot be read (it is unreachable, or the sign-in ended) the target is the card this
+machine holds and no lanes are listed. A failed scout or unreadable inventory names the `go` to type again with the
+options it was given. A standalone archive's guest notice
+names its own `login`, not npx or npm.
 `login --no-wait` creates the sign-in, prints its link and code (with `--json`, one line `{action: 'ask_human', url,
 userCode, expiresAt}`), keeps it pending and exits. Only a page the service names for typing the code, other than the
 link (`verificationUri`), is also printed (`codeUrl`); a research sign-in names none; a plain `login` polls that same
-code at once and then until its original expiry, as issued (a retained guest does not discard it), and a handed-off code
-that expired is reported without starting another. A `login` that hands a sign-in off (`--no-wait`, `--json`) or
+code at once and then until its original expiry, as issued (a retained guest, or a pending guest enrollment it would
+otherwise recover first, does not discard it; a poll whose request budget is refused is not sent again past that expiry),
+and a handed-off code that expired is reported without starting another. A `login` that hands a sign-in off (`--no-wait`, `--json`) or
 finishes one asks nothing either: its contribution consent and setup are left for `go`. `logout` first ends the session
 on the server when the service supports it (go-v2.62 `sessionRevoke`), best effort: when it cannot, the local sign-out
 still completes and says the server session could not be ended.

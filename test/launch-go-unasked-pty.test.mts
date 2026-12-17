@@ -106,3 +106,52 @@ test('login --no-wait, then login once it is approved, in a terminal asks nothin
     await fs.rm(home, { recursive: true, force: true });
   }
 });
+
+// #179: a standalone archive carries its own Node.js, so its guest notice names its own sign-in command, not npx or npm.
+test('a standalone archive’s guest notice names its own login command', async (t) => {
+  const { launchCommand } = await import('../src/launch/commands.ts');
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-go-standalone-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  let out = '';
+  const write = (text: string) => void (out += text);
+  const env = {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, 'config'),
+    XDG_STATE_HOME: path.join(home, 'state'),
+    XDG_DATA_HOME: path.join(home, 'data'),
+    XDG_CACHE_HOME: path.join(home, 'cache'),
+  };
+  for (const standalone of [true, false]) {
+    out = '';
+    await launchCommand(
+      { kind: 'go', path: null, acceptTerms: true, yes: true } as never,
+      {
+        invocationCwd: home,
+        commandName: 'coldharvest',
+        version: '0.0.0-test',
+        profile: LOCAL_DEVELOPMENT,
+        standalone,
+        env,
+        stdout: { write },
+        stderr: { write },
+      },
+      {
+        platform: 'linux',
+        httpClient: {
+          request: async () => {
+            throw new Error('This test has no network.');
+          },
+        },
+      }
+    );
+    assert.match(out, /Accepted with --accept-terms\./, out);
+    if (standalone) {
+      assert.match(out, /create an account at coldharvest\.io, then run `coldharvest login`\./, out);
+      assert.doesNotMatch(out, /npx|npm install/, out);
+    } else
+      assert.match(
+        out,
+        /then run `npx coldharvest login` \(or `coldharvest login` after `npm install -g coldharvest`\)\./
+      );
+  }
+});

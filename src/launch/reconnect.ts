@@ -7,8 +7,22 @@ import { LaunchServiceError } from './service.ts';
 
 const authCodes = ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'AUTH_REVOKED'] as const;
 type AuthCode = (typeof authCodes)[number];
-// What a read of the workflow can answer for good: waiting longer does not change it.
-const settled = ['NOT_FOUND', 'FORBIDDEN', 'PROTOCOL_UNSUPPORTED', 'DEV_MODE_UNAVAILABLE', 'IN_MAINTENANCE'];
+// What a read of the workflow can answer for good: waiting longer does not change it. #179: so is a request this
+// client cannot form or the service will not take as sent, and a setup or capability the account lacks.
+const settled = [
+  'NOT_FOUND',
+  'FORBIDDEN',
+  'PROTOCOL_UNSUPPORTED',
+  'DEV_MODE_UNAVAILABLE',
+  'IN_MAINTENANCE',
+  'BAD_REQUEST',
+  'INVALID_REQUEST',
+  'BODY_TOO_LARGE',
+  'UNSUPPORTED_MEDIA_TYPE',
+  'SETUP_REQUIRED',
+  'CAPABILITY_UNAVAILABLE',
+  'NONINTERACTIVE_CLOSED',
+];
 // The service's own answer that it is away for now (503): its storage, or, behind the website, an API that is
 // restarting, being deployed or in maintenance; the website answers that way whenever the API does not.
 const away = ['MONGO_UNAVAILABLE', 'STORAGE_UNAVAILABLE'];

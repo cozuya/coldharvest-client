@@ -121,8 +121,8 @@ import type { LiveProgress } from '../providers/live-progress.ts';
 import { ImmutableFileError } from '../persistence/atomic-file.ts';
 import { PublicationHandoffError } from './publish/record.ts';
 import { displayPath, sanitizeTerminalText } from '../text.ts';
-import { ANONYMOUS_NOTICE, LAUNCH_CONTRIBUTION_NOTICE } from './anonymous.ts';
-import { finalSummary, workflowOutcome, type RunLane, type RunSummaryPart } from './run-summary.ts';
+import { anonymousNotice, LAUNCH_CONTRIBUTION_NOTICE } from './anonymous.ts';
+import { finalSummary, startedParts, workflowOutcome, type RunLane, type RunSummaryPart } from './run-summary.ts';
 import { LocalUi, PromptCancelled } from '../ui/local.ts';
 import { exactLine, submittedLines } from '../ui/target.ts';
 import { providerKeySchema } from '../persistence/accounts.ts';
@@ -1258,11 +1258,17 @@ async function launchOnce(
       };
       const login = async (): Promise<LaunchAccount | null> => {
         let guest = await accounts.guestState();
-        if (guest && !guest.participantId) {
+        // #179: a sign-in handed to a person is finished as it was issued. Recovering a pending guest enrollment first
+        // would activate that guest and clear the grant the person may have approved; the enrollment stays pending, to
+        // be recovered later, as when the service refuses it.
+        if (guest && !guest.participantId && !(await accounts.browserAuthorization()).handedOff) {
           // A guest enrollment the service is refusing for now (a request budget, or a hosted service with no
           // published Terms) does not stand in the way of signing in to an account; its pending attempt is kept, so
           // a lost reply can still be recovered later.
           await signInGuest(true).catch((error: unknown) => {
+            // #179: a guest recovered while an account is signed in here is kept beside it, not activated; the store
+            // reports that as a conflict, and the sign-in goes on (it may claim the guest it now retains).
+            if (error instanceof PrivateStoreError && error.reason === 'conflict' && !signal.aborted) return;
             if (
               !(
                 error instanceof LaunchServiceError &&
@@ -1614,10 +1620,20 @@ async function launchOnce(
                   deviceCode: authorization.deviceCode,
                 },
                 null,
-                signal
+                signal,
+                {},
+                // #179: a poll the service asks to wait on (a refused request budget) is sent again only while the
+                // grant lasts; a wait that ends past it is the grant's expiry.
+                deadline
               )
               .catch((error: unknown) => {
                 if (dead(error)) return null;
+                if (
+                  error instanceof LaunchServiceError &&
+                  error.retryAfterSeconds !== null &&
+                  Date.now() + error.retryAfterSeconds * 1000 >= deadline
+                )
+                  return null;
                 throw error;
               });
             if (!result) break;
@@ -1751,14 +1767,15 @@ async function launchOnce(
       // #192 (W5): `go --accept-terms` accepts the notice, printed in full, as its Continue would, in a terminal or
       // outside one. `--yes` never does.
       const accepted = noticed && command.kind === 'go' && command.acceptTerms === true;
+      const notice = anonymousNotice(context.standalone, name);
       if (accepted) {
-        await ui.line(ANONYMOUS_NOTICE, Number.MAX_SAFE_INTEGER, true);
+        await ui.line(notice, Number.MAX_SAFE_INTEGER, true);
         await ui.line('Accepted with --accept-terms.');
       }
       const proceed = accepted
         ? true
         : noticed
-          ? await ui.acknowledge(ANONYMOUS_NOTICE, signal, 'Continue as a guest?')
+          ? await ui.acknowledge(notice, signal, 'Continue as a guest?')
           : ui.interactive()
             ? true
             : null;
@@ -3787,7 +3804,18 @@ async function launchOnce(
             return EXIT.interrupted;
           }
           // A lasting refusal (a client too old for the service, a lost account) is reported as the service gave it.
-          if (back.kind === 'refused') throw back.error;
+          if (back.kind === 'refused') {
+            // #179: the attempt was started and stays open: `go --json`'s summary says so, from what this machine
+            // holds, before the refusal is reported as the service gave it.
+            if (options.summary) {
+              const ref = stop.workflow.targetCard;
+              summary({
+                ...startedParts(stop.workflow, ref ? await transfer.heldJson(ref, targetCardSchema) : null, []),
+                next: `${name} resume`,
+              });
+            }
+            throw back.error;
+          }
           if (back.kind === 'authentication')
             stop = { kind: 'lease', end: { reason: 'authentication', code: back.code }, workflow: stop.workflow };
           else waited = true;
@@ -4592,43 +4620,71 @@ async function launchOnce(
     /** #164: the command waited for the service to answer again, and it did not. */
     waited = false
   ): Promise<number | null> => {
+    // #179: a stop of a started attempt is said in `go --json`'s summary as its end card would say it: open (or
+    // ended), with its target, stages and lanes, never as setup that started nothing. The stops that print the end
+    // card, an interrupt, and those the command goes on from report themselves, once. The reads are bounded as the
+    // solver names are. A service that cannot be reached, or a sign-in it ended, is not read from: the target is
+    // then the card this machine already holds, and the lanes (read from the service) are not listed.
+    let reported = false;
+    const reportStarted = async () => {
+      if (!options.summary || reported) return;
+      reported = true;
+      const reads = stop.kind !== 'lease' || stop.end.reason === 'lease_lost';
+      const lookup = AbortSignal.any([signal, AbortSignal.timeout(solverNameBoundMs)]);
+      const ref = stop.workflow.targetCard;
+      const card = !ref
+        ? null
+        : reads
+          ? await transfer.json(ref, targetCardSchema, lookup).catch(() => null)
+          : await transfer.heldJson(ref, targetCardSchema);
+      summary(
+        startedParts(
+          stop.workflow,
+          card,
+          reads ? await summaryLanes(stop.workflow, { session: decide.session, signal: lookup }) : []
+        )
+      );
+    };
     const later = async (what: string) => {
+      await reportStarted();
       // #192 (W5): an answer only a person gives (continue an exhausted search, or settle uncertain work).
       summary({ outcome: 'waiting_for_decision', next: `${name} resume` });
       await ui.line(`${what} Run ${name} resume in an interactive terminal to decide.`);
       return EXIT.ok;
     };
     const busy = async () => {
+      await reportStarted();
       await ui.line(
         `This work is active elsewhere (another run, or the target is held by another attempt). Try ${name} resume shortly.`
       );
+      summary({ next: `${name} resume` });
       return EXIT.setup;
     };
+    if (!['finished', 'archive', 'interrupted', 'decision', 'decision_refused', 'switch'].includes(stop.kind))
+      await reportStarted();
     switch (stop.kind) {
       case 'retained_only': {
         await ui.line(
           stop.delivered ? 'Saved provider receipts were delivered.' : 'No saved provider receipt was delivered.'
         );
+        const sync = name + (solveHost || folderBlockedResume ? ' sync --path <directory>' : ' sync');
         // A delivered receipt can end the attempt; it is then finished, not open.
         if (['completed', 'closed'].includes(stop.workflow.status)) {
-          await ui.line(
-            'The attempt has ended. Run ' +
-              name +
-              (solveHost || folderBlockedResume ? ' sync --path <directory>' : ' sync') +
-              ' to write its results.'
-          );
+          await ui.line('The attempt has ended. Run ' + sync + ' to write its results.');
+          summary({ next: solveHost || folderBlockedResume ? null : sync });
           return EXIT.ok;
         }
-        await ui.line(
+        const left =
           solveHost || folderBlockedResume
             ? 'Use ' +
-                name +
-                ' sync --path <directory> to export available results to Linux, or ' +
-                name +
-                ' close to discard the open attempt.'
+              name +
+              ' sync --path <directory> to export available results to Linux, or ' +
+              name +
+              ' close to discard the open attempt.'
             : // #57: nothing new runs on this host; its results and the attempt stay available.
-              'Use ' + name + ' sync to write available results, or ' + name + ' close to discard the open attempt.'
-        );
+              'Use ' + name + ' sync to write available results, or ' + name + ' close to discard the open attempt.';
+        await ui.line(left);
+        summary({ message: left, next: solveHost || folderBlockedResume ? null : sync });
         return EXIT.setup;
       }
       case 'finished': {
@@ -4706,16 +4762,16 @@ async function launchOnce(
       case 'lease':
         if (stop.end.reason === 'authentication') {
           // The session ended; a provider that was running finished, and its output is retained.
-          await ui.line(
-            `Your sign-in ended. Finished provider work is saved on this machine. Run ${name} login, then ${name} resume: it delivers that work and continues, and nothing is redone or paid for twice.`
-          );
+          const ended = `Your sign-in ended. Finished provider work is saved on this machine. Run ${name} login, then ${name} resume: it delivers that work and continues, and nothing is redone or paid for twice.`;
+          await ui.line(ended);
+          summary({ message: ended, next: `${name} login` });
           return EXIT.setup;
         }
-        await ui.line(
-          heldElsewhere(stop.workflow, decide.session.workerId)
-            ? `This attempt is now held by another ${name} command, which carries it on. Finished provider work from this one is saved on this machine; once the other command ends, run ${name} resume to deliver it.`
-            : `${waited ? 'The service is still not answering.' : stop.end.reason === 'unreachable' ? 'Lost contact with the service.' : 'The service no longer holds this attempt for this command.'} Finished provider work is saved on this machine. Run ${name} resume${stop.end.reason === 'unreachable' ? ' once it is back' : ''}: it delivers that work and continues, and nothing is redone or paid for twice.`
-        );
+        const lost = heldElsewhere(stop.workflow, decide.session.workerId)
+          ? `This attempt is now held by another ${name} command, which carries it on. Finished provider work from this one is saved on this machine; once the other command ends, run ${name} resume to deliver it.`
+          : `${waited ? 'The service is still not answering.' : stop.end.reason === 'unreachable' ? 'Lost contact with the service.' : 'The service no longer holds this attempt for this command.'} Finished provider work is saved on this machine. Run ${name} resume${stop.end.reason === 'unreachable' ? ' once it is back' : ''}: it delivers that work and continues, and nothing is redone or paid for twice.`;
+        await ui.line(lost);
+        summary({ message: lost, next: `${name} resume` });
         return EXIT.connectivity;
       case 'busy':
         if (stop.refused)
@@ -4788,6 +4844,8 @@ async function launchOnce(
         const screen = nextUp(stop.workflow)?.task;
         if (!screen) {
           await ui.line(`The attempt moved on before it could be closed. Run ${name} resume to continue it.`);
+          await reportStarted();
+          summary({ next: `${name} resume` });
           return EXIT.setup;
         }
         // #156 (B4): the choice is saved before the close is sent: had its reply been lost, `resume` still names it.
@@ -4813,6 +4871,8 @@ async function launchOnce(
           await ui.line(
             `The attempt moved on before it could be closed, so CH-${target} was not started. Run ${name} resume to continue it.`
           );
+          await reportStarted();
+          summary({ next: `${name} resume` });
           return EXIT.setup;
         }
         const closedEntry = await decide.session.entry();
@@ -5626,13 +5686,17 @@ async function launchOnce(
     // nothing. Under `resume`, the journaled start shows a subfield selection (named fields are filled in like saved).
     const sent =
       command.kind !== 'go' && at ? ((await at.session.entry().catch(() => null))?.startRequest ?? null) : null;
+    // #179: a `go` is named again with the options it was given (selection, --choose, providers), when it had any and
+    // they can be spelled out.
+    const repeat = selected() + ownProviders();
     const ended = endLine(
       workflow,
       name,
       command.kind === 'go'
         ? !!(command.fields?.length || command.subfields?.length)
         : workflow.command === 'go' &&
-            !!(sent as { scouting?: { subfields?: unknown[] } } | null)?.scouting?.subfields?.length
+            !!(sent as { scouting?: { subfields?: unknown[] } } | null)?.scouting?.subfields?.length,
+      command.kind === 'go' && repeat && !repeat.includes(' with the same ') ? name + ' go' + repeat : undefined
     );
     // R2: a re-critique reports its verdict, never a result headline of its own.
     const researched = !endedWithoutResearch(workflow) && workflow.command !== 'recritique';

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EXIT } from '../src/exit-codes.ts';
-import { finalSummary, runSummaryFormat, workflowOutcome } from '../src/launch/run-summary.ts';
+import { finalSummary, runSummaryFormat, startedParts, workflowOutcome } from '../src/launch/run-summary.ts';
 
 test('#192: a summary with nothing reported says only how the command exited', () => {
   assert.deepEqual(finalSummary({}, EXIT.setup, 'ch login'), {
@@ -80,4 +80,68 @@ test('#192: an attempt’s status names its outcome', () => {
     ),
     ['completed', 'closed', 'waiting_for_decision', 'waiting_for_decision', 'open', 'open']
   );
+});
+
+test('#179: a stop of a started attempt that exits as setup reports it open, with its target, stages and lanes', () => {
+  const lane = { role: 'solve', state: 'dispatched', provider: 'openai', model: 'gpt-5.5', route: 'subscription' };
+  const started = startedParts(
+    {
+      status: 'active',
+      closeReason: null,
+      tasks: [{ role: 'scout' }, { role: 'quick_screen' }, { role: 'solve' }, { role: 'solve' }],
+    },
+    { targetNo: 40, title: 'A synthetic target' },
+    [lane]
+  );
+  // A sign-in that ended mid-attempt: exit 3, as setup, but the attempt started and stays open.
+  const summary = finalSummary({ identity: 'account', ...started, next: 'ch login' }, EXIT.setup, 'ch login');
+  assert.equal(summary.outcome, 'open');
+  assert.deepEqual(summary.target, { id: 'CH-40', title: 'A synthetic target' });
+  assert.deepEqual(summary.stages, ['scout', 'quick_screen', 'solve']);
+  assert.deepEqual(summary.lanes, [lane]);
+  assert.equal(summary.next, 'ch login');
+  // A stop's own outcome, reported after, still decides (a decision only a person takes).
+  assert.equal(
+    finalSummary({ ...started, outcome: 'waiting_for_decision' }, EXIT.ok, 'ch login').outcome,
+    'waiting_for_decision'
+  );
+  // An attempt a delivered receipt ended is reported as ended; a card that could not be read leaves no target.
+  const ended = startedParts({ status: 'completed', closeReason: 'research_complete', tasks: [] }, null, []);
+  assert.deepEqual([ended.outcome, ended.closeReason, ended.target], ['completed', 'research_complete', null]);
+  // Without a started attempt a setup exit is still setup.
+  assert.equal(finalSummary({}, EXIT.setup, 'ch login').outcome, 'needs_setup');
+});
+
+test('#179: a stop that cannot read the service takes the target card this machine already holds, and fetches nothing', async (t) => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { z } = await import('zod');
+  const { transportBytesDigest } = await import('@coldharvest/contracts/go-v2');
+  const { fixtureId } = await import('@coldharvest/contracts/go-v2/fixtures');
+  const { EvidenceStore } = await import('../src/persistence/evidence.ts');
+  const { LaunchTransfer } = await import('../src/launch/transfer.ts');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-held-card-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const store = new EvidenceStore(root, fixtureId(1), fixtureId(2));
+  // A session that refuses every use: nothing may be fetched.
+  const transfer = new LaunchTransfer(
+    new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('The service was asked.');
+        },
+      }
+    ) as never,
+    store
+  );
+  const card = Buffer.from(JSON.stringify({ targetNo: 40, title: 'A synthetic target' }));
+  const schema = z.object({ targetNo: z.number(), title: z.string() });
+  const ref = { id: fixtureId(3), byteLength: card.length, sha256: await transportBytesDigest(card) };
+  assert.equal(await transfer.heldJson(ref, schema), null);
+  await store.put(card);
+  assert.deepEqual(await transfer.heldJson(ref, schema), { targetNo: 40, title: 'A synthetic target' });
+  // Held bytes the schema refuses are no card.
+  assert.equal(await transfer.heldJson(ref, z.object({ other: z.string() })), null);
 });

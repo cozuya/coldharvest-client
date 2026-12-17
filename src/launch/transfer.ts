@@ -794,6 +794,17 @@ export class LaunchTransfer {
    * A JSON artifact of at most 32 MiB, parsed against its schema. Only content that does not match its
    * reference or schema is an invalid response; cancellation, transport and storage failures pass through.
    */
+  /** #179: a JSON artifact only when the private store already holds it: nothing is fetched. Null otherwise. */
+  async heldJson<T>(ref: ContentRef, schema: z.ZodType<T>): Promise<T | null> {
+    if (!jsonArtifactRefSchema.safeParse(ref).success) return null;
+    const held = await this.store.find(ref.sha256, ref.byteLength).catch(() => null);
+    if (!held) return null;
+    try {
+      return await parseResearchArtifact(ref, schema, await this.store.read(held));
+    } catch {
+      return null;
+    }
+  }
   async json<T>(ref: ContentRef, schema: z.ZodType<T>, signal: AbortSignal): Promise<T> {
     // A reference too large to be JSON is refused before anything is fetched or stored.
     if (!jsonArtifactRefSchema.safeParse(ref).success)

@@ -74,6 +74,11 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
   let guestProofRefused = false;
   /** One poll is answered `slow_down` with this interval (seconds). */
   let slowDown: number | null = null;
+  /** Every poll's request budget is refused, asking to wait this many seconds. */
+  let throttle: number | null = null;
+  /** A guest enrollment is refused (FORBIDDEN, as a hosted service with no published Terms) until this is false. */
+  let refuseGuests = false;
+  const guestLogins: string[] = [];
   /** The grant names a page for typing the code other than its link, as a sign-in without research intent does. */
   let codePage = false;
   const polledAt: number[] = [];
@@ -100,9 +105,21 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
           expiresIn,
         });
       }
+      if (url.pathname === '/v2/dev/guest') {
+        guestLogins.push(body.idempotencyKey);
+        return refuseGuests
+          ? refusal('FORBIDDEN')
+          : json(200, loginReply(body.idempotencyKey, '00000000-0000-4000-8000-00000000c0de'));
+      }
       if (url.pathname === '/v2/dev/account-login') {
         polls.push(body.deviceCode);
         polledAt.push(Date.now());
+        if (throttle !== null)
+          return json(researchErrorStatus.RATE_LIMITED, {
+            protocol: 'go-v2',
+            requestId: randomUUID(),
+            error: { code: 'RATE_LIMITED', message: 'Slow down.', retryAfterSeconds: throttle, currentRevision: null },
+          });
         if (slowDown !== null) {
           const asked = slowDown;
           slowDown = null;
@@ -132,6 +149,9 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, expiresI
     approve: (deviceCode: string) => void (approved = deviceCode),
     refuseGuestProof: () => void (guestProofRefused = true),
     offerCodePage: () => void (codePage = true),
+    refuseGuests: (refuse: boolean) => void (refuseGuests = refuse),
+    throttle: (seconds: number) => void (throttle = seconds),
+    guestLogins,
     slowDown: (seconds: number) => void (slowDown = seconds),
     polledAt,
     stdout: () => stdout,
@@ -273,6 +293,64 @@ test('a handed-off grant is finished as issued: a retained guest whose proof was
   assert.equal((await f.accounts.active())?.accountId, '00000000-0000-4000-8000-00000000a11c');
   // The grant and its issued record are gone with the sign-in: no copy of the device code is kept.
   assert.equal((await f.accounts.retainedSecrets()).includes(f.grants[0]!), false);
+});
+
+test('#179: a pending guest enrollment that would now succeed does not discard a handed-off grant', async (t) => {
+  const f = await fixture(t);
+  // A guest enrollment was sent and its reply lost; the service refuses it for now.
+  await f.accounts.guestAttempt({ name: 'coldharvest', version: '0.0.0-fixture', contractRevision: 'go-v2.62' });
+  f.refuseGuests(true);
+  assert.equal(await f.login(['--no-wait']), EXIT.ok, f.stdout() + f.stderr());
+  assert.equal(f.guestLogins.length, 1);
+  assert.equal(f.grants.length, 1);
+  assert.equal((await f.accounts.browserAuthorization()).handedOff, true);
+  // The person approves the code; the service would now accept the guest enrollment too.
+  f.refuseGuests(false);
+  f.approve(f.grants[0]!);
+  f.clear();
+  // Bounded: a new code nobody approves would be polled until it expires.
+  assert.equal(await f.login([], AbortSignal.timeout(30_000)), EXIT.ok, f.stdout() + f.stderr());
+  // The approved code is the one polled, and no other is issued; the guest enrollment is left pending, not recovered.
+  assert.deepEqual(f.polls, [f.grants[0]]);
+  assert.equal(f.grants.length, 1);
+  assert.equal(f.guestLogins.length, 1);
+  assert.equal((await f.accounts.active())?.accountId, '00000000-0000-4000-8000-00000000a11c');
+  assert.equal((await f.accounts.guestState())?.participantId ?? null, null);
+  // A later sign-in recovers the pending guest beside the account, without activating it, and goes on.
+  f.clear();
+  assert.equal(await f.login(['--no-wait']), EXIT.ok, f.stdout() + f.stderr());
+  assert.equal(f.guestLogins.length, 2);
+  assert.equal(f.grants.length, 2);
+  assert.equal((await f.accounts.active())?.accountId, '00000000-0000-4000-8000-00000000a11c');
+  assert.equal((await f.accounts.guestState())?.participantId, '00000000-0000-4000-8000-00000000c0de');
+});
+
+test('#179: a poll whose request budget is refused is not sent again past the grant’s expiry', async (t) => {
+  const f = await fixture(t, 2);
+  assert.equal(await f.login(['--no-wait']), EXIT.ok);
+  // The service asks every poll to wait 40 seconds, longer than the code lasts.
+  f.throttle(40);
+  f.clear();
+  const started = Date.now();
+  assert.equal(await f.login([], AbortSignal.timeout(60_000)), EXIT.setup, f.stdout() + f.stderr());
+  // Stopped at once: the wait asked for ends past the code's expiry (2 s), so the code has expired.
+  assert.ok(Date.now() - started < 5_000, `${Date.now() - started} ms`);
+  assert.equal(f.polls.length, 1);
+  assert.match(f.stdout() + f.stderr(), /expired before it was approved/);
+});
+
+test('#179: a throttled poll is sent again only while the grant lasts', async (t) => {
+  const f = await fixture(t, 2);
+  assert.equal(await f.login(['--no-wait']), EXIT.ok);
+  const expires = Date.parse((await f.accounts.browserAuthorization()).expiresAt!);
+  // Each poll is asked to wait a second: it is sent again within the grant, never after it.
+  f.throttle(1);
+  f.clear();
+  assert.equal(await f.login([], AbortSignal.timeout(60_000)), EXIT.setup, f.stdout() + f.stderr());
+  assert.ok(f.polls.length >= 1);
+  for (const at of f.polledAt) assert.ok(at < expires, `${at - expires} ms past expiry`);
+  assert.match(f.stdout() + f.stderr(), /expired before it was approved/);
+  assert.doesNotMatch(f.stdout() + f.stderr(), /RATE_LIMITED|request budget/i);
 });
 
 test('a resumed hand-off never polls past its expiry, however long the poll interval', async (t) => {
