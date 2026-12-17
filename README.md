@@ -190,6 +190,10 @@ inputs and any hint, hint file or target description you give. Runs are permanen
 from your ColdHarvest state folder. This repository does not accept pull requests; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+A problem with a catalog entry (its statement, status, source or a duplicate) goes through the
+[Report a catalog entry](https://github.com/cozuya/coldharvest-client/issues/new?template=catalog-entry.yml) form, or
+the button on that entry's page.
+
 ## License
 
 Apache-2.0 ([LICENSE](LICENSE), with [NOTICE](NOTICE) for the bundled contract artifact). Building from source is

@@ -1,0 +1,30 @@
+name: Report a catalog entry
+description: A catalog problem's statement, status, source or classification is wrong, or it duplicates another entry.
+title: "[CH-?] "
+labels:
+  - catalog
+body:
+  - type: input
+    id: entry
+    attributes:
+      label: Catalog number, e.g. CH-18647
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem
+      options:
+        - The statement is garbled or incomplete
+        - It is already solved, claimed or disproved
+        - It duplicates another entry
+        - Wrong source, field or prior work
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What is wrong, with links to sources or papers where you have them
+    validations:
+      required: true
