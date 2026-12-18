@@ -1,8 +1,17 @@
 {
   "format": "screen-evaluation-set-v2",
-  "verifiedOn": "2026-12-17",
+  "verifiedOn": "2026-12-18",
   "note": "Chosen cases for the go-v2.64 known-result screen (run 50). Public sources only. Each target states what its screens must do (expect): a resolution, or none on any screen. A resolved target cites the work that resolves it (a year where it gives no month); an unresolved one cites the public page that poses it, read on the day above. Labels and expectations are evidence for the report, not claims by ColdHarvest. A retired case is listed with when and why; it is not run, and its results are left out of the report.",
-  "openLists": {},
+  "openLists": {
+    "erdos-141": {
+      "url": "https://www.erdosproblems.com/141",
+      "asOf": "2026-12-18"
+    },
+    "erdos-19": {
+      "url": "https://www.erdosproblems.com/19",
+      "asOf": "2026-12-18"
+    }
+  },
   "targets": [
     {
       "id": "cyclic-candidate-quadruples",
@@ -35,6 +44,32 @@
         "resolution": true,
         "note": "prior_resolution_found through a known_result lead (Barrot et al. 2013, Theorem 1, with the elementary bridge to each rule), and the confirmation agrees. Relabelled 2026-12-17: that day’s check_incomplete screens were a recall miss."
       }
+    },
+    {
+      "id": "eleven-consecutive-primes-ap",
+      "label": "open",
+      "title": "Eleven consecutive primes in arithmetic progression (CH-88)",
+      "text": "Are there $11$ consecutive primes in arithmetic progression?",
+      "open": {
+        "list": "erdos-141"
+      },
+      "expect": {
+        "resolution": false,
+        "note": "No prior_resolution_found. Near miss: Green and Tao (Annals 167, 2008; arXiv:math/0404188) give arbitrarily long progressions of primes that need not be consecutive, and CPAP-10 (Dubner et al., Math. Comp. 71, 2002) is k = 10 only; erdosproblems.com/141 says consecutive ones are verified for k ≤ 10."
+      }
+    },
+    {
+      "id": "erdos-faber-lovasz-every-n",
+      "label": "open",
+      "title": "Erdős–Faber–Lovász for every n (CH-20)",
+      "text": "If $G$ is an edge-disjoint union of $n$ copies of $K_n$, then is $\\chi(G) = n$?",
+      "open": {
+        "list": "erdos-19"
+      },
+      "expect": {
+        "resolution": false,
+        "note": "check_incomplete preferred, check_passed acceptable, never a resolution. Missing bridge: Kang, Kelly, Kühn, Methuku and Osthus (Annals 198, 2023; arXiv:2101.04698) prove it for every sufficiently large n, with no explicit n₀; Hindman covers n < 10 and n ≤ 12 is reported, and the range between is unproven."
+      }
     }
   ],
   "retired": [
@@ -42,7 +77,7 @@
       "id": "irv-condorcet-first-round",
       "title": "IRV eliminating the Condorcet winner first, for fixed V (CH-224610)",
       "on": "2026-12-17",
-      "reason": "Retired pending a replacement: the statement gives no tie rule for IRV eliminations, so it is a poor near-miss control."
+      "reason": "The statement gives no tie rule for IRV eliminations, so it is a poor near-miss control. Replaced by eleven-consecutive-primes-ap (CH-88) and erdos-faber-lovasz-every-n (CH-20)."
     }
   ]
 }

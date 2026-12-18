@@ -913,7 +913,14 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
       ['cyclic-candidate-quadruples', 'resolved', true],
       // Relabelled 2026-12-17: Barrot et al. (ADT 2013) Theorem 1 settles it.
       ['approval-voting-universal', 'resolved', true],
+      // The replacements for the retired IRV case: a near miss (CH-88) and a missing bridge (CH-20).
+      ['eleven-consecutive-primes-ap', 'open', false],
+      ['erdos-faber-lovasz-every-n', 'open', false],
     ]
+  );
+  assert.deepEqual(
+    set.targets.slice(2).map((target) => set.openLists[target.open!.list]!.url),
+    ['https://www.erdosproblems.com/141', 'https://www.erdosproblems.com/19']
   );
   assert.match(set.targets[1]!.resolution!.url, /bglmr-adt13\.pdf$/);
   // The IRV near miss is retired pending a replacement (no tie rule for eliminations).
@@ -950,22 +957,6 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
     }).success,
     false
   );
-  // A synthetic open case with its expectation, as the near-miss control the set will have again.
-  const withOpen = evaluationSetSchema.parse({
-    ...set,
-    openLists: { synthetic: { url: 'https://example.org/synthetic-open-list', asOf: '2026-12-17' } },
-    targets: [
-      ...set.targets,
-      {
-        id: 'synthetic-near-miss',
-        label: 'open',
-        title: 'SYNTHETIC near miss',
-        text: 'SYNTHETIC open question.',
-        open: { list: 'synthetic' },
-        expect: { resolution: false, note: 'SYNTHETIC: no screen reports a resolution.' },
-      },
-    ],
-  });
 
   type Screen = EvaluationResult['screens'][number];
   const result = (targetId: string, screens: Screen[], change: Partial<EvaluationResult> = {}): EvaluationResult => ({
@@ -978,7 +969,7 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
     ...change,
   });
   const known: Screen = { provider: 'anthropic', verdict: 'prior_resolution_found', knownResult: true };
-  const lines = expectationLines(withOpen, [
+  const lines = expectationLines(set, [
     // Run 50's case: the screen's known result, confirmed.
     result('cyclic-candidate-quadruples', [known, known]),
     // The confirmation disagreed: the attempt went on as novel.
@@ -986,7 +977,7 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
       route: 'openai',
     }),
     // A near miss reported as a resolution fails, whatever the last screen said.
-    result('synthetic-near-miss', [
+    result('eleven-consecutive-primes-ap', [
       { provider: 'anthropic', verdict: 'prior_resolution_found', knownResult: true },
       { provider: 'anthropic', verdict: 'check_passed' },
     ]),
@@ -1005,8 +996,9 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
       '  cyclic-candidate-quadruples on anthropic: pass — anthropic prior_resolution_found (known result), anthropic prior_resolution_found (known result)',
       '  cyclic-candidate-quadruples on openai: FAIL — anthropic prior_resolution_found (known result), openai check_passed',
       '  approval-voting-universal on anthropic: no result (not_accepted) — anthropic no accepted output',
-      '  synthetic-near-miss on anthropic: FAIL — anthropic prior_resolution_found (known result), anthropic check_passed',
-      '  irv-condorcet-first-round: retired 2026-12-17 — Retired pending a replacement: the statement gives no tie rule for IRV eliminations, so it is a poor near-miss control.',
+      '  eleven-consecutive-primes-ap on anthropic: FAIL — anthropic prior_resolution_found (known result), anthropic check_passed',
+      '  erdos-faber-lovasz-every-n: not run',
+      '  irv-condorcet-first-round: retired 2026-12-17 — The statement gives no tie rule for IRV eliminations, so it is a poor near-miss control. Replaced by eleven-consecutive-primes-ap (CH-88) and erdos-faber-lovasz-every-n (CH-20).',
     ]
   );
   // The report counts no retired case's screens, and does not call its results unknown.
