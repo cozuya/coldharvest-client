@@ -1718,8 +1718,9 @@ suite or CI. Every invocation is `node scripts/live-gate.mts <absolute-gate-dire
   figures are lower bounds and what they do not prove is said to be unknown.
 - `evaluate --owner-approved-unbounded-screens` evaluates on a route that guarantees no spend bound per execution
   (neither subscription route does), only with the owner's approval for that session. Each target is admitted only
-  with twice the worst measured evaluated target of the session so far (its confirmation screen included), at
-  least $1.00, left under the cap (read in the same locked step that admits it), and each of its screen-route executions only with that worst target's whole spend,
+  with twice the worst measured evaluated target of the session so far on the same route (its confirmation screen
+  included, and a re-screen its attempt ran on the other route), at least $1.00, left under the cap (read in the same
+  locked step that admits it), and each of its screen-route executions only with that worst target's whole spend,
   at least $0.50, left under what the target had. A running screen cannot be stopped at an amount, so the session
   can pass its cap by what the last admitted target spends beyond its reserve; the report says so. No other gate
   command takes the flag, and without it the route is refused as before.

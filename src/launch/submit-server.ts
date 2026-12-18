@@ -16,6 +16,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import { controlCharacterRule } from './output.ts';
 import { explainedReply } from './rejections.ts';
+import { codexSubmitDescription } from './schema-shape.ts';
 import {
   acceptedSubmissionFile,
   provisionalSubmissionFile,
@@ -38,6 +39,15 @@ const containsCredential = prepared.request.task.model?.mode === 'api_key' ? cre
 const send = (message: Record<string, unknown>) =>
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 const checkEnabled = launch.outputRole === 'verify_statement' && launch.statementCheck;
+// #179 W8n: on Codex (every OpenAI route, a subscription's or an API key's) code mode declares this tool's deeper parts
+// as `unknown`, and only its description reaches the model whole, so there it also states the argument's shape. A
+// publication's draft and README review keep the plain description their settlement records.
+const submitDescription =
+  prepared.request.task.model?.provider === 'openai' &&
+  launch.outputRole !== 'publish' &&
+  launch.outputRole !== 'verify_review'
+    ? codexSubmitDescription(submitToolDescription, launch.grammar)
+    : submitToolDescription;
 // Verify V1 (CH-119): a formalizer's submission passes the final checker's source audit before it is accepted.
 const sourceAuditEnabled = launch.outputRole === 'formalize';
 // The contract checks the publish envelope. Bind the documents to this author's input before accepting
@@ -109,7 +119,7 @@ input.on('line', (line): void => {
       id,
       result: {
         tools: [
-          { name: submitToolName, description: submitToolDescription, inputSchema: launch.grammar },
+          { name: submitToolName, description: submitDescription, inputSchema: launch.grammar },
           ...(checkEnabled
             ? [
                 {
@@ -219,7 +229,12 @@ input.on('line', (line): void => {
           : dropped
             ? `accepted\nDropped ${dropped.count === 1 ? '1 menu note that breaks' : `${dropped.count} menu notes that break`} the notes rule; your picks and everything else were accepted as sent. Do not submit again.\n${dropped.lines}`
             : (verdict.reply ??
-              explainedReply(issues, small ? explainedValue(launch.outputRole, value) : null, launch.context));
+              explainedReply(
+                issues,
+                small ? explainedValue(launch.outputRole, value) : null,
+                launch.context,
+                launch.grammar
+              ));
       return void send({
         id,
         result: {

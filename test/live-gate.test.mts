@@ -1019,21 +1019,36 @@ test('the unbounded-screens override admits only screen roles, at reserves read 
     spendMicrousd,
     measured,
   });
-  // Floors before any target has run; then twice the worst measured evaluated target, its confirmation included.
-  assert.deepEqual(unboundedScreenReserves([]), {
+  // Floors before any target has run; then twice the worst measured evaluated target on the same route, its
+  // confirmation included.
+  assert.deepEqual(unboundedScreenReserves([], 'anthropic'), {
     worstMicrousd: 0,
     targetMicrousd: 1_000_000,
     executionMicrousd: 500_000,
   });
-  assert.deepEqual(
-    unboundedScreenReserves([
-      part('evaluate:anthropic:a', 374_000),
-      part('evaluate:anthropic:b', 800_000),
-      // Other parts, and an unmeasured one, are not evaluated targets' measured spend.
-      part('helper-check', 5_000_000),
-      part('evaluate:openai:c', 9_000_000, 1_000_000, false),
-    ]),
-    { worstMicrousd: 800_000, targetMicrousd: 1_600_000, executionMicrousd: 800_000 }
+  const session = [
+    part('evaluate:anthropic:a', 374_000),
+    part('evaluate:anthropic:b', 800_000),
+    // Other parts, and an unmeasured one, are not evaluated targets' measured spend.
+    part('helper-check', 5_000_000),
+    part('evaluate:openai:c', 9_000_000, 1_000_000, false),
+    part('evaluate:openai:d', 40_000),
+  ];
+  assert.deepEqual(unboundedScreenReserves(session, 'anthropic'), {
+    worstMicrousd: 800_000,
+    targetMicrousd: 1_600_000,
+    executionMicrousd: 800_000,
+  });
+  // #179 W8n (live, 2026-12-17): Claude's confirmed known result was booked at a $3.12 bound; Codex's targets cost
+  // $0.04. One route's worst no longer prices the other's targets out of the cap.
+  assert.deepEqual(unboundedScreenReserves([...session, part('evaluate:anthropic:e', 3_123_018)], 'openai'), {
+    worstMicrousd: 40_000,
+    targetMicrousd: 1_000_000,
+    executionMicrousd: 500_000,
+  });
+  assert.equal(
+    unboundedScreenReserves([...session, part('evaluate:anthropic:e', 3_123_018)], 'anthropic').targetMicrousd,
+    6_246_036
   );
   const request = (outputRole: string) =>
     ({ task: { model: { provider: 'anthropic', modelId: 'synthetic' }, launch: { outputRole } } }) as never;
@@ -1077,20 +1092,20 @@ test('the unbounded-screens override admits only screen roles, at reserves read 
   const seen: number[] = [];
   await ledger.begin(
     'evaluate:anthropic:a',
-    (parts) => (seen.push(parts.length), unboundedScreenReserves(parts).targetMicrousd)
+    (parts) => (seen.push(parts.length), unboundedScreenReserves(parts, 'anthropic').targetMicrousd)
   );
   await ledger.end('evaluate:anthropic:a', { microusd: 3_000_000, measured: true } as never);
   // A target that ended a moment before is counted: the next needs twice its spend, $6.00, and the cap leaves $7.00.
   await ledger.begin(
     'evaluate:anthropic:b',
-    (parts) => (seen.push(parts.length), unboundedScreenReserves(parts).targetMicrousd)
+    (parts) => (seen.push(parts.length), unboundedScreenReserves(parts, 'anthropic').targetMicrousd)
   );
   await ledger.end('evaluate:anthropic:b', { microusd: 3_500_000, measured: true } as never);
   // Now $3.50 is left and the next needs $7.00: refused, with nothing recorded for it.
   await assert.rejects(
     ledger.begin(
       'evaluate:anthropic:c',
-      (parts) => (seen.push(parts.length), unboundedScreenReserves(parts).targetMicrousd)
+      (parts) => (seen.push(parts.length), unboundedScreenReserves(parts, 'anthropic').targetMicrousd)
     ),
     /assumed to cost up to \$7\.00; with \$6\.50 spent that would pass the session cap of \$10\.00/
   );

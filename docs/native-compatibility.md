@@ -666,8 +666,22 @@ New prepared profiles therefore retain additional controls in the acknowledged i
 `agents.enabled=false`, disabled goal/sleep/user-input helpers, direct-only `web`, and
 excluded nested `functions`, `clock`, and `collaboration` namespaces. MCP/plugin disabling,
 read-only sandbox, no approvals and exact model/effort checks remain. Code-mode `exec`/`wait`
-may still be offered by model metadata, but their nested tool surface is empty; their
-observed calls consume the total-tool budget. No OS execution or subagent permission is added.
+may still be offered by model metadata (Codex 0.177.4's catalog marks every gpt-6 model `code_mode_only`), and
+their nested tool surface holds only the ColdHarvest MCP tools (submit, and status or check_statement where offered);
+their observed calls consume the total-tool budget. No OS execution or subagent permission is added.
+
+#179 W8n (offline probe of Codex 0.177.4 against a local Responses endpoint, 2026-12-17): code mode declares a nested
+MCP tool to the model as TypeScript reduced from its input schema, and below a fixed depth every subschema becomes
+`unknown` (the resolver's candidate was `unknown | unknown | unknown | null`). A direct-only namespace for the MCP
+server does not help: its function parameters are cut the same way. The tool's description reaches the model whole
+(30 KB kept), so on Codex (every OpenAI route, a subscription's or an API key's) the submit tool's description also
+states the argument's whole shape in compact TypeScript-like text; a publication's draft and README review keep the
+plain description their settlement records. On every route, a type, value or form refusal states the shape expected
+at its path, and an unknown key the keys allowed, narrowed to the union form the submitted value chose. The tool's
+description and the refusal words are the running client's: they are not part of the acknowledged input, whose bytes
+and digest a resumed or reissued execution keeps. The runtime instructions are part of it: they now say which tools are
+nested, and an input prepared with the earlier text, which said the surface was empty, keeps that text and is
+recognized.
 Metadata readiness checks these effective controls before scouting. It still cannot certify
 model behavior or a successful live retrieval.
 

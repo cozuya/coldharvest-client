@@ -489,12 +489,14 @@ async function evaluate(gate: Gate, args: readonly string[]): Promise<number> {
     const { result } = await part(
       gate,
       `evaluate:${route}:${target.id}`,
-      unbounded ? (parts) => (assumed = unboundedScreenReserves(parts)).targetMicrousd : reserves.evaluationTarget,
+      unbounded
+        ? (parts) => (assumed = unboundedScreenReserves(parts, route)).targetMicrousd
+        : reserves.evaluationTarget,
       async (ledgered) => {
         const taken = assumed as ReturnType<typeof unboundedScreenReserves> | null;
         if (taken)
           process.stdout.write(
-            `${target.id}: admitted with ${dollars(taken.targetMicrousd)} left under the cap, each execution with ${dollars(taken.executionMicrousd)} (the worst target so far spent ${dollars(taken.worstMicrousd)}). A running screen cannot be stopped at an amount: the session can pass its cap by what this target spends beyond that.\n`
+            `${target.id}: admitted with ${dollars(taken.targetMicrousd)} left under the cap, each execution with ${dollars(taken.executionMicrousd)} (the worst target on ${route} so far spent ${dollars(taken.worstMicrousd)}). A running screen cannot be stopped at an amount: the session can pass its cap by what this target spends beyond that.\n`
           );
         const admitted = taken
           ? { ...ledgered, unboundedScreens: { executionReserveMicrousd: taken.executionMicrousd } }

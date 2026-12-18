@@ -27,7 +27,14 @@ import {
   resolveClaudeSandbox,
   retireRuntime,
 } from '../src/providers/claude-sandbox.ts';
-import { codexRuntimeControls } from '../src/providers/codex-runtime.ts';
+import {
+  codexBuiltInWebControls,
+  codexRuntimeControls,
+  codexRuntimeControlsFor,
+  codexRuntimeInstructions,
+  codexRuntimeInstructionsBefore,
+  hasCodexRuntimeControls,
+} from '../src/providers/codex-runtime.ts';
 import { ProviderError, sandboxRefused } from '../src/providers/types.ts';
 import { runIndexData, runIndexLink, runIndexLockName, runIndexName } from '../src/persistence/run-index-file.ts';
 
@@ -1099,4 +1106,23 @@ test('#192: only bubblewrap naming a host refusal counts as a sandbox that canno
     'bwrap: loopback: Failed RTM_NEWADDR: No buffer space available',
   ])
     assert.equal(sandboxRefused(other), false, other);
+});
+
+test('#179 W8n: the runtime instructions name the nested ColdHarvest tools; the earlier text is recognized only as it was', () => {
+  assert.match(codexRuntimeInstructions, /the only nested tools are this task’s ColdHarvest tools/);
+  assert.match(codexRuntimeInstructions, /description in ALL_TOOLS for its full argument shape/);
+  assert.doesNotMatch(codexRuntimeInstructions, /surface is empty/);
+  assert.match(codexRuntimeInstructionsBefore, /The nested code-mode tool surface is empty\./);
+  const before = { ...codexRuntimeControls, developer_instructions: codexRuntimeInstructionsBefore };
+  assert(hasCodexRuntimeControls(codexRuntimeControls, 'gpt-6-luna'));
+  assert(hasCodexRuntimeControls(before, 'gpt-6-luna'));
+  assert.equal(codexRuntimeControlsFor('gpt-6-luna').developer_instructions, codexRuntimeInstructions);
+  assert.equal(codexRuntimeControlsFor('gpt-6-luna', before).developer_instructions, codexRuntimeInstructionsBefore);
+  assert.equal(codexRuntimeControlsFor('gpt-6-luna', codexRuntimeControls), codexRuntimeControls);
+  // Any other text is no runtime surface, and a built-in-web model has only its own.
+  assert(!hasCodexRuntimeControls({ ...codexRuntimeControls, developer_instructions: 'other' }, 'gpt-6-luna'));
+  assert(!hasCodexRuntimeControls(before, 'gpt-6.3-astra'));
+  assert.equal(codexRuntimeControlsFor('gpt-6.3-astra', before), codexBuiltInWebControls);
+  // Only the instructions may be the earlier ones: every other control is still exact.
+  assert(!hasCodexRuntimeControls({ ...before, 'features.standalone_web_search': false }, 'gpt-6-luna'));
 });

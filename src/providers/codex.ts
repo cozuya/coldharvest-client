@@ -180,14 +180,16 @@ const computationSwitches: Record<string, unknown> = {
   'shell_environment_policy.inherit': 'core',
   'shell_environment_policy.set': codexCommandEnvironment,
 };
+/** The model whose runtime controls a launch carries, and the controls its input was prepared with, if any. */
+type CodexRuntime = { modelId: string; prepared?: Readonly<Record<string, unknown>> };
 // Effective-config expectations for one launch: fixed switches plus any profile runtime controls.
 // The permission profile itself is compared separately, exactly, after its paths are resolved.
-function expectedControls(computation: boolean, runtime: false | { modelId: string }): Record<string, unknown> {
+function expectedControls(computation: boolean, runtime: false | CodexRuntime): Record<string, unknown> {
   const base = computation ? computationSwitches : switches;
   if (!runtime) return base;
   const profile = computation
-    ? { ...codexRuntimeControlsFor(runtime.modelId), ...codexComputationControlsFor(runtime.modelId) }
-    : codexRuntimeControlsFor(runtime.modelId);
+    ? { ...codexRuntimeControlsFor(runtime.modelId, runtime.prepared), ...codexComputationControlsFor(runtime.modelId) }
+    : codexRuntimeControlsFor(runtime.modelId, runtime.prepared);
   return {
     ...base,
     ...Object.fromEntries(
@@ -344,7 +346,7 @@ function checkConfig(
   config: Record<string, any>,
   requireDisabled: boolean,
   /** The model whose runtime controls the launch carries; false for an unprofiled launch. */
-  runtime: false | { modelId: string } = false,
+  runtime: false | CodexRuntime = false,
   provenance?: Record<string, any>,
   sandbox: Readonly<Record<string, unknown>> | null = null,
   // R6: the CH-owned `submit` server this launch configured, which is the one server that must be enabled.
@@ -1777,7 +1779,7 @@ export async function dispatchCodex(
     checkConfig(
       record(cfg.config),
       true,
-      runtime && { modelId: plan.modelId },
+      runtime && { modelId: plan.modelId, prepared: prepared.controls },
       cfg,
       computation ? launched : null,
       submit,
@@ -1810,7 +1812,7 @@ export async function dispatchCodex(
         developerInstructions: computation
           ? codexComputationControlsFor(plan.modelId).developer_instructions
           : runtime
-            ? codexRuntimeControlsFor(plan.modelId).developer_instructions
+            ? codexRuntimeControlsFor(plan.modelId, prepared.controls).developer_instructions
             : '',
         config: {
           model_reasoning_effort: plan.effort,

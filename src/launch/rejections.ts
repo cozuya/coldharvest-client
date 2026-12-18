@@ -17,6 +17,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import type { ValidationIssue } from './output.ts';
 import { blockedEverywhereRule, controlCharacterRule, rescreenLeadsRule } from './output.ts';
+import { keysAt, shapeAt } from './schema-shape.ts';
 
 type Check = z.infer<typeof namedOutputCheckSchema>;
 type Context = z.infer<typeof outputContextSchema>;
@@ -117,7 +118,8 @@ const otherWords: Record<string, string> = {
     'a blocked_everywhere lead must be a source every provider of this role is recorded as blocked from.',
   [controlCharacterRule]:
     'this text holds a control character, usually a LaTeX command written with one backslash in the tool call’s JSON (\\frac is read as a form feed and "rac", \\beta as a backspace and "eta"). Write every LaTeX backslash as two backslashes in the JSON (\\\\frac, \\\\beta) and submit again.',
-  invalid_type: 'the value has the wrong type here.',
+  // Zod reports a required key that is absent as invalid_type too.
+  invalid_type: 'the value is missing or has the wrong type here.',
   invalid_value: 'the value is not one of the allowed values here.',
   invalid_union: 'the value matches none of the allowed forms here.',
   invalid_format: 'the value does not have the required format here.',
@@ -646,14 +648,40 @@ const locators: Partial<Record<Check | 'input_references', Locator>> = {
 
 const detailLimit = 24;
 const replyLimit = 16 * 1024;
+/** #179 W8n: the rules whose line also gives the shape the grammar expects at the path. */
+const shapedRules = new Set(['invalid_type', 'invalid_value', 'invalid_union']);
+/**
+ * What the grammar expects at an issue's path, for a model that cannot read the grammar itself (Codex's code mode
+ * declares a submit tool's deeper parts as `unknown`): the shape, or the allowed keys of an object. Null when the
+ * rule is not about the value's form or the grammar has nothing at the path.
+ */
+function expected(issue: ValidationIssue, grammar: unknown, value: unknown): string | null {
+  if (grammar === undefined) return null;
+  // The submitted value narrows a union to the forms it fits (a candidate's own workType).
+  const submitted = value ?? undefined;
+  if (issue.rule === 'unrecognized_keys') {
+    const keys = keysAt(grammar, issue.path, submitted);
+    return keys ? `Allowed keys: ${keys.join(', ')}.` : null;
+  }
+  if (!shapedRules.has(issue.rule)) return null;
+  const shape = shapeAt(grammar, issue.path, 600, submitted);
+  return shape ? `Expected: ${shape}` : null;
+}
 
 /**
  * The submit tool's text for a verdict: `accepted`, or `rejected` with one line per issue (its path, rule and the
  * rule in plain words) and, under it, each offending element the client could find again in the submitted value.
  * Every issue's path and rule are always given, as the contract's own reply gives them; the plain words and then the
- * element lines take what is left of a 16 KiB UTF-8 budget, whole lines only.
+ * element lines take what is left of a 16 KiB UTF-8 budget, whole lines only. Given the role's grammar, a type,
+ * value or form issue's line also says what is expected there, and an unknown key's line the keys allowed (#179
+ * W8n), while every line still fits with them; otherwise the lines carry the plain words alone.
  */
-export function explainedReply(issues: readonly ValidationIssue[], value: unknown, context?: Context): string {
+export function explainedReply(
+  issues: readonly ValidationIssue[],
+  value: unknown,
+  context?: Context,
+  grammar?: unknown
+): string {
   if (!issues.length) return submissionReply({ accepted: true, issues: [] });
   const size = (line: string) => Buffer.byteLength(line) + 1;
   const entries = issues.map((issue) => {
@@ -672,17 +700,24 @@ export function explainedReply(issues: readonly ValidationIssue[], value: unknow
         found = [];
       }
     const plain = `${issue.path}: ${issue.rule}`;
-    return { plain, worded: words ? `${plain} — ${words}` : plain, found };
+    const worded = words ? `${plain} — ${words}` : plain;
+    const shape = expected(issue, grammar, value);
+    return { plain, worded: shape ? `${worded} ${shape}` : worded, short: worded, found };
   });
-  let budget = replyLimit - size('rejected');
-  const worded = entries.reduce((total, entry) => total + size(entry.worded), 0);
-  const useWords = worded <= budget;
-  budget -= useWords ? worded : entries.reduce((total, entry) => total + size(entry.plain), 0);
-  // Room for one `…and N more not shown.` line per issue, kept back from the element lines.
-  budget -= entries.length * 40;
+  // Room for one `…and N more not shown.` line per issue is kept back first, so that the form chosen below still
+  // leaves it.
+  let budget = replyLimit - size('rejected') - entries.length * 40;
+  const total = (line: (entry: (typeof entries)[number]) => string) =>
+    entries.reduce((sum, entry) => sum + size(line(entry)), 0);
+  // The richest lines that fit: with the expected shapes, then the plain words alone, then path and rule.
+  const line =
+    [(entry: (typeof entries)[number]) => entry.worded, (entry: (typeof entries)[number]) => entry.short].find(
+      (form) => total(form) <= budget
+    ) ?? ((entry: (typeof entries)[number]) => entry.plain);
+  budget -= total(line);
   const lines = ['rejected'];
   for (const entry of entries) {
-    lines.push(useWords ? entry.worded : entry.plain);
+    lines.push(line(entry));
     let left = 0;
     for (const [index, item] of entry.found.entries()) {
       const line = `  ${item.path}: ${item.detail}`;

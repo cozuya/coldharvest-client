@@ -21,7 +21,7 @@ import {
   researchCompactFixtures,
 } from '@coldharvest/contracts/go-v1/fixtures';
 import { canonicalTransportJson, profileObservationSchema, runtimeCapabilityInput } from '@coldharvest/contracts/go-v1';
-import { latestWins, SubscriptionExecutor } from '../src/providers/subscription.ts';
+import { latestWins, nativeInput, SubscriptionExecutor } from '../src/providers/subscription.ts';
 import {
   ProviderError,
   classifyFailure,
@@ -42,6 +42,8 @@ import { replayLines } from '../scripts/stream-fixture.mts';
 import { CLAUDE_HELP_FLAGS, CLAUDE_HIDDEN_FLAGS, claudeArgs } from '../src/providers/claude.ts';
 import {
   codexBuiltInWebInstructions,
+  codexRuntimeInstructions,
+  codexRuntimeInstructionsBefore,
   codexRuntimeControls,
   hasCodexRuntimeControls,
 } from '../src/providers/codex-runtime.ts';
@@ -3443,6 +3445,35 @@ for (const model of ['gpt-6.2-astra', 'gpt-6.3-astra'])
     const launch = (await f.audit()).filter((row) => row.kind === 'launch').at(-1);
     assert(launch.args.includes('features.standalone_web_search=false'));
   });
+
+// #179 W8n: the runtime instructions no longer say the nested code-mode surface is empty (the ColdHarvest tools are
+// nested there). An input prepared with the earlier text before an upgrade is launched, read back and started as it
+// was prepared.
+shard()(
+  'Codex runtime instructions (#179 W8n): new inputs get the corrected text; an earlier input keeps its own',
+  async () => {
+    const fresh = await profiledFixture('openai', 'success');
+    const current = await fresh.executor.prepare(fresh.request, signal());
+    assert.equal(current.controls.developer_instructions, codexRuntimeInstructions);
+    assert.equal((await fresh.executor.dispatch(current, signal())).failure, null);
+    assert.equal((await rpcParams(fresh, 'thread/start'))[0].developerInstructions, codexRuntimeInstructions);
+
+    const f = await profiledFixture('openai', 'success');
+    const prepared = await f.executor.prepare(f.request, signal());
+    // As a client before the change prepared it: its controls, the input derived from them, and the stored record.
+    const controls = { ...prepared.controls, developer_instructions: codexRuntimeInstructionsBefore };
+    const input = nativeInput(prepared.request, controls, prepared.adapterVersion);
+    const earlier = { ...prepared, controls, input, inputSha256: digest(input) };
+    assert.notEqual(input, prepared.input);
+    assert(hasCodexRuntimeControls(earlier.controls, f.request.task.model.modelId));
+    await fs.writeFile(path.join(prepared.directory, 'prepared.json'), canonicalTransportJson(earlier));
+    const outcome = await f.executor.dispatch(earlier, signal());
+    assert.equal(outcome.failure, null, JSON.stringify(outcome).slice(0, 600));
+    assert.equal(outcome.state, 'returned');
+    const [thread] = await rpcParams(f, 'thread/start');
+    assert.equal(thread.developerInstructions, codexRuntimeInstructionsBefore);
+  }
+);
 
 shard()('Codex built-in web (#42): nested code-mode searches count by their completed action and results', async () => {
   const f = await profiledOn('gpt-6.2-astra', 'builtin_nested');

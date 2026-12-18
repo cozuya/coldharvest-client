@@ -83,7 +83,11 @@ const call = (id: number, value: unknown) => ({
 });
 const novelty = (): Record<string, any> => ({ ...launchOutput('novelty'), targetVersionId: fixtureId(2) });
 
-async function publicationTask(provider: 'openai' | 'anthropic', context: object) {
+async function publicationTask(
+  provider: 'openai' | 'anthropic',
+  context: object,
+  outputRole: 'publish' | 'verify_review' = 'publish'
+) {
   const f = await nativeFixture(roots, provider, 'solve_preparation');
   const directory = path.join(f.root, 'execution');
   await fs.mkdir(directory, { mode: 0o700 });
@@ -92,7 +96,7 @@ async function publicationTask(provider: 'openai' | 'anthropic', context: object
     launchInstructions(f.profile, context),
     f.request.executionId,
     { selectedFieldKeys: [] },
-    { outputRole: 'publish' }
+    { outputRole }
   );
   await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request }));
   return directory;
@@ -236,6 +240,55 @@ test('the server offers one tool whose input is the role grammar, and nothing el
   // Nothing was submitted, so nothing was written.
   assert.deepEqual(await readSubmissions(directory), { calls: 0, accepted: 0, rejected: 0 });
   await assert.rejects(fs.access(path.join(directory, submissionLogFile)), { code: 'ENOENT' });
+});
+
+// #179 W8n (live, 2026-12-17, Codex 0.177.4, gpt-6-luna): code mode declared the resolver's candidate as
+// `unknown | unknown | unknown | null`, and three resolutions ended `insufficient` after repeated invalid_type refusals.
+// Codex keeps a tool's description whole, so there the description states the argument's whole shape.
+test('#179 W8n: on Codex the submit tool states the whole argument shape; elsewhere, and for a publication, it does not', async () => {
+  const list = async (directory: string) =>
+    (
+      await exchange(directory, [
+        { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+        { id: 2, method: 'tools/list' },
+      ])
+    )[1]!.result.tools[0] as { name: string; description: string; inputSchema: unknown };
+  // Codex runs every OpenAI route: a subscription's and an API key's.
+  for (const mode of ['subscription', 'api_key'] as const) {
+    const codex = await nativeFixture(roots, 'openai', 'target_resolution', (profile) => {
+      profile.model.mode = mode;
+    });
+    assert.equal(codex.request.task.model.mode, mode);
+    const directory = path.join(codex.root, 'execution');
+    await fs.mkdir(directory, { mode: 0o700 });
+    await fs.writeFile(path.join(directory, 'prepared.json'), JSON.stringify({ request: codex.request }));
+    // An API-key execution's server checks submissions against its credential's fingerprint.
+    if (mode === 'api_key') {
+      const { writeCredentialFingerprint } = await import('../src/providers/credential-fingerprint.ts');
+      await fs.mkdir(path.join(directory, '.native-session'), { mode: 0o700 });
+      await writeCredentialFingerprint(directory, 'SYNTHETIC-only-fixture-key');
+    }
+    const tool = await list(directory);
+    assert.deepEqual(tool.inputSchema, codex.request.task.launch.grammar);
+    assert(
+      tool.description.startsWith(`${submitToolDescription}\n\nThe argument in full`),
+      `${mode}: ${tool.description.slice(0, 300)}`
+    );
+    for (const part of [
+      'kind: "target_resolution"',
+      'outcome: "resolved" | "ambiguous" | "insufficient"',
+      'asOf: { precision: "day" | "month" | "year" | "unknown"; value: string | null }',
+      'workType: "open_problem"',
+    ])
+      assert(tool.description.includes(part), `${mode}: ${part}`);
+  }
+  // Claude reads the grammar itself; a publication's draft and README review keep the description their settlement
+  // records.
+  assert.equal((await list((await prepared('target_resolution')).directory)).description, submitToolDescription);
+  const publication = await publicationTask('openai', { routeCheck: true, documents: publicationDocumentPaths });
+  assert.equal((await list(publication)).description, submitToolDescription);
+  const review = await publicationTask('openai', { routeCheck: true }, 'verify_review');
+  assert.equal((await list(review)).description, submitToolDescription);
 });
 
 test('a rejection names paths and rules only; the first accepted value is the output; later calls are counted', async () => {

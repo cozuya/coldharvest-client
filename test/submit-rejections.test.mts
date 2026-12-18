@@ -7,6 +7,8 @@ import { fixtureId, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures
 import { checkWords, explainedReply, ruleWords } from '../src/launch/rejections.ts';
 import { explainedValue, submissionIssues } from '../src/launch/submit.ts';
 import { launchOutput, rankedScout } from './helpers/launch-native.mts';
+import { modelGrammar } from '../src/launch/output.ts';
+import { keysAt, schemaShape, shapeAt } from '../src/launch/schema-shape.ts';
 
 const recorded = JSON.parse(
   await fs.readFile(new URL('./fixtures/submit-rejections/scout-menu-notes-undated.json', import.meta.url), 'utf8')
@@ -258,4 +260,163 @@ test('go-v2.64: a known result without its reformulation, a second one, or a pro
     reply('novelty', screen, bound),
     /\n {2}retrieval\.materialLeads\.0\.reformulation: is missing; a known_result lead states how its result settles the target\./
   );
+});
+
+// #179 W8n (live, 2026-12-17): the refusals a Codex resolver (gpt-6-luna, code mode) got, by path and rule, across six
+// executions. Each said only "the value has the wrong type here", and none was corrected.
+const recordedCodexRefusals = [
+  { path: 'candidate.documentedStatus.statement', rule: 'invalid_type' },
+  { path: 'candidate.documentedStatus', rule: 'invalid_type' },
+  { path: 'candidate.documentedStatus.asOf', rule: 'invalid_type' },
+  { path: 'candidate.title', rule: 'invalid_type' },
+  { path: 'kind', rule: 'invalid_value' },
+];
+
+test('#179 W8n: a type, value or form refusal says what the grammar expects there, and an unknown key the keys allowed', () => {
+  const { schema } = modelGrammar('target_resolution', 'openai', 'subscription');
+  const lines = explainedReply(recordedCodexRefusals, null, undefined, schema).split('\n');
+  assert.equal(lines[0], 'rejected');
+  assert.equal(lines.length, recordedCodexRefusals.length + 1);
+  assert.equal(
+    lines[1],
+    'candidate.documentedStatus.statement: invalid_type — the value is missing or has the wrong type here. Expected: string'
+  );
+  assert.match(
+    lines[2]!,
+    /^candidate\.documentedStatus: invalid_type — .* Expected: \{ status: string; statement: string; sources: /
+  );
+  assert.equal(
+    lines[3],
+    'candidate.documentedStatus.asOf: invalid_type — the value is missing or has the wrong type here. Expected: { precision: "day" | "month" | "year" | "unknown"; value: string | null }'
+  );
+  assert.match(lines[4]!, /^candidate\.title: invalid_type — .* Expected: string$/);
+  assert.equal(
+    lines[5],
+    'kind: invalid_value — the value is not one of the allowed values here. Expected: "target_resolution"'
+  );
+  // An unknown key: the keys the object may have.
+  assert.match(
+    explainedReply([{ path: 'candidate.documentedStatus.asOf', rule: 'unrecognized_keys' }], null, undefined, schema),
+    /^rejected\ncandidate\.documentedStatus\.asOf: unrecognized_keys — .* Allowed keys: precision, value\.$/
+  );
+  // The same refusal as the contract reports it for the value Codex sent: a date where the object belongs.
+  const value = structuredClone(launchOutput('target_resolution')) as any;
+  if (value.candidate?.documentedStatus) {
+    value.candidate.documentedStatus.asOf = '2026-12-17';
+    const issues = submissionIssues({ outputRole: 'target_resolution', context: context() }, value);
+    assert.deepEqual(issues, [{ path: 'candidate.documentedStatus.asOf', rule: 'invalid_type' }]);
+    assert.match(explainedReply(issues, value, undefined, schema), /Expected: \{ precision: "day" \| "month"/);
+  }
+  // Without the grammar, and for a rule about something else, nothing is added.
+  assert.equal(
+    explainedReply(recordedCodexRefusals.slice(0, 1), null),
+    'rejected\ncandidate.documentedStatus.statement: invalid_type — the value is missing or has the wrong type here.'
+  );
+  assert.doesNotMatch(
+    explainedReply([{ path: '(root)', rule: 'scout_menu_notes' }], null, undefined, schema),
+    /Expected|Allowed keys/
+  );
+});
+
+test('#179 W8n: a refusal inside a union is told the form its submitted value chose', () => {
+  const { schema } = modelGrammar('target_resolution', 'openai', 'subscription');
+  // Every form's keys without the value; the open problem's own with it (no other form's sourceVersion).
+  const all = keysAt(schema, 'candidate')!;
+  const open = keysAt(schema, 'candidate', { candidate: { workType: 'open_problem', sourceVersion: 1 } })!;
+  assert(all.includes('sourceVersion') && all.includes('standingRecord'));
+  assert(!open.includes('sourceVersion') && !open.includes('standingRecord') && open.includes('questionLocator'));
+  assert.match(
+    explainedReply(
+      [{ path: 'candidate', rule: 'unrecognized_keys' }],
+      { candidate: { workType: 'open_problem', sourceVersion: 1 } },
+      undefined,
+      schema
+    ),
+    /Allowed keys: (?!.*sourceVersion).*questionLocator/
+  );
+  // A refuted claim's status is its own form's.
+  const refute = { candidate: { workType: 'refute_claim', documentedStatus: { status: 'open' } } };
+  assert.equal(shapeAt(schema, 'candidate.documentedStatus.status', 600, refute), '"asserted"');
+  assert.match(
+    explainedReply([{ path: 'candidate.documentedStatus.status', rule: 'invalid_value' }], refute, undefined, schema),
+    /Expected: "asserted"$/
+  );
+  // Without a value, or with a discriminator no form has, every form is said.
+  assert.match(shapeAt(schema, 'candidate.documentedStatus.status')!, /^string \| "asserted"/);
+  assert.equal(
+    shapeAt(schema, 'candidate.documentedStatus.status', 600, { candidate: { workType: 'nothing' } }),
+    shapeAt(schema, 'candidate.documentedStatus.status')
+  );
+});
+
+test('#179 W8n: a reply with shapes and many element lines stays within 16 KiB', () => {
+  // A panel reviewer's reproduction: shapes and custom-rule elements together passed the limit (16,417 bytes).
+  const { schema } = modelGrammar('target_resolution', 'openai', 'subscription');
+  const value = structuredClone(launchOutput('target_resolution')) as any;
+  value.retrieval.sources = Array.from({ length: 20 }, () => null);
+  value.retrieval.materialLeads = Array.from({ length: 20 }, () => null);
+  if (value.candidate) {
+    value.candidate.topics = ['same', 'same', 'same'];
+    value.candidate.sources = [];
+    value.candidate.difficulty = 9;
+  }
+  const bound = context();
+  const issues = submissionIssues({ outputRole: 'target_resolution', context: bound }, value);
+  assert(issues.length > 10, String(issues.length));
+  const text = explainedReply(issues, explainedValue('target_resolution', value), bound, schema);
+  assert(Buffer.byteLength(text) <= 16 * 1024, String(Buffer.byteLength(text)));
+});
+
+test('#179 W8n: the lines fall back to the plain words, then to path and rule, when the shapes do not fit the reply', () => {
+  const { schema } = modelGrammar('target_resolution', 'openai', 'subscription');
+  // Enough refusals of the whole candidate that its shape on every line passes 16 KiB, though the words still fit.
+  const many = Array.from({ length: 60 }, (_, index) => ({
+    path: index % 2 ? 'candidate' : '(root)',
+    rule: 'invalid_type',
+  }));
+  const text = explainedReply(many, null, undefined, schema);
+  assert(Buffer.byteLength(text) <= 16 * 1024);
+  assert.doesNotMatch(text, /Expected:/);
+  assert.match(text, /^rejected\n\(root\): invalid_type — the value is missing or has the wrong type here\.\n/);
+});
+
+test('#179 W8n: a grammar’s shape follows every allowed form, marks optional keys and is cut at a boundary', () => {
+  const schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['a', 'list'],
+    properties: {
+      a: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      b: { type: 'integer' },
+      list: {
+        type: 'array',
+        items: {
+          anyOf: [
+            {
+              type: 'object',
+              required: ['k'],
+              properties: { k: { const: 'x' }, when: { type: 'string', format: 'date-time' } },
+            },
+            { type: 'object', required: ['k', 'n'], properties: { k: { const: 'y' }, n: { enum: [1, 2] } } },
+          ],
+        },
+      },
+      'odd key': { type: ['boolean', 'null'] },
+    },
+  };
+  assert.equal(
+    schemaShape(schema),
+    '{ a: string | null; b?: integer; list: ({ k: "x"; when?: string (date-time) } | { k: "y"; n: 1 | 2 })[]; "odd key"?: boolean | null }'
+  );
+  assert.equal(shapeAt(schema, 'list.0.k'), '"x" | "y"');
+  assert.equal(shapeAt(schema, 'list.3.n'), '1 | 2');
+  assert.equal(shapeAt(schema, 'list.0.missing'), null);
+  assert.deepEqual(keysAt(schema, 'list.0'), ['k', 'when', 'n']);
+  assert.equal(keysAt(schema, 'a'), null);
+  assert.equal(schemaShape(schema, 40), '{ a: string | null; b?: integer …');
+  // The real resolver grammar fits a tool description: a few kilobytes, every candidate form spelled out.
+  const resolution = schemaShape(modelGrammar('target_resolution', 'openai', 'subscription').schema);
+  assert(resolution.length < 12_000, String(resolution.length));
+  // No bare `unknown`: only the date precision's literal "unknown".
+  assert.doesNotMatch(resolution, /(^|[^"])unknown([^"]|$)/);
 });

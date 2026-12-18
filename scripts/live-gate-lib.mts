@@ -751,14 +751,17 @@ export function executionBound(
 }
 /**
  * What the owner's evaluation override admits at (evaluation only): each target needs twice the worst measured
- * evaluation target of this session so far (its confirmation screen included), at least $1.00, left under the cap;
- * each of its executions needs that worst target's whole spend, at least $0.50, left under what the target had.
+ * evaluation target of this session so far on the same route (its confirmation screen included, and any re-screen
+ * its attempt ran elsewhere), at least $1.00, left under the cap; each of its executions needs that worst target's
+ * whole spend, at least $0.50, left under what the target had. #179 W8n: per route, because the routes' spend is
+ * read differently (Claude Code's helper requests are bounded at the dearest model's rates; Codex reports each
+ * response), so one route's worst says little about the other's.
  */
-export function unboundedScreenReserves(parts: readonly SessionPart[]) {
+export function unboundedScreenReserves(parts: readonly SessionPart[], route: 'openai' | 'anthropic') {
   const worstMicrousd = Math.max(
     0,
     ...parts
-      .filter((part) => part.name.startsWith('evaluate:') && part.measured === true)
+      .filter((part) => part.name.startsWith(`evaluate:${route}:`) && part.measured === true)
       .map((part) => part.spendMicrousd ?? 0)
   );
   return {

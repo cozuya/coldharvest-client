@@ -5,6 +5,13 @@ import { ProviderError } from './types.ts';
 // calls direct so their arguments and call IDs are observable; the nested surface
 // excludes native utility/resource tools. No provider/model selection changes here.
 export const codexRuntimeInstructions =
+  'Use the direct web.run tool for retrieval: search_query for searches, and open/find/click/screenshot for page reading. Keep searches separate from page reading; do not combine them in one invocation. Other web actions are unavailable. Inside code mode, the only nested tools are this task’s ColdHarvest tools (submit, and status or check_statement where offered): call them from exec, and read a tool’s description in ALL_TOOLS for its full argument shape. Do not request MCP resources, agents, host execution or user input.';
+/**
+ * #179 W8n: the text before said the nested code-mode surface was empty, though the ColdHarvest tools are nested
+ * there (live, Codex 0.177.4: a gpt-6 model's catalog entry is `code_mode_only` whatever the feature flags say). An
+ * input prepared with it keeps it: it is launched, read back and recognized as it was prepared.
+ */
+export const codexRuntimeInstructionsBefore =
   'Use the direct web.run tool for retrieval: search_query for searches, and open/find/click/screenshot for page reading. Keep searches separate from page reading; do not combine them in one invocation. Other web actions are unavailable. The nested code-mode tool surface is empty. Do not request MCP resources, agents, host execution or user input.';
 export const codexRuntimeControls: Readonly<Record<string, unknown>> = {
   'agents.enabled': false,
@@ -40,13 +47,27 @@ export const codexBuiltInWebControls: Readonly<Record<string, unknown>> = Object
   'features.code_mode.direct_only_tool_namespaces': [],
   developer_instructions: codexBuiltInWebInstructions,
 });
-/** The runtime controls a model is launched with. */
-export const codexRuntimeControlsFor = (modelId: string): Readonly<Record<string, unknown>> =>
-  codexUsesBuiltInWeb(modelId) ? codexBuiltInWebControls : codexRuntimeControls;
+const codexRuntimeControlsBefore: Readonly<Record<string, unknown>> = Object.freeze({
+  ...codexRuntimeControls,
+  developer_instructions: codexRuntimeInstructionsBefore,
+});
+/**
+ * The runtime controls a model is launched with. Given the controls an input was prepared with, an input prepared
+ * before the instructions changed keeps its own (`codexRuntimeInstructionsBefore`).
+ */
+export const codexRuntimeControlsFor = (
+  modelId: string,
+  prepared?: Readonly<Record<string, unknown>>
+): Readonly<Record<string, unknown>> =>
+  codexUsesBuiltInWeb(modelId)
+    ? codexBuiltInWebControls
+    : prepared?.developer_instructions === codexRuntimeInstructionsBefore
+      ? codexRuntimeControlsBefore
+      : codexRuntimeControls;
 
 /** Exactly the runtime controls of this model: a prepared input never carries another model's web surface. */
 export function hasCodexRuntimeControls(controls: Readonly<Record<string, unknown>>, modelId: string): boolean {
-  return Object.entries(codexRuntimeControlsFor(modelId)).every(
+  return Object.entries(codexRuntimeControlsFor(modelId, controls)).every(
     ([key, value]) => canonicalTransportJson(controls[key] ?? null) === canonicalTransportJson(value)
   );
 }
