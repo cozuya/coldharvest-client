@@ -1,5 +1,11 @@
 import { macVerificationProfile } from '../launch/verification-macos.ts';
-import { memoryScopeAvailable, sessionMemoryBytes, untilAborted } from './memory-scope.ts';
+import {
+  memoryScopeAvailable,
+  memoryScopeFailure,
+  sessionMemoryBytes,
+  untilAborted,
+  type MemoryScopeFailure,
+} from './memory-scope.ts';
 import { checkScratchCompiler, proofSandboxFailure } from '../launch/verification-scratch.ts';
 import type { VerificationToolchain } from '../launch/verification-toolchain.ts';
 import { boundNativeTerminal, localStopReason } from './native-control.ts';
@@ -623,6 +629,7 @@ export async function dispatchClaude(
   // V2: a computing session and its sandbox commands share one memory limit on Linux. The probe is part of
   // readiness, so a cancellation during it stops before dispatch.
   let memoryLimitBytes: number | undefined;
+  let unscoped: MemoryScopeFailure | null = null;
   const stopWatching = budget?.watchReadinessInterrupt(signal, deadline);
   try {
     if (budget) await budget.checkReadiness(signal, deadline, preflight);
@@ -636,6 +643,8 @@ export async function dispatchClaude(
       ))
     )
       memoryLimitBytes = sessionMemoryBytes();
+    // #179 W8o: a computing session that runs without its memory limit says why, in the run output.
+    else if (computation && !signal.aborted) unscoped = memoryScopeFailure(env);
     // An interrupt queued by the last readiness job can arrive at this await.
     // Keep the final check inside the receipt handler, immediately before handoff.
     if (signal.aborted) {
@@ -661,6 +670,7 @@ export async function dispatchClaude(
     budget?.stopped('timeout', true);
     return run;
   }
+  if (unscoped) emit({ kind: 'memory', failure: unscoped });
   let sawInit = false;
   const tools = new Set<string>();
   const retrievalIds = new Set<string>();

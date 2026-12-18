@@ -1,3 +1,5 @@
+import { memoryScopeAvailable, memoryScopeNotice } from '../src/providers/memory-scope.ts';
+import { verificationBuildScope } from '../src/launch/verification-runner.ts';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -2956,6 +2958,203 @@ test('V1 (CH-119): rerunning a verify whose returned proof had only a minimum sp
   assert.match(f.shown.slice(shown).join('\n'), /a minimum: the provider’s usage record is incomplete/);
 });
 
+const memoryStop = 'The Lean build ran out of memory on this machine: a local resource limit, not a proof problem.';
+
+/**
+ * #179 W8o: CH-40 whose first proof round's build ran out of a real memory scope. Only the proof's build is held to a
+ * scope far below what Lean needs; a drafted statement's build is not scoped. Each proof round returns a different
+ * passing proof, and its spend is measured.
+ */
+async function memoryStoppedRound(t: TestContext) {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain });
+  delete f.options.onStatementCheckpoint;
+  const create = f.options.executor;
+  const counted = { dispatches: 0 };
+  f.options.executor = (...args) => {
+    const native = create(...args);
+    return {
+      ...native,
+      async dispatchLaunch(prepared, ...rest) {
+        const { request, directory } = prepared;
+        if (request.task.launch.outputRole !== 'formalize') return native.dispatchLaunch(prepared, ...rest);
+        counted.dispatches++;
+        await writeUsageReport(directory, {
+          estimateMicrousd: {
+            ordinaryInput: 100,
+            cacheRead: 0,
+            cacheWrite: { low: 0, high: 0 },
+            output: 0,
+            total: { low: 100, high: 100 },
+          },
+        });
+        const saved = path.join(directory, 'computation', 'files');
+        await fs.mkdir(saved, { recursive: true, mode: 0o700 });
+        const files = [];
+        for (const [name, text] of [
+          ['Main.lean', source.replace('by sorry', counted.dispatches === 1 ? 'by rfl' : 'by exact rfl')],
+          [
+            'Verification.lean',
+            'module\nimport Main\ntheorem restatement (n : Nat) : n = n := exactClaim n\ntheorem nonvacuity : ∃ _n : Nat, True := ⟨0, trivial⟩\n',
+          ],
+        ] as const) {
+          await fs.writeFile(path.join(saved, name), text, { mode: 0o600 });
+          files.push({ path: name, sha256: verificationSha256(text), byteLength: Buffer.byteLength(text) });
+        }
+        const record = JSON.stringify({
+          format: 'coldharvest-computation-record-v1',
+          files,
+          commands: [],
+          omittedFiles: { unsafePath: 0, fileLimit: 0, sizeLimit: 0 },
+          omittedCommands: 0,
+        });
+        await fs.writeFile(path.join(directory, 'computation.json'), record, { mode: 0o600 });
+        return {
+          identity: {
+            executionId: request.executionId,
+            taskId: request.task.id,
+            sessionId: null,
+            requestId: null,
+            requestedModel: request.task.model.modelId,
+            requestedEffort: request.task.model.effort,
+            effectiveModel: null,
+            effectiveEffort: null,
+          },
+          state: 'returned',
+          failure: null,
+          research: {
+            role: 'formalize',
+            output: { kind: 'formalize', summary: 'Both files compile.', files: ['Main.lean', 'Verification.lean'] },
+          },
+          directory,
+          observedTools: [],
+          usage: null,
+          computation: { recordSha256: verificationSha256(record) },
+        } as never;
+      },
+    };
+  };
+  const memory = verificationBuildScope.memoryBytes;
+  const restore = () => {
+    verificationBuildScope.memoryBytes = memory;
+  };
+  t.after(restore);
+  verificationBuildScope.memoryBytes = 32 * 1024 ** 2;
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  // The last phase prepared was the proof round's: the verification's own directory is the one above it.
+  const last = f.state.lastDirectory;
+  assert.match(path.basename(last), /^proof-1$/);
+  return { f, directory: path.dirname(last), counted, restore };
+}
+
+const recheckLine =
+  /Proof attempt 1 stopped on this machine’s Lean checker limits, not on the proof\. Checking its saved files again\./;
+
+test('#179 W8o: a proof build stopped on this machine’s memory pauses with its files saved; verify again checks them once, with no new dispatch', {
+  skip: !toolchainRoot || process.platform !== 'linux',
+  timeout: 300_000,
+}, async (t) => {
+  if (!(await memoryScopeAvailable())) return t.skip('No systemd user manager can start a memory scope here.');
+  const { f, directory, counted, restore } = await memoryStoppedRound(t);
+  assert.ok(
+    f.shown.join('\n').includes(memoryStop + ' Run verify again to check the saved proof again.'),
+    f.shown.join('\n')
+  );
+  const verdictFile = path.join(directory, 'proof-1', 'checked.json');
+  const verdict = JSON.parse(await fs.readFile(verdictFile, 'utf8'));
+  assert.deepEqual([verdict.status, verdict.cause], ['incomplete', memoryStop]);
+  // Paused, not delivered, and no next round was prepared for the model.
+  await assert.rejects(fs.stat(path.join(directory, 'delivery.json')));
+  await assert.rejects(fs.stat(path.join(directory, 'proof-2')));
+  assert.equal(counted.dispatches, 1);
+  // With the build's own memory back, verify checks the saved files once and delivers the passing check.
+  restore();
+  const shown = f.shown.length;
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  assert.match(f.shown.slice(shown).join('\n'), recheckLine);
+  const rechecked = JSON.parse(
+    await fs.readFile(path.join(directory, 'proof-1', 'checker-limits-recheck', 'checked.json'), 'utf8')
+  );
+  assert.equal(rechecked.status, 'passed', JSON.stringify(rechecked.cause));
+  // The first verdict stays as it was.
+  assert.equal(JSON.parse(await fs.readFile(verdictFile, 'utf8')).cause, memoryStop);
+  assert.equal(counted.dispatches, 1);
+  assert.equal(f.state.selected.verified?.at(-1)?.status, 'passed');
+});
+
+test('#179 W8o: a proof round an earlier client stopped at the 5-minute build limit is checked again from its saved files, with no new dispatch', {
+  skip: !toolchainRoot || process.platform !== 'linux',
+  timeout: 300_000,
+}, async (t) => {
+  if (!(await memoryScopeAvailable())) return t.skip('No systemd user manager can start a memory scope here.');
+  const { f, directory, counted, restore } = await memoryStoppedRound(t);
+  restore();
+  // As an earlier client saved CH-55352's proof attempt 4: the build stopped at the earlier 5 minutes.
+  const verdictFile = path.join(directory, 'proof-1', 'checked.json');
+  const verdict = JSON.parse(await fs.readFile(verdictFile, 'utf8'));
+  const earlier = {
+    ...verdict,
+    cause: 'Lean build timeout.',
+    checker: {
+      ...verdict.checker,
+      build: { ...verdict.checker.build, outcome: 'timeout', exitCode: null, stdout: '', stderr: '' },
+      elapsedMs: 300_276,
+    },
+  };
+  await fs.writeFile(verdictFile, JSON.stringify(earlier), { mode: 0o600 });
+  const shown = f.shown.length;
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  assert.match(f.shown.slice(shown).join('\n'), recheckLine);
+  const rechecked = JSON.parse(
+    await fs.readFile(path.join(directory, 'proof-1', 'checker-limits-recheck', 'checked.json'), 'utf8')
+  );
+  assert.equal(rechecked.status, 'passed', JSON.stringify(rechecked.cause));
+  assert.equal(JSON.parse(await fs.readFile(verdictFile, 'utf8')).cause, 'Lean build timeout.');
+  assert.equal(counted.dispatches, 1);
+  assert.equal(f.state.selected.verified?.at(-1)?.status, 'passed');
+});
+
+test('#179 W8o: a recheck that stops on the checker’s limits again leaves the next proof round to the model', {
+  skip: !toolchainRoot || process.platform !== 'linux',
+  timeout: 420_000,
+}, async (t) => {
+  if (!(await memoryScopeAvailable())) return t.skip('No systemd user manager can start a memory scope here.');
+  const { f, directory, counted, restore } = await memoryStoppedRound(t);
+  // The machine is no different: the recheck stops the same way, and the model writes the next round, whose own
+  // build then stops on the same limit and pauses.
+  let shown = f.shown.length;
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.match(f.shown.slice(shown).join('\n'), recheckLine);
+  const rechecked = JSON.parse(
+    await fs.readFile(path.join(directory, 'proof-1', 'checker-limits-recheck', 'checked.json'), 'utf8')
+  );
+  assert.deepEqual([rechecked.status, rechecked.cause], ['incomplete', memoryStop]);
+  assert.equal(counted.dispatches, 2);
+  const second = JSON.parse(await fs.readFile(path.join(directory, 'proof-2', 'checked.json'), 'utf8'));
+  assert.deepEqual([second.status, second.cause], ['incomplete', memoryStop]);
+  // With the memory back, round 1's final recheck stays as it was, and round 2's saved files are checked again.
+  restore();
+  shown = f.shown.length;
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  const text = f.shown.slice(shown).join('\n');
+  assert.doesNotMatch(text, recheckLine);
+  assert.match(
+    text,
+    /Proof attempt 2 stopped on this machine’s Lean checker limits, not on the proof\. Checking its saved files again\./
+  );
+  const passed = JSON.parse(
+    await fs.readFile(path.join(directory, 'proof-2', 'checker-limits-recheck', 'checked.json'), 'utf8')
+  );
+  assert.equal(passed.status, 'passed', JSON.stringify(passed.cause));
+  assert.equal(counted.dispatches, 2);
+  assert.equal(f.state.selected.verified?.at(-1)?.status, 'passed');
+});
+
 test('#179 W8i: a proof round finds the result’s own files staged in .result/, listed with their digests', {
   skip: !toolchainRoot,
   timeout: 180_000,
@@ -5261,6 +5460,41 @@ test('unknown usage on a safety stop reconciles the original receipt without res
   assert.deepEqual((await run()).receipt, restored.receipt);
   assert.equal(dispatched, 1);
   assert.equal(recovered, 1);
+});
+
+test('#179 W8o: a session that runs without its memory limit says so once in the run output, with why', async (t) => {
+  const f = await fixture(t);
+  const directory = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'phase-'));
+  const executor: Options['executor'] = (...args) => {
+    const native = f.options.executor(...args);
+    return {
+      ...native,
+      async dispatchLaunch(prepared, signal, events) {
+        await events?.({ kind: 'memory', failure: 'address' }, signal);
+        await events?.({ kind: 'memory', failure: 'address' }, signal);
+        return native.dispatchLaunch(prepared, signal, events);
+      },
+    };
+  };
+  const lines: string[] = [];
+  await runVerificationPhase(
+    { phase: 'statement', context: f.context },
+    f.lanes.statement,
+    {},
+    {
+      directory,
+      executor,
+      checkId: fixtureId(9),
+      contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+      remainingMicrousd: 10_000_000,
+      signal: t.signal,
+      report: async (message) => void lines.push(message),
+    }
+  );
+  assert.deepEqual(
+    lines.filter((line) => line.includes('memory limit')),
+    ['The statement session ' + memoryScopeNotice('address')]
+  );
 });
 
 test('V1: after a minimum spend, new paid work waits for the participant (asked, or paused with --yes)', async (t) => {

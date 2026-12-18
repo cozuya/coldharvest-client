@@ -36,6 +36,8 @@ import {
   replayRecord,
   verificationReplayTimeoutMs,
   verificationRunCopy,
+  buildLimitCause,
+  verificationProofBuildTimeoutMs,
 } from './verification-runner.ts';
 import {
   auditVerificationSource,
@@ -131,6 +133,19 @@ export type VerificationLocalResult = {
   compiledMismatch?: true;
   retryable?: true;
 };
+
+/**
+ * #179 W8o: a saved verdict that stopped on this machine's checker limits rather than on its proof: Lean could not
+ * start a thread, the build ran out of memory, or it ran out of the shorter time builds had before. Its saved files
+ * may be checked again.
+ */
+export function stoppedOnCheckerLimits(checked: VerificationLocalResult): boolean {
+  const build = checked.checker.build;
+  if (checked.status === 'passed' || checked.retryable || !build) return false;
+  if (buildLimitCause(build) !== null) return true;
+  const elapsed = checked.checker.elapsedMs;
+  return build.outcome === 'timeout' && typeof elapsed === 'number' && elapsed < verificationProofBuildTimeoutMs;
+}
 
 type CheckOptions = {
   leanPath: string;
@@ -991,6 +1006,8 @@ export async function checkVerificationProject(
     checker.warnings = build.outcome === 'exited' ? warnings : null;
     if (build.outputLimited) return fail('Lean build output exceeded the evidence bound.');
     if (verificationCommandRetryable(build)) return retry(verificationCommandStop('Lean build', build));
+    const limitCause = buildLimitCause(build);
+    if (limitCause) return fail(limitCause, 'incomplete');
     if (build.outcome !== 'exited') return fail('Lean build ' + build.outcome + '.', 'incomplete');
     if (build.exitCode !== 0 || warnings) return fail(warnings ? 'Lean build emitted warnings.' : 'Lean build failed.');
     if (!(await exact())) return fail('The Lean source snapshot changed during verification.');

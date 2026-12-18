@@ -1,3 +1,4 @@
+import type { MemoryScopeFailure } from './memory-scope.ts';
 import type { RuntimeCapabilities } from '@coldharvest/contracts/go-v1';
 import type { LiveProgress } from './live-progress.ts';
 // Provider execution is independent of the terminal and service transport. Full submitted inputs
@@ -877,7 +878,9 @@ export type ProviderEvent =
   | { kind: 'progress'; progress: LiveProgress }
   | { kind: 'stop'; reason: FailureKind }
   // Private provenance for the journal; workflow coordination never presents it.
-  | { kind: 'harness'; harness: HarnessProvenance };
+  | { kind: 'harness'; harness: HarnessProvenance }
+  // #179 W8o: a Linux computing session starts without its memory limit, and why; the run output says so once.
+  | { kind: 'memory'; failure: MemoryScopeFailure };
 /**
  * #67 H01: one model response the provider's safeguards stopped (Claude Code's `stop_reason: refusal`). The
  * category and explanation are the provider's own fixed labels, kept bounded; `continued` says whether the

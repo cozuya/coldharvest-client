@@ -8,9 +8,15 @@ import { promisify } from 'node:util';
 const execute = promisify(execFile);
 const mib = 1024 ** 2;
 const memoryLimit = Math.min(12 * 1024, Math.floor(totalmem() / (2 * mib))) * mib;
+/** #179 W8o: verify's build of a proof is held to the memory the publication build of the same project has. */
+export const verificationBuildMemoryBytes = memoryLimit;
 // The task controller counts Lake, every compiler process, and their runtime threads.
-// The CH-40 package could exhaust 32 tasks even with one Lean worker per process.
-export const publicationTaskLimit = 64;
+// The CH-40 package could exhaust 32 tasks even with one Lean worker per process. #179 W8o: Lean also starts about one
+// thread per kernel check still pending in a module, whatever LEAN_NUM_THREADS says: CH-55352's proof attempt 4 has
+// modules with 64 and 63 `decide +kernel` theorems, whose Lean processes reached 73 and 71 threads, so its reader
+// build lost both modules to "failed to create thread" at 64 tasks (verify's build, without this ceiling, peaked at
+// 122 with two Lean workers). Memory, not this ceiling, is the build's real limit; the ceiling only stops a runaway.
+export const publicationTaskLimit = 1024;
 // This quota covers project Lake outputs. Dependency overlays and /tmp consume separate cgroup-bounded memory.
 export const publicationScratchBytes = 2 * 1024 ** 3;
 // The reader shares its mount with directory metadata and a bounded 4 MiB result capture.
@@ -128,7 +134,14 @@ export async function closePublicationAuditScope(unit: string): Promise<boolean>
 
 export function publicationReplayScope(
   sandboxArgs: readonly string[],
-  build?: { mount: string; unit: string | undefined; project: string; packages: string; umask?: number },
+  build?: {
+    mount: string;
+    unit: string | undefined;
+    project: string;
+    packages: string;
+    timeoutMs: number;
+    umask?: number;
+  },
   audit?: PublicationAuditScope
 ) {
   const command =
@@ -172,7 +185,8 @@ export function publicationReplayScope(
               '--wait',
               '--pipe',
               '--service-type=exec',
-              '--property=RuntimeMaxSec=330',
+              // #179 W8o: 30 seconds past the build's own timeout, so the client's timer stops it, not systemd.
+              '--property=RuntimeMaxSec=' + (Math.ceil(build.timeoutMs / 1000) + 30),
               '--property=TemporaryFileSystem=' + build.mount + ':size=' + publicationScratchBytes + ',mode=0700',
             ]
           : ['--scope']),

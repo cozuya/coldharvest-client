@@ -16,6 +16,7 @@ import {
   closePublicationAuditScope,
   publicationBuildBytes,
   publicationReplayScope,
+  verificationBuildMemoryBytes,
   verificationPackageOverlay,
 } from './publish/replay-limits.ts';
 import { verificationDependencies } from './verification-pins.ts';
@@ -112,6 +113,32 @@ export function verificationAuditOutput(run: VerificationCommandRun) {
 
 export function verificationCommandRetryable(run: VerificationCommandRun): boolean {
   return !run.outputLimited && (run.outcome === 'interrupted' || run.outcome === 'unavailable');
+}
+
+const threadFailure = /failed to create thread: Resource temporarily unavailable/u;
+/** #179 W8o: Lean aborted because it could not start a thread (Lake reports a module's stderr in its own output). */
+export function leanThreadFailure(run: VerificationCommandRun) {
+  return threadFailure.test(run.stdout) || threadFailure.test(run.stderr);
+}
+
+/**
+ * #179 W8o: a build stopped by this machine's checker rather than by its proof: a Lean process that could not start
+ * a thread, or one stopped for memory (by the build's scope, Lake then reports exit code 137, or by a per-process
+ * limit). Said as such, never returned to the model as a proof failure.
+ */
+export function buildLimitCause(run: VerificationCommandRun | null): string | null {
+  // A build that finished cleanly stopped on nothing, whatever its messages quote.
+  if (!run || (run.outcome === 'exited' && run.exitCode === 0)) return null;
+  if (leanThreadFailure(run))
+    return 'Lean could not start a worker thread during the build: a limit of this machine’s checker, not a proof problem.';
+  if (
+    run.outcome === 'oom' ||
+    // Lake's report of a Lean process the kernel stopped, and Lean's own allocation failures where per-process limits
+    // still apply.
+    /\bexited with code 137\b|INTERNAL PANIC: out of memory|std::bad_alloc/u.test(run.stdout + '\n' + run.stderr)
+  )
+    return 'The Lean build ran out of memory on this machine: a local resource limit, not a proof problem.';
+  return null;
 }
 
 export function verificationCommandStop(phase: string, run: VerificationCommandRun) {
@@ -217,7 +244,17 @@ const auditLeanPath = [
   '/work/.lake/build/lib/lean',
 ].join(':');
 const commandLimit = 1024 * 1024;
+/** A drafted statement's build, and the statement check's own limit. */
 export const verificationBuildTimeoutMs = 5 * 60_000;
+/**
+ * #179 W8o: the build of a proof, when it is checked and when its package is read for publication. CH-55352's proof
+ * attempt 4 (87 files) was stopped at the earlier 5 minutes with 9,119 of 9,128 Lake jobs done and about 15 project
+ * modules still to build, which needed 10 to 12 minutes at the rate observed. It is the only build the owner's saved
+ * checks show stopped by time; whole checks there (build, audit and replay) took up to 1,696,754 ms. A copy of that
+ * project, built on an idle PC under these limits: verify's build in 475,932 ms and the publication reader build, with
+ * one Lean worker, in 711,959 ms, which leaves 30 minutes about 2.5 times the slower.
+ */
+export const verificationProofBuildTimeoutMs = 30 * 60_000;
 /** The kernel replay's limit, shared by all of a project's modules (as the publication reader shares it). */
 export const verificationReplayTimeoutMs = 60 * 60_000;
 /**
@@ -237,12 +274,13 @@ const limits = {
   // modules alone take far less (V2).
   replay: verificationReplayTimeoutMs,
   publication: 60 * 60_000,
-  readerBuild: 5 * 60_000,
+  readerBuild: verificationProofBuildTimeoutMs,
 } as const;
 
 /** A Lean command's time limit: the publication declaration audit has its own (`publicationAuditTimeoutMs`). */
 export function leanActionTimeoutMs(action: LeanAction, forPublication: boolean): number {
   if (action.kind === 'signature' || action.kind === 'replay') return action.timeoutMs ?? limits[action.kind];
+  if (action.kind === 'build' && !action.draft) return verificationProofBuildTimeoutMs;
   if (action.kind === 'inspect' && forPublication && !action.draft) return publicationAuditTimeoutMs;
   return limits[action.kind];
 }
@@ -316,6 +354,31 @@ function commandFor(action: LeanAction, forPublication: boolean): string[] {
         ].join('\n'),
       ];
   }
+}
+
+/**
+ * The per-process limits of a sandboxed Lean command. #179 W8o: a build held to its memory by a scope has no address
+ * or data limit, which would count every thread's 256 MiB stack reservation.
+ */
+/**
+ * #179 W8o: the memory of a verify proof build's scope, the publication build's limit. Only a test changes it, to stop
+ * one small build on a real limit.
+ */
+export const verificationBuildScope = { memoryBytes: verificationBuildMemoryBytes };
+
+export function verificationProcessLimits(memoryScoped: boolean, addressLimitBytes: number): string[] {
+  return [
+    ...(memoryScoped
+      ? []
+      : [
+          '--as=' + addressLimitBytes,
+          // The limit counts reserved private memory, including the 256 MiB thread stacks: an audit
+          // with a heavy native computation reserved 8.3 GiB and a fresh full-Mathlib replay 8.7 GB.
+          '--data=' + 16 * 1024 ** 3,
+        ]),
+    '--core=0',
+    '--fsize=' + 2 * 1024 ** 3,
+  ];
 }
 
 export async function runVerificationSandbox(
@@ -568,22 +631,26 @@ export async function runVerificationSandbox(
     ];
     if (signal.aborted) return interrupted;
     if (readerBuild) buildMount = await publicationBuildMount();
+    // #179 W8o: a build is held to its memory by a scope, not by per-process address and data limits. Those count
+    // every thread's 256 MiB stack reservation, and Lean starts threads beyond LEAN_NUM_THREADS: CH-55352's proof
+    // attempt 4 lost the two modules with the most kernel decisions (64 and 38) to "failed to create thread" under
+    // the 16 GiB data limit, while the proof session had built them. Where no scope can be started, a verify build
+    // keeps the per-process limits, and so does a drafted statement's single-file build, whose failure is the draft's.
+    // The publication builds always run in their own memory scope, so they have neither limit.
+    const scopedBuild =
+      action.kind === 'build' && !action.draft && !limitPublicationResources && (await memoryScopeAvailable());
     const sandboxArgs = [
       ...mounts,
       '--',
       '/usr/bin/prlimit',
-      '--as=' + addressLimitBytes,
-      // The limit counts reserved private memory, including the 256 MiB thread stacks: an audit
-      // with a heavy native computation reserved 8.3 GiB and a fresh full-Mathlib replay 8.7 GB.
-      '--data=' + 16 * 1024 ** 3,
-      '--core=0',
-      '--fsize=' + 2 * 1024 ** 3,
+      ...verificationProcessLimits(scopedBuild || publication || readerBuild, addressLimitBytes),
       '--',
       ...args,
     ];
     // V2: the kernel replay is held to the same memory limit as a proof session's commands.
-    const replayLimit =
-      action.kind === 'replay' && !limitPublicationResources && (await memoryScopeAvailable())
+    const scopeLimit = scopedBuild
+      ? verificationBuildScope.memoryBytes
+      : action.kind === 'replay' && !limitPublicationResources && (await memoryScopeAvailable())
         ? sessionMemoryBytes()
         : undefined;
     const checked = await run({
@@ -595,6 +662,7 @@ export async function runVerificationSandbox(
                   ...buildMount,
                   project,
                   packages: toolchain.packages,
+                  timeoutMs: leanActionTimeoutMs(action, limitPublicationResources),
                   ...(verificationBuild && { umask: process.umask() }),
                 }
               : undefined,
@@ -607,13 +675,13 @@ export async function runVerificationSandbox(
               PATH: '/usr/bin:/bin',
               LANG: 'C',
               // systemd-run reaches the user manager as the availability probe did.
-              ...(replayLimit && process.env.XDG_RUNTIME_DIR && { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR }),
-              ...(replayLimit &&
+              ...(scopeLimit && process.env.XDG_RUNTIME_DIR && { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR }),
+              ...(scopeLimit &&
                 process.env.DBUS_SESSION_BUS_ADDRESS && {
                   DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
                 }),
             },
-            ...(replayLimit && { memoryLimitBytes: replayLimit }),
+            ...(scopeLimit && { memoryLimitBytes: scopeLimit }),
           }),
       cwd: project,
     });

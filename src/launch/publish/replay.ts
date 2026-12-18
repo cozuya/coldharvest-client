@@ -16,7 +16,7 @@ import {
   type VerificationInstallPlan,
   type VerificationToolchain,
 } from '../verification-toolchain.ts';
-import { checkPublicationReplayLimits } from './replay-limits.ts';
+import { checkPublicationReplayLimits, publicationTaskLimit } from './replay-limits.ts';
 
 export async function publicationReplayToolchain(
   toolchainRoot: string,
@@ -176,7 +176,8 @@ export function publicationReplayStop(replay: VerificationLocalResult): string {
         : audit.diskLimit === 'growth'
           ? 'The Lean declaration audit stopped: more than 2 GiB was written to this disk while it ran, often by another program (for example another coldharvest run). Retry publication once that has finished.'
           : 'The Lean declaration audit exceeded the available scratch space.';
-    if (limits.includes('tasks')) return 'The Lean declaration audit hit the publication scope’s 64-task limit.';
+    if (limits.includes('tasks'))
+      return 'The Lean declaration audit hit the publication scope’s ' + publicationTaskLimit + '-task limit.';
     if (limits.includes('time'))
       return 'The Lean declaration audit timed out. Retry publication when the machine is less busy.';
     if (audit.kernelOomKillObserved)

@@ -44,6 +44,7 @@ import {
   VerificationDraftError,
   refusedOnlyForModuleForm,
   refusedByEarlierTypeMatch,
+  stoppedOnCheckerLimits,
   verificationAuditFormat,
   withNamedDrift,
   type VerificationLocalResult,
@@ -78,7 +79,7 @@ import {
   executionLeftEvidence,
 } from './verification-phase.ts';
 import { verificationPinFilesFor } from './verification-pins.ts';
-import { verificationUnavailableReason } from './verification-runner.ts';
+import { buildLimitCause, verificationUnavailableReason } from './verification-runner.ts';
 import {
   assertVerificationSourceInventory,
   auditVerificationSource,
@@ -417,6 +418,7 @@ export async function approvedTypeRepresentation(
 
 export const moduleFormRecheck = 'module-form-recheck';
 export const typeMatchRecheck = 'type-match-recheck';
+export const checkerLimitsRecheck = 'checker-limits-recheck';
 
 const moduleStatementFile = 'module-statement.json';
 const auxiliaryProofsSchema = z.strictObject({
@@ -1357,6 +1359,32 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         checked = savedTypeMatch;
       }
     }
+    // #179 W8o: a round whose check stopped on this machine's checker limits, not on its proof (CH-55352's attempt 4:
+    // Lean could not start a thread, and the build ran out of its earlier 5 minutes), is checked again from its saved
+    // files: no provider round and no new spend. As above, its verdict is kept beside the first, a saved verdict is
+    // final, and only while no later round has begun or been prepared.
+    let limitsRoot: string | null = null;
+    if (checked && !checked.retryable && checked.status !== 'passed') {
+      const root = path.join(round, checkerLimitsRecheck);
+      const savedLimits = await readVerificationRound(root, executionId, projectSha256);
+      if (savedLimits && !savedLimits.retryable) {
+        verdictRoot = limitsRoot = root;
+        checked = savedLimits;
+      } else if (
+        stoppedOnCheckerLimits(checked) &&
+        !(await laterRoundBegun(directory, number)) &&
+        !(await nextRoundPrepared(directory, number))
+      ) {
+        verdictRoot = limitsRoot = root;
+        await privateDirectory(verdictRoot, true);
+        await ui.line(
+          'Proof attempt ' +
+            number +
+            ' stopped on this machine’s Lean checker limits, not on the proof. Checking its saved files again.'
+        );
+        checked = savedLimits;
+      }
+    }
     if (!checked || checked.retryable) {
       const checkStarted = performance.now();
       const reference = await referenceTables();
@@ -1432,6 +1460,17 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       }
       cap = spend;
     }
+    // #179 W8o: a build this machine's checker stopped is not sent back to the model, nor delivered as the check's
+    // result: the round pauses with its files saved, and verify again checks them once more (above). A recheck that
+    // stops the same way leaves the next round to the model, and a later round begun or prepared goes on as it was.
+    const limitCause = buildLimitCause(checked.checker.build);
+    if (
+      limitCause !== null &&
+      verdictRoot !== limitsRoot &&
+      !(await laterRoundBegun(directory, number)) &&
+      !(await nextRoundPrepared(directory, number))
+    )
+      return reportSaved(options, limitCause + ' Run verify again to check the saved proof again.');
     if (phase.interrupted && checked.status !== 'passed') continue;
     if (
       checked.status === 'passed' ||

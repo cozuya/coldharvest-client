@@ -19,6 +19,7 @@ import {
   leanModuleHeader,
   VerificationDraftError,
   VerificationDisplayLimitError,
+  stoppedOnCheckerLimits,
   type VerificationLocalResult,
 } from '../src/launch/verification-checker.ts';
 import {
@@ -35,8 +36,16 @@ import {
   processReason,
   leanActionTimeoutMs,
   publicationAuditTimeoutMs,
+  buildLimitCause,
+  verificationBuildTimeoutMs,
+  verificationProcessLimits,
+  verificationProofBuildTimeoutMs,
   type LeanAction,
+  type VerificationCommandRun,
 } from '../src/launch/verification-runner.ts';
+import { publicationReplayScope } from '../src/launch/publish/replay-limits.ts';
+import { latestRecheck } from '../src/launch/publish/evidence.ts';
+import { checkerLimitsRecheck, moduleFormRecheck, typeMatchRecheck } from '../src/launch/verification-proof.ts';
 import {
   assertVerificationSourceInventory,
   auditVerificationSource,
@@ -1501,4 +1510,140 @@ test('CH-55532: the publication export audit has its own 30-minute limit; verify
   assert.equal(leanActionTimeoutMs({ ...inspect, draft: true } as LeanAction, true), 10 * 60_000);
   assert.equal(leanActionTimeoutMs({ kind: 'export', declarations: [] }, true), 10 * 60_000);
   assert.equal(leanActionTimeoutMs({ kind: 'replay', modules: [], timeoutMs: 5 }, true), 5);
+});
+
+test('#179 W8o: a proof build has 30 minutes, as does the publication reader build; a drafted statement keeps 5', () => {
+  assert.equal(verificationBuildTimeoutMs, 5 * 60_000);
+  assert.equal(verificationProofBuildTimeoutMs, 30 * 60_000);
+  assert.equal(leanActionTimeoutMs({ kind: 'build', draft: false }, false), verificationProofBuildTimeoutMs);
+  assert.equal(leanActionTimeoutMs({ kind: 'build', draft: true }, false), verificationBuildTimeoutMs);
+  assert.equal(leanActionTimeoutMs({ kind: 'readerBuild' }, true), verificationProofBuildTimeoutMs);
+  assert.equal(leanActionTimeoutMs({ kind: 'publication' }, true), 60 * 60_000);
+});
+
+test('#179 W8o: publication reads a round’s latest recheck: after the checker’s limits, then type match, then module form', async () => {
+  const saved = new Map<string, string>();
+  const bound = async (directory: string) => saved.get(directory) ?? null;
+  const round = '/journal/proof-3';
+  assert.deepEqual(await latestRecheck(round, bound), { recheck: round, rechecked: null });
+  for (const [name, verdict] of [
+    [moduleFormRecheck, 'module form'],
+    [typeMatchRecheck, 'type match'],
+    // A recheck that stopped on this machine's limits was checked again after it, and that verdict is the round's.
+    [checkerLimitsRecheck, 'after the limits'],
+  ] as const) {
+    saved.set(path.join(round, name), verdict);
+    assert.deepEqual(await latestRecheck(round, bound), { recheck: path.join(round, name), rechecked: verdict });
+  }
+});
+
+test('#179 W8o: the service holding the independent build’s mount outlives the build’s own 30 minutes', () => {
+  const { args } = publicationReplayScope(['--unshare-all'], {
+    mount: '/run/user/1000/coldharvest-build-x',
+    unit: 'coldharvest-build-x.service',
+    project: '/work',
+    packages: '/packages',
+    timeoutMs: leanActionTimeoutMs({ kind: 'readerBuild' }, true),
+  });
+  assert.ok(args.includes('--property=RuntimeMaxSec=1830'), args.join(' '));
+  // Room for Lean's thread per pending kernel check: attempt 4's reader build lost two modules at 64 tasks.
+  assert.ok(args.includes('--property=TasksMax=1024'), args.join(' '));
+});
+
+test('#179 W8o: a build held by a memory scope has no per-process address or data limit; elsewhere both stay', () => {
+  const gib = 1024 ** 3;
+  assert.deepEqual(verificationProcessLimits(true, 32 * gib), ['--core=0', '--fsize=' + 2 * gib]);
+  assert.deepEqual(verificationProcessLimits(false, 32 * gib), [
+    '--as=' + 32 * gib,
+    '--data=' + 16 * gib,
+    '--core=0',
+    '--fsize=' + 2 * gib,
+  ]);
+});
+
+// Shape only: what Lake printed for a module whose Lean could not start a thread (CH-55352's proof attempt 4).
+const threadAbort = [
+  '✔ [9098/9128] Built Proof.Small (11s)',
+  '✖ [9099/9128] Building Proof.Big (2.0s)',
+  'info: stderr:',
+  'libc++abi: terminating due to uncaught exception of type lean::exception: failed to create thread: Resource temporarily unavailable',
+  'error: Lean exited with code 134',
+].join('\n');
+const leanBuild = (stdout: string, outcome: VerificationCommandRun['outcome'] = 'exited'): VerificationCommandRun => ({
+  args: ['/lean/bin/lake', '--no-ansi', '--no-cache', '--wfail', 'build'],
+  stdout,
+  stderr: '',
+  outcome,
+  exitCode: outcome === 'exited' ? 1 : null,
+  outputLimited: false,
+});
+
+test('#179 W8o: a build the checker stopped (no thread, or out of memory) says so as a limit of this machine', () => {
+  const thread =
+    'Lean could not start a worker thread during the build: a limit of this machine’s checker, not a proof problem.';
+  const memory = 'The Lean build ran out of memory on this machine: a local resource limit, not a proof problem.';
+  assert.equal(buildLimitCause(leanBuild(threadAbort)), thread);
+  // The thread failure is the cause even when the build then ran out of time, as attempt 4's did.
+  assert.equal(buildLimitCause(leanBuild(threadAbort, 'timeout')), thread);
+  assert.equal(buildLimitCause({ ...leanBuild(''), stderr: threadAbort }), thread);
+  assert.equal(buildLimitCause(leanBuild('', 'oom')), memory);
+  // Inside the build's scope the kernel stops one Lean process, and Lake reports its status.
+  assert.equal(
+    buildLimitCause(leanBuild('✖ [3/9] Building Proof.Big (40s)\nerror: Lean exited with code 137')),
+    memory
+  );
+  // Lean's own allocation failure under a per-process limit, as Lake prints it.
+  assert.equal(
+    buildLimitCause(
+      leanBuild('✖ [3/9] Building Proof.Big (40s)\nINTERNAL PANIC: out of memory\nerror: Lean exited with code 1')
+    ),
+    memory
+  );
+  assert.equal(
+    buildLimitCause(leanBuild('uncaught exception: std::bad_alloc\nerror: Lean exited with code 134')),
+    memory
+  );
+  for (const ordinary of [
+    leanBuild('error: Proof.lean:3:2: unsolved goals'),
+    leanBuild('error: Lean exited with code 1'),
+    leanBuild('', 'timeout'),
+    // A build that finished cleanly, whatever a message quotes.
+    { ...leanBuild('info: Proof.lean:1:0: "failed to create thread: Resource temporarily unavailable"'), exitCode: 0 },
+    { ...leanBuild('info: Proof.lean:1:0: "Lean exited with code 137"'), exitCode: 0 },
+  ])
+    assert.equal(buildLimitCause(ordinary), null, ordinary.stdout || ordinary.outcome);
+  assert.equal(buildLimitCause(null), null);
+});
+
+test('#179 W8o: a saved verdict stopped by this machine’s checker limits may be checked again; a proof’s own failure may not', () => {
+  const verdict = (build: VerificationCommandRun | null, elapsedMs: number | null, extra: object = {}) =>
+    ({
+      status: 'incomplete',
+      cause: 'Lean build timeout.',
+      checker: { build, elapsedMs },
+      ...extra,
+    }) as never as VerificationLocalResult;
+  // Attempt 4: out of the earlier 5 minutes, with two modules lost to the thread limit.
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild(threadAbort, 'timeout'), 300_276)), true);
+  // Out of the earlier time alone.
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild('', 'timeout'), 300_276)), true);
+  // Out of today's 30 minutes: the build is the proof's own, and the model may make it faster.
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild('', 'timeout'), 1_800_412)), false);
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild('', 'timeout'), null)), false);
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild(threadAbort), 41_000, { status: 'failed' })), true);
+  assert.equal(
+    stoppedOnCheckerLimits(verdict(leanBuild('error: unsolved goals'), 41_000, { status: 'failed' })),
+    false
+  );
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild(threadAbort), 41_000, { status: 'passed' })), false);
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild(threadAbort), 41_000, { retryable: true })), false);
+  assert.equal(stoppedOnCheckerLimits(verdict(null, null)), false);
+  // Out of memory, as the kernel or the build's scope reports it.
+  assert.equal(stoppedOnCheckerLimits(verdict(leanBuild('', 'oom'), 41_000)), true);
+  assert.equal(
+    stoppedOnCheckerLimits(
+      verdict(leanBuild('✖ [3/9] Building Proof.Big (40s)\nerror: Lean exited with code 137'), 41_000)
+    ),
+    true
+  );
 });

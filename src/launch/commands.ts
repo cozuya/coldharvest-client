@@ -37,6 +37,7 @@ import * as fs from 'node:fs/promises';
 import { providerNames as sharedProviderNames } from '../ui/names.ts';
 import path from 'node:path';
 import os from 'node:os';
+import { memoryScopeNotice } from '../providers/memory-scope.ts';
 import { checkMacSolveJob } from '../providers/codex-sandbox.ts';
 import {
   isWsl1Kernel,
@@ -4646,6 +4647,14 @@ async function launchOnce(
       if (event.event.kind === 'source') {
         const source = event.event.source;
         show(() => progress.source(source));
+        return;
+      }
+      // #179 W8o: a computing session that runs without its memory limit, said once per run with why.
+      if (event.event.kind === 'provider' && event.event.event.kind === 'memory') {
+        if (!reported.has('memory')) {
+          reported.add('memory');
+          say(`${who} · ${memoryScopeNotice(event.event.event.failure)}`);
+        }
         return;
       }
       // Client #41: what a running provider is doing, in its lane and the line under the lanes. Display only.

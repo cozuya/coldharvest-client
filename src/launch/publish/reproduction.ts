@@ -304,7 +304,7 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="lean-publication-") as bui
         confined(base + [
             "--bind", build, "/work/.lake", "--overlay-src", str(packages), "--tmp-overlay", "/work/.lake/packages", *libraries_ro,
             "--", "/lean/bin/lake", "--no-ansi", "--no-cache", "--wfail", "build",
-        ], 300)
+        ], 1800)
     if not Path(build, "build/lib/lean/Verification.olean").is_file():
         raise SystemExit("Missing Verification.olean after build")
     compiled = Path(build, "build/lib/lean")
@@ -610,6 +610,6 @@ Bubblewrap runs the build and kernel replay offline with the pinned toolchain, c
 
 - Lake outputs, directory metadata and bounded result capture share the 2 GiB mount. A publisher rebuilding locally reserves 8 MiB for overhead and can reuse the original passing verification.
 - Dependency bookkeeping and temporary files use separate memory-backed filesystems outside the output quota. Their memory counts toward the phase limit.
-- Each phase runs in a systemd scope with up to 64 tasks, no swap and the smaller of 12 GiB or half of physical memory.
-- The build has 5 minutes, theorem lookup and export each have 10 minutes, and kernel replay has 60 minutes.
+- Each phase runs in a systemd scope with up to ${publicationTaskLimit} tasks, no swap and the smaller of 12 GiB or half of physical memory.
+- The build has 30 minutes, theorem lookup and export each have 10 minutes, and kernel replay has 60 minutes.
 `;

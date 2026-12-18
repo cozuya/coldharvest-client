@@ -2,6 +2,7 @@
 // tool arguments, session identities or prompts. Durable Clack output suspends it.
 // Rows follow Clack's guide: a running step leads with the spinner frame, every other row with the
 // guide bar. Ctrl+C reaches the process as SIGINT because nothing here touches the input.
+import { memoryScopeNotice } from '../providers/memory-scope.ts';
 import { styleText } from 'node:util';
 import { S_BAR, unicode } from '@clack/prompts';
 import type { OutputStream } from '../context.ts';
@@ -157,6 +158,9 @@ export class StatusBoard {
       row.effectiveEffort = event.identity.effectiveEffort;
       return `${providerNames[task.model.provider]}: effective model ${reportedModel(row)}, effort ${reportedEffort(row.effectiveEffort)}.`;
     }
+    // #179 W8o: a computing session without its memory limit says so, with why.
+    if (event.kind === 'memory')
+      return `${providerNames[task.model.provider]}: ${row.role} ${memoryScopeNotice(event.failure)}`;
     const state =
       event.kind === 'stop'
         ? `stopped (${providerFailure(event.reason, undefined, task.profile)})`

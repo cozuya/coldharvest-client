@@ -980,8 +980,12 @@ On Linux a computing session (Codex or Claude Code) runs in a systemd user scope
 harness and every sandbox command it starts share one memory limit: 8 GiB, or half of
 physical memory where that is lower, with no swap. A command stopped at the limit ends
 with status 137, and `check-lean.sh` says Lean was stopped, most likely for memory. The scope's OOM policy
-is `continue`, so the session outlives the command (systemd before 253 has no such policy and does not stop it). Without a systemd
-user manager whose memory controller is delegated, sessions run without this limit.
+is `continue`, so the session outlives the command (systemd before 253 has no such policy and does not stop it). The
+manager is reached at the environment's `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS`. A login that sets neither, such as
+Tailscale SSH, which skips PAM and logind, is reached at `/run/user/<uid>` when that is a directory owned by the user with the
+user's bus socket in it. Only `systemd-run` gets that address; the session's environment is unchanged. Without a systemd user
+manager whose memory controller is delegated, sessions run without this limit, and the run output says so once, with the
+reason. A probe that found no manager is asked again at the next session, except at an address whose manager did not answer within 10 seconds: that address is not asked again for 10 minutes, so a kernel replay's per-module commands do not each wait for it, and each session meanwhile still says it runs without its limit.
 
 The checker uses Bubblewrap and `prlimit` on Linux. It builds the exact staged
 sources with a generated Lake configuration and the locked Mathlib cache. The compiler
@@ -1003,6 +1007,19 @@ parts only for a source that starts with `module`: `leanchecker` reads every par
 audit's importer reads them only for a module-system file. The replay of all modules runs within 60 minutes and,
 on Linux, the same memory limit as a computing session. A replay that runs out of time or memory is
 `incomplete`, and one stopped for memory says so as a local limit.
+
+A proof's build has 30 minutes; a drafted statement's build keeps 5. On Linux the build runs in a systemd user scope
+with the publication build's memory limit (half of physical memory up to 12 GiB, no swap) and no per-process address
+or data limit: those counted every Lean thread's 256 MiB stack reservation, and Lean starts threads beyond
+`LEAN_NUM_THREADS`, so CH-55352's proof attempt 4 lost the two modules with the most kernel decisions to `failed to
+create thread` under the earlier 16 GiB data limit. Where no scope can be started, and for a drafted statement's
+build, the build keeps the 32 GiB address and 16 GiB data limits per process. The publication and independent builds
+run in their own memory scope and have neither. A build that Lean could not give a thread, or that ran out of memory,
+is `incomplete` with a cause that says it is a limit of this machine. The attempt is not sent back to the model, and
+verify stops there with the check paused, not delivered. Running verify again checks that round's saved files again
+without a provider round or new spend, as it does for a round whose build ran out of the earlier 5 minutes
+(`checker-limits-recheck`, beside the first verdict; publication reads it from there). The recheck runs once, and only
+while no later round has begun or been prepared; a recheck that stops the same way leaves the next round to the model.
 
 `Verification.lean` imports every checked project module. It includes a
 Mathlib-level theorem definitionally equal to the main type, using only Lean,
@@ -2440,7 +2457,7 @@ The installed publication test accepts a dedicated private 2 GiB fixture mount v
 
 The publication declaration audit (declaration types and transitive axioms, and the roots the proof export starts from) has a 30-minute limit: CH-55532's eight-module Mathlib proof took about 8–8.5 minutes on an idle PC and was stopped at the earlier 10-minute limit under other load. Verify's declaration audit keeps 10 minutes.
 
-The packaged and independent builds use one Lean worker per process. Both replay paths run under a 64-task ceiling, a memory limit of half the host
+The packaged and independent builds use one Lean worker per process and have 30 minutes; the systemd service that holds the independent build's temporary mount allows 30 seconds more. Both replay paths run under a 1024-task ceiling (Lean starts about one thread per kernel check pending in a module: CH-55352's proof attempt 4 lost two modules to `failed to create thread` at the earlier 64), a memory limit of half the host
 memory up to 12 GiB, and zero swap. Project Lake outputs have a separate 2 GiB filesystem quota. The publisher reserves 8 MiB of it for reader overhead. It audits and exports the compiled library retained from that same build. The private build uses Python 3 and a systemd user service for the temporary mount, or an existing dedicated private 2 GiB tmpfs supplied through `PUBLICATION_BUILD_TMPFS`. Dependency overlays and process temporary files use memory outside that filesystem and count toward the phase memory limit. The public verification receipt carries the frozen representation and
 rendering markers when present. A replay failure stops before GitHub creation. Bounded compiler and script
 output from a failed check is saved beside the private execution history. Only the short failure reason and

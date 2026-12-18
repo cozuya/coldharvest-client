@@ -60,6 +60,7 @@ import {
 import { readVerificationJson } from '../verification-phase.ts';
 import {
   convertedApprovalInventory,
+  checkerLimitsRecheck,
   moduleFormRecheck,
   typeMatchRecheck,
   readModuleStatement,
@@ -795,6 +796,20 @@ export async function publicationExclusions(
 export const solvedElsewhere =
   'This attempt was solved on another machine. Publishing scans for its solve’s private inputs, which only that machine has a record of, so it cannot be published from this one.';
 
+/**
+ * The verdict a round was last checked again to, beside its first. Verify checks a round again for the module-form
+ * table, then for the corrected type match, then after this machine's checker stopped a build (#179 W8o), each from the
+ * verdict before it: the latest one saved is the round's verdict.
+ */
+export async function latestRecheck<T>(round: string, bound: (directory: string) => Promise<T | null>) {
+  for (const name of [checkerLimitsRecheck, typeMatchRecheck, moduleFormRecheck]) {
+    const recheck = path.join(round, name);
+    const rechecked = await bound(recheck);
+    if (rechecked) return { recheck, rechecked };
+  }
+  return { recheck: round, rechecked: null };
+}
+
 export async function publicationEvidence(options: EvidenceOptions) {
   const { entry, selection, session, transfer, workflow, signal } = options;
   const selector = options.attemptSelector ?? selection.attemptId;
@@ -992,13 +1007,11 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const actualSha256 = verificationSha256(canonicalTransportJson(verificationInventory(actual)));
   const bound = (directory: string) => readBoundRound(directory, roundExecutionId!, actualSha256).catch(() => null);
   // V3: a round checked again against the module-form table keeps its passing verdict beside the first, and so does a
-  // round checked again after an earlier audit's restatement comparison (CH-55532).
-  let recheck = path.join(finalRound, typeMatchRecheck);
-  let rechecked = finalExecution ? await bound(recheck) : null;
-  if (!rechecked) {
-    recheck = path.join(finalRound, moduleFormRecheck);
-    rechecked = finalExecution ? await bound(recheck) : null;
-  }
+  // round checked again after an earlier audit's restatement comparison (CH-55532), or after this machine's checker
+  // stopped its build (#179 W8o).
+  const { recheck, rechecked } = finalExecution
+    ? await latestRecheck(finalRound, bound)
+    : { recheck: finalRound, rechecked: null };
   const round = rechecked ?? (roundExecutionId ? await bound(finalRound) : null);
   // V3: a proof held to the client's module-form table (not the frozen one) carries that derivation, so the package's
   // reader compares exactly with it. Unknown when the round is unreadable, so carried then too when one exists.

@@ -25,6 +25,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import { publishImmutable, settlePublishedFile } from '../persistence/atomic-file.ts';
 import { hasSettledNativeControl } from '../providers/native-control.ts';
+import { memoryScopeNotice } from '../providers/memory-scope.ts';
 import { capturedUsageMatchesExecution } from '../providers/usage-ledger.ts';
 import { recoverCaptures } from '../providers/receipt.ts';
 import { restoreRuntimeUser } from '../providers/runtime-capabilities.ts';
@@ -905,12 +906,21 @@ async function runVerificationPhaseOnce(
           preparingProof = false;
           submittedUncertain = true;
           let lastCalls = 0;
+          let memorySaid = false;
           dispatchStart = performance.now();
           returned = await executor.dispatchLaunch(
             prepared,
             signal,
             options.report
               ? async (event) => {
+                  // #179 W8o: a session that runs without its memory limit says so once, with why.
+                  if (event.kind === 'memory') {
+                    if (!memorySaid) {
+                      memorySaid = true;
+                      await options.report!('The ' + input.phase + ' session ' + memoryScopeNotice(event.failure));
+                    }
+                    return;
+                  }
                   if (event.kind === 'activity' && event.toolCalls >= lastCalls + 10) {
                     lastCalls = event.toolCalls;
                     await options.report!(input.phase + ' phase active · ' + lastCalls + ' tool calls');

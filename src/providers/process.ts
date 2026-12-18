@@ -1,15 +1,26 @@
 // One bounded, shell-free POSIX process group. No native stdout/stderr is printed to the terminal.
-import { memoryScoped } from './memory-scope.ts';
+import { memoryScopedFor } from './memory-scope.ts';
 import { writeCredentialFingerprint } from './credential-fingerprint.ts';
 import { containsEncodedText } from './private-text.ts';
 import { type Writable } from 'node:stream';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants as fsConstants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { ProviderError, providerLimits, type FailureKind } from './types.ts';
+
+function executable(binary: string) {
+  if (!path.isAbsolute(binary)) return true;
+  try {
+    accessSync(binary, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // Best-effort provenance of the executable the supervisor will spawn: the same PATH lookup,
 // recorded privately. It never selects, pins or rejects a native version.
@@ -221,9 +232,10 @@ export class NativeProcess {
     );
     let command = [options.binary, ...options.args];
     // `systemd-run --scope` executes the command in place: the supervisor's child, its process group and pipes
-    // are unchanged.
-    if (process.platform === 'linux' && options.memoryLimitBytes)
-      command = memoryScoped(command, options.memoryLimitBytes);
+    // are unchanged. #179 W8o: a binary already gone is not handed to a scope; the supervisor's spawn refuses it
+    // before anything runs, as it does unscoped.
+    if (process.platform === 'linux' && options.memoryLimitBytes && executable(options.binary))
+      command = memoryScopedFor(command, options.memoryLimitBytes, options.env);
     if (process.platform === 'darwin' && options.solveDirectory) {
       this.jobReceipt = path.join(options.solveDirectory, 'macos-job-' + randomUUID() + '.stopped');
       command = [
