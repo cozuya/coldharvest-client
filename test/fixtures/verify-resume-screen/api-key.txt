@@ -1,0 +1,38 @@
+--- paused (--yes)
+CH-40 · A synthetic equality · 2026-01-01 · Solved as stated
+Lean checks the formal proof. A model compares the statement with the solve’s claim about the original problem.
+◒ Estimating the verification budget…
+◇ Estimate ready · OpenAI
+Estimate details (1 possible blocker): <root>/verify-before-observations/estimate-details-<id>.json
+┌ A synthetic equality
+│ Formalizer: OpenAI (subscription)
+│ Reviewer: Anthropic (API key)
+│ Informal proof: none archived for this result
+│ Independent statement review uses Anthropic with an API key. Review usage can incur charges on that key.
+│ Estimate: 3–7 min
+Stops at $50.00 of your API key (subscription use counts at API prices). A session already running can go past it.
+Verification paused at its $50.00 stop on your API key.
+Run verify interactively to continue or publish the saved incomplete check.
+Saved verification: <root>/verify-before-observations
+--- resumed
+? Verify which attempt? [CH-40 · A synthetic equality · 2026-01-01] → CH-40 · A synthetic equality · 2026-01-01
+Lean checks the formal proof. A model compares the statement with the solve’s claim about the original problem.
+┌ Verification saved after the estimate
+│ Continuing keeps the original providers · OpenAI (subscription) and Anthropic (API key)
+? Continue the saved verification of CH-40? [Continue where you left off | Send the saved work as an incomplete check | Set this check aside and start a new one | Cancel] → Continue where you left off
+◒ Restoring the saved verification…
+◇ Restored 1 saved phase
+◒ Estimating the verification budget…
+Estimate details (1 possible blocker): <root>/verify-before-observations/estimate-details-<id>.json
+┌ A synthetic equality
+│ Formalizer: OpenAI (subscription)
+│ Reviewer: Anthropic (API key)
+│ Informal proof: none archived for this result
+│ Independent statement review uses Anthropic with an API key. Review usage can incur charges on that key.
+│ Estimate: 3–7 min
+? Raise the stop on your API key from $50.00 to $60.00 and draft the Lean statement? → yes
+Install pinned Lean v4.35.0 and the Mathlib cache at bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+The download is about 5 GB and uses about 11 GiB installed.
+Toolchain path: <tmp>/toolchains
+? Install the pinned Lean toolchain? → no
+Lean toolchain installation skipped.

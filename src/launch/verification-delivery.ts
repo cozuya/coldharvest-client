@@ -1,4 +1,5 @@
 import { sanitizeTerminalText } from '../text.ts';
+import { basisPays, shownCause } from './money-display.ts';
 import { provesMoreThanAsked, verificationOutcome, verificationSpendBasis } from './verify-output.ts';
 import { elapsedText } from '../ui/stage.ts';
 import { displayPath } from '../text.ts';
@@ -26,7 +27,6 @@ import { backTranslationReceipts } from './verification-backtranslation.ts';
 import { passedFidelity, verificationStatementStands } from './verification-fidelity.ts';
 import { publishImmutable, settlePublishedFile, syncDirectory } from '../persistence/atomic-file.ts';
 import { EXIT } from '../exit-codes.ts';
-import { usdText } from '../providers/usage-report.ts';
 import { readPrivate, readPrivateBytes } from '../providers/storage.ts';
 import type { LocalUi } from '../ui/local.ts';
 import { readArtifactJson, type ContentRef } from './artifacts.ts';
@@ -39,8 +39,6 @@ import {
   readVerificationPhaseResearch,
   retainVerificationJson,
   savedVerificationInput,
-  spendIsMinimum,
-  spendMinimumLabel,
 } from './verification-phase.ts';
 import {
   isVerificationSourcePath,
@@ -735,19 +733,8 @@ export async function deliverVerificationResult(
   } catch (error) {
     // A check whose lease another verifier took can never be finished; the caller says so.
     if (options.foreign && error instanceof LaunchServiceError && error.code === 'LEASE_LOST') throw error;
-    const usage =
-      pending.spendMicrousd === null
-        ? 'spend unavailable'
-        : usdText(pending.spendMicrousd) +
-          ' ' +
-          verificationSpendBasis(pending) +
-          ((await spendIsMinimum(directory)) ? spendMinimumLabel : '');
     await options.ui.line(
-      'Saved local verification result: ' +
-        pending.status +
-        ' · ' +
-        usage +
-        '. Run verify again to finish publishing it.'
+      'Saved local verification result: ' + pending.status + '. Run verify again to finish publishing it.'
     );
     await options.ui.path(directory, 'Saved verification:');
     throw error;
@@ -1031,13 +1018,6 @@ async function publishVerificationResult(
       if (entry) await ui.path(options.index.file, 'Full verification receipt in run index:');
     }
     await retainVerificationJson(directory, 'published.json', { id: check.id });
-    const usage =
-      check.spendMicrousd === null
-        ? 'spend unavailable'
-        : usdText(check.spendMicrousd) +
-          ' ' +
-          verificationSpendBasis(check) +
-          (check.spendMinimum || (await spendIsMinimum(directory)) ? spendMinimumLabel : '');
     // #92 B5: the check ends on a card, and the results folder is rebuilt so its verify.md names this check.
     if (ui.card) {
       const folder =
@@ -1058,7 +1038,9 @@ async function publishVerificationResult(
           { label: 'Solved by', value: sanitizeTerminalText(options.foreign.solver, { maxLength: 64 }) },
           { label: 'Lean by', value: 'you' }
         );
-      if (check.cause) rows.push({ label: 'Cause', value: check.cause });
+      // #179 W8l: a cap's recorded cause is said as the stopping point (or API-key stop) it is.
+      if (check.cause)
+        rows.push({ label: 'Cause', value: shownCause(check.cause, basisPays(verificationSpendBasis(check))) });
       // go-v2.52: the Lean statement is stronger than the catalog problem, whose claim follows from it (the reviewer's
       // note says how, beside any label).
       if (provesMoreThanAsked(check))
@@ -1066,7 +1048,6 @@ async function publishVerificationResult(
           label: 'Proves more than asked',
           value: check.review?.catalogClaim?.note ?? 'the catalog problem’s claim follows from the Lean statement',
         });
-      rows.push({ label: 'Cost', value: usage });
       rows.push({ label: 'Time', value: elapsedText(check.elapsedMs) });
       rows.push({
         label: 'Attestation',
@@ -1124,11 +1105,9 @@ async function publishVerificationResult(
       (fidelity
         ? fidelity.line
         : 'Lean verification ' + check.status + (provesMoreThanAsked(check) ? ' · proves more than asked' : '')) +
-        (check.cause ? ' · ' + check.cause : '') +
+        (check.cause ? ' · ' + shownCause(check.cause, basisPays(verificationSpendBasis(check))) : '') +
         ' · ' +
         elapsedText(check.elapsedMs) +
-        ' · ' +
-        usage +
         ' · client-attested'
     );
     if (check.statement?.origin.kind === 'existing')

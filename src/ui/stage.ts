@@ -21,7 +21,7 @@ export type StageOutcome =
 
 /**
  * Runs work as a step. `describe` turns its value into the line the step collapses to (its result, not only its
- * label); `footer` is one line under the live row, such as a spend meter.
+ * label); `footer` is one line under the live row, such as a provider's latest action.
  */
 export async function runStage<T>(
   ui: StageUi,
@@ -37,12 +37,4 @@ export async function runStage<T>(
   const text = typeof outcome === 'string' ? outcome : outcome && 'text' in outcome ? outcome.text : undefined;
   if (text) await ui.line(text);
   return value;
-}
-
-/** A spend meter: what was spent against the cap, as an amount and a bar. */
-export function spendMeter(spentMicrousd: number, capMicrousd: number, usd: (microusd: number) => string): string {
-  const filled = Math.max(0, Math.min(16, Math.round((spentMicrousd / capMicrousd) * 16)));
-  return (
-    'Spent ' + usd(spentMicrousd) + ' of ' + usd(capMicrousd) + '  ' + '█'.repeat(filled) + '░'.repeat(16 - filled)
-  );
 }

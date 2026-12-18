@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -84,7 +85,6 @@ import {
   spendIsMinimum,
   confirmAfterMinimum,
   spendMinimumFile,
-  savedSpendText,
   savedVerificationProgress,
 } from '../src/launch/verification-phase.ts';
 import { runVerificationProof, verificationApproval, verificationInventory } from '../src/launch/verification-proof.ts';
@@ -723,6 +723,9 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
             budgetReplies.shift();
             return 'start' as typeof initial;
           }
+          // #179 W8l: only an API key's start offers another stop.
+          if (!choices.some(({ value }) => value === 'custom'))
+            assert.fail('A subscription start offers no cap: script no amount for it.');
           return 'custom' as typeof initial;
         }
         if (message === 'Choose the Lean formalizer')
@@ -940,6 +943,22 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
 }
 
 // Recreate the start file written by go-v2.6 before its first provider call.
+/**
+ * #179 W8l: the review on an API key (the formalizer stays on its subscription), where verify says its stop and its
+ * start question can set another. A legacy fixture's saved start must already name the API-key route.
+ */
+function apiKeyReview(f: Awaited<ReturnType<typeof fixture>>) {
+  const review = f.lanes.review;
+  f.state.lanes = verificationLanesSchema.parse({
+    ...f.lanes,
+    review: { ...review, profile: { ...review.profile, model: { ...review.profile.model, mode: 'api_key' } } },
+  });
+  f.options.routes = f.options.routes.map((route) =>
+    route.provider === review.profile.model.provider ? { ...route, mode: 'api_key' as const } : route
+  );
+  return f;
+}
+
 // The installed command must reconcile these runs under their original accounting.
 async function legacyFixture(t: TestContext, options: FixtureOptions = {}, reviewMode?: 'api_key') {
   const f = await fixture(t, options);
@@ -2023,7 +2042,7 @@ test('VF2: a re-review that stopped without a verdict leaves the pass available 
 });
 
 test('VF2: a saved check whose scope predates the catalog target is closed before further paid work', async (t) => {
-  const f = await fixture(t, { noTarget: true });
+  const f = apiKeyReview(await fixture(t, { noTarget: true }));
   // The first run saves the scope and pauses below the first reserve; the resumed one finds no target and closes.
   f.budgetReplies.push('0.10');
   assert.equal(await f.run('CH-40'), EXIT.setup);
@@ -2046,7 +2065,6 @@ test('VF2: a statement whose definitions cannot all be back-translated is not re
       nodes: [['sort', '0']],
     })
   );
-  f.budgetReplies.push('0.10');
   await f.run(f.index.attemptId);
   assert.ok(
     f.shown.some((line) => /cannot all be sent to a blind back-translation, so it cannot be re-reviewed/.test(line))
@@ -2287,15 +2305,16 @@ test('VF2 (hardening): a judge the cap cannot admit pauses the check, and the ne
   assert.equal(f.state.finishBodies.length, 0);
   assert.ok(
     f.shown.some((line) =>
-      line.startsWith('The cap cannot admit the back-translation judge. The approved review and the back-translation')
+      line.startsWith('Paused before the back-translation judge. The approved review and the back-translation')
     ),
     f.shown.join('\n')
   );
-  // Interactively, the next run offers to raise the cap by the judge's reserve and continues from the translation.
+  // Interactively, the next run asks to go on (#179 W8l: a subscription's plain question; its cap takes the judge's
+  // reserve) and continues from the translation.
   f.confirmReplies.push(true);
   assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
   assert.ok(
-    f.prompts.some((prompt) => prompt === 'Raise the cap for this run to $51.00 and continue?'),
+    f.prompts.some((prompt) => prompt === 'Start the back-translation judge?'),
     f.prompts.join('\n')
   );
   assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', 'verify_backtranslate', 'verify_backjudge']);
@@ -2327,10 +2346,116 @@ test('VF2 (hardening): a retried translation’s failed call leaves the judge’
   await f.run(f.index.attemptId, true);
   assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backtranslate'], f.shown.join('\n'));
   assert.ok(
-    f.shown.some((line) => /cannot admit the back-translation judge/.test(line)),
+    f.shown.some((line) => /Paused before the back-translation judge/.test(line)),
     f.shown.join('\n')
   );
 });
+
+/**
+ * #179 W8l: the verify resume screen as a terminal shows it (live steps, their footers, cards, questions and lines),
+ * with run paths, times and fixture IDs replaced so the text is stable.
+ */
+async function resumeScreen(f: Awaited<ReturnType<typeof fixture>>, run: () => Promise<unknown>) {
+  const screen: string[] = [];
+  const ui = f.options.ui;
+  const saved = { ...ui };
+  ui.line = async (text) => {
+    screen.push(text);
+    await saved.line(text);
+  };
+  ui.path = async (value, label) => {
+    screen.push((label ? label + ' ' : '') + value);
+    await saved.path(value, label);
+  };
+  ui.confirm = async (message, signal) => {
+    const answer = await saved.confirm(message, signal);
+    screen.push('? ' + message + ' → ' + (answer ? 'yes' : 'no'));
+    return answer;
+  };
+  ui.choose = async (message, choices, initial, signal) => {
+    const answer = await saved.choose(message, choices, initial, signal);
+    screen.push(
+      '? ' +
+        message +
+        ' [' +
+        choices.map(({ label }) => label).join(' | ') +
+        '] → ' +
+        choices.find(({ value }) => value === answer)?.label
+    );
+    return answer;
+  };
+  ui.stage = async (label, work, describe, footer) => {
+    screen.push('◒ ' + label + (footer ? '\n  ' + footer : ''));
+    const value = await work();
+    const outcome = describe?.(value);
+    const text = typeof outcome === 'string' ? outcome : outcome && 'text' in outcome ? outcome.text : undefined;
+    if (text) screen.push('◇ ' + text);
+    return value;
+  };
+  ui.card = async (card) => {
+    screen.push(
+      '┌ ' + card.title,
+      ...card.rows.map((row) => '│ ' + (typeof row === 'string' ? row : row.label + ': ' + row.value))
+    );
+  };
+  try {
+    await run();
+  } finally {
+    Object.assign(ui, saved);
+    delete ui.stage;
+    delete ui.card;
+    if (process.env.W8L_SNAPSHOT_DEBUG)
+      await fs.appendFile(process.env.W8L_SNAPSHOT_DEBUG, screen.join('\n') + '\n=====\n');
+  }
+  const replaced = [[f.root, '<root>']] as const;
+  return screen
+    .join('\n')
+    .split('\n')
+    .map((line) =>
+      replaced
+        .reduce((text, [from, to]) => text.split(from).join(to), line)
+        .replace(/\b\d+(?:h \d+m|m \d+s|s|ms)\b/gu, '<time>')
+        .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, '<id>')
+        .replace(/\/\S*\/ch-verify-command-[^/\s]+/gu, '<tmp>')
+    )
+    .join('\n');
+}
+
+for (const route of ['subscription', 'api-key'] as const)
+  test(`#179 W8l: the verify resume screen, ${route} (snapshot before and after)`, async (t) => {
+    // An API key's run: the review on an Anthropic API key, the formalizer on an OpenAI subscription.
+    const f = route === 'api-key' ? apiKeyReview(await legacyFixture(t, {}, 'api_key')) : await legacyFixture(t);
+    // The estimate spent $30: the statement's $30 reserve does not fit under the $50 default, so an unattended run
+    // pauses after the estimate.
+    f.state.estimateSpend = 30_000_000;
+    const paused = await resumeScreen(f, () => f.run('CH-40', true));
+    // The next run continues the saved one and is asked to go on; declining the toolchain then ends it before the
+    // statement.
+    f.state.install = true;
+    f.confirmReplies.push(true, false);
+    const resumed = await resumeScreen(f, () => f.run('CH-40'));
+    const screen = `--- paused (--yes)\n${paused}\n--- resumed\n${resumed}\n`;
+    const snapshot = process.env.W8L_SNAPSHOT_OUT;
+    if (snapshot) await fs.writeFile(snapshot + '-' + route + '.txt', screen);
+    const fixtures = new URL('./fixtures/verify-resume-screen/', import.meta.url);
+    assert.equal(screen, readFileSync(new URL(route + '.txt', fixtures), 'utf8'));
+    // The screen before #179 W8l (recorded from the client it replaced) said its amounts throughout; the screen now
+    // says an amount only where an API key pays: its stop, and the question that raises it.
+    const before = readFileSync(new URL(route + '-before.txt', fixtures), 'utf8');
+    assert.match(before, /\$\d/);
+    const amounts = screen.split('\n').filter((line) => /\$\d/.test(line));
+    if (route === 'subscription') assert.deepEqual(amounts, []);
+    else
+      assert(
+        amounts.every((line) =>
+          /^(?:Stops at |\? Raise the stop on your API key from |Verification paused at its \$[\d,.]+ stop on your API key\.$)/.test(
+            line
+          )
+        ),
+        amounts.join('\n')
+      );
+    assert.doesNotMatch(screen, /█|░|API-equivalent|Spent |a minimum/);
+  });
 
 test('VF2 (hardening): a judged back-translation whose saved input is missing is named before delivery', async (t) => {
   const f = await fixture(t);
@@ -2531,7 +2656,7 @@ test('an unusable zero-cost statement reaches history and its terminal spike can
 });
 
 test('pausing below the first reserve keeps consent without offering empty work for publication', async (t) => {
-  const f = await fixture(t);
+  const f = apiKeyReview(await fixture(t));
   f.budgetReplies.push('0.10');
   assert.equal(await f.run('CH-40'), EXIT.setup);
   assert.match(f.shown.join('\n'), /paused before any phase ran/);
@@ -2696,7 +2821,7 @@ test('continuing checks a proof captured during a storage outage without dispatc
   assert.equal(checked.status, 'passed', JSON.stringify(checked.cause));
   assert.equal((await saved('proof-receipt.json')).receipt.spendMicrousd, null);
   assert.equal(await f.run('CH-40'), EXIT.setup);
-  assert.match(f.prompts.at(-1)!, /separate verification.*new cap/);
+  assert.match(f.prompts.at(-1)!, /separate verification with your current provider settings\?$/);
   assert.deepEqual(await saved('checked.json'), checked);
   assert.equal(dispatches, 1);
 });
@@ -2971,7 +3096,7 @@ test('an unresolved proof offers a separate verification under the current provi
   assert.equal(f.prompts.at(-1), 'Continue the saved verification of CH-40?');
   assert.match(
     f.shown.join('\n'),
-    /Verification saved after the back-translation judge\n\$[0-9.]+ API-equivalent spent\nContinuing keeps the original providers/
+    /Verification saved after the back-translation judge\nContinuing keeps the original providers/
   );
   assert.match(f.shown.join('\n'), /Provider spend is unavailable\. Run verify again to read this attempt’s spend/);
   assert.deepEqual(proofProviders, ['anthropic']);
@@ -2992,10 +3117,10 @@ test('an unresolved proof offers a separate verification under the current provi
   assert.equal(await f.run('CH-40'), EXIT.setup);
   assert.match(
     f.shown.join('\n'),
-    /Verification saved after the back-translation judge\nspend unavailable\nContinuing keeps the original providers/
+    /Verification saved after the back-translation judge\nContinuing keeps the original providers/
   );
   assert.match(f.shown.join('\n'), /saved proof dispatch still has no final usage receipt/);
-  assert.match(f.prompts.at(-1)!, /separate verification.*current provider settings.*new cap/);
+  assert.match(f.prompts.at(-1)!, /separate verification with your current provider settings\?$/);
   await assert.rejects(fs.stat(path.join(saved, 'closed.json')), { code: 'ENOENT' });
   assert.equal(f.startBodies.length, 1);
 
@@ -3029,7 +3154,7 @@ test('an unresolved proof offers a separate verification under the current provi
   assert.match(f.prompts.at(-1)!, /Start Lean verification\?/);
 });
 
-test('declining a new verification shows the cap and sparse history before any provider work', async (t) => {
+test('declining a new verification shows sparse history, and no cap, before any provider work', async (t) => {
   const f = await fixture(t, { formalizer: 'anthropic' });
   f.budgetReplies.push(null);
   assert.equal(await f.run(), EXIT.ok);
@@ -3037,13 +3162,14 @@ test('declining a new verification shows the cap and sparse history before any p
   // The attempt picker, then the start question with its explicit decline.
   assert.deepEqual(
     f.picks.flat().map(({ value }) => value),
-    [f.index.attemptId, 'anthropic', 'openai', 'start', 'custom', 'skip']
+    [f.index.attemptId, 'anthropic', 'openai', 'start', 'skip']
   );
   assert.match(f.picks[0]![0]!.label, /CH-40 · A synthetic equality · 2026-01-01/);
   assert.equal(verificationWarning, warning);
   assert.ok(f.shown.includes(warning));
   assert.match(f.shown.join('\n'), /Estimate: none yet: 0 comparable completed checks, 3 needed/);
-  assert.match(f.shown.join('\n'), /Verification cap \$50/);
+  // #179 W8l: a subscription's cap is its own bound, not shown.
+  assert.doesNotMatch(f.shown.join('\n'), /\$|cap/);
   assert.match(f.shown.join('\n'), /Verification skipped/);
   await assert.rejects(fs.stat(path.join(f.resultsPath, 'lean')), { code: 'ENOENT' });
 });
@@ -3061,7 +3187,7 @@ test('C8: a lane model this CLI cannot price stops verify before any Lean or pro
   assert.deepEqual(f.phases(), []);
   assert.match(
     f.shown.join('\n'),
-    /Verification cannot start: this CLI has no price for OpenAI rehearsal-unpriced, so its spend cannot be held to a cap\. Nothing was run\./
+    /Verification cannot start: this CLI has no price for OpenAI rehearsal-unpriced, so its use cannot be bounded\. Nothing was run\./
   );
   await assert.rejects(fs.stat(path.join(f.resultsPath, 'lean')), { code: 'ENOENT' });
   // The refused check never dispatched, so it is closed: the next verify asks for current lanes with a new request.
@@ -4383,7 +4509,10 @@ test('a retry can finish the completion marker after preserving the full readabl
     filesystem.link = link;
     syncBuiltinESMExports();
   }
-  assert.match(f.shown.join('\n'), /Saved local verification result: incomplete · \$30.00 API-equivalent/);
+  assert.match(
+    f.shown.join('\n'),
+    /Saved local verification result: incomplete\. Run verify again to finish publishing it\./
+  );
   assert.ok(f.shown.includes(f.state.lastDirectory));
   assert.ok(receiptPath);
   const bytes = await fs.readFile(receiptPath);
@@ -4562,10 +4691,6 @@ test('setting aside an unmeasured verification retains its receipt and starts a 
   // #92 B5: unmeasured spend is said to be unavailable, never counted as nothing.
   const progress = await savedVerificationProgress(prior);
   assert.deepEqual({ ...progress, finished: [] }, { finished: [], restored: 0, spentMicrousd: 0, unknownSpend: true });
-  assert.equal(
-    savedSpendText(progress, (value) => '$' + value),
-    'spend unavailable'
-  );
   // A review refused at its cap sent nothing; the paid retry beside it is the review.
   const refused = { ...receipt, failure: 'insufficient cap', recommendedMicrousd: 1_000_000, output: null };
   refused.receipt = { ...receipt.receipt, spendMicrousd: null };
@@ -4589,10 +4714,6 @@ test('setting aside an unmeasured verification retains its receipt and starts a 
   assert.equal(reviewed.restored, 1);
   assert.equal(reviewed.spentMicrousd, 2_000_000);
   assert.equal(reviewed.unknownSpend, true);
-  assert.equal(
-    savedSpendText(reviewed, (value) => '$' + value / 1_000_000),
-    '$2 API-equivalent settled, the rest unavailable'
-  );
   // A refusal whose receipt was lost still has its unadmitted dispatch: the retry is still the review.
   await fs.rm(path.join(prior, 'review-receipt.json'));
   const lost = await savedVerificationProgress(prior);
@@ -5152,21 +5273,31 @@ test('V1: after a minimum spend, new paid work waits for the participant (asked,
     line: async (text: string) => void lines.push(text),
     confirm: async (text: string) => (asked.push(text), answer),
   };
-  const usd = (value: number) => '$' + (value / 1e6).toFixed(2);
   const signal = new AbortController().signal;
   // Without a minimum nothing is asked.
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', 29_516_699, true, ui, signal, usd), true);
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal), true);
   assert.deepEqual([lines, asked], [[], []]);
   await fs.writeFile(path.join(directory, spendMinimumFile), '{}');
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', 29_516_699, true, ui, signal, usd), false);
-  assert.match(
-    lines[0]!,
-    /^Spend so far is at least \$29\.52: .* Run verify interactively to start proof attempt 3\.$/
-  );
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', 29_516_699, false, ui, signal, usd), true);
-  assert.match(asked[0]!, /Start proof attempt 3\?$/);
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal), false);
+  // #179 W8l: the stopping point's plain words; the minimum stays in the record.
+  assert.equal(lines[0], 'Run verify interactively to start proof attempt 3.');
+  // A yes says it asked, so the proof loop does not ask a subscription the same question again.
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal), 'asked');
+  assert.equal(asked[0], 'Start proof attempt 3?');
   answer = null;
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', 29_516_699, false, ui, signal, usd), false);
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal), false);
+  // An API key's stop is money: its question says the stop cannot hold exactly, with no amount.
+  answer = true;
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal, true), 'asked');
+  assert.equal(
+    asked.at(-1),
+    'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. Start proof attempt 3?'
+  );
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal, true), false);
+  assert.equal(
+    lines.at(-1),
+    'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. Run verify interactively to start proof attempt 3.'
+  );
 });
 
 test('V1 (CH-119): a subscription receipt saved without spend settles its priced usage as a labelled minimum, without a new dispatch', async (t) => {
@@ -5281,8 +5412,8 @@ test('an estimate above the default still requires consent for the chosen cap', 
   assert.match((await f.saved('closed.json')).reason, /declined/);
 });
 
-test('keeping the default cap can pause with a paid estimate', async (t) => {
-  const f = await legacyFixture(t);
+test('keeping the default stop on an API key can pause with a paid estimate', async (t) => {
+  const f = apiKeyReview(await legacyFixture(t, {}, 'api_key'));
   f.state.estimateSpend = 30_000_000;
   f.budgetReplies.push('');
   assert.equal(await f.run('CH-40'), EXIT.setup);
@@ -5313,7 +5444,7 @@ test('keeping the default cap can pause with a paid estimate', async (t) => {
 test('an interrupted cap decision can edit, pause or decline without repeating the estimate', async (t) => {
   for (const decision of ['edit', 'pause', 'decline']) {
     await t.test(decision, async (subtest) => {
-      const f = await legacyFixture(subtest);
+      const f = apiKeyReview(await legacyFixture(subtest, {}, 'api_key'));
       const text = f.options.ui.inputText;
       f.state.estimateSpend = 30_000_000;
       f.budgetReplies.push('50');
@@ -5335,11 +5466,11 @@ test('an interrupted cap decision can edit, pause or decline without repeating t
       if (decision === 'pause') assert.equal((await f.saved('cap-pause.json')).spendMicrousd, 30_000_000);
       // The edited cap is the go-ahead itself: the prompt was asked twice, with no separate confirmation.
       if (decision === 'edit') {
-        assert.equal(f.prompts.filter((prompt) => prompt.startsWith('Spending cap')).length, 2);
+        assert.equal(f.prompts.filter((prompt) => prompt.startsWith('Stop at how many dollars')).length, 2);
         assert.match(f.prompts.at(-1)!, /Install the pinned/);
       }
       assert.equal(
-        f.prompts.some((prompt) => prompt.includes('Raise the cap')),
+        f.prompts.some((prompt) => prompt.includes('Raise the stop')),
         false
       );
       assert.deepEqual(f.phases(), ['verify_estimate']);
@@ -5347,8 +5478,8 @@ test('an interrupted cap decision can edit, pause or decline without repeating t
   }
 });
 
-test('cancelling the cap prompt stops after the estimate', async (t) => {
-  const f = await legacyFixture(t);
+test('cancelling the API-key stop prompt stops after the estimate', async (t) => {
+  const f = apiKeyReview(await legacyFixture(t, {}, 'api_key'));
   const inputText = f.options.ui.inputText;
   f.state.estimateSpend = 2_000_000;
   f.budgetReplies.push('1');
@@ -5717,7 +5848,7 @@ test('verification reviews a frozen compiler type and saves only matching approv
 
   await t.test('the source gate stops at a retained exact statement before any review or proof', async (subtest) => {
     const f = await fixture(subtest, { toolchain });
-    f.budgetReplies.push('0.50');
+    f.budgetReplies.push('');
     f.state.statementSpend = 100_000;
     let checkpoints = 0;
     f.options.onStatementCheckpoint = async () => assert.fail('The source gate must stop before statement review.');
@@ -5835,7 +5966,7 @@ test('verification reviews a frozen compiler type and saves only matching approv
         judgeVerdict: 'faithful',
         highSpend: 400_000_000,
       });
-      f.budgetReplies.push('150.25');
+      f.budgetReplies.push('');
       assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
       assert.deepEqual(f.phases().slice(0, 4), [
         'verify_statement',
@@ -5854,10 +5985,11 @@ test('verification reviews a frozen compiler type and saves only matching approv
   for (const verdict of ['matches', 'weaker', 'stronger', 'differs'] as const) {
     await t.test('a fresh opposite-provider review returns ' + verdict, async (subtest) => {
       const f = await fixture(subtest, { toolchain, verdict, highSpend: 400_000_000 });
-      f.budgetReplies.push('150.25');
+      f.budgetReplies.push('');
       assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
-      assert.equal((await f.saved('consent.json')).capMicrousd, 150_250_000);
-      assert.ok(f.prompts.includes('Spending cap in dollars (API-equivalent, Enter keeps $50.00)'));
+      // #179 W8l: a subscription start asks for no cap; its bound admits the first phase.
+      assert.ok((await f.saved('consent.json')).capMicrousd >= 50_000_000);
+      assert.ok(!f.prompts.some((prompt) => /cap|Stop at/.test(prompt)), f.prompts.join('\n'));
       // VF2: the review is back-translated and judged on the review lane's route. go-v2.57: whatever the review found;
       // its verdict becomes the statement's fidelity label and Lean decides the check.
       const back = ['verify_backtranslate', 'verify_backjudge'] as const;
@@ -5872,7 +6004,8 @@ test('verification reviews a frozen compiler type and saves only matching approv
       assert.doesNotMatch(f.requests[1]!.user, /public theorem exactClaim/);
       assert.equal((await f.saved('review.json')).review.verdict, verdict);
       const approval = await f.saved('approval.json');
-      assert.equal(approval.capMicrousd, 150_250_000);
+      // #179 W8l: the subscription start's own bound, as consented.
+      assert.equal(approval.capMicrousd, (await f.saved('consent.json')).capMicrousd);
       assert.equal(approval.statement.origin.kind, 'written');
       // The reviewer and judge agree here (the judge repeats the review's target verdict): a weaker or different consensus
       // labels the statement so; a stronger one without a catalog-claim assessment is disputed. None stops the check.
@@ -5982,15 +6115,18 @@ test('verification reviews a frozen compiler type and saves only matching approv
     f.budgetReplies.push('0.01');
     assert.equal(await f.run('CH-40'), EXIT.setup, f.shown.join('\n'));
     // #63: API-key work runs through the native CLIs; the cap's reserve, not a per-request reservation, stops it.
-    assert.match(f.shown.join('\n'), /remaining cap is too small to reserve/);
+    assert.match(f.shown.join('\n'), /Verification paused at the stop on your API key\./);
     assert.deepEqual(f.phases(), []);
-    // The saved run is continued (the preselected choice); its review asks to raise the cap.
+    // The saved run is continued (the preselected choice); its review asks to raise the stop.
     f.confirmReplies.push(true);
     // go-v2.57: the review (differs) no longer ends the check; it goes on toward the back-translation, which the
     // API-key review's unreported spend cannot be budgeted against, so the check pauses as an approved one always did.
     assert.equal(await f.run('CH-40'), EXIT.setup, f.shown.join('\n'));
     assert.match(f.shown.join('\n'), /Verification stopped because provider spend is unavailable\./);
-    assert.match(f.prompts.at(-1)!, /Raise the cap for this run to/);
+    assert.match(
+      f.prompts.at(-1)!,
+      /^Raise the stop on your API key from \$0\.01 to \$[\d,.]+ and start the statement review\?$/
+    );
     const allowance = nextRequestLimits(f.state.lanes.review.profile, noProgress, 'ordinary')!;
     assert.equal(f.requests.at(-1)!.task.launch.request?.jointTokens, allowance.jointTokens);
 
@@ -6079,7 +6215,8 @@ test('a subscription phase is refused when the remaining cap is below the observ
   f.state.estimateSpend = 26_000_000;
   assert.equal(await f.run('CH-40', true), EXIT.setup);
   assert.deepEqual(f.phases(), ['verify_estimate']);
-  assert.match(f.shown.join('\n'), /remaining cap is too small to reserve \$26.00/);
+  assert.match(f.shown.join('\n'), /Verification paused before the next phase\./);
+  assert.doesNotMatch(f.shown.join('\n'), /\$26/);
   await assert.rejects(fs.stat(path.join(f.resultsPath, 'lean')), { code: 'ENOENT' });
 });
 
@@ -8109,7 +8246,7 @@ test('resume rechecks the paid round and a new round repairs the Mathlib header 
   assert.equal(diagnostics, 'checker-diagnostics-attempt-1');
   const beforeLocalRecheck = f.shown.length;
   assert.deepEqual(await runProof(unavailableTools, toolchain), { code: EXIT.setup });
-  assert.doesNotMatch(f.shown.slice(beforeLocalRecheck).join('\n'), /Resuming verification ·/);
+  assert.doesNotMatch(f.shown.slice(beforeLocalRecheck).join('\n'), /Resuming verification/);
   const second = JSON.parse(
     await fs.readFile(path.join(round, 'checker-diagnostics-attempt-2', 'checked.json'), 'utf8')
   );
@@ -8117,7 +8254,8 @@ test('resume rechecks the paid round and a new round repairs the Mathlib header 
   await assert.rejects(fs.stat(path.join(directory, 'proof-4')), { code: 'ENOENT' });
   const beforePaidRetry = f.shown.length;
   const resumed = await runProof(toolchain);
-  assert.equal(f.shown.slice(beforePaidRetry).filter((line) => line.includes('Resuming verification ·')).length, 1);
+  // #179 W8l: a subscription's resumed run says so, with no amount.
+  assert.equal(f.shown.slice(beforePaidRetry).filter((line) => line === 'Resuming verification.').length, 1);
   assert.ok('pending' in resumed, f.shown.join('\n'));
   assert.equal(resumed.pending.status, 'passed', resumed.pending.cause ?? '');
   assert.equal(resumed.pending.proofExecutions.length, 4);
@@ -9030,9 +9168,8 @@ test('#192 W8c: a supplied proof is reviewed with the providers whose harness is
   // One probe, under a live line between the introduction and the first Lean step.
   assert.deepEqual(probed, [['openai', 'anthropic']]);
   const intro = f.shown.indexOf(verificationWarning);
-  assert.deepEqual(f.shown.slice(intro, intro + 4), [
+  assert.deepEqual(f.shown.slice(intro, intro + 3), [
     verificationWarning,
-    'Subscription usage is shown at equivalent API prices.',
     'Preparing the check…',
     'Check prepared · the Lean toolchain is not installed yet',
   ]);
@@ -9199,12 +9336,7 @@ test('#192 W8c: a saved check that needs a provider left out says so before aski
   f.chooseReplies.push('cancel');
   assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false }, named), EXIT.ok);
   // The owner's transcript shape, with why it cannot continue in place of "Continuing keeps the original providers".
-  assert.deepEqual(f.shown, [
-    verificationWarning,
-    'Subscription usage is shown at equivalent API prices.',
-    'Verification saved before the first phase finished',
-    why,
-  ]);
+  assert.deepEqual(f.shown, [verificationWarning, 'Verification saved before the first phase finished', why]);
   assert.deepEqual(f.prompts, ['Set aside the saved verification of CH-40 and start a new check with OpenAI?']);
   assert.deepEqual(
     f.picks.at(-1)!.map(({ value }) => value),
@@ -9306,11 +9438,10 @@ test('#192 W8c: a saved check ready to send is never set aside for a supplied pr
   await assert.rejects(fs.stat(path.join(prior, 'closed.json')), { code: 'ENOENT' });
 });
 
-test('#192 W8c: work paused at its cap can be sent before a supplied proof sets it aside, and its spend is said', async (t) => {
+test('#192 W8c: work paused at its cap can be sent before a supplied proof sets it aside (#179 W8l: no amount is said)', async (t) => {
   const f = await legacyFixture(t);
   f.state.estimateSpend = 30_000_000;
-  f.budgetReplies.push('');
-  assert.equal(await f.run('CH-40'), EXIT.setup);
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
   const paused = f.state.lastDirectory;
   f.options.suppliedProofs = true;
   const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
@@ -9324,7 +9455,7 @@ test('#192 W8c: work paused at its cap can be sent before a supplied proof sets 
   f.shown.length = 0;
   assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, f.options), EXIT.ok);
   assert.deepEqual(asked, [['aside', 'publish', 'cancel']]);
-  assert.match(f.shown.at(-1)!, /\$30\.00/);
+  assert.doesNotMatch(f.shown.join('\n'), /\$30/);
   await assert.rejects(fs.stat(path.join(paused, 'closed.json')), { code: 'ENOENT' });
 });
 

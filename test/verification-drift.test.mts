@@ -36,10 +36,8 @@ import {
   roundSeed,
   roundUnsent,
   readModuleStatement,
-  settledPhasesLine,
   withApprovedMain,
 } from '../src/launch/verification-proof.ts';
-import { retainVerificationJson, spendMinimumFile, spendMinimumLabel } from '../src/launch/verification-phase.ts';
 import {
   approvedMainFile,
   sourceEvidenceInstruction,
@@ -1096,24 +1094,6 @@ test('V3: publication accepts a first proof input that starts from the converted
     statement: { ...approval.statement, source: { ...approval.statement.source, sha256: 'b'.repeat(64) } },
   };
   assert.equal(await convertedApprovalInventory(root, other as never), null);
-});
-
-test('#156 H8: the settled-phases line labels a minimum spend as the closing card does', async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-settled-'));
-  try {
-    await fs.chmod(directory, 0o700);
-    assert.equal(
-      await settledPhasesLine(directory, 1_250_000, 'subscription API-equivalent'),
-      'Settled phases so far: $1.25 subscription API-equivalent.'
-    );
-    await retainVerificationJson(directory, spendMinimumFile, { format: 'coldharvest-verification-spend-minimum-v1' });
-    assert.equal(
-      await settledPhasesLine(directory, 1_250_000, 'subscription API-equivalent'),
-      'Settled phases so far: $1.25 subscription API-equivalent' + spendMinimumLabel + '.'
-    );
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
-  }
 });
 
 test('CH-55532: only a 0.1.0–0.1.4 audit’s restatement or witness refusal of the frozen theorem is checked again', () => {

@@ -1,4 +1,3 @@
-import { spendBasis } from './spend-label.ts';
 import type { StageEstimateLine } from './stage-estimates.ts';
 import { publicationNextCommand } from './publish/evidence.ts';
 import { randomUUID } from 'node:crypto';
@@ -31,7 +30,6 @@ import type { z } from 'zod';
 import { EXIT } from '../exit-codes.ts';
 import { digest } from '../providers/storage.ts';
 import { ProviderError, type LaunchPrepared, type LaunchExecutor } from '../providers/types.ts';
-import { usdText } from '../providers/usage-report.ts';
 import { displayPath, sanitizeTerminalText } from '../text.ts';
 import type { LocalUi } from '../ui/local.ts';
 import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
@@ -333,68 +331,13 @@ async function runLane(
   );
 }
 
-function noveltySpendUnit(lanes: readonly NoveltyLane[]) {
-  return ' ' + spendBasis(lanes.map(({ profile }) => profile.model.mode));
+/** #92 B4, #179 W8l: how long the check took. What its providers spent stays in the stored check and its report. */
+function noveltyTimeText(started: number) {
+  return elapsedText(performance.now() - started);
 }
 
-/** #92 B4: what the check's providers cost, as one value: the API-equivalent estimate, its route, and the time. */
-function noveltySpendText(lanes: readonly NoveltyLane[], deliveries: readonly NoveltyDelivery[], started: number) {
-  const amounts = lanes.map(({ profile }) => ({
-    provider: profile.model.provider,
-    spend: deliveries.find((d) => d.provider === profile.model.provider)?.spendMicrousd ?? null,
-  }));
-  const unknown = amounts.filter(({ spend }) => spend === null).map(({ provider }) => providerName(provider));
-  const measured = amounts.flatMap(({ spend }) => (spend === null ? [] : [spend]));
-  const amount = measured.reduce((sum, cost) => sum + cost, 0);
-  // The estimate is labelled by its routes: a subscription lane's is API-equivalent, an API-key lane's estimates participant billing.
-  const modes = new Set(lanes.map(({ profile }) => profile.model.mode));
-  const route = modes.size === 1 && modes.has('subscription') ? ' (subscription)' : '';
-  return (
-    (measured.length
-      ? (measured.length < amounts.length ? 'at least ' : '≈ ') + usdText(amount) + noveltySpendUnit(lanes) + route
-      : 'unavailable') +
-    (unknown.length ? ' · usage unavailable for ' + unknown.join(', ') : '') +
-    ' · ' +
-    elapsedText(performance.now() - started)
-  );
-}
-
-async function reportNoveltySpend(
-  ui: Pick<LocalUi, 'line'>,
-  lanes: readonly NoveltyLane[],
-  deliveries: readonly NoveltyDelivery[],
-  started: number
-) {
-  const amounts = lanes.map(({ profile }) => ({
-    provider: profile.model.provider,
-    spend: deliveries.find((d) => d.provider === profile.model.provider)?.spendMicrousd ?? null,
-  }));
-  const unknown = amounts.filter(({ spend }) => spend === null).map(({ provider }) => providerName(provider));
-  const costs = amounts.map(({ spend }) => spend);
-  const measured = costs.filter((amount) => amount !== null);
-  const amount = measured.reduce((sum, cost) => sum + cost, 0);
-  const price = !measured.length
-    ? 'unavailable'
-    : (measured.length < costs.length ? 'at least ' : 'about ') + usdText(amount) + noveltySpendUnit(lanes);
-  await ui.line(
-    'Check spend ' +
-      price +
-      (unknown.length ? ' · usage unavailable for ' + unknown.join(', ') : '') +
-      ' · ' +
-      elapsedText(performance.now() - started) +
-      ' this session.'
-  );
-  if (lanes.some(({ profile }) => profile.model.mode === 'subscription'))
-    await ui.line('Subscription usage is shown at equivalent API prices.');
-}
-
-function reportPendingSpend(ui: Pick<LocalUi, 'line'>, pending: PendingNovelty, started: number) {
-  return reportNoveltySpend(
-    ui,
-    pending.lanes,
-    pending.deliveries.map(({ delivery }) => delivery),
-    started
-  );
+async function reportNoveltyTime(ui: Pick<LocalUi, 'line'>, started: number) {
+  await ui.line('Check time ' + noveltyTimeText(started) + ' this session.');
 }
 
 function reportSettlement(ui: Options['ui'], state: 'cancelled' | 'expired') {
@@ -438,12 +381,7 @@ export async function syncPendingNovelty(options: Recovery): Promise<void> {
                 (await numbered(attemptId, result.check.input.problem.target)) +
                 '.'
             );
-            await reportNoveltySpend(
-              options.ui,
-              result.check.providers,
-              result.check.providers.map(({ delivery }) => delivery),
-              started
-            );
+            await reportNoveltyTime(options.ui, started);
             if (result.reportPath) await options.ui.path(result.reportPath, 'Full report');
             else {
               await options.ui.line(
@@ -451,13 +389,13 @@ export async function syncPendingNovelty(options: Recovery): Promise<void> {
               );
             }
           } else {
-            await reportPendingSpend(options.ui, result.pending, started);
+            await reportNoveltyTime(options.ui, started);
             await reportSettlement(options.ui, result.state);
           }
         } catch (error) {
           options.signal.throwIfAborted();
           if (!(error instanceof LaunchServiceError) && !uncertainNoveltyMutation(error)) throw error;
-          await reportPendingSpend(options.ui, (await journal.read().catch(() => null)) ?? pending, started);
+          await reportNoveltyTime(options.ui, started);
           await options.ui.line(
             'Novelty check evidence is still pending for ' + (await numbered(attemptId, pending.target))
           );
@@ -529,8 +467,7 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     const interrupt = async (pending: PendingNovelty) => {
       const cancelled = await journal.cancel(pending, cleanupSignal()).catch(() => null);
       if (cancelled?.state === 'stored') return cancelled;
-      const observed = cancelled?.pending ?? (await journal.read().catch(() => null)) ?? pending;
-      await reportPendingSpend(ui, observed, started);
+      await reportNoveltyTime(ui, started);
       // #164: what to do is the last line.
       await ui.line('Novelty check interrupted.');
       if (!cancelled) await ui.line('The cancellation is pending. Run ' + options.commandName + ' sync to confirm it.');
@@ -546,7 +483,7 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
           await ui.line('To include the requested DOI in a new search, run novelty again with --doi.');
         return recovered;
       } catch (error) {
-        await reportPendingSpend(ui, (await journal.read().catch(() => null)) ?? prior, started);
+        await reportNoveltyTime(ui, started);
         if (!signal.aborted) throw error;
         await ui.line(
           'Novelty recovery interrupted. Run ' + options.commandName + ' sync to finish the retained check.'
@@ -739,7 +676,7 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
       }
       if (!signal.aborted) {
         if (pending) {
-          await reportPendingSpend(ui, (await journal.read().catch(() => null)) ?? pending, started);
+          await reportNoveltyTime(ui, started);
           await ui.line(
             'Novelty check evidence was retained. Run ' +
               options.commandName +
@@ -768,7 +705,7 @@ async function reportRecoveredCheck(
 ) {
   const { index, signal, ui } = options;
   if (result.state !== 'stored') {
-    await reportPendingSpend(ui, result.pending, started);
+    await reportNoveltyTime(ui, started);
     await reportSettlement(ui, result.state);
     return signal.aborted ? EXIT.interrupted : result.state === 'expired' ? EXIT.setup : EXIT.ok;
   }
@@ -822,13 +759,9 @@ async function reportRecoveredCheck(
       : indexed
         ? displayPath(index.file)
         : null;
-  const cost = noveltySpendText(
-    check.providers,
-    check.providers.map(({ delivery }) => delivery),
-    started
-  );
+  const time = noveltyTimeText(started);
   if (ui.card) {
-    await ui.card(noveltyCard(check, { cost, report, target: currentTarget }));
+    await ui.card(noveltyCard(check, { time, report, target: currentTarget }));
     // Only publish knows where the checked evidence lives. A synchronized results folder can
     // support publication even if the solve is absent from this machine's launch journal.
     if (!signal.aborted && ui.outro) {
@@ -845,7 +778,7 @@ async function reportRecoveredCheck(
     }
   } else {
     for (const line of noveltyReportLines(check)) await ui.line(line, headlineLineMaxLength);
-    await ui.line('Check spend ' + cost + '.');
+    await ui.line('Check time ' + time + '.');
     if (report) await ui.line('Full report: ' + report);
   }
   return signal.aborted ? EXIT.interrupted : EXIT.ok;

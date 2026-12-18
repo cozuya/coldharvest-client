@@ -125,14 +125,14 @@ The package is ESM. `tsconfig.json` is the strict no-emit typecheck for `src/`, 
 | `ch publish` | Select an attempt with passing Lean verification and qualifying novelty evidence. Create a new private GitHub repository and save a draft for the paper's authors. Needs an interactive terminal and GitHub credentials that can create a private repo, and push contents. For CLI OAuth login use `gh auth login --hostname github.com`. | 0, 1, 2, 3, 4, 130 |
 | `ch check --publish` | Make a live subscription call to validate the default provider's publication route and output schema. | 0, 3, 4, 130 |
 
-Publication uses the configured provider and access mode. New publication policies use Sonnet 5.5 on Anthropic and Terra 6.1 on OpenAI at medium effort, with a $15 API-equivalent cap. The CLI shows the actual route before asking to draft. Historical policies keep their original route, and saved publication receipts identify the model that wrote the documents.
+Publication uses the configured provider and access mode. New publication policies use Sonnet 5.5 on Anthropic and Terra 6.1 on OpenAI at medium effort, with a $15 API-equivalent cap. The CLI shows the actual route before asking to draft, and on an API key where it stops (#179 W8l). Historical policies keep their original route, and saved publication receipts identify the model that wrote the documents.
 
-Verification uses measured history to help choose the cap. After three comparable,
-fully priced passes, the CLI shows costs from up to 12 checks with the same claim
+Verification uses measured history for its estimate. After three comparable,
+fully priced passes, the CLI reads up to 12 checks with the same claim
 outcome, statement source, model routes and toolchain pins. With at least three
 fully timed samples it also shows provider dispatch time, excluding pre-dispatch preparation, separate Lean checks and pauses.
 With fewer observations it shows the sample count. New runs begin provider work
-after cap consent. A run started by go-v2.6 keeps its original forecast workflow.
+after the start question (on an API key, under the stop it states). A run started by go-v2.6 keeps its original forecast workflow.
 Continuing it may request the low-effort forecast if it stopped before that step.
 A saved forecast keeps its original spend.
 Verification receipts retain measured phase time and API-equivalent spend,
@@ -166,7 +166,7 @@ For a new publication, sign in to GitHub CLI with the reported `repo` scope. The
 Subscription publication starts one native authoring session and checks its measured spend before
 creating a repository. The session can exceed the $15 API-equivalent allowance. Publication stops
 when spend exceeds the allowance or cannot be measured. API-key requests enforce the allowance
-before dispatch.
+before dispatch. The terminal names the amount only on an API key; the saved receipts keep the spend.
 The private repository starts with an About description of the checked result and scope, including native
 evaluation when used. The client initializes the Lean, Mathlib, formal-proof and subject topics on the
 new private repository before the first Git push. Immediately before sending Git objects, it checks the private repository ID, owner and URL against the creation receipt. If GitHub cannot confirm the destination, reconcile the receipt and local commit printed by the command. After pushing it only reads the topics. If the topic update fails, the command keeps the push receipt and email. Run `ch publish` again

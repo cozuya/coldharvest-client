@@ -422,7 +422,7 @@ export function noveltyTitle(check: Pick<NoveltyCheck, 'input' | 'providers'>, c
 
 export function noveltyCard(
   check: NoveltyCheck,
-  extras: { readonly cost: string | null; readonly report: string | null; readonly target?: string | null }
+  extras: { readonly time: string | null; readonly report: string | null; readonly target?: string | null }
 ): Card {
   const headline = checkNoveltyHeadline(check);
   const [contractTitle, ...lines] = noveltyHeadlineLines(headline);
@@ -453,7 +453,7 @@ export function noveltyCard(
   else if (outcome === 'clear') rows.push('The search cannot establish novelty.');
   if (outcome === 'labelled') rows.push(labelledRow(check));
   for (const value of findingSummaries(check)) rows.push({ label: 'Findings', value });
-  if (extras.cost) rows.push({ label: 'Cost', value: extras.cost });
+  if (extras.time) rows.push({ label: 'Time', value: extras.time });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
   const tone = outcome === 'clear' && !limited && !paperLimit && !singleProvider ? 'info' : 'warning';
   const subject = extras.target ? 'Novelty · ' + extras.target : 'Novelty';

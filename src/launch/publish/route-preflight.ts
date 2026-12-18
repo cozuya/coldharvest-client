@@ -81,7 +81,8 @@ export async function requirePublicationAuthorRoute(options: AuthorRoutePrefligh
             ? 'Check the publication provider API key and access in setup, then run publish again.'
             : 'Run ' + options.commandName + ' check --publish for the publication provider, then run publish again.')
     );
-  await options.line('Publication author route checked (' + spent + ').');
+  // #179 W8l: a passed check says no amount.
+  await options.line('Publication author route checked.');
   try {
     await store.passed(route, now());
   } catch {

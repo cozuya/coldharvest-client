@@ -7,7 +7,7 @@ import { LocalUi } from '../src/ui/local.ts';
 import { StatusBoard } from '../src/ui/status.ts';
 import { renderCard } from '../src/ui/card.ts';
 import { providerName } from '../src/ui/names.ts';
-import { elapsedText, spendMeter } from '../src/ui/stage.ts';
+import { elapsedText } from '../src/ui/stage.ts';
 import { LOCAL_DEVELOPMENT, releaseProfile, RELEASE_ORIGIN } from '../src/profile.ts';
 import { presentWelcome } from '../src/presenter.ts';
 import { sanitizeTerminalText, textCells, wrapExact } from '../src/text.ts';
@@ -578,14 +578,6 @@ test('client-go F: a lane waiting for an answer is untimed, and its timer starts
   assert.match(shown, /1 {2}[◒◐◓◑•oO0] screening {2}1m 0s\n/);
   assert.match(shown, /Screening 2 candidates… · 2m 0s/);
   board.close();
-});
-
-test('the proof spend meter fills by the share of the cap spent and stays within its cells', () => {
-  const usd = (microusd: number) => '$' + (microusd / 1_000_000).toFixed(2);
-  assert.equal(spendMeter(0, 50_000_000, usd), 'Spent $0.00 of $50.00  ' + '░'.repeat(16));
-  assert.equal(spendMeter(25_000_000, 50_000_000, usd), 'Spent $25.00 of $50.00  ' + '█'.repeat(8) + '░'.repeat(8));
-  // A raised cap or a measured overrun never draws past the bar.
-  assert.equal(spendMeter(60_000_000, 50_000_000, usd), 'Spent $60.00 of $50.00  ' + '█'.repeat(16));
 });
 
 test('a stage closes on its outcome: a stop mark for one that did not succeed, nothing for a restored phase', async () => {

@@ -32,6 +32,7 @@ import { usdText } from '../../providers/usage-report.ts';
 import { sanitizeTerminalText } from '../../text.ts';
 import type { LocalUi } from '../../ui/local.ts';
 import { PublicationStopError } from './model.ts';
+import { stopsAtLine } from '../money-display.ts';
 import {
   publicationSlugSuggestion,
   publicationRepositoryPrefix,
@@ -489,7 +490,8 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
       for (const line of error.refusal.lines()) await ui.line(line);
       return EXIT.setup;
     }
-    // #92 B6: a known failure ends on a card that says what happened, what was spent, what was kept and what to do.
+    // #92 B6: a known failure ends on a card that says what happened, what was kept and what to do. #179 W8l: what was
+    // spent stays in the publication's records.
     if (!(error instanceof PublicationStopError) || !ui.card || signal.aborted) throw error;
     await ui.card({
       tone: 'stop',
@@ -497,7 +499,6 @@ export async function runPublication(options: PublicationWorkflow): Promise<Exit
       title: 'Publication stopped',
       rows: [
         { label: 'What happened', value: error.message },
-        { label: 'Spent', value: error.spent },
         { label: 'Kept', value: error.kept },
         { label: 'Next', value: error.next },
       ],
@@ -514,8 +515,10 @@ function withoutQuoteFingerprint(input: ReadmeScopeInput): ReadmeScopeInput {
 }
 
 // #143: the author route check is consented to with the paid work it guards.
-const publicationRouteCheckNotice =
-  'If this route hasn’t passed a check in the last hour, we run a small check first. Its usage is shown separately, outside this allowance.';
+/** #179 W8l: an API key's route check is paid outside the publication's stop, which it says (with no amount). */
+const publicationRouteCheckNotice = (mode: string) =>
+  'If this route hasn’t passed a check in the last hour, we run a small check first' +
+  (mode === 'api_key' ? ', outside this stop.' : '.');
 
 /** N3: the service would not record this publication; its message is printed as is and nothing more is done. */
 export class PublicationIneligibleError extends Error {
@@ -716,10 +719,8 @@ async function publishAttempt(
     const subscription = route.mode === 'subscription';
     const provider =
       providerName(route.provider) + ' · ' + route.model + ' · ' + (subscription ? 'subscription' : 'API key');
-    const billing = subscription
-      ? 'Subscription use is valued at API prices.'
-      : 'API usage is billed to your account. Costs are estimated at published list rates.';
-    const allowance = subscription ? '$15 API-equivalent' : '$15 estimated API spend';
+    // #179 W8l: an API key's publication says once where it stops; a subscription's bound is not shown.
+    const stops = subscription ? null : stopsAtLine(publicationCapMicrousd, spendBasis(['api_key']));
     // go-v2.57: a statement whose fidelity is in question is published, but no one is written to about it.
     const offersOutreach = outreachOffered(evidence.fidelity?.label);
     const noDraftNotice = 'The statement match is in question. No email draft will be prepared.';
@@ -781,9 +782,7 @@ async function publishAttempt(
                 ]
               : []),
           { label: 'Provider', value: provider },
-          { label: 'Allowance', value: allowance + ' for drafting and README scope review', highlight: true },
-          'A single session can exceed this amount. We check spend before creating the repository.',
-          billing,
+          ...(stops ? [stops] : []),
         ],
       });
     else {
@@ -1120,11 +1119,8 @@ async function publishAttempt(
       const reuse = await ui.confirm(
         'Use saved publication documents (draft ' +
           number +
-          ', newest first) and continue toward creating a private repository? Drafting spend: ' +
-          draftingSpend(candidate.spendMicrousd, route.mode) +
-          (reportedReview
-            ? '. Saved scope review spend: ' + draftingSpend(reportedReview.spendMicrousd, route.mode) + '.'
-            : '.') +
+          ', newest first) and continue toward creating a private repository?' +
+          (reportedReview ? ' Its scope review is saved.' : '') +
           ' A draft without a matching passing review needs your approval for a new review.',
         signal
       );
@@ -1147,11 +1143,9 @@ async function publishAttempt(
       await options.checkAuthorAccess?.();
       if (!ui.card) {
         await ui.line('Provider · ' + provider);
-        await ui.line('Allowance · ' + allowance + ' for drafting and README scope review.');
-        await ui.line('A single session can exceed this amount. We check spend before creating the repository.');
-        await ui.line(billing);
+        if (stops) await ui.line(stops);
       }
-      await ui.line(publicationRouteCheckNotice);
+      await ui.line(publicationRouteCheckNotice(route.mode));
       const approved = await ui.confirm('Draft the documents and review the README?', signal);
       signal.throwIfAborted();
       if (!approved) {
@@ -1193,13 +1187,7 @@ async function publishAttempt(
               );
             throw error;
           }),
-        (value) =>
-          saved
-            ? 'Using saved publication documents'
-            : 'Publication documents written · ' +
-              (value.spendUsd === null
-                ? 'authoring spend unmeasured'
-                : draftingSpend(Math.round(value.spendUsd * 1_000_000), route.mode))
+        () => (saved ? 'Using saved publication documents' : 'Publication documents written')
       ));
     signal.throwIfAborted();
     if (savedAuthored) await ui.line('Using saved publication documents');
@@ -1257,24 +1245,23 @@ async function publishAttempt(
           await options.checkAuthorAccess?.();
           await requireCurrentSelection(options, selection);
           const consent =
+            // #179 W8l: on an API key the question says where the review stops; on a subscription it is plain.
             (await ui.confirm(
-              (authorSpend === null
-                ? 'Drafting spend is unmeasured. ' +
-                  (estimatedAuthorSpend > 0
-                    ? 'Observed usage was estimated at ' + draftingSpend(estimatedAuthorSpend, route.mode) + '. '
-                    : 'No drafting usage could be priced. ') +
-                  'This is the remaining allowance after observed usage. Missing usage can increase the total. '
-                : '') +
-                'Run a new README scope review with ' +
+              'Run a new README scope review with ' +
                 providerName(route.provider) +
                 ' ' +
                 route.model +
                 ' (' +
                 (route.mode === 'api_key' ? 'API key' : 'subscription') +
-                ') under the remaining ' +
-                draftingSpend(available, route.mode) +
-                ' allowance? A native session can exceed this amount. ' +
-                publicationRouteCheckNotice,
+                ')?' +
+                (route.mode === 'api_key'
+                  ? ' It stops at the remaining ' +
+                    usdText(available) +
+                    ' of your API key' +
+                    (authorSpend === null ? ', which leaves out drafting usage that was not measured.' : '.')
+                  : '') +
+                ' ' +
+                publicationRouteCheckNotice(route.mode),
               signal
             )) === true;
           if (consent) {
@@ -1364,15 +1351,8 @@ async function publishAttempt(
       await ui.line(
         'The README passed scope review, but its quoted sentences did not: the review found that a sentence quoted alone did not state the result or the earlier work fully. The email draft quotes no README sentence.'
       );
+    // The record keeps what the publication spent (#179 W8l: the terminal does not say it).
     const totalSpend = authorSpend === null ? null : (authorSpend + scopeDecision.spendMicrousd) / 1_000_000;
-    await ui.line(
-      'Publication spend: ' +
-        draftingSpend(totalSpend === null ? null : Math.round(totalSpend * 1_000_000), route.mode) +
-        (totalSpend === null && scopeDecision.spendMicrousd > 0
-          ? '. README scope review estimated at ' + draftingSpend(scopeDecision.spendMicrousd, route.mode)
-          : '') +
-        '.'
-    );
     // Only the exact standalone quotations in the approved review may join the template.
     // The package inventory must bind that same email before the repository URL is known.
     const quotes =

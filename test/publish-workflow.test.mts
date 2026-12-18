@@ -513,15 +513,11 @@ test('runs the independent workflow through clean replay, private push, history 
     publicationWarning,
     'The search was incomplete. Whether an earlier result covers the full claim remains open.',
     'Provider · OpenAI · fixture-frontier · subscription',
-    'Allowance · $15 API-equivalent for drafting and README scope review.',
-    'A single session can exceed this amount. We check spend before creating the repository.',
-    'Subscription use is valued at API prices.',
-    'If this route hasn’t passed a check in the last hour, we run a small check first. Its usage is shown separately, outside this allowance.',
+    'If this route hasn’t passed a check in the last hour, we run a small check first.',
     'Preparing the checked proof…',
     'Writing publication documents…',
-    'Publication documents written · $2.25 API-equivalent',
+    'Publication documents written',
     'Reviewing README scope…',
-    'Publication spend: $2.25 API-equivalent.',
     'Checking publication package…',
     'Creating private repository…',
   ]);
@@ -1516,8 +1512,10 @@ test('declining the newest saved draft offers older paid work before asking for 
     return prompts.length === 2;
   };
   assert.equal(await runPublication(options), 0);
-  assert.match(prompts[0]!, /draft 1.*\$3/);
-  assert.match(prompts[1]!, /draft 2.*\$1/);
+  // #179 W8l: a subscription's saved drafts are offered without their spend.
+  assert.match(prompts[0]!, /draft 1, newest first/);
+  assert.match(prompts[1]!, /draft 2, newest first/);
+  assert.ok(prompts.every((prompt) => !prompt.includes('$')));
   assert.ok(events.includes('saved 1000000') && !events.includes('model'));
 });
 
@@ -1554,9 +1552,10 @@ for (const consent of [false, true]) {
     const reviewPrompts: string[] = [];
     let reviews = 0;
     options.ui.confirm = async (prompt) => {
-      if (!prompt.startsWith('Drafting spend is unmeasured.')) return true;
+      if (!prompt.startsWith('Run a new README scope review')) return true;
       reviewPrompts.push(prompt);
-      assert.match(prompt, /remaining \$12(?:\.00)? API-equivalent allowance/);
+      // #179 W8l: a subscription's question says no amount.
+      assert.doesNotMatch(prompt, /\$/);
       return consent;
     };
     options.reviewReadme = async (_input, remaining) => {
@@ -1576,11 +1575,7 @@ for (const consent of [false, true]) {
     assert.equal(reviewPrompts.length, 1);
     assert.equal(reviews, Number(consent));
     assert.equal(records[0]?.record.spendUsd, null);
-    assert.match(lines.join('\n'), /Publication spend: unmeasured/);
-    assert.equal(
-      lines.some((line) => line.includes('README scope review estimated at')),
-      consent
-    );
+    assert.ok(!lines.some((line) => line.includes('$')), lines.join('\n'));
   });
 }
 
@@ -2072,23 +2067,21 @@ test('unknown, out-of-bound or excessive usage never reaches GitHub creation', a
       meter.request(5_000_000, async () => ({ output: modelOutput(request), spendMicrousd: measured }));
     await assert.rejects(
       runPublication(options),
-      measured === 5_000_001
-        ? /\$5\.000001 API-equivalent, exceeding the admitted \$5\.000000/
-        : /usage could not be measured/
+      measured === 5_000_001 ? /used more than its request admitted/ : /usage could not be measured/
     );
   }
   options.author = async (request, meter) => {
     await meter.request(10_000_000, async () => ({ output: null, spendMicrousd: 9_000_000 }));
     await assert.rejects(
       meter.request(6_000_001, async () => assert.fail('inadmissible dispatch')),
-      /cap/
+      /cannot admit this request within its bound/
     );
     return modelOutput(request);
   };
   await assert.rejects(runPublication(options), /settled, admitted/);
   options.author = async (_request, meter) =>
     meter.request(15_000_001, async () => assert.fail('inadmissible first dispatch'));
-  await assert.rejects(runPublication(options), /cap/);
+  await assert.rejects(runPublication(options), /cannot admit this request within its bound/);
   assert.ok(!events.includes('replay') && !events.includes('git'));
 });
 
@@ -3066,13 +3059,14 @@ test('both access modes require explicit route and spend consent before writing 
       );
       assert.doesNotMatch(publicationWarning, /\bActions\b|incur charges/iu);
       assert.ok(publicationWarnings.every((warning) => !/GitHub Actions|incur charges/i.test(warning)));
-      assert.match(shown, mode === 'subscription' ? /\$15 API-equivalent/ : /\$15 estimated API spend/);
+      // #179 W8l: an API key says once where it stops; a subscription says no amount.
+      if (mode === 'subscription') assert.doesNotMatch(shown, /\$/);
+      else assert.match(shown, /^Stops at \$15\.00 of your API key\. A session already running can go past it\.$/m);
+      // An API key's route check is paid outside its stop.
       assert.match(
         shown,
-        mode === 'subscription' ? /Subscription use is valued at API prices/ : /billed to your account/
+        mode === 'subscription' ? /last hour.*small check first\.$/m : /small check first, outside this stop\.$/m
       );
-      assert.match(shown, /single session can exceed/);
-      assert.match(shown, /last hour.*small check.*outside this allowance/);
       return false;
     };
     assert.equal(await runPublication(options), 0);
@@ -3824,28 +3818,30 @@ test('a terminal with cards: the select counts earlier repositories, one card wa
   assert.match(rows, /"label":"Earlier repository","value":"https:\/\/github.com\/synthetic-author\/earlier"/);
   assert.match(rows, /"label":"Byline not read","value":"https:\/\/example.org\/unread-paper/);
   assert.doesNotMatch(rows, /\(s\)/);
-  assert.equal((rows.match(/\$15 API-equivalent/g) ?? []).length, 1);
+  assert.doesNotMatch(rows, /\$/);
   assert.equal(stop?.tone, 'stop');
   assert.equal(stop?.title, 'Publication stopped');
   const stopped = JSON.stringify(stop?.rows);
   assert.match(stopped, /usage could not be measured/);
-  assert.match(stopped, /"label":"Spent","value":"unmeasured"/);
+  // #179 W8l: what was spent stays in the stop's record, not on its card.
+  assert.doesNotMatch(stopped, /"label":"Spent"/);
   assert.match(stopped, /No repository was created/);
   assert.ok(!events.includes('create'));
 });
 
-test('a publication stop card reports measured, overrun and unavailable usage, and typed errors keep their handling', async (t) => {
+test('a publication stop card says what happened and what to do, not what was spent; typed errors keep their handling', async (t) => {
   const { options } = await fixture(t);
   const cards: { rows: readonly unknown[] }[] = [];
   options.ui.card = async (card) => {
     cards.push(card);
   };
-  const spent = () => JSON.stringify(cards.at(-1)?.rows).match(/"label":"Spent","value":"([^"]*)"/)?.[1];
+  // #179 W8l: what a stop spent is not on its card.
+  const spent = () => JSON.stringify(cards.at(-1)?.rows).match(/"label":"Spent"|\$\d/)?.[0];
   // A measured request above its admission is spent, not nothing.
   options.author = async (request, meter) =>
     meter.request(1_000, async () => ({ output: modelOutput(request), spendMicrousd: 5_000 }));
   assert.equal(await runPublication(options), EXIT.setup);
-  assert.equal(spent(), '$0.005000 API-equivalent');
+  assert.equal(spent(), undefined);
   // A dispatch that failed after admission has unavailable usage beside what settled before it.
   options.author = async (_request, meter) => {
     await meter.request(10_000, async () => ({ output: null, spendMicrousd: 4_787 }));
@@ -3854,24 +3850,21 @@ test('a publication stop card reports measured, overrun and unavailable usage, a
     });
   };
   assert.equal(await runPublication(options), EXIT.setup);
-  assert.equal(spent(), '$0.004787 API-equivalent, with unmeasured usage');
+  assert.equal(spent(), undefined);
   // A measured request whose receipt could not be saved is spent, not unavailable.
   options.author = async (_request, meter) =>
     meter.request(10_000, async () => {
-      throw new PublicationMeasuredError(
-        'Could not save the publication usage receipt. Drafting used $0.004787.',
-        4_787
-      );
+      throw new PublicationMeasuredError('Could not save the publication usage receipt.', 4_787);
     });
   assert.equal(await runPublication(options), EXIT.setup);
-  assert.equal(spent(), '$0.004787 API-equivalent');
+  assert.equal(spent(), undefined);
   assert.match(JSON.stringify(cards.at(-1)?.rows), /Run publish again/);
   // A failure before any request reaches the provider repeats: the card does not advise a plain retry.
   options.author = async () => {
-    throw new Error('The publication prompt does not fit the $15 cap.');
+    throw new Error('The publication prompt does not fit its bound.');
   };
   assert.equal(await runPublication(options), EXIT.setup);
-  assert.equal(spent(), 'nothing');
+  assert.equal(spent(), undefined);
   assert.match(JSON.stringify(cards.at(-1)?.rows), /Nothing was sent to the provider/);
   // A typed error is not a known stop: it keeps its own handling.
   const count = cards.length;

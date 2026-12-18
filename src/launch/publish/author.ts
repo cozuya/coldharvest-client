@@ -828,13 +828,16 @@ export function publicationAuthor(
         retainClearance(prepared.directory, identity, inventory, suggestion);
       if (minimumMicrousd !== undefined && minimumMicrousd > ceiling)
         throw new Error(
-          'Observed publication authoring usage was estimated at ' +
-            publicationAmount(minimumMicrousd) +
-            ' ' +
-            spendBasis([request.task.model.mode]) +
-            ', exceeding the admitted ' +
-            publicationAmount(ceiling) +
-            '. Final usage is unknown.'
+          // #179 W8l: only an API key's says the amounts.
+          request.task.model.mode === 'api_key'
+            ? 'Observed publication authoring usage was estimated at ' +
+                publicationAmount(minimumMicrousd) +
+                ' ' +
+                spendBasis([request.task.model.mode]) +
+                ', exceeding the admitted ' +
+                publicationAmount(ceiling) +
+                '. Final usage is unknown.'
+            : 'Observed publication authoring usage exceeded what its request admitted. Final usage is unknown.'
         );
       const account = publicationAccountFailure(outcome);
       if (account && !acceptedPublicationSubmission(outcome, 'publish'))

@@ -1173,8 +1173,9 @@ test('installed verify backfills candidates and asks for a cap before any provid
         answers: [
           ['Verify which attempt?', '\r'],
           ['Choose the Lean formalizer', '\x1b[B\r'],
-          // #92 B5: one question starts, re-caps or declines; declining stops before any provider work.
-          ['Start Lean verification?', '\x1b[B\x1b[B\r'],
+          // #92 B5: one question starts or declines (#179 W8l: a subscription's has no cap); declining stops before
+          // any provider work.
+          ['Start Lean verification?', '\x1b[B\r'],
         ],
       });
       assert.match(result, /none yet: 0 comparable completed checks, 3 needed/);
@@ -1284,8 +1285,8 @@ test('HW-C2: installed verify <run> checks another participant’s public candid
       const output = await client.run(['verify', String(run.runNumber)], {
         answers: [
           ['Choose the Lean formalizer', '\r'],
-          // Declining the cap question stops before any provider work, and gives the result back at once.
-          ['Start Lean verification?', '\x1b[B\x1b[B\r'],
+          // Declining the start question stops before any provider work, and gives the result back at once.
+          ['Start Lean verification?', '\x1b[B\r'],
         ],
       });
       assert.match(output, new RegExp('Run ' + run.runNumber + ' · CH-\\d+ · solved by lean-solver'));
@@ -1869,7 +1870,8 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       // This synthetic usage must cost more than half the default $50 cap to exercise readmission.
       const costlyProofTokens = 750_000;
       await scripts('matches', 'exact rfl', false, costlyProofTokens);
-      assert.match(await run(3), /The cap cannot admit another proof round/);
+      // #179 W8l: the recorded cause (the cap cannot admit another proof round) is said as a pause.
+      assert.match(await run(3), /Paused before the next proof attempt\./);
       assert.equal(await f.collection('verification_checks').countDocuments(), 2);
       const beforeResume = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       await scripts('matches', 'sorry', false);
@@ -1877,18 +1879,17 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
         answers: [
           ['Verify which attempt?', '\r'],
           ['Continue the saved verification of ', '\r'],
-          ['Raise the cap', '\x1b[D\r'],
-          ['and try attempt 3?', '\x1b[D\r'],
+          ['Start proof attempt 2?', '\x1b[D\r'],
+          ['Start proof attempt 3?', '\x1b[D\r'],
         ],
         code: 3,
         timeoutMs: 150000,
       });
       assert.match(resumed, /Lean verification failed[\s\S]*Forbidden Lean source mechanism: sorry/);
       assert.doesNotMatch(resumed, /Checking proof attempt 1 with Lean/);
-      assert.match(
-        resumed.replace(/\s+/gu, ' '),
-        /Resuming verification · \$[\d,.]+ settled of the \$[\d,.]+ API-equivalent cap/
-      );
+      // #179 W8l: a subscription's resumed run says no amounts.
+      assert.match(resumed, /Resuming verification\./);
+      assert.doesNotMatch(resumed, /\$\d/);
       const afterResume = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       assert.equal(afterResume - beforeResume, 2);
       const partial = (await index.read())![0]!.verified!.at(-1)!;
@@ -1929,7 +1930,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
 
       const failedProof = 'exact missingSyntheticProof';
       await scripts('matches', failedProof, true, costlyProofTokens);
-      assert.match(await run(3), /The cap cannot admit another proof round[\s\S]*publish the saved incomplete check/);
+      assert.match(await run(3), /Paused before the next proof attempt\.[\s\S]*publish the saved incomplete check/);
       const beforeClosing = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       assert.match(
         await client.run(['verify', attempt.attemptId], {
@@ -1940,7 +1941,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
           ],
           timeoutMs: 150000,
         }),
-        /Lean verification incomplete[\s\S]*The cap cannot admit another proof round/
+        /Lean verification incomplete[\s\S]*Paused before the next proof attempt\./
       );
       assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, beforeClosing);
       const savedPartial = (await index.read())![0]!.verified!.at(-1)!;
@@ -2431,7 +2432,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       const retry = await client.run(['verify', '--formalizer', 'openai'], {
         answers: [
           ['Verify which attempt?', '\r'],
-          ['Start Lean verification?', '\x1b[B\x1b[B\r'],
+          ['Start Lean verification?', '\x1b[B\r'],
         ],
       });
       assert.match(retry, /Last check failed/);
@@ -3283,9 +3284,10 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       const output = await client.run(['novelty', attempt.problem.target, '--yes']);
       assert.match(output, /Searching scholarly sources and Lean projects/);
       assert.match(output, /No earlier record found\nCoverage: No earlier work read in full\./);
-      // #92 B4: one card, with the cost in its own row and the readable report in the results folder.
+      // #92 B4: one card, with the readable report in the results folder. #179 W8l: its time in place of its cost.
       assert.match(output, /Reviewing the evidence…/);
-      assert.match(output, /Cost: (?:≈|at least) \$[\d,.]+ API-equivalent \(subscription\) · \d/);
+      assert.match(output, /Time: (?:\d+h )?(?:\d+m )?\d+[sm]/);
+      assert.doesNotMatch(output, /Cost: |\$\d/);
       // N2b (go-v2.29): the card states the binary answer; gap counts stay in the report's Details.
       assert.doesNotMatch(output, /inconclusive|Search gaps: /i);
       assert.ok(output.includes('Next: ch verify ' + attempt.problem.target + '\n'));
@@ -3355,7 +3357,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
         await fs.writeFile(blocked, operation);
         const failed = await client.run(['novelty', attempt.attemptId, '--yes'], { code: 4 });
         assert.match(failed, /evidence was retained.*sync.*without running providers/);
-        assert.match(failed, /Check spend (?:about|at least) \$[\d,.]+ API-equivalent/);
+        assert.match(failed, /Check time (?:\d+h )?(?:\d+m )?\d+[sm] this session\./);
         const attempts = auditEntries(await fs.readFile(blocked + '.observed', 'utf8'));
         const keys = new Set(attempts.map(({ key }) => key));
         assert.equal(keys.size, operation === 'deliver' ? 2 : 1);
@@ -3442,7 +3444,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       }
       await fs.writeFile(blocked, 'read-check');
       const disconnected = await client.run(['sync'], { code: 4 });
-      assert.match(disconnected, /Check spend about \$[\d,.]+ API-equivalent/);
+      assert.match(disconnected, /Check time (?:\d+h )?(?:\d+m )?\d+[sm] this session\./);
       assert.match(disconnected, /evidence is still pending/);
       assert.doesNotMatch(disconnected, /usage unavailable/);
       const local = JSON.parse(await fs.readFile(pending, 'utf8')).check;
@@ -3470,7 +3472,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       await configure('cancel-after-usage');
       await fs.writeFile(blocked, 'receipt-interrupt');
       const pricedCancellation = await client.run(['novelty', attempt.attemptId, '--yes'], { code: 130 });
-      assert.match(pricedCancellation, /Check spend about \$[\d,.]+ API-equivalent/);
+      assert.match(pricedCancellation, /Check time (?:\d+h )?(?:\d+m )?\d+[sm] this session\./);
       assert.doesNotMatch(pricedCancellation, /usage unavailable/);
       // #164: the next step (confirm the cancellation with sync) is said after the interruption.
       assert.match(
@@ -3479,7 +3481,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       );
       await fs.unlink(blocked);
       const recoveredCancellation = await client.run(['sync']);
-      assert.match(recoveredCancellation, /Check spend about \$[\d,.]+ API-equivalent/);
+      assert.match(recoveredCancellation, /Check time (?:\d+h )?(?:\d+m )?\d+[sm] this session\./);
       assert.match(recoveredCancellation, /pending novelty check was cancelled/);
       assert.equal(
         (await client.audits()).filter((row) => row.kind === 'dispatch' && row.barrier === 'cancel-after-usage').length,

@@ -1,3 +1,4 @@
+import { basisPays, raiseStopQuestion, shownCause, stopsAtLine, stoppingPointQuestion } from './money-display.ts';
 import { spendBasis } from './spend-label.ts';
 import type { StageEstimateLine } from './stage-estimates.ts';
 import { macVerificationSpaceAvailable } from './verification-macos.ts';
@@ -126,10 +127,8 @@ import {
   retainVerificationJson,
   runVerificationPhase,
   savedVerificationProgress,
-  savedSpendText,
   restoredPhase,
   type VerificationSessionBudget,
-  spendMinimumLabel,
 } from './verification-phase.ts';
 import { routeReserveMicrousd } from './route-check.ts';
 import { verificationRates } from '../providers/usage-estimate.ts';
@@ -666,7 +665,7 @@ function verificationBudget(value: string): number | null {
 }
 
 async function consent(
-  output: ReturnType<typeof verifyEstimateOutputSchema.parse> | null,
+  _output: ReturnType<typeof verifyEstimateOutputSchema.parse> | null,
   yes: boolean,
   options: Options,
   settled: number,
@@ -677,46 +676,40 @@ async function consent(
     verifyDefaultCapMicrousd,
     options.sessionBudget?.remainingMicrousd ?? verifyDefaultCapMicrousd
   );
-  const defaultCap = usdText(defaultAmount);
-  // #92 B5: the estimate and history were in the card above; without a card they are said here.
-  if (!ui.card) {
-    if (output)
-      await ui.line(
-        'Estimate ' +
-          output.minutes.low +
-          '–' +
-          output.minutes.high +
-          ' min · ' +
-          usdText(output.spendMicrousd.low) +
-          '–' +
-          usdText(output.spendMicrousd.high) +
-          ' ' +
-          basis +
-          ' · Cap ' +
-          defaultCap
-      );
-    else await ui.line('Verification cap ' + defaultCap + ' ' + basis + '.');
+  const minimum = settled + Math.max(routeReserveMicrousd, settled);
+  // #92 B5: the estimate (#179 W8l: a time) was said just above, on the card or as a line.
+  // #179 W8l: on a subscription the cap is the run's own bound and is not shown: starting admits the next phase, and
+  // later stopping points ask plainly. A session's own budget (the live gate's) still bounds it.
+  if (!basisPays(basis)) {
+    if (yes) return defaultAmount;
+    const start = await ui.choose(
+      'Start Lean verification?',
+      [
+        { value: 'start', label: 'Start' },
+        { value: 'skip', label: 'Decline this verification' },
+      ],
+      'start',
+      signal
+    );
+    if (start !== 'start') return null;
+    return options.sessionBudget ? defaultAmount : Math.max(defaultAmount, Math.ceil(minimum / 10_000) * 10_000);
   }
+  // An API key's spend is real money: the run says once where it stops.
   if (yes) {
-    // #92 B5: an unattended run still says what it may spend.
-    if (ui.card) await ui.line('Cap ' + defaultCap + ' ' + basis + ' (the default).');
+    await ui.line(stopsAtLine(defaultAmount, basis));
     return defaultAmount;
   }
-  const minimum = settled + Math.max(routeReserveMicrousd, settled);
-  if (output && !ui.card) await ui.line('The estimate used ' + usdText(settled) + ' ' + basis + '.');
   let typed = false;
   for (;;) {
-    // #92 B5: one question starts, re-caps or declines the run; Enter starts at the default cap. Declining records
+    // #92 B5: one question starts, re-caps or declines the run; Enter starts at the default stop. Declining records
     // the decision, so the next run does not offer this one as unfinished work.
     if (!typed) {
+      await ui.line(stopsAtLine(defaultAmount, basis));
       const start = await ui.choose(
         'Start Lean verification?',
         [
-          {
-            value: 'start',
-            label: 'Start with a ' + defaultCap + (basis === 'API-equivalent' ? ' API-equivalent' : '') + ' cap',
-          },
-          { value: 'custom', label: 'Enter a different cap' },
+          { value: 'start', label: 'Start' },
+          { value: 'custom', label: 'Stop at a different amount' },
           { value: 'skip', label: 'Decline this verification' },
         ],
         'start',
@@ -728,7 +721,7 @@ async function consent(
     const amount = !typed
       ? ''
       : await ui.inputText(
-          'Spending cap in dollars (' + basis + ', Enter keeps ' + defaultCap + ')',
+          'Stop at how many dollars of your API key? (Enter keeps ' + usdText(defaultAmount) + ')',
           '',
           (value) => {
             const cap = verificationBudget(value);
@@ -740,14 +733,11 @@ async function consent(
     const cap = amount === null ? null : verificationBudget(amount);
     if (cap === null) return null;
     if (cap < minimum) {
-      await ui.line(
-        'The next phase needs a total cap of at least ' + usdText(Math.ceil(minimum / 10_000) * 10_000) + '.'
-      );
       const choice = await ui.choose(
-        'The ' + usdText(cap) + ' cap cannot admit the next phase.',
+        'The next phase needs a stop of at least ' + usdText(Math.ceil(minimum / 10_000) * 10_000) + '.',
         [
-          { value: 'pause', label: 'Keep this cap and pause' },
-          { value: 'edit', label: 'Enter a different cap' },
+          { value: 'pause', label: 'Keep ' + usdText(cap) + ' and pause' },
+          { value: 'edit', label: 'Stop at a different amount' },
           { value: 'decline', label: 'Decline this verification' },
         ],
         'pause',
@@ -763,31 +753,43 @@ async function consent(
   }
 }
 
+/**
+ * #179 W8l: a pause where no question goes on from it. A subscription's stopping point is said plainly; an API key's
+ * names the stop it paused at.
+ */
+const pausedLine = (cap: number, basis: string) =>
+  basisPays(basis)
+    ? 'Verification paused at its ' + usdText(cap) + ' stop on your API key.'
+    : 'Verification paused before the next phase.';
+
+/** The room left under the cap for the next phase, or null; `quiet` leaves a pause for the question that follows. */
 async function remainingVerificationSpend(
   spent: readonly (number | null)[],
   cap: number,
   ui: Options['ui'],
-  basis: string
+  basis: string,
+  quiet = false
 ) {
   if (spent.some((value) => value === null)) {
     await ui.line('Verification stopped because provider spend is unavailable.');
     return null;
   }
   const total = spent.reduce<number>((sum, value) => sum + (value ?? 0), 0);
-  if (total >= cap) {
-    await ui.line('Verification reached its ' + usdText(cap) + ' ' + basis + ' cap.');
-    return null;
-  }
-  const remaining = cap - total;
   // Native harnesses control their own turns. As in route checks, reserve
   // the largest amount observed so far, with a floor for the first dispatch.
   const reserve = Math.max(routeReserveMicrousd, ...spent.map((value) => value ?? 0));
-  if (reserve > remaining) {
-    await ui.line('The remaining cap is too small to reserve ' + usdText(reserve) + ' for another verification phase.');
-    return null;
-  }
-  return remaining;
+  if (total < cap && reserve <= cap - total) return cap - total;
+  if (!quiet) await ui.line(pausedLine(cap, basis));
+  return null;
 }
+
+/** #179 W8l: what going on from a phase's stopping point does, as its question says it. */
+const phaseSteps = {
+  statement: 'draft the Lean statement',
+  review: 'start the statement review',
+  backtranslate: 'start the back-translation',
+  backjudge: 'start the back-translation judge',
+} as const;
 
 async function phaseRoom(
   directory: string,
@@ -802,17 +804,23 @@ async function phaseRoom(
   const name = 'cap-before-' + phase + '.json';
   const saved = await readVerificationJson(directory, name, consentSchema);
   cap = saved?.capMicrousd ?? cap;
-  const remaining = await remainingVerificationSpend(spent, cap, options.ui, basis);
-  if (spent.includes(null)) await options.ui.path(directory, 'Saved verification:');
-  if (remaining !== null || !resumed || selection.yes || spent.includes(null)) return { cap, remaining };
   const total = spent.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
   const required = total + Math.max(routeReserveMicrousd, ...spent.map((amount) => amount ?? 0));
+  // #179 W8l: where the next run asks to go on, its question is the stopping point's only words.
+  const asking = resumed && !selection.yes && !spent.includes(null) && Number.isSafeInteger(required);
+  const remaining = await remainingVerificationSpend(spent, cap, options.ui, basis, asking);
+  if (spent.includes(null)) await options.ui.path(directory, 'Saved verification:');
+  if (remaining !== null || !asking) return { cap, remaining };
+  const next = phaseSteps[phase];
   if (
-    !Number.isSafeInteger(required) ||
-    required <= cap ||
-    !(await options.ui.confirm('Raise the cap for this run to ' + usdText(required) + ' and continue?', options.signal))
-  )
+    !(await options.ui.confirm(
+      basisPays(basis) ? raiseStopQuestion(cap, required, next) : stoppingPointQuestion(next),
+      options.signal
+    ))
+  ) {
+    await options.ui.line(pausedLine(cap, basis));
     return { cap, remaining: null };
+  }
   await retainVerificationJson(directory, name, { capMicrousd: required });
   return { cap: required, remaining: required - total };
 }
@@ -1311,12 +1319,12 @@ async function checkSuppliedProof(
   let capCause: string | null = null;
   if (checked.status === 'passed' && spend === null) capCause = 'Statement spend is unavailable.';
   else if (checked.status === 'passed' && spend !== null && spend > cap) {
+    // #179 W8l: on a subscription the cap takes what the passed proof used, unasked; an API key's stop is raised only
+    // when asked.
+    // A supplied proof spends only its review (#192 W8b).
     if (
-      selection.yes ||
-      !(await ui.confirm(
-        'The supplied proof passed. Raise the cap to the observed ' + usdText(spend) + ' for this check?',
-        signal
-      ))
+      basisPays(spendBasis([approval.review.route.mode])) &&
+      (selection.yes || !(await ui.confirm(raiseStopQuestion(cap, spend, 'keep the passed proof'), signal)))
     )
       capCause = 'The measured spend exceeds the cap.';
     else cap = spend;
@@ -1534,12 +1542,9 @@ async function apiReviewRoom(directory: string, cap: number, spent: number, sele
     if (
       selection.yes ||
       !Number.isSafeInteger(required) ||
-      !(await options.ui.confirm(
-        'Raise the cap for the saved API-key review to ' + usdText(required) + '?',
-        options.signal
-      ))
+      !(await options.ui.confirm(raiseStopQuestion(cap, required, 'continue the saved review'), options.signal))
     ) {
-      await options.ui.line('The saved API-key review needs a higher cap to continue.');
+      await options.ui.line('The saved review needs a higher stop on your API key to continue.');
       return { directory: refusedAt, cap, paused: true };
     }
     options.signal.throwIfAborted();
@@ -2018,7 +2023,7 @@ async function prepareStatement(
         providerName(unpriced.provider) +
         ' ' +
         sanitizeTerminalText(unpriced.modelId, { maxLength: 120 }) +
-        ', so its spend cannot be held to a cap.' +
+        ', so its use cannot be bounded.' +
         (savedScope ? ' The saved verification is kept.' : ' Nothing was run.')
     );
     // A fresh check that never dispatched is closed, so the next verify asks the service for current lanes instead
@@ -2143,9 +2148,10 @@ async function prepareStatement(
             'This check pays only for new proof work: it reuses the statement approved in check ' + prior.id
           );
           const existingConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
+          // #179 W8l: this check pays only for its proof; the reused review was the earlier check's.
           const cap = existingConsent
             ? existingConsent.capMicrousd
-            : await consent(null, selection.yes, options, 0, basis);
+            : await consent(null, selection.yes, options, 0, spendBasis([draft.lanes.proof.profile.model.mode]));
           await retainVerificationJson(directory, 'consent.json', { capMicrousd: cap });
           if (cap === null) {
             await retainVerificationJson(directory, 'closed.json', { reason: 'declined' });
@@ -2403,7 +2409,23 @@ async function prepareStatement(
               dispatchDirectory
             );
           },
-          Math.max(0, ...paid.map((amount) => amount ?? 0))
+          Math.max(0, ...paid.map((amount) => amount ?? 0)),
+          // #179 W8l: a re-review is offered again from its start rather than resumed, so the judge's stopping point
+          // is asked here (on a subscription plainly, on an API key as a raise); --yes stops as before.
+          async (translationSpend) => {
+            const judge = await phaseRoom(
+              directory,
+              'backjudge',
+              [...paid, ...translationSpend],
+              room.cap,
+              selection,
+              options,
+              true,
+              rereviewBasis
+            );
+            cap = judge.cap;
+            return judge.remaining;
+          }
         );
         ({ backTranslation } = translated);
         stop = translated.stopped;
@@ -2559,7 +2581,7 @@ async function prepareStatement(
       !partial.review
     ) {
       // Consent alone can be resumed, but contains no research to offer for publication.
-      await ui.line('Verification paused before any phase ran. Run verify again to reconsider the cap.');
+      await ui.line('Verification paused before any phase ran. Run verify again to continue.');
       return EXIT.setup;
     }
     if (spendMicrousd === null) return null;
@@ -2639,7 +2661,7 @@ async function prepareStatement(
     if (ui.card) pre.push(row);
     else await ui.line(typeof row === 'string' ? row : row.label + ': ' + row.value, 320);
   };
-  const flushPre = async (estimateText: string | null, estimateSpend: number | null) => {
+  const flushPre = async (estimateText: string | null) => {
     if (!ui.card) {
       if (estimateText) await ui.line('Estimate: ' + estimateText + '.');
       return;
@@ -2665,10 +2687,6 @@ async function prepareStatement(
       { label: 'Reviewer', value: routeText(reviewerModel) },
       ...pre,
       ...(estimateText ? [{ label: 'Estimate', value: estimateText, highlight: true }] : []),
-      ...(estimateSpend !== null ? [{ label: 'Estimate used', value: usdText(estimateSpend) + ' ' + basis }] : []),
-      basis === 'API-equivalent'
-        ? 'Subscription use is valued at API prices.'
-        : 'API-key usage is billed to your account. Costs are estimated at API list rates.',
     ];
     pre.length = 0;
     await ui.card({
@@ -2693,9 +2711,9 @@ async function prepareStatement(
   let historyEstimate: string | null = null;
   const retainedConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
   let showRetainedBudget = retainedConsent?.capMicrousd != null;
-  const reportResumedBudget = async (settled: number, cap: number) => {
+  const reportResumedBudget = async (cap: number) => {
     if (showRetainedBudget) {
-      await ui.line(resumedBudgetMessage(settled, cap, basis));
+      await ui.line(resumedBudgetMessage(cap, basis));
       showRetainedBudget = false;
     }
   };
@@ -2797,16 +2815,9 @@ async function prepareStatement(
         ', 3 needed';
     } else {
       const times = samples.flatMap((sample) => (sample.elapsedMs === null ? [] : [sample.elapsedMs / 60_000]));
-      const spend = samples.map((sample) => sample.spendMicrousd);
+      // #179 W8l: the estimate is their provider time; with too few timed, the note below says so and there is none.
       historyEstimate =
-        usdText(Math.min(...spend)) +
-        '–' +
-        usdText(Math.max(...spend)) +
-        ' ' +
-        basis +
-        ' in ' +
-        samples.length +
-        ' comparable completed checks';
+        times.length >= 3 ? Math.floor(Math.min(...times)) + '–' + Math.ceil(Math.max(...times)) + ' min' : null;
       await preNote(
         times.length >= 3
           ? 'Provider dispatch time in ' +
@@ -2838,18 +2849,11 @@ async function prepareStatement(
         providerName(reviewerModel.provider) +
         ' with an API key. Review usage can incur charges on that key.'
     );
+  // #179 W8l: the estimate is a time; its spend range stays in the saved estimate.
   const estimateText = forecast?.output
-    ? forecast.output.minutes.low +
-      '–' +
-      forecast.output.minutes.high +
-      ' min · ' +
-      usdText(forecast.output.spendMicrousd.low) +
-      '–' +
-      usdText(forecast.output.spendMicrousd.high) +
-      ' ' +
-      basis
+    ? forecast.output.minutes.low + '–' + forecast.output.minutes.high + ' min'
     : historyEstimate;
-  await flushPre(estimateText, forecast?.spendMicrousd ?? null);
+  await flushPre(estimateText);
   let capMicrousd = retainedConsent
     ? retainedConsent.capMicrousd
     : await consent(forecast?.output ?? null, selection.yes, options, forecast?.spendMicrousd ?? 0, basis);
@@ -2918,7 +2922,7 @@ async function prepareStatement(
                 Math.max(routeReserveMicrousd, previousSpend, forecast?.spendMicrousd ?? 0),
                 directory
               );
-              await reportResumedBudget(statementRoom.cap - remainingMicrousd + previousSpend, statementRoom.cap);
+              await reportResumedBudget(statementRoom.cap);
             },
           }
         ),
@@ -3002,7 +3006,9 @@ async function prepareStatement(
   const draftSpend = verificationSpend([...retryReceipts(), forecast, statementExecution]);
   if (options.onFrozenStatement && (draftSpend === null || draftSpend > capMicrousd)) {
     await ui.line(
-      draftSpend === null ? 'Statement spend is unavailable.' : 'The statement exceeded its verification cap.'
+      draftSpend === null
+        ? 'Statement spend is unavailable.'
+        : shownCause('The statement exceeded its verification cap.', basisPays(basis))
     );
     await ui.path(directory, 'Saved verification:');
     return EXIT.setup;
@@ -3452,7 +3458,7 @@ async function prepareStatement(
               ),
               directory
             );
-            await reportResumedBudget(spentBeforeReview + previousSpend, reviewCap);
+            await reportResumedBudget(reviewCap);
           },
         }
       ),
@@ -3521,7 +3527,7 @@ async function prepareStatement(
   await ui.path(path.join(directory, upgraded ? 'statement-qualified.json' : 'statement.json'), 'Full statement:');
   if (!verdict.success) {
     if (reviewed.failure === 'insufficient cap' && reviewed.recommendedMicrousd) {
-      await ui.line('The remaining cap cannot cover the API-key statement review.');
+      await ui.line('Paused at the stop on your API key before the API-key statement review.');
       return (await pauseApiReview(capMicrousd)) ?? EXIT.setup;
     }
     const settled = await settleUnusable(
@@ -3609,14 +3615,16 @@ async function prepareStatement(
     // A resumed run has had its chance to raise it (under --yes it cannot), so it settles incomplete as before.
     if (room.remaining === null && retained === undefined) {
       await ui.line(
-        'The cap cannot admit the back-translation. The approved review is saved: run verify again to raise the cap and continue.'
+        shownCause(
+          'The cap cannot admit the back-translation. The approved review is saved: run verify again to raise the cap and continue.',
+          basisPays(basis)
+        )
       );
       await ui.path(directory, 'Saved verification:');
       return EXIT.setup;
     }
     if (room.remaining === null) backTranslationStop = 'The cap cannot admit the back-translation.';
     else {
-      const spentBefore = paid.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
       const translated = await backTranslate(
         ui,
         statement,
@@ -3625,12 +3633,12 @@ async function prepareStatement(
         resolvedDefinitions,
         { ...execute, directory: reviewAttempt.directory },
         room.remaining,
-        async (dispatchDirectory, spent, reserve) => {
+        async (dispatchDirectory, _spent, reserve) => {
           await options.sessionBudget?.admit(
             Math.max(routeReserveMicrousd, reserve, ...paid.map((amount) => amount ?? 0)),
             dispatchDirectory
           );
-          await reportResumedBudget(spentBefore + spent, capMicrousd ?? room.cap);
+          await reportResumedBudget(capMicrousd ?? room.cap);
         },
         Math.max(0, ...paid.map((amount) => amount ?? 0)),
         // A resumed run may raise the cap for the judge, under its own consent record; a fresh one pauses instead.
@@ -3662,10 +3670,13 @@ async function prepareStatement(
       // interrupted review does. So does a judge the cap cannot admit, on a fresh run; a resumed one settles.
       if (translated.paused && (!translated.stopped || retained === undefined)) {
         await ui.line(
-          translated.paused +
-            (translated.stopped
-              ? ' The approved review and the back-translation are saved: run verify again to raise the cap and continue.'
-              : ' Its evidence and the approved review are saved: run verify again to continue.')
+          shownCause(
+            translated.paused +
+              (translated.stopped
+                ? ' The approved review and the back-translation are saved: run verify again to raise the cap and continue.'
+                : ' Its evidence and the approved review are saved: run verify again to continue.'),
+            basisPays(basis)
+          )
         );
         await ui.path(directory, 'Saved verification:');
         return EXIT.setup;
@@ -4220,9 +4231,8 @@ async function runChosen(
   };
   if (selection.yes || selection.unattended) await ui.line(candidateLabel(chosen) + ' · ' + candidateDetail(chosen));
   // #92 B5: what verification does is said on every path, including a resumed run that skips the pre-run card; the
-  // routes, estimate and history are that card, shown before the cap question.
+  // routes, estimate and history are that card, shown before the start question.
   await ui.line(verificationWarning);
-  if (!ui.card) await ui.line('Subscription usage is shown at equivalent API prices.');
   await privateDirectory(options.root, true);
   const root = await fs.realpath(options.root);
   const release = await acquirePathLock(root, path.join(root, chosen.attempt.attemptId)).catch((error) => {
@@ -4298,9 +4308,7 @@ async function runChosen(
         return EXIT.setup;
       }
       const unfinished = 'A saved verification of ' + chosen.attempt.problem.target + ' has not finished.';
-      // What it spent is said before it is set aside, and work paused at its cap can still be sent as it stands.
-      const progress = selection.yes ? null : await savedVerificationProgress(retained.directory);
-      if (progress && (progress.restored || progress.unknownSpend)) await ui.line(savedSpendText(progress, usdText));
+      // Work paused at its cap can still be sent as it stands.
       const partial = selection.yes ? null : await retainedVerificationCapPause(retained.directory);
       const choice = selection.yes
         ? null
@@ -4385,7 +4393,7 @@ async function runChosen(
         const title = last
           ? 'Verification saved after the ' + last
           : 'Verification saved before the first phase finished';
-        const rows = [...(progress.restored || progress.unknownSpend ? [savedSpendText(progress, usdText)] : []), why];
+        const rows = [why];
         if (ui.card)
           await ui.card({
             compact: true,
@@ -4429,7 +4437,6 @@ async function runChosen(
               ? 'Verification saved after the ' + last
               : 'Verification saved before the first phase finished';
           const rows: string[] = [];
-          if (progress.restored || progress.unknownSpend) rows.push(savedSpendText(progress, usdText));
           rows.push(
             delivery
               ? 'Continuing sends the saved check to ColdHarvest without more provider work.'
@@ -4477,26 +4484,18 @@ async function runChosen(
               ui,
               'Restoring the saved verification…',
               async () => progress,
-              () =>
-                'Restored ' +
-                progress.restored +
-                ' saved phase' +
-                (progress.restored === 1 ? '' : 's') +
-                ' · ' +
-                usdText(progress.spentMicrousd) +
-                (progress.minimum ? spendMinimumLabel : '') +
-                (progress.unknownSpend ? ' settled, the rest unavailable' : '')
+              () => 'Restored ' + progress.restored + ' saved phase' + (progress.restored === 1 ? '' : 's')
             );
           const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
           if (typeof outcome === 'number') return outcome;
           if (deliveryOnly) return outcome.code;
           if (selection.yes) {
-            await ui.line('Run verify interactively to start a separate verification with a new cap.');
+            await ui.line('Run verify interactively to start a separate verification.');
             return outcome.code;
           }
           if (
             (await ui.confirm(
-              'Set aside this saved run and start a separate verification with your current provider settings and a new cap?',
+              'Set aside this saved run and start a separate verification with your current provider settings?',
               signal
             )) !== true
           ) {

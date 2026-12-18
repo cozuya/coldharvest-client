@@ -652,9 +652,23 @@ when there is one eligible attempt for that catalog label. An attempt ID or a un
 prefix of at least eight hexadecimal characters selects one exact attempt. Leave out
 hyphens in prefixes. `--yes` accepts the default cap and needed toolchain installation.
 Before any provider work, the terminal says what verification checks, and one card (#92 B5) names the
-target, the formalizer and reviewer routes, the estimate and any past checks. One question then starts the
-run at the $50 default (Enter), takes a different cap in API-equivalent dollars, or declines; a decline is
-recorded, so the next run does not offer it as unfinished work. `--yes` prints the default cap it uses.
+target, the formalizer and reviewer routes, the estimate (a time) and any past checks. One question then starts
+the run or declines it; a decline is recorded, so the next run does not offer it as unfinished work.
+
+The terminal shows money only where an API key pays (#179 W8l). On a subscription the run keeps its
+API-equivalent cap ($50 by default, raised to admit the next phase when the run starts) as its own bound and never
+shows it. Its later stopping points are plain questions ("Start proof attempt 3?", "Start the statement review?"),
+a passed proof over the cap is kept unasked, and its steps show their time. On an API key the run says once where
+it stops ("Stops at $50.00 of your API key. A session already running can go past it."; the start question can set
+another amount) and asks once when it gets
+there ("Raise the stop on your API key from $50.00 to $57.00 and start proof attempt 3?"); a pause no question goes
+on from names the stop it paused at. Neither shows a
+spend bar, a running total or the spend of saved phases, and a cap's recorded cause is said as the stopping point
+it is. The amounts stay in the saved check, its `verify.md` and the run page. `--yes` never raises an API key's stop: it
+prints the stop it uses (a subscription's cap still takes what a passed proof used). The same holds elsewhere: the `go` end card says each plan week's share and its
+time, with no Cost or Billed row; a novelty card says its time; `check` says which routes passed, with amounts only
+under `COLDHARVEST_CHECK_LIMIT_USD`; and `publish` says where it stops only on an API key ("Stops at $15.00 of your
+API key."). The usage reports, ledgers and saved receipts keep every amount.
 New runs compare passes with the same claim outcome, adopted
 or drafted statement, both model routes and efforts, and all Lean and Mathlib pins.
 The CLI examines at most 12 matching candidates, prioritizing the same target and then

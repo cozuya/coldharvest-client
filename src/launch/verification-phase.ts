@@ -184,25 +184,24 @@ export async function spendIsMinimum(directory: string) {
 export async function confirmAfterMinimum(
   directory: string,
   next: string,
-  spent: number,
   yes: boolean,
   ui: {
     line(text: string): Promise<void>;
     confirm(text: string, signal: AbortSignal): Promise<boolean | null | undefined>;
   },
   signal: AbortSignal,
-  usd: (value: number) => string
-) {
+  pays = false
+): Promise<boolean | 'asked'> {
   if (!(await spendIsMinimum(directory))) return true;
-  const known =
-    'Spend so far is at least ' +
-    usd(spent) +
-    ': the provider’s usage record is incomplete, so the cap cannot hold exactly.';
+  // #179 W8l: a stopping point's plain question; 'asked' when the participant said yes to it. The spend so far is a
+  // minimum (the cap cannot hold exactly), which the records keep. On a subscription the terminal does not say it; an
+  // API key's stop is money, so there it is said, without an amount.
+  const caveat = pays ? 'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. ' : '';
   if (yes) {
-    await ui.line(known + ' Run verify interactively to start ' + next + '.');
+    await ui.line(caveat + 'Run verify interactively to start ' + next + '.');
     return false;
   }
-  return (await ui.confirm(known + ' Start ' + next + '?', signal)) === true;
+  return (await ui.confirm(caveat + 'Start ' + next + '?', signal)) === true ? 'asked' : false;
 }
 
 export async function retainVerificationJson(directory: string, name: string, value: unknown) {
@@ -534,18 +533,6 @@ export async function savedVerificationProgress(directory: string) {
 
 /** #92 B5: whether a phase result was restored from the saved run rather than run now. */
 export const restoredPhase = (value: object) => 'restored' in value && value.restored === true;
-
-/** #92 B5: what a saved run spent, saying so when part of it is unavailable. */
-export function savedSpendText(
-  progress: { spentMicrousd: number; unknownSpend: boolean; basis?: string; minimum?: true },
-  usd: (value: number) => string
-) {
-  const amount = (progress.minimum ? 'at least ' : '') + usd(progress.spentMicrousd);
-  if (!progress.unknownSpend) return amount + ' ' + (progress.basis ?? 'API-equivalent') + ' spent';
-  return progress.spentMicrousd
-    ? amount + ' ' + (progress.basis ?? 'API-equivalent') + ' settled, the rest unavailable'
-    : 'spend unavailable';
-}
 
 /**
  * Whether anything a dispatched execution leaves behind survives for this retained request. A dispatch

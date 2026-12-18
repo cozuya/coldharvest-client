@@ -216,7 +216,6 @@ import {
   saveHelperFailure,
   type DroppedLessons,
 } from './helpers.ts';
-import { usdText } from '../providers/usage-report.ts';
 import { taskInstructionsSchema } from './engine.ts';
 import { launchProposalLines, targetCardLines } from './proposal.ts';
 import {
@@ -1951,11 +1950,6 @@ async function launchOnce(
           .filter((choice) => choice.mode === 'subscription')
           .map((choice) => choice.provider);
         const written = await refreshHelper(service, receipt, executor, key, runId, signal, route, access);
-        const spend = written
-          ? written.spend.measured
-            ? ' Estimated API-equivalent ' + usdText(written.spend.microusd) + '.'
-            : ' Helper usage estimate unavailable.'
-          : '';
         await ui.line(
           (written?.version
             ? key +
@@ -1966,9 +1960,7 @@ async function launchOnce(
               ' lesson' +
               (written.lessons === 1 ? '' : 's') +
               '.'
-            : key + ' has no new lessons to publish.') +
-            droppedText(written?.dropped) +
-            spend
+            : key + ' has no new lessons to publish.') + droppedText(written?.dropped)
         );
         return true;
       } catch (error) {
@@ -5310,11 +5302,15 @@ async function launchOnce(
       spend += result.spend.microusd;
       if (tally) tally.spend = spend;
       if (!result.passed) failed++;
+      // #179 W8l: a participant's check says what passed; the amounts are a script's, under its check limit.
       await ui.line(
-        `${routeName(route)}: ${result.passed ? 'passed' : `did not pass (${result.failure ?? 'unknown'})`}; ` +
-          (result.spend.measured
-            ? `about ${dollars(result.spend.microusd)} API-equivalent`
-            : `its spend could not be measured (the usage ledger accounts for ${dollars(result.spend.microusd)} of it)`) +
+        `${routeName(route)}: ${result.passed ? 'passed' : `did not pass (${result.failure ?? 'unknown'})`}` +
+          (limit === null
+            ? ''
+            : '; ' +
+              (result.spend.measured
+                ? `about ${dollars(result.spend.microusd)} API-equivalent`
+                : `its spend could not be measured (the usage ledger accounts for ${dollars(result.spend.microusd)} of it)`)) +
           '.'
       );
       // Read before either stop below: the total of a check with an unmeasured route is a lower bound,
@@ -5340,9 +5336,10 @@ async function launchOnce(
       }
     }
     if (tally && stopped) tally.stopped = true;
-    await ui.line(
-      `Route check spend: ${measured ? 'about' : 'at least'} ${dollars(spend)} API-equivalent by the usage ledger.`
-    );
+    if (limit !== null)
+      await ui.line(
+        `Route check spend: ${measured ? 'about' : 'at least'} ${dollars(spend)} API-equivalent by the usage ledger.`
+      );
     const unchecked = plan ? uncheckedRoutes(planProfiles(plan)) : [];
     if (unchecked.length) await ui.line(`Not checked (no small task exists for their roles): ${unchecked.join(', ')}.`);
     if (stopped) {
@@ -5486,9 +5483,13 @@ async function launchOnce(
         await ui.line(
           `Claude Code did not take the quick check at ${route.effort} effort (${result.retriedAfter}); it was checked once more at ${result.route.effort} effort.`
         );
-      const spend = result.spend.measured
-        ? `about $${(result.spend.microusd / 1e6).toFixed(2)} API-equivalent`
-        : 'its spend could not be measured';
+      // #179 W8l: amounts are said only under a script's check limit.
+      const spend =
+        limit === null
+          ? ''
+          : result.spend.measured
+            ? ` (about $${(result.spend.microusd / 1e6).toFixed(2)} API-equivalent)`
+            : ' (its spend could not be measured)';
       if (result.modelAccess) {
         try {
           await accounts.recordModelAccess(account.accountId, {
@@ -5510,7 +5511,7 @@ async function launchOnce(
           : result.modelAccess === 'unavailable'
             ? `Your Claude plan doesn't include ${label} right now; new runs start on Fable 5.2`
             : `Could not tell whether your Claude plan includes ${label} (${result.failure ?? 'no answer'}); the last answer stands`) +
-          ` (${spend}).`
+          `${spend}.`
       );
     }
   };
@@ -6071,15 +6072,15 @@ async function launchOnce(
           );
       }
       if (rows.length) rows.push('');
-      // #67 H07: what this attempt's executions cost, as they delivered it: a subscription API-equivalent estimate.
+      // #67 H07: what this attempt's executions used, as they delivered it.
       if (at && workflow.command !== 'seed') {
         const spent = await attemptEstimate(at).catch((error) => {
           if (at.signal.aborted) throw error;
           return null;
         });
         if (spent && spent.executions) {
-          // U3 (go-v2.44): the share of each plan week first, with the conversion pinned in this invocation's plan; the
-          // API-equivalent dollars stay as the secondary figure.
+          // U3 (go-v2.44): the share of each plan week, with the conversion pinned in this invocation's plan. #179 W8l:
+          // the API-equivalent and billed dollars stay in the usage reports and on the run page, not on the card.
           const conversion = await at.transfer
             .json(workflow.plan, invocationPlanSchema, at.signal)
             .then((plan) => plan.usageConversion ?? null)
@@ -6092,25 +6093,6 @@ async function launchOnce(
           const week = yourWeekText(spent.readings, Date.now());
           // The providers' own account-wide reading: everything run on the subscription, on this machine only.
           if (week) rows.push({ label: 'Your week', value: 'now ' + week });
-          rows.push({
-            label: 'Cost',
-            // No execution priced: unavailable, never a zero.
-            value: spent.priced
-              ? `${spent.complete === spent.executions ? '' : 'at least '}≈ ${usdText(spent.microusd)} ${spent.basis} · ${spent.priced} of ${spent.executions} calls priced · ${spent.claudeEstimate ? 'includes Claude Code list-price estimate' : 'standard list rates'}`
-              : `${spent.basis} estimate unavailable (0 of ${spent.executions} calls priced)`,
-          });
-          if (spent.paidCalls)
-            rows.push({
-              label: 'Billed by provider',
-              value: spent.billedCalls
-                ? usdText(spent.billedMicrousd) +
-                  ' reported for ' +
-                  spent.billedCalls +
-                  ' of ' +
-                  spent.paidCalls +
-                  ' API-key calls'
-                : 'Actual charge unavailable',
-            });
         }
       }
       rows.push({ label: 'Time', value: `${elapsedText(performance.now() - commandStarted)} (this command)` });

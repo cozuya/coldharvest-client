@@ -150,7 +150,8 @@ fix; a check Lean did not finish says to run it again. Only then does the check 
 formalizer and runs no estimate, drafting, reuse or proof rounds; the statement review and blind back-translation (and
 their spend) are the only model work, after which Lean checks both files again in a project of their own, and the check
 is delivered with the exact supplied source (an early stop delivers both files too). A pass needs its known review
-spend within the cap: above it, the person may raise the cap to what was spent, or the check stays incomplete. The supplied files never become the results' Lean project sources (their
+spend within the cap: above it, a subscription's cap takes what was spent, and an API key's stop is raised only when
+the person agrees (otherwise the check stays incomplete). The supplied files never become the results' Lean project sources (their
 check's evidence is copied beside them, as every check's is). The supplied files are saved
 with the check before its start, and its start record marks it supplied, so a resumed check is always that proof; a
 saved unfinished check of anything else is set aside in its place only when the person says so (never with `--yes`,

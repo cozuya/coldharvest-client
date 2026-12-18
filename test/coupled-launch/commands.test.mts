@@ -26,7 +26,6 @@ import { noveltyIndexFile, type NoveltyIndexEntry } from '../../src/launch/novel
 import type { LaunchTask } from '../../src/launch/session.ts';
 import { LOCAL_DEVELOPMENT } from '../../src/profile.ts';
 import { PromptCancelled } from '../../src/ui/local.ts';
-import { usdText } from '../../src/providers/usage-report.ts';
 import {
   loginResponseSchema,
   researchContractRevision,
@@ -2565,10 +2564,10 @@ test('the route check is offered at a start, runs once per subscription route an
     );
     assert.match(checked.output, /Checking OpenAI synthetic-openai \(medium\) with a scout task…/);
     assert.equal((checked.output.match(/: passed/g) ?? []).length, 5, checked.output);
-    // The synthetic models are not in the price table: without a spend limit the check goes on, and says
-    // of each route and of the total that the ledger measured only a part.
-    assert.equal((checked.output.match(/: passed; its spend could not be measured/g) ?? []).length, 5);
-    assert.match(checked.output, /Route check spend: at least \$\d+\.\d\d API-equivalent/);
+    // The synthetic models are not in the price table: without a spend limit the check goes on. #179 W8l: a
+    // participant's check says what passed, and no amounts.
+    assert.equal((checked.output.match(/: passed\./g) ?? []).length, 5, checked.output);
+    assert.doesNotMatch(checked.output, /Route check spend|\$\d/);
     assert.match(checked.output, /The route check passed on the tested subscription routes\./);
     assert.equal((await c.native.audits()).filter((row) => row.kind === 'dispatch').length, before + 5);
     // Nothing changed since: the next start says nothing about the check.
@@ -3895,8 +3894,8 @@ test('target completes a catalog target that is not ready for a solve into its n
   });
 });
 
-// #67 H07: each execution delivers its API-equivalent estimate, and the attempt says what it came to.
-// U3 (go-v2.44): with a published conversion, its share of each provider's plan week comes first.
+// #67 H07: each execution delivers its API-equivalent estimate. U3 (go-v2.44): with a published conversion, the
+// attempt says its share of each provider's plan week. #179 W8l: the dollars stay on the record, not the end card.
 const usageConversion = {
   format: 'coldharvest.usage-conversion.v1',
   providers: (['anthropic', 'openai'] as const).map((provider) => ({
@@ -3909,7 +3908,7 @@ const usageConversion = {
     calibration: { method: 'Synthetic.', calibratedOn: '2026-12-09', n: null, spread: null, medianCi90: null },
   })),
 };
-test('each execution delivers its API-equivalent estimate to the server, and the attempt shows the sum (H07)', {
+test('each execution delivers its API-equivalent estimate to the server, and the attempt shows its plan-week share (H07)', {
   timeout: 240000,
 }, async (t) => {
   await withLaunchCoupled(
@@ -3940,10 +3939,10 @@ test('each execution delivers its API-equivalent estimate to the server, and the
           },
         };
       };
-      // Without a priced usage report nothing is stated for an execution, and an attempt with none priced says so.
+      // Without a priced usage report nothing is stated for an execution. #179 W8l: no attempt states its dollars.
       const unpriced = await c.run({ kind: 'go', path: null });
       assert.equal(unpriced.code, EXIT.ok, unpriced.output);
-      assert.match(unpriced.output, /\nCost: API-equivalent estimate unavailable \(0 of \d+ calls priced\)\n/);
+      assert.doesNotMatch(unpriced.output, /\n(?:Cost|Billed by provider): /);
       // U3: with no dollars recorded, no share of a week is stated.
       assert.doesNotMatch(unpriced.output, /\nUsage: /);
       const go = await c.run({ kind: 'go', path: null }, { executor: priced });
@@ -3960,20 +3959,10 @@ test('each execution delivers its API-equivalent estimate to the server, and the
         assert.notEqual(estimate.amountMicrousd, null, JSON.stringify(estimates));
         assert.equal((estimate.amountMicrousd! - 300) % 10_000, 0, JSON.stringify(estimate));
       }
-      // The attempt shows their sum, once per execution, and whether it is exact.
-      const sum = estimates.reduce(
-        (total: number, estimate: { amountMicrousd: number }) => total + estimate.amountMicrousd,
-        0
-      );
-      const exact = estimates.every((estimate: { completeness: string }) => estimate.completeness === 'complete');
-      assert(
-        go.output.includes(
-          `Cost: ${exact ? '' : 'at least '}≈ ${usdText(sum)} API-equivalent · ${estimates.length} of ${estimates.length} calls priced · standard list rates`
-        ),
-        go.output
-      );
+      // #179 W8l: their sum is not on the end card.
+      assert.doesNotMatch(go.output, /\n(?:Cost|Billed by provider): /);
       // U3: the plan the real server planned pins the conversion, and the end card states each subscription provider's
-      // share of its plan week from those same executions, in the contract's words, before the dollars.
+      // share of its plan week from those same executions, in the contract's words.
       const shares = usageConversion.providers.flatMap(({ provider, microusdPerPercent }) => {
         const own = executions.filter(
           (execution: { provider: string; accessMode: string; receiptState?: string }) =>
@@ -3996,7 +3985,7 @@ test('each execution delivers its API-equivalent estimate to the server, and the
         ];
       });
       assert(shares.length > 0);
-      assert(go.output.includes(`\nUsage: ${shares.join(' · ')}\nCost: `), go.output);
+      assert(go.output.includes(`\nUsage: ${shares.join(' · ')}\n`), go.output);
     },
     { usageConversion }
   );

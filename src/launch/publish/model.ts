@@ -1,4 +1,5 @@
 import { spendBasis } from '../spend-label.ts';
+import { basisPays } from '../money-display.ts';
 import type { PublicationResultFacts } from './presentation.ts';
 import { publishDefaultCapMicrousd, type PublicationLane } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
@@ -381,6 +382,8 @@ export type PublicationAuthor = (
 export const publicationAmount = (microusd: number) => '$' + (microusd / 1e6).toFixed(6);
 
 export function publicationCostNote(spend: number | null, mode = 'subscription') {
+  // #179 W8l: only an API key's failure says what it used; a subscription's stays in the record.
+  if (!basisPays(spendBasis([mode]))) return '';
   return spend === null
     ? ' Authoring spend is unmeasured.'
     : ' Estimated authoring spend: ' + publicationAmount(spend) + ' ' + spendBasis([mode]) + '.';
@@ -453,7 +456,11 @@ export async function authorPublication(
     signal.throwIfAborted();
     if (!Number.isSafeInteger(ceiling) || ceiling <= 0 || ceiling > publicationCapMicrousd - spend) {
       failed = true;
-      throw new Error('Publication cannot admit this request within the $15 ' + basis + ' cap.');
+      throw new Error(
+        basisPays(basis)
+          ? 'Publication reached its $15.00 stop on your API key.'
+          : 'Publication cannot admit this request within its bound.'
+      );
     }
     calls++;
     let settle!: () => void;
@@ -488,13 +495,15 @@ export async function authorPublication(
       measured = spendMicrousd;
       if (spendMicrousd > ceiling) {
         throw new Error(
-          'Publication authoring used an estimated ' +
-            publicationAmount(spendMicrousd) +
-            ' ' +
-            basis +
-            ', exceeding the admitted ' +
-            publicationAmount(ceiling) +
-            '.'
+          basisPays(basis)
+            ? 'Publication authoring used an estimated ' +
+                publicationAmount(spendMicrousd) +
+                ' ' +
+                basis +
+                ', exceeding the admitted ' +
+                publicationAmount(ceiling) +
+                '.'
+            : 'Publication authoring used more than its request admitted.'
         );
       }
       spend += spendMicrousd;

@@ -1,5 +1,6 @@
 import { spendBasis } from './spend-label.ts';
-import { elapsedText, runStage, spendMeter, type StageUi } from '../ui/stage.ts';
+import { basisPays, raiseStopQuestion, shownCause, stopsAtLine, stoppingPointQuestion } from './money-display.ts';
+import { elapsedText, runStage, type StageUi } from '../ui/stage.ts';
 import { providerName } from '../ui/names.ts';
 import { displayPath } from '../text.ts';
 import { VerificationProofSetupError } from './verification-scratch.ts';
@@ -29,7 +30,6 @@ import {
   type VerificationCheck,
 } from '@coldharvest/contracts/go-v2';
 import { EXIT } from '../exit-codes.ts';
-import { usdText } from '../providers/usage-report.ts';
 import { isStagedFile } from '../persistence/atomic-file.ts';
 import { readPrivate, loadLaunchPrepared, privateDirectory, executionMayHaveStarted } from '../providers/storage.ts';
 import type { LocalUi } from '../ui/local.ts';
@@ -73,8 +73,6 @@ import {
   savedVerificationProgress,
   restoredPhase,
   type VerificationSessionBudget,
-  spendIsMinimum,
-  spendMinimumLabel,
   confirmAfterMinimum,
   savedVerificationInput,
   executionLeftEvidence,
@@ -501,9 +499,9 @@ export const moduleStatementStop = (cause: string, retry = false) =>
   (retry ? ' Run verify again to retry this step; the approved statement and the work already paid for are kept.' : '');
 
 /** CH-55532: a check stopped by its module-form statement shows where the reason its commands stopped was kept. */
-async function reportModuleStatementStop(options: ProofOptions, failure: ModuleStatementFailure, total: number | null) {
+async function reportModuleStatementStop(options: ProofOptions, failure: ModuleStatementFailure) {
   if (failure.diagnostics) await options.ui.path(failure.diagnostics, 'Lean diagnostics:');
-  return reportSaved(options, failure.message, total);
+  return reportSaved(options, failure.message);
 }
 
 /**
@@ -892,28 +890,13 @@ export function withApprovedMain(
 const proofCap = z.strictObject({ capMicrousd: z.number().int().positive() });
 export const verificationCapPauseMessage =
   'Run verify interactively to continue or publish the saved incomplete check.';
-export const resumedBudgetMessage = (settled: number, cap: number, basis = 'API-equivalent') =>
-  'Resuming verification · ' + usdText(settled) + ' settled of the ' + usdText(cap) + ' ' + basis + ' cap.';
+/** #179 W8l: a resumed run says so; one that can spend an API key also says where it stops. */
+export const resumedBudgetMessage = (cap: number, basis = 'API-equivalent') =>
+  basisPays(basis) ? 'Resuming verification · ' + stopsAtLine(cap, basis) : 'Resuming verification.';
 
-/** #156 (H8): the spend of the phases settled so far, labelled a minimum as on the closing card when it is one. */
-export async function settledPhasesLine(directory: string, known: number, basis: string) {
-  return (
-    'Settled phases so far: ' +
-    usdText(known) +
-    ' ' +
-    basis +
-    ((await spendIsMinimum(directory)) ? spendMinimumLabel : '') +
-    '.'
-  );
-}
-
-async function reportSaved(options: ProofOptions, cause: string, total: number | null) {
+async function reportSaved(options: ProofOptions, cause: string) {
   const time = elapsedText(Date.now() - Date.parse(options.startedAt));
-  const basis =
-    (options.spendBasis ?? spendBasis([options.lane.profile.model.mode])) +
-    ((await spendIsMinimum(options.directory)) ? spendMinimumLabel : '');
-  const spent = total === null ? 'unavailable' : usdText(total) + ' ' + basis;
-  // #92 B5: an incomplete verification ends on a card that says where it stopped, what finished, what was spent
+  // #92 B5: an incomplete verification ends on a card that says where it stopped, what finished, how long it took
   // and how to continue.
   if (options.ui.card) {
     const progress = await savedVerificationProgress(options.directory);
@@ -924,7 +907,6 @@ async function reportSaved(options: ProofOptions, cause: string, total: number |
       rows: [
         { label: 'Stopped', value: cause },
         { label: 'Finished', value: finished },
-        { label: 'Spent', value: spent },
         { label: 'Time', value: time },
         { label: 'Saved', value: displayPath(options.directory), exact: true },
         {
@@ -939,21 +921,17 @@ async function reportSaved(options: ProofOptions, cause: string, total: number |
     });
     return { code: options.signal.aborted ? EXIT.interrupted : EXIT.setup };
   }
-  await options.ui.line(
-    'Lean verification incomplete · ' +
-      cause +
-      ' · ' +
-      time +
-      ' · ' +
-      (total === null ? 'spend unavailable' : usdText(total) + ' ' + basis)
-  );
+  await options.ui.line('Lean verification incomplete · ' + cause + ' · ' + time);
   await options.ui.path(options.directory, 'Saved verification:');
   return { code: options.signal.aborted ? EXIT.interrupted : EXIT.setup };
 }
 
 export async function runVerificationProof(approval: Approval, options: ProofOptions) {
   const { directory, signal, ui, lane, installation } = options;
-  const basis = spendBasis([lane.profile.model.mode, approval.review.route.mode]);
+  // #179 W8l: what this check pays decides where it shows money; a reused approval's review was an earlier check's.
+  const basis = spendBasis(
+    approval.reusedApprovalFrom ? [lane.profile.model.mode] : [lane.profile.model.mode, approval.review.route.mode]
+  );
   options = { ...options, spendBasis: basis };
   const toolchainMatches = Object.entries(approval.toolchain).every(
     ([key, value]) => installation.evidence[key as keyof Approval['toolchain']] === value
@@ -1082,17 +1060,16 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         finalCause = (statement as ModuleStatementFailure).message;
         break;
       }
-      if (next === 'pause')
-        return reportModuleStatementStop(options, statement as ModuleStatementFailure, verificationSpend(receipts()));
+      if (next === 'pause') return reportModuleStatementStop(options, statement as ModuleStatementFailure);
     }
     const admission = await readVerificationJson(round, 'admission.json', proofCap);
     const total = verificationSpend(receipts());
-    if (total === null) return reportSaved(options, 'Provider spend is unavailable.', total);
+    if (total === null) return reportSaved(options, 'Provider spend is unavailable.');
     const reserve = Math.max(routeReserveMicrousd, ...receipts().map((receipt) => receipt?.spendMicrousd ?? 0));
     if (admission) {
       cap = admission.capMicrousd;
     } else {
-      if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.', total);
+      if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.');
       // Reserve the next checked snapshot, the final project, all phase envelopes and provenance.
       // A checked snapshot has up to 256 project sources plus the fixed checker source.
       const retainedBytes = [...checkedRounds.values()].reduce((sum, file) => sum + file.byteLength, 0);
@@ -1104,7 +1081,15 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         finalCause = 'The evidence limit cannot admit another proof round.';
         break;
       }
-      if (!(await confirmAfterMinimum(directory, 'proof attempt ' + number, total, options.yes, ui, signal, usdText))) {
+      const minimum = await confirmAfterMinimum(
+        directory,
+        'proof attempt ' + number,
+        options.yes,
+        ui,
+        signal,
+        basisPays(basis)
+      );
+      if (!minimum) {
         capPause = 'Spend so far is only a minimum.';
         break;
       }
@@ -1114,22 +1099,16 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
           options.yes ||
           !Number.isSafeInteger(raised) ||
           // #92 B5: the question says what the last check found (a resumed run read it from disk without showing
-          // it) and what spending more buys.
-          !(await ui.confirm(
-            (checked ? 'Last proof check: ' + (checked.cause ?? checked.status) + ' ' : '') +
-              'Spent ' +
-              usdText(total) +
-              ' of the ' +
-              usdText(cap) +
-              ' cap. Another attempt needs up to ' +
-              usdText(raised - total) +
-              ' more. Raise the cap to ' +
-              usdText(raised) +
-              ' and try attempt ' +
-              number +
-              '?',
-            signal
-          ))
+          // it). #179 W8l: on a subscription it is the stopping point's plain question, asked once: a "yes" to the
+          // minimum's question just above admits the attempt. An API key's says its stop.
+          (!(minimum === 'asked' && !basisPays(basis)) &&
+            !(await ui.confirm(
+              (checked ? 'Last proof check: ' + (checked.cause ?? checked.status) + ' ' : '') +
+                (basisPays(basis)
+                  ? raiseStopQuestion(cap, raised, 'start proof attempt ' + number)
+                  : stoppingPointQuestion('start proof attempt ' + number)),
+              signal
+            )))
         ) {
           capPause = 'The cap cannot admit another proof round.';
           break;
@@ -1206,7 +1185,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
             beforeDispatch: async (preparedDirectory) => {
               await options.sessionBudget?.admit(reserve, preparedDirectory);
               if (!showRetainedBudget) return;
-              await ui.line(resumedBudgetMessage(total, cap, basis));
+              await ui.line(resumedBudgetMessage(cap, basis));
               showRetainedBudget = false;
             },
             confirmProofReplacement: async () =>
@@ -1220,8 +1199,8 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
             quietRestore: !!ui.card,
           }
         ),
-      // #92 B5: the attempt's line names who worked on it and how the dispatch ended; a meter of spend against the
-      // cap shows while it runs. Whether a proof came back is the next step's to say.
+      // #92 B5: the attempt's line names who worked on it and how the dispatch ended, with its time. Whether a proof
+      // came back is the next step's to say.
       (value) => {
         if (restoredPhase(value)) return { hidden: true };
         const by = ' · ' + providerName(lane.profile.model.provider);
@@ -1229,15 +1208,14 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         if (value.interrupted) return { text: 'Proof attempt ' + number + ' interrupted' + by, end: 'cancel' };
         if (value.failure) return { text: 'Proof attempt ' + number + ' stopped: ' + value.failure + by, end: 'error' };
         return 'Proof attempt ' + number + ' returned' + by;
-      },
-      spendMeter(total, cap, usdText)
+      }
     ).catch((error) => {
       if (error instanceof VerificationProofSetupError) return error;
       if (signal.aborted) return null;
       throw error;
     });
-    if (phase instanceof VerificationProofSetupError) return reportSaved(options, phase.message, total);
-    if (!phase) return reportSaved(options, 'Interrupted. Run verify again to continue.', null);
+    if (phase instanceof VerificationProofSetupError) return reportSaved(options, phase.message);
+    if (!phase) return reportSaved(options, 'Interrupted. Run verify again to continue.');
     rounds.push(phase.receipt);
     const spend = verificationSpend(receipts());
     if (phase.failure === 'refusal') {
@@ -1245,7 +1223,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         providerName(provider) +
         ' stopped the proof under its safety policy. Your check and the provider receipt are saved.';
       await ui.line(finalCause);
-      if (spend === null) return reportSaved(options, finalCause, null);
+      if (spend === null) return reportSaved(options, finalCause);
     }
     const reconciled = 'reconciledDispatch' in phase && phase.reconciledDispatch && !signal.aborted;
     const savedStorageProof = phase.failure === 'storage' && !!phase.computation;
@@ -1258,20 +1236,17 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       break;
     }
     if (spend === null && (!next || !next.sources.length || next.incomplete || next.rejection)) {
-      const known = verificationSpend(receipts().filter((receipt) => receipt?.spendMicrousd != null));
-      if (known !== null) await ui.line(await settledPhasesLine(options.directory, known, basis));
       const saved = await reportSaved(
         options,
         savedStorageProof && !reconciled
           ? 'The proof capture was saved. Run verify again to check it. Provider spend is unavailable.'
           : reconciled
             ? 'The saved proof dispatch still has no final usage receipt. Its files and measured usage are saved.'
-            : 'Provider spend is unavailable. Run verify again to read this attempt’s spend; its files and measured usage are saved.',
-        spend
+            : 'Provider spend is unavailable. Run verify again to read this attempt’s spend; its files and measured usage are saved.'
       );
       return reconciled ? { ...saved, unsettledProof: true as const } : saved;
     }
-    if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.', spend);
+    if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.');
     if (!next && phase.interrupted) continue;
     if (!next) {
       if (phase.failure)
@@ -1324,8 +1299,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       checked && checked.status !== 'passed'
         ? await referenceTables()
         : { approved: approvedTable, moduleForm: undefined as string | undefined };
-    if (tables instanceof ModuleStatementFailure)
-      return reportModuleStatementStop(options, tables, verificationSpend(receipts()));
+    if (tables instanceof ModuleStatementFailure) return reportModuleStatementStop(options, tables);
     if (checked) checked = withNamedDrift(checked, tables, approval.frozen);
     // V3: a round refused before V3 whose table is exactly the module-form table is checked again, in full, against
     // that table. Its verdict is kept beside the first, which stays as it was.
@@ -1386,8 +1360,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
     if (!checked || checked.retryable) {
       const checkStarted = performance.now();
       const reference = await referenceTables();
-      if (reference instanceof ModuleStatementFailure)
-        return reportModuleStatementStop(options, reference, verificationSpend(receipts()));
+      if (reference instanceof ModuleStatementFailure) return reportModuleStatementStop(options, reference);
       const { moduleForm } = reference;
       checked = await runStage(
         ui,
@@ -1430,33 +1403,29 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         await retainVerificationRound(verdictRoot, phase.receipt.executionId, projectSha256, checked);
       }
     }
-    if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.', spend);
+    if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.');
     if (checked.retryable)
       return reportSaved(
         options,
-        (checked.cause ?? 'Lean checking paused.') + ' Run verify again to check the saved proof.',
-        spend
+        (checked.cause ?? 'Lean checking paused.') + ' Run verify again to check the saved proof.'
       );
     if (spend === null) {
       const saved = await reportSaved(
         options,
         'The saved proof was checked locally (' +
           checked.status +
-          '). Its result is saved. Provider spend is unavailable; run verify again to reconcile this execution.',
-        spend
+          '). Its result is saved. Provider spend is unavailable; run verify again to reconcile this execution.'
       );
       return { ...saved, unsettledProof: true as const };
     }
     await archiveVerificationProof(directory, round, phase.receipt, projectSha256, sources, checked, checkedRounds);
     archivedRoundCount++;
     if (checked.status === 'passed' && spend > cap) {
-      // The native run is reconciled and the proof is already saved. Further dispatch is unnecessary.
+      // The native run is reconciled and the proof is already saved. Further dispatch is unnecessary. #179 W8l: on a
+      // subscription the cap takes what the passed proof used, unasked; an API key's stop is raised only when asked.
       if (
-        options.yes ||
-        !(await ui.confirm(
-          'The saved proof passed. Raise the cap to the observed ' + usdText(spend) + ' for this run?',
-          signal
-        ))
+        basisPays(basis) &&
+        (options.yes || !(await ui.confirm(raiseStopQuestion(cap, spend, 'keep the passed proof'), signal)))
       ) {
         capPause = 'The measured spend exceeds the cap.';
         break;
@@ -1517,10 +1486,10 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
           : checked?.cause
             ? checked.cause + ' '
             : '') +
-          capPause +
+          // #179 W8l: the recorded cause stays; the terminal says it as a pause (an API key's names its stop).
+          shownCause(capPause, basisPays(basis)) +
           ' ' +
-          verificationCapPauseMessage,
-        pending.spendMicrousd
+          verificationCapPauseMessage
       )
     : { pending };
 }

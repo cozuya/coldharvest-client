@@ -8,12 +8,17 @@ import { passedFidelity, fidelityLine } from './verification-fidelity.ts';
 
 import { spendBasis } from './spend-label.ts';
 
-export function verificationSpendBasis(check: Pick<VerificationCheck, 'formalizer' | 'review'>) {
-  // go-v2.61: a supplied formalization spends only its review.
+export function verificationSpendBasis(
+  check: Pick<VerificationCheck, 'formalizer' | 'review'> &
+    Partial<Pick<VerificationCheck, 'reusedApprovalFrom' | 'rereviewedFrom'>>
+) {
+  // go-v2.61: a supplied formalization spends only its review; #179 W8l: a re-review only its review lane, and a
+  // reused approval's check only its proof.
   return spendBasis(
-    [check.formalizer?.mode, check.review?.route.mode ?? check.formalizer?.mode].filter(
-      (mode): mode is NonNullable<typeof mode> => mode !== undefined
-    )
+    [
+      check.rereviewedFrom ? undefined : check.formalizer?.mode,
+      check.reusedApprovalFrom ? undefined : (check.review?.route.mode ?? check.formalizer?.mode),
+    ].filter((mode): mode is NonNullable<typeof mode> => mode !== undefined)
   );
 }
 
