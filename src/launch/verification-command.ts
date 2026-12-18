@@ -799,7 +799,9 @@ async function phaseRoom(
   selection: Selection,
   options: Options,
   resumed: boolean,
-  basis: string
+  basis: string,
+  /** What going on does, where it is not the phase's own step: an existing statement is not drafted. */
+  step: string = phaseSteps[phase]
 ) {
   const name = 'cap-before-' + phase + '.json';
   const saved = await readVerificationJson(directory, name, consentSchema);
@@ -811,7 +813,7 @@ async function phaseRoom(
   const remaining = await remainingVerificationSpend(spent, cap, options.ui, basis, asking);
   if (spent.includes(null)) await options.ui.path(directory, 'Saved verification:');
   if (remaining !== null || !asking) return { cap, remaining };
-  const next = phaseSteps[phase];
+  const next = step;
   if (
     !(await options.ui.confirm(
       basisPays(basis) ? raiseStopQuestion(cap, required, next) : stoppingPointQuestion(next),
@@ -2869,7 +2871,18 @@ async function prepareStatement(
   // #192 W8b: a supplied proof has no statement phase; its review is admitted below.
   const statementRoom = supplied
     ? { cap: capMicrousd, remaining: capMicrousd }
-    : await phaseRoom(directory, 'statement', spent, capMicrousd, selection, options, retainedConsent !== null, basis);
+    : await phaseRoom(
+        directory,
+        'statement',
+        spent,
+        capMicrousd,
+        selection,
+        options,
+        retainedConsent !== null,
+        basis,
+        // #179 W8l: an existing statement is not drafted; going on from here starts its review.
+        origin.kind === 'existing' && existing ? phaseSteps.review : phaseSteps.statement
+      );
   capMicrousd = statementRoom.cap;
   if (statementRoom.remaining === null)
     return (

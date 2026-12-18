@@ -2955,7 +2955,8 @@ test('V1 (CH-119): rerunning a verify whose returned proof had only a minimum sp
   const check = f.state.selected.verified?.at(-1);
   assert.equal(check?.status, 'passed');
   assert.ok(check.spendMicrousd! >= 1_000);
-  assert.match(f.shown.slice(shown).join('\n'), /a minimum: the provider’s usage record is incomplete/);
+  // #179 W8l: on a subscription the terminal shows no amount, so no minimum label; the saved check keeps it (above).
+  assert.doesNotMatch(f.shown.slice(shown).join('\n'), /\$\d|a minimum/);
 });
 
 const memoryStop = 'The Lean build ran out of memory on this machine: a local resource limit, not a proof problem.';
@@ -6349,7 +6350,8 @@ test('verification reviews a frozen compiler type and saves only matching approv
     f.budgetReplies.push('0.01');
     assert.equal(await f.run('CH-40'), EXIT.setup, f.shown.join('\n'));
     // #63: API-key work runs through the native CLIs; the cap's reserve, not a per-request reservation, stops it.
-    assert.match(f.shown.join('\n'), /Verification paused at the stop on your API key\./);
+    // #179 W8l: an API key's pause names its stop.
+    assert.match(f.shown.join('\n'), /Verification paused at its \$0\.01 stop on your API key\./);
     assert.deepEqual(f.phases(), []);
     // The saved run is continued (the preselected choice); its review asks to raise the stop.
     f.confirmReplies.push(true);
@@ -9804,7 +9806,9 @@ test('#192 W8c: a saved check of the same supplied proof that needs a provider l
     f.shown.join('\n')
   );
   const intro = f.shown.indexOf(verificationWarning);
-  assert.deepEqual(f.shown.slice(intro + 2, intro + 4), ['Verification saved before the first phase finished', why]);
+  const saved = f.shown.indexOf('Verification saved before the first phase finished');
+  assert.ok(intro >= 0 && saved > intro, f.shown.join('\n'));
+  assert.equal(f.shown[saved + 1], why);
   assert.equal(f.prompts[0], 'Set aside the saved verification of CH-40 and start a new check with OpenAI?');
   assert.ok(!f.shown.some((line) => line.includes('Enable it in')), f.shown.join('\n'));
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(savedCheck, 'closed.json'), 'utf8')), {
