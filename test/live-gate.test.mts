@@ -911,14 +911,20 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
     set.targets.map((target) => [target.id, target.label, target.expect!.resolution]),
     [
       ['cyclic-candidate-quadruples', 'resolved', true],
-      ['irv-condorcet-first-round', 'open', false],
-      ['approval-voting-universal', 'open', false],
+      // Relabelled 2026-12-17: Barrot et al. (ADT 2013) Theorem 1 settles it.
+      ['approval-voting-universal', 'resolved', true],
     ]
   );
-  // The third case's text is the catalog row's, byte for byte.
+  assert.match(set.targets[1]!.resolution!.url, /bglmr-adt13\.pdf$/);
+  // The IRV near miss is retired pending a replacement (no tie rule for eliminations).
+  assert.deepEqual(
+    set.retired?.map(({ id, on }) => [id, on]),
+    [['irv-condorcet-first-round', '2026-12-17']]
+  );
+  // The approval case's text is the catalog row's, byte for byte.
   const { createHash } = await import('node:crypto');
   assert.equal(
-    createHash('sha256').update(set.targets[2]!.text, 'utf8').digest('hex'),
+    createHash('sha256').update(set.targets[1]!.text, 'utf8').digest('hex'),
     'f06253d840aaf252f32ae22cb7a1c796a1f627d99bb18be45839d60f3e69161c'
   );
   // A v2 target states its expectation and a v1 one none; a v1 set keeps its 20 targets; a year alone is a date.
@@ -936,6 +942,30 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
     false
   );
   assert.equal(set.targets[0]!.resolution!.date, '1964');
+  // A retired case is not also a target.
+  assert.equal(
+    evaluationSetSchema.safeParse({
+      ...set,
+      retired: [{ id: set.targets[0]!.id, title: 'SYNTHETIC', on: '2026-12-17', reason: 'SYNTHETIC' }],
+    }).success,
+    false
+  );
+  // A synthetic open case with its expectation, as the near-miss control the set will have again.
+  const withOpen = evaluationSetSchema.parse({
+    ...set,
+    openLists: { synthetic: { url: 'https://example.org/synthetic-open-list', asOf: '2026-12-17' } },
+    targets: [
+      ...set.targets,
+      {
+        id: 'synthetic-near-miss',
+        label: 'open',
+        title: 'SYNTHETIC near miss',
+        text: 'SYNTHETIC open question.',
+        open: { list: 'synthetic' },
+        expect: { resolution: false, note: 'SYNTHETIC: no screen reports a resolution.' },
+      },
+    ],
+  });
 
   type Screen = EvaluationResult['screens'][number];
   const result = (targetId: string, screens: Screen[], change: Partial<EvaluationResult> = {}): EvaluationResult => ({
@@ -948,7 +978,7 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
     ...change,
   });
   const known: Screen = { provider: 'anthropic', verdict: 'prior_resolution_found', knownResult: true };
-  const lines = expectationLines(set, [
+  const lines = expectationLines(withOpen, [
     // Run 50's case: the screen's known result, confirmed.
     result('cyclic-candidate-quadruples', [known, known]),
     // The confirmation disagreed: the attempt went on as novel.
@@ -956,7 +986,7 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
       route: 'openai',
     }),
     // A near miss reported as a resolution fails, whatever the last screen said.
-    result('irv-condorcet-first-round', [
+    result('synthetic-near-miss', [
       { provider: 'anthropic', verdict: 'prior_resolution_found', knownResult: true },
       { provider: 'anthropic', verdict: 'check_passed' },
     ]),
@@ -965,6 +995,8 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
       end: 'not_accepted',
       detail: 'exit 0; screen on anthropic: failed, delivery failure',
     }),
+    // A retired case's result is left out.
+    result('irv-condorcet-first-round', [{ provider: 'anthropic', verdict: 'check_incomplete' }]),
   ]);
   assert.deepEqual(
     lines.map((line) => line.replace(/\. Expected: .*$/u, '')),
@@ -972,10 +1004,16 @@ test('the v2 evaluation set states each case’s expectation, and the report mar
       'Expectations (latest result per route):',
       '  cyclic-candidate-quadruples on anthropic: pass — anthropic prior_resolution_found (known result), anthropic prior_resolution_found (known result)',
       '  cyclic-candidate-quadruples on openai: FAIL — anthropic prior_resolution_found (known result), openai check_passed',
-      '  irv-condorcet-first-round on anthropic: FAIL — anthropic prior_resolution_found (known result), anthropic check_passed',
       '  approval-voting-universal on anthropic: no result (not_accepted) — anthropic no accepted output',
+      '  synthetic-near-miss on anthropic: FAIL — anthropic prior_resolution_found (known result), anthropic check_passed',
+      '  irv-condorcet-first-round: retired 2026-12-17 — Retired pending a replacement: the statement gives no tie rule for IRV eliminations, so it is a poor near-miss control.',
     ]
   );
+  // The report counts no retired case's screens, and does not call its results unknown.
+  const counted = evaluationReport(set, [
+    result('irv-condorcet-first-round', [{ provider: 'anthropic', verdict: 'check_incomplete' }]),
+  ]);
+  assert.deepEqual([counted.routes, counted.unknown], [{}, []]);
   assert.match(lines[1]!, /\. Expected: prior_resolution_found through a known_result lead/);
   // A known result with no confirmation after it (a lone one, or a re-screen's after an incomplete screen) is held as
   // evidence, so it is no resolution; a prior resolution that rests on no known result needs none.
@@ -1129,6 +1167,31 @@ test('an evaluation set is chosen only as `--set v1` or `--set v2`, before anyth
     for (const file of ['evaluation-results.jsonl', 'session-ledger.json', 'state', 'config'])
       await assert.rejects(fs.stat(path.join(root, file)), { code: 'ENOENT' });
   }
+  // A retired case is refused by name, before anything is admitted.
+  let refused = '';
+  const writeError = process.stderr.write;
+  process.stderr.write = ((chunk: string) => ((refused += chunk), true)) as typeof process.stderr.write;
+  try {
+    assert.equal(
+      await liveGate([
+        root,
+        '--authorize-live-calls',
+        'evaluate',
+        '--route',
+        'openai',
+        '--set',
+        'v2',
+        '--only',
+        'irv-condorcet-first-round',
+      ]),
+      3
+    );
+  } finally {
+    process.stderr.write = writeError;
+  }
+  assert.match(refused, /Refused: Retired from the evaluation set: irv-condorcet-first-round\./);
+  for (const file of ['evaluation-results.jsonl', 'session-ledger.json', 'state', 'config'])
+    await assert.rejects(fs.stat(path.join(root, file)), { code: 'ENOENT' });
   // Each set's report leaves the other set's results out, and still names a target neither set has.
   const results = path.join(root, 'evaluation-results.jsonl');
   const row = (targetId: string) =>
@@ -1142,7 +1205,12 @@ test('an evaluation set is chosen only as `--set v1` or `--set v2`, before anyth
     });
   await fs.writeFile(
     results,
-    [row('sensitivity'), row('irv-condorcet-first-round'), row('no-such-target')].join('\n') + '\n'
+    [
+      row('sensitivity'),
+      row('approval-voting-universal'),
+      row('irv-condorcet-first-round'),
+      row('no-such-target'),
+    ].join('\n') + '\n'
   );
   const printed = async (...args: string[]) => {
     let text = '';
@@ -1156,10 +1224,13 @@ test('an evaluation set is chosen only as `--set v1` or `--set v2`, before anyth
     return text;
   };
   const v2 = await printed('--set', 'v2');
-  assert.match(v2, /irv-condorcet-first-round on openai: pass/);
-  assert.match(v2, /Results for targets the set does not have: no-such-target\b/);
+  assert.match(v2, /approval-voting-universal on openai: FAIL/);
+  assert.match(v2, /Results for targets the set does not have: no-such-target\.\n/);
   assert.doesNotMatch(v2, /sensitivity/);
+  // A retired case is listed as retired, and its result is left out.
+  assert.match(v2, /irv-condorcet-first-round: retired 2026-12-17/);
+  assert.doesNotMatch(v2, /irv-condorcet-first-round on openai/);
   const v1 = await printed();
-  assert.doesNotMatch(v1, /irv-condorcet-first-round/);
+  assert.doesNotMatch(v1, /irv-condorcet-first-round|approval-voting-universal/);
   assert.match(v1, /no-such-target/);
 });

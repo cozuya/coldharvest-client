@@ -470,6 +470,8 @@ async function evaluate(gate: Gate, args: readonly string[]): Promise<number> {
   // `--only` with no target named runs nothing: it never falls back to the next target in order.
   if (only && (!only.length || only.some((id) => id.startsWith('--'))))
     throw new GateRefusal('Give --only as a comma-separated list of target ids.');
+  const retired = only?.filter((id) => set.retired?.some((target) => target.id === id)) ?? [];
+  if (retired.length) throw new GateRefusal(`Retired from the evaluation set: ${retired.join(', ')}.`);
   const unknown = only?.filter((id) => !set.targets.some((target) => target.id === id)) ?? [];
   if (unknown.length) throw new GateRefusal(`Not targets of the evaluation set: ${unknown.join(', ')}.`);
   const next = only
@@ -1011,7 +1013,8 @@ async function report(directory: string, args: readonly string[]): Promise<numbe
   // The sets share the results file: the other set's targets are not unknown to this one's report, only left out.
   const other = await readEvaluationSet(evaluationSetFiles[set.format === 'screen-evaluation-set-v2' ? 'v1' : 'v2']);
   const own = new Set(set.targets.map((target) => target.id));
-  const others = new Set(other.targets.map((target) => target.id));
+  // The other set's retired cases are its own too.
+  const others = new Set([...other.targets, ...(other.retired ?? [])].map((target) => target.id));
   const results = (await readResults(paths.results)).filter(
     (result) => own.has(result.targetId) || !others.has(result.targetId)
   );

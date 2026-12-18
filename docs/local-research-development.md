@@ -1723,7 +1723,9 @@ suite or CI. Every invocation is `node scripts/live-gate.mts <absolute-gate-dire
 - `evaluate --set v2` (and `report --set v2`) reads `test/fixtures/evaluation/screen-set-v2.json` instead: chosen
   cases, each with its expectation (`expect.resolution`: the attempt's last screen reports a prior resolution, or no
   screen of it does). `--set` is given once, as `--set v1` or `--set v2`; any other form is refused before anything
-  is admitted. The sets share the results file, and each set's report leaves the other's targets out. The report
+  is admitted. The sets share the results file, and each set's report leaves the other's targets out. A set's
+  `retired` cases (each with when and why) are not run, `--only` refuses them, and their results are left out of the
+  report, which lists them. The report
   marks each target's latest result on a route pass, FAIL or no result, and lists every screen's verdict, marking a
   prior resolution that rests on a `known_result` lead alone (go-v2.64). Such a resolution counts only when the
   screen before it, its confirmation's first screen, reported one too; an attempt with a screen that never ran (a

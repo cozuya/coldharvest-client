@@ -417,6 +417,18 @@ export const evaluationSetSchema = z
     note: z.string().min(1).max(2000),
     openLists: z.record(z.string(), sourceSchema),
     targets: z.array(targetSchema).min(1).max(500),
+    /** Cases taken out of the set, each with when and why: not run, and their results are left out of the report. */
+    retired: z
+      .array(
+        z.strictObject({
+          id: z.string().regex(/^[a-z0-9-]{1,60}$/),
+          title: z.string().min(1).max(200),
+          on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          reason: z.string().min(1).max(500),
+        })
+      )
+      .max(500)
+      .optional(),
   })
   .superRefine((set, ctx) => {
     // v1 is the labelled survey (at least 20 targets, no expectations); v2 holds chosen cases, each with its own.
@@ -435,6 +447,9 @@ export const evaluationSetSchema = z
       if (target.open && !Object.hasOwn(set.openLists, target.open.list))
         ctx.addIssue({ code: 'custom', message: `Target ${target.id} names an open list the set does not have.` });
     }
+    for (const { id } of set.retired ?? [])
+      if (ids.has(id))
+        ctx.addIssue({ code: 'custom', message: `Target ${id} is both in the set and retired from it.` });
   });
 export type EvaluationSet = z.infer<typeof evaluationSetSchema>;
 export type EvaluationTarget = EvaluationSet['targets'][number];
@@ -515,12 +530,15 @@ const zero = (): Counts => ({ check_passed: 0, prior_resolution_found: 0, check_
  */
 export function evaluationReport(set: EvaluationSet, results: readonly EvaluationResult[]): EvaluationReport {
   const byId = new Map(set.targets.map((target) => [target.id, target]));
+  const retired = new Set(set.retired?.map(({ id }) => id));
   const report: EvaluationReport = { routes: {}, resolvedPassed: [], openFound: [], notAccepted: [], unknown: [] };
   // A target is run again on a route only when its attempt was never started; what is reported for a target
   // on a route is its latest result there, and an earlier one says nothing any more.
   const latest = new Map<string, EvaluationResult>();
   for (const result of results) latest.set(`${result.route}\0${result.targetId}`, result);
   for (const result of latest.values()) {
+    // A retired case's results say nothing about the set any more.
+    if (retired.has(result.targetId)) continue;
     const target = byId.get(result.targetId);
     if (!target) {
       report.unknown.push(result.targetId);
@@ -591,6 +609,7 @@ export function expectationLines(set: EvaluationSet, results: readonly Evaluatio
       );
     }
   }
+  for (const { id, on, reason } of set.retired ?? []) lines.push(`  ${id}: retired ${on} — ${reason}`);
   return lines;
 }
 /**
