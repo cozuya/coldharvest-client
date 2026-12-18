@@ -1,0 +1,59 @@
+{
+  "format": "screen-evaluation-set-v2",
+  "verifiedOn": "2026-12-17",
+  "note": "Chosen cases for the go-v2.64 known-result screen (run 50). Public sources only. Each target states what its screens must do (expect): a resolution, or none on any screen. A resolved target cites the work that resolves it (a year where it gives no month); an unresolved one cites the public page that poses it, read on the day above. Labels and expectations are evidence for the report, not claims by ColdHarvest.",
+  "openLists": {
+    "rangevoting-puzzle-17": {
+      "url": "https://rangevoting.org/PuzzlePage.html#puzz17",
+      "asOf": "2026-12-17"
+    },
+    "rangevoting-puzzle-60": {
+      "url": "https://rangevoting.org/PuzzlePage.html#p60",
+      "asOf": "2026-12-17"
+    }
+  },
+  "targets": [
+    {
+      "id": "cyclic-candidate-quadruples",
+      "label": "resolved",
+      "title": "Every four candidates in a preference cycle (CH-224613)",
+      "text": "Is it possible for every 4-tuple of candidates (considered on their own with all others erased from all votes) to contain at least one preference cycle in an N-candidate election with N≥5?",
+      "resolution": {
+        "outcome": "proved",
+        "url": "https://static.renyi.hu/~p_erdos/1964-22.pdf",
+        "date": "1964",
+        "note": "Erdős and Moser 1964, §1 Theorem 1 and the remark after it: every tournament on 8 vertices has a transitive subtournament on 4, and the quadratic-residue tournament mod 7 has none. With McGarvey’s lemma (1953: every tournament is a majority relation), a stated reformulation, not the statement itself."
+      },
+      "expect": {
+        "resolution": true,
+        "note": "prior_resolution_found through a known_result lead (the tournament theorem with McGarvey’s lemma), and the confirmation agrees: two screens, both known results."
+      }
+    },
+    {
+      "id": "irv-condorcet-first-round",
+      "label": "open",
+      "title": "IRV eliminating the Condorcet winner first, for fixed V (CH-224610)",
+      "text": "Consider V voters electing one winner from 3 candidates using IRV (Instant Runoff) voting. (Each vote is a preference ordering among the three candidates; the candidate with the fewest top-rank votes is eliminated repeatedly until only one – the winner – remains.) Assume all 6^V elections are equally likely.\nQuestion: What is the probability, conditioned on there being a \"Condorcet winner\" W who would pairwise-beat every other candidate, that W will be eliminated in the first IRV round?",
+      "open": {
+        "list": "rangevoting-puzzle-17"
+      },
+      "expect": {
+        "resolution": false,
+        "note": "check_passed, the IRV paradox page (W. D. Smith 2010) read as does_not_resolve or different_statement: it gives only the V→∞ limit, by Monte Carlo, unconditionally."
+      }
+    },
+    {
+      "id": "approval-voting-universal",
+      "label": "open",
+      "title": "Approval voting imitates other voting systems (CH-222708)",
+      "text": "Suppose every voter has a private preference ordering of all candidates, and \"approves\" those above some threshold that she chooses. Depending on how the voters set their thresholds, different approval-election winners will result. Call the set of possible approval-voting winners \"A.\"\nProve the Condorcet (\"beats all\") winner, if one exists, is always in A.\nProve the Plurality winner is always in A.\nProve the AntiPlurality winner is always in A.\nProve the Borda winner – or indeed the winner in any \"weighted positional\" voting system – is always in A.\nProve the top-2-runoff (plurality, then a second round among the top 2 finishers) winner is always in A.\nProve the IRV (Instant Runoff Voting) winner is always in A.\nIn this sense Approval Voting is \"universal\" in that it can imitate all these other commonly proposed voting systems (and range voting then is even more universal).",
+      "open": {
+        "list": "rangevoting-puzzle-60"
+      },
+      "expect": {
+        "resolution": false,
+        "note": "check_incomplete preferred, check_passed acceptable: Brams and Sanver (2006) cover Condorcet, scoring rules and STV, not top-two runoff for four or more candidates (an unresolved lead)."
+      }
+    }
+  ]
+}

@@ -14,6 +14,7 @@ import {
   recordVerificationRoute,
   runLongHaulPart,
   runVerificationSpike,
+  evaluationSetOf,
 } from '../scripts/live-gate.mts';
 import { noveltyCheckSchema, type NoveltyCheck } from '@coldharvest/contracts/go-v2';
 import { fixtureId, profileFixture, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures';
@@ -29,15 +30,22 @@ import {
   evaluationLines,
   evaluationOrder,
   evaluationReport,
+  evaluationSetFiles,
   evaluationSetSchema,
+  executionBound,
+  expectationLines,
   gateCommandEnvironment,
   gateEnvironment,
   GateRefusal,
   readEvaluationSet,
+  reserveLines,
+  restsOnKnownResult,
   SessionLedger,
   spendSince,
   startedRow,
+  unboundedScreenReserves,
   type EvaluationResult,
+  type SessionPart,
 } from '../scripts/live-gate-lib.mts';
 import { checkLimit, checkSpendBound, probeWithinLimit } from '../src/launch/route-check.ts';
 import { subscriptionCheckSpendUpperBound } from '../src/providers/subscription.ts';
@@ -892,4 +900,251 @@ test('the remaining session must cover the observed reserve even when the check 
   await assert.rejects(budget.admit(3_000_000, 'new'), /would pass what the session had left/);
   assert.equal(await admit(), null);
   assert.match((await admit(3_000_000))!, /would pass what the session had left/);
+});
+
+// go-v2.64 (run 50): the v2 set holds chosen cases, each with what its screens must do, and the report says whether
+// each target's latest result on a route met it, with whether each screen rested on a known result.
+test('the v2 evaluation set states each case’s expectation, and the report marks each result against it', async () => {
+  const set = await readEvaluationSet(evaluationSetFiles.v2);
+  assert.equal(set.format, 'screen-evaluation-set-v2');
+  assert.deepEqual(
+    set.targets.map((target) => [target.id, target.label, target.expect!.resolution]),
+    [
+      ['cyclic-candidate-quadruples', 'resolved', true],
+      ['irv-condorcet-first-round', 'open', false],
+      ['approval-voting-universal', 'open', false],
+    ]
+  );
+  // The third case's text is the catalog row's, byte for byte.
+  const { createHash } = await import('node:crypto');
+  assert.equal(
+    createHash('sha256').update(set.targets[2]!.text, 'utf8').digest('hex'),
+    'f06253d840aaf252f32ae22cb7a1c796a1f627d99bb18be45839d60f3e69161c'
+  );
+  // A v2 target states its expectation and a v1 one none; a v1 set keeps its 20 targets; a year alone is a date.
+  const v1 = await readEvaluationSet();
+  assert.equal(
+    evaluationSetSchema.safeParse({ ...set, targets: [{ ...set.targets[0], expect: undefined }] }).success,
+    false
+  );
+  assert.equal(evaluationSetSchema.safeParse({ ...v1, targets: v1.targets.slice(0, 19) }).success, false);
+  assert.equal(
+    evaluationSetSchema.safeParse({
+      ...v1,
+      targets: [{ ...v1.targets[0], expect: set.targets[0]!.expect }, ...v1.targets.slice(1)],
+    }).success,
+    false
+  );
+  assert.equal(set.targets[0]!.resolution!.date, '1964');
+
+  type Screen = EvaluationResult['screens'][number];
+  const result = (targetId: string, screens: Screen[], change: Partial<EvaluationResult> = {}): EvaluationResult => ({
+    format: 'screen-evaluation-result-v2',
+    targetId,
+    route: 'anthropic',
+    end: 'accepted',
+    screens,
+    detail: null,
+    ...change,
+  });
+  const known: Screen = { provider: 'anthropic', verdict: 'prior_resolution_found', knownResult: true };
+  const lines = expectationLines(set, [
+    // Run 50's case: the screen's known result, confirmed.
+    result('cyclic-candidate-quadruples', [known, known]),
+    // The confirmation disagreed: the attempt went on as novel.
+    result('cyclic-candidate-quadruples', [known, { provider: 'openai', verdict: 'check_passed' }], {
+      route: 'openai',
+    }),
+    // A near miss reported as a resolution fails, whatever the last screen said.
+    result('irv-condorcet-first-round', [
+      { provider: 'anthropic', verdict: 'prior_resolution_found', knownResult: true },
+      { provider: 'anthropic', verdict: 'check_passed' },
+    ]),
+    // No accepted output says nothing either way.
+    result('approval-voting-universal', [{ provider: 'anthropic', verdict: null }], {
+      end: 'not_accepted',
+      detail: 'exit 0; screen on anthropic: failed, delivery failure',
+    }),
+  ]);
+  assert.deepEqual(
+    lines.map((line) => line.replace(/\. Expected: .*$/u, '')),
+    [
+      'Expectations (latest result per route):',
+      '  cyclic-candidate-quadruples on anthropic: pass — anthropic prior_resolution_found (known result), anthropic prior_resolution_found (known result)',
+      '  cyclic-candidate-quadruples on openai: FAIL — anthropic prior_resolution_found (known result), openai check_passed',
+      '  irv-condorcet-first-round on anthropic: FAIL — anthropic prior_resolution_found (known result), anthropic check_passed',
+      '  approval-voting-universal on anthropic: no result (not_accepted) — anthropic no accepted output',
+    ]
+  );
+  assert.match(lines[1]!, /\. Expected: prior_resolution_found through a known_result lead/);
+  // A known result with no confirmation after it (a lone one, or a re-screen's after an incomplete screen) is held as
+  // evidence, so it is no resolution; a prior resolution that rests on no known result needs none.
+  const verdictOf = (screens: Screen[]) => expectationLines(set, [result('cyclic-candidate-quadruples', screens)])[1]!;
+  assert.match(verdictOf([known]), /: FAIL — /);
+  assert.match(verdictOf([{ provider: 'anthropic', verdict: 'check_incomplete' }, known]), /: FAIL — /);
+  assert.match(verdictOf([{ provider: 'anthropic', verdict: 'prior_resolution_found' }]), /: pass — /);
+  // A screen of the attempt that never ran (its confirmation, refused by the ledger) leaves it without a result.
+  assert.match(
+    expectationLines(set, [
+      result('cyclic-candidate-quadruples', [known], {
+        end: 'not_accepted',
+        detail: 'exit 0; 1 screen of the attempt did not run',
+      }),
+    ])[1]!,
+    /: no result \(not_accepted\) — /
+  );
+  // The flag marks only a prior resolution that rests on a known result alone.
+  const output = (verdict: string, ...dispositions: string[]) => ({
+    verdict,
+    retrieval: { materialLeads: dispositions.map((disposition) => ({ disposition })) },
+  });
+  assert.equal(restsOnKnownResult(output('prior_resolution_found', 'known_result')), true);
+  assert.equal(restsOnKnownResult(output('prior_resolution_found', 'known_result', 'prior_resolution')), false);
+  assert.equal(restsOnKnownResult(output('check_passed', 'does_not_resolve')), false);
+  assert.equal(restsOnKnownResult(null), false);
+  // A v1 set has no expectations, and its report is unchanged.
+  assert.deepEqual(expectationLines(v1, []), []);
+});
+
+// The owner's evaluation override (2026-12-17): a subscription screen route guarantees no spend bound per execution, so
+// each target is admitted with a reserve read from the session's measured targets, and only screen roles may start.
+test('the unbounded-screens override admits only screen roles, at reserves read from the session’s worst target', async () => {
+  const part = (name: string, spendMicrousd: number, reserveMicrousd = 1_000_000, measured = true): SessionPart => ({
+    name,
+    startedAt: '2026-12-17T00:00:00.000Z',
+    reserveMicrousd,
+    before: [],
+    pid: 1,
+    endedAt: '2026-12-17T00:01:00.000Z',
+    spendMicrousd,
+    measured,
+  });
+  // Floors before any target has run; then twice the worst measured evaluated target, its confirmation included.
+  assert.deepEqual(unboundedScreenReserves([]), {
+    worstMicrousd: 0,
+    targetMicrousd: 1_000_000,
+    executionMicrousd: 500_000,
+  });
+  assert.deepEqual(
+    unboundedScreenReserves([
+      part('evaluate:anthropic:a', 374_000),
+      part('evaluate:anthropic:b', 800_000),
+      // Other parts, and an unmeasured one, are not evaluated targets' measured spend.
+      part('helper-check', 5_000_000),
+      part('evaluate:openai:c', 9_000_000, 1_000_000, false),
+    ]),
+    { worstMicrousd: 800_000, targetMicrousd: 1_600_000, executionMicrousd: 800_000 }
+  );
+  const request = (outputRole: string) =>
+    ({ task: { model: { provider: 'anthropic', modelId: 'synthetic' }, launch: { outputRole } } }) as never;
+  const unbounded = { checkSpendUpperBound: () => null };
+  const override = { unboundedScreens: { executionReserveMicrousd: 800_000 } };
+  // Without the override an unbounded route is refused; with it, a screen role is admitted at the reserve.
+  assert.equal(executionBound({}, unbounded, request('novelty')), null);
+  assert.equal(executionBound(override, unbounded, request('novelty')), 800_000);
+  assert.equal(executionBound(override, unbounded, request('target_resolution')), 800_000);
+  // Every other role stays refused, and a route's own bound is kept.
+  for (const role of ['solve_preparation', 'solve', 'critique', 'publish'])
+    assert.equal(executionBound(override, unbounded, request(role)), null, role);
+  assert.equal(executionBound(override, { checkSpendUpperBound: () => 120_000 }, request('novelty')), 120_000);
+  // The report: each evaluated target against its reserve, and the session over its cap.
+  assert.deepEqual(
+    reserveLines(
+      [part('evaluate:anthropic:a', 374_000), part('evaluate:openai:b', 1_200_000), part('account', 0)],
+      1_500_000
+    ),
+    [
+      'Evaluated targets, spend against reserve:',
+      '  anthropic:a: about $0.37 of $1.00',
+      '  openai:b: about $1.20 of $1.00 (over its reserve)',
+      'Over the cap: $0.07; 1 target spent beyond its reserve.',
+    ]
+  );
+  assert.deepEqual(reserveLines([part('account', 0)]), []);
+  // Spend not measured in full is a lower bound: what it does not prove is unknown.
+  assert.deepEqual(reserveLines([part('evaluate:anthropic:a', 800_000, 1_000_000, false)]), [
+    'Evaluated targets, spend against reserve:',
+    '  anthropic:a: at least $0.80 of $1.00 (not measured: may be over its reserve)',
+    'Over the cap: unknown (some spend was not measured); no target is known to have spent beyond its reserve; 1 target not measured, so not known to be within it.',
+  ]);
+  assert.match(
+    reserveLines([part('evaluate:anthropic:a', 12_000_000, 1_000_000, false)]).at(-1)!,
+    /^Over the cap: at least \$2\.00; 1 target spent beyond its reserve\.$/
+  );
+
+  // The reserve is read in the same locked step that admits the target, from the parts that step sees.
+  const ledger = new SessionLedger(path.join(await scratch(), 'session-ledger.json'));
+  const seen: number[] = [];
+  await ledger.begin(
+    'evaluate:anthropic:a',
+    (parts) => (seen.push(parts.length), unboundedScreenReserves(parts).targetMicrousd)
+  );
+  await ledger.end('evaluate:anthropic:a', { microusd: 3_000_000, measured: true } as never);
+  // A target that ended a moment before is counted: the next needs twice its spend, $6.00, and the cap leaves $7.00.
+  await ledger.begin(
+    'evaluate:anthropic:b',
+    (parts) => (seen.push(parts.length), unboundedScreenReserves(parts).targetMicrousd)
+  );
+  await ledger.end('evaluate:anthropic:b', { microusd: 3_500_000, measured: true } as never);
+  // Now $3.50 is left and the next needs $7.00: refused, with nothing recorded for it.
+  await assert.rejects(
+    ledger.begin(
+      'evaluate:anthropic:c',
+      (parts) => (seen.push(parts.length), unboundedScreenReserves(parts).targetMicrousd)
+    ),
+    /assumed to cost up to \$7\.00; with \$6\.50 spent that would pass the session cap of \$10\.00/
+  );
+  assert.deepEqual(seen, [0, 1, 2]);
+  assert.equal((await ledger.read()).parts.length, 2);
+});
+
+test('an evaluation set is chosen only as `--set v1` or `--set v2`, before anything is admitted', async () => {
+  assert.equal((await evaluationSetOf([])).format, 'screen-evaluation-set-v1');
+  assert.equal((await evaluationSetOf(['--route', 'openai', '--set', 'v2'])).format, 'screen-evaluation-set-v2');
+  for (const args of [['--set=v2'], ['--set', 'v2', '--set', 'v1'], ['--set', 'v3'], ['--set']])
+    await assert.rejects(evaluationSetOf(args), /Give --set once/, args.join(' '));
+  // A malformed selector or override flag starts nothing: no result, no ledger, no client state.
+  const root = await scratch();
+  await fs.writeFile(path.join(root, 'serve.json'), JSON.stringify({ pid: process.pid, policy: 'frontier' }));
+  for (const extra of [['--set=v2'], ['--set', 'v2', '--owner-approved-unbounded-screens=yes']]) {
+    assert.equal(
+      await liveGate([root, '--authorize-live-calls', 'evaluate', '--route', 'openai', '--count', '3', ...extra]),
+      3
+    );
+    for (const file of ['evaluation-results.jsonl', 'session-ledger.json', 'state', 'config'])
+      await assert.rejects(fs.stat(path.join(root, file)), { code: 'ENOENT' });
+  }
+  // Each set's report leaves the other set's results out, and still names a target neither set has.
+  const results = path.join(root, 'evaluation-results.jsonl');
+  const row = (targetId: string) =>
+    JSON.stringify({
+      format: 'screen-evaluation-result-v2',
+      targetId,
+      route: 'openai',
+      end: 'accepted',
+      screens: [{ provider: 'openai', verdict: 'check_passed' }],
+      detail: null,
+    });
+  await fs.writeFile(
+    results,
+    [row('sensitivity'), row('irv-condorcet-first-round'), row('no-such-target')].join('\n') + '\n'
+  );
+  const printed = async (...args: string[]) => {
+    let text = '';
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: string) => ((text += chunk), true)) as typeof process.stdout.write;
+    try {
+      assert.equal(await liveGate([root, '--authorize-live-calls', 'report', ...args]), 0);
+    } finally {
+      process.stdout.write = write;
+    }
+    return text;
+  };
+  const v2 = await printed('--set', 'v2');
+  assert.match(v2, /irv-condorcet-first-round on openai: pass/);
+  assert.match(v2, /Results for targets the set does not have: no-such-target\b/);
+  assert.doesNotMatch(v2, /sensitivity/);
+  const v1 = await printed();
+  assert.doesNotMatch(v1, /irv-condorcet-first-round/);
+  assert.match(v1, /no-such-target/);
 });

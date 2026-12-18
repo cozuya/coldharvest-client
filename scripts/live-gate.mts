@@ -25,9 +25,12 @@ import { longHaulDrafts } from './long-haul-plan.mts';
 import { longHaulCanary, readLongHaulObservations, finishLongHaulReport } from './long-haul-canary.mts';
 import {
   appendResult,
+  dollars,
   doneOn,
   evaluateTarget,
   evaluationLines,
+  evaluationSetFiles,
+  expectationLines,
   evaluationOrder,
   evaluationReport,
   executionDirectories,
@@ -45,6 +48,7 @@ import {
   finishPipelineReport,
   readEvaluationSet,
   readResults,
+  reserveLines,
   requireNoveltySpikeSeed,
   SessionLedger,
   sessionExpiryCheck,
@@ -52,7 +56,9 @@ import {
   partUsage,
   startedRow,
   unacknowledgedStart,
+  unboundedScreenReserves,
   type Gate,
+  type PartReserve,
   type EvaluationTarget,
 } from './live-gate-lib.mts';
 
@@ -136,6 +142,9 @@ const usage =
   '  account --default <provider>       log the gate client in; set its default provider (openai|anthropic)\n' +
   '  evaluate --route <provider> --count <n>   run the next n evaluation targets on that screen route\n' +
   '  evaluate --route <provider> --only <id,id>   run exactly these targets again (after a fix)\n' +
+  '    --set v1|v2                    the evaluation set (default v1; v2: chosen cases with expectations)\n' +
+  '    --owner-approved-unbounded-screens   evaluate on a route with no per-execution spend bound, with the\n' +
+  "                                   owner's approval: each target is admitted only with its reserve left\n" +
   '  helper-check                       one synthetic helper on the default frontier subscription, no publication\n' +
   '  route-check --client <path>        run `check` of the packaged client at <path> on every route\n' +
   '    --novelty                      check the packaged post-solve subscription lanes\n' +
@@ -148,7 +157,7 @@ const usage =
   '  long-haul --target <id> --route <provider>   scripted long-haul on one cheap subscription route\n' +
   '  expiry                             the session-expiry recovery check\n' +
   '  kill                               the kill-and-retry check. Run it last: unknown usage blocks the retry.\n' +
-  '  report                             the evaluation report and the session ledger (no provider call)\n' +
+  '  report [--set v1|v2]              the evaluation report and the session ledger (no provider call)\n' +
   '  settle                             end a part that was started and never ended (no provider call)\n' +
   "  remeasure                          read the last part's spend again, when it ended unmeasured\n";
 
@@ -361,7 +370,7 @@ type SettledLedger = Awaited<ReturnType<SessionLedger['end']>>;
 async function part<T>(
   gate: Gate,
   name: string,
-  reserveMicrousd: number,
+  reserveMicrousd: number | PartReserve,
   work: (gate: Gate, roomMicrousd: number, before: ReadonlySet<string>) => Promise<T>,
   parallelReserveMicrousd?: number,
   executionReserveMicrousd = reserves.screenExecution
@@ -429,12 +438,31 @@ async function account(gate: Gate, args: readonly string[]): Promise<number> {
   process.stdout.write(login.output + done.output);
   return login.code || done.code;
 }
+/** `--set v1` (the default) or `--set v2`: which evaluation set a command reads. */
+export const evaluationSetOf = async (args: readonly string[]) => {
+  // `--set=v2` or a second `--set` would otherwise leave the default chosen, and paid targets of the wrong set run.
+  const given = args.filter((arg) => arg.startsWith('--set'));
+  if (given.some((arg) => arg !== '--set') || given.length > 1)
+    throw new GateRefusal('Give --set once, as `--set v1` or `--set v2`.');
+  const named = given.length ? option(args, '--set') : 'v1';
+  if (named !== 'v1' && named !== 'v2') throw new GateRefusal('Give --set once, as `--set v1` or `--set v2`.');
+  return readEvaluationSet(evaluationSetFiles[named]);
+};
 async function evaluate(gate: Gate, args: readonly string[]): Promise<number> {
+  if (
+    args.some(
+      (arg) => arg.startsWith('--owner-approved-unbounded-screens') && arg !== '--owner-approved-unbounded-screens'
+    )
+  )
+    throw new GateRefusal('Give --owner-approved-unbounded-screens as it is, with no value.');
   const route = provider(option(args, '--route'));
   const count = Number(option(args, '--count') ?? (args.includes('--only') ? 1 : NaN));
   if (!Number.isInteger(count) || count < 1 || count > 100) throw new GateRefusal('Give --count as 1 to 100.');
+  // The owner's approval to evaluate on a route that guarantees no spend bound per execution (2026-12-17): each
+  // target is admitted only with its reserve left under the cap (`unboundedScreenReserves`).
+  const unbounded = args.includes('--owner-approved-unbounded-screens');
   const paths = gatePaths(gate.directory);
-  const set = await readEvaluationSet();
+  const set = await evaluationSetOf(args);
   const results = await readResults(paths.results);
   // `--only a,b` runs exactly those targets, whether or not they ran before: for a rerun after a fix. The
   // report reads a target's latest result on a route, so a rerun replaces what it shows.
@@ -451,15 +479,26 @@ async function evaluate(gate: Gate, args: readonly string[]): Promise<number> {
         .slice(0, count);
   if (!next.length) process.stdout.write(`Every target of the set has run on ${route}.\n`);
   // An evaluation start is durable and suppresses this target on later runs.
-  if (next.length && subscriptionCheckSpendUpperBound(route) === null)
+  if (next.length && subscriptionCheckSpendUpperBound(route) === null && !unbounded)
     throw new GateRefusal(unboundedCheckRoute(route));
   for (const target of next) {
+    // Under the override, a target's reserves are read from this session's measured targets in the same locked step
+    // that admits it, so a part that ended a moment before is counted in both.
+    let assumed: ReturnType<typeof unboundedScreenReserves> | null = null;
     // Each target is its own part: the ledger refuses the first one the cap has no room for.
     const { result } = await part(
       gate,
       `evaluate:${route}:${target.id}`,
-      reserves.evaluationTarget,
-      async (admitted) => {
+      unbounded ? (parts) => (assumed = unboundedScreenReserves(parts)).targetMicrousd : reserves.evaluationTarget,
+      async (ledgered) => {
+        const taken = assumed as ReturnType<typeof unboundedScreenReserves> | null;
+        if (taken)
+          process.stdout.write(
+            `${target.id}: admitted with ${dollars(taken.targetMicrousd)} left under the cap, each execution with ${dollars(taken.executionMicrousd)} (the worst target so far spent ${dollars(taken.worstMicrousd)}). A running screen cannot be stopped at an amount: the session can pass its cap by what this target spends beyond that.\n`
+          );
+        const admitted = taken
+          ? { ...ledgered, unboundedScreens: { executionReserveMicrousd: taken.executionMicrousd } }
+          : ledgered;
         // The screen route is the account's default provider's. It is set to the route asked for inside
         // the part, once the ledger has admitted it: a command the ledger refuses changes nothing, and no
         // other part can change it while this one runs. This calls no provider.
@@ -483,7 +522,7 @@ async function evaluate(gate: Gate, args: readonly string[]): Promise<number> {
       }
     );
     process.stdout.write(
-      `${target.id} (${target.label}) on ${result.route}: ${result.end}${result.screens.map((screen) => `, ${screen.provider} ${screen.verdict ?? 'no accepted output'}`).join('')}${result.detail ? ` (${result.detail})` : ''}\n`
+      `${target.id} (${target.label}) on ${result.route}: ${result.end}${result.screens.map((screen) => `, ${screen.provider} ${screen.verdict ?? 'no accepted output'}${screen.knownResult ? ' (known result)' : ''}`).join('')}${result.detail ? ` (${result.detail})` : ''}\n`
     );
     if (result.route !== route)
       throw new GateRefusal(
@@ -964,12 +1003,22 @@ async function longHaul(gate: Gate, args: readonly string[]): Promise<number> {
   }
 }
 
-async function report(directory: string): Promise<number> {
+async function report(directory: string, args: readonly string[]): Promise<number> {
   const paths = gatePaths(directory);
-  const set = await readEvaluationSet();
+  const set = await evaluationSetOf(args);
+  // The sets share the results file: the other set's targets are not unknown to this one's report, only left out.
+  const other = await readEvaluationSet(evaluationSetFiles[set.format === 'screen-evaluation-set-v2' ? 'v1' : 'v2']);
+  const own = new Set(set.targets.map((target) => target.id));
+  const others = new Set(other.targets.map((target) => target.id));
+  const results = (await readResults(paths.results)).filter(
+    (result) => own.has(result.targetId) || !others.has(result.targetId)
+  );
+  const ledger = new SessionLedger(paths.ledger);
   const lines = [
-    ...evaluationLines(set, evaluationReport(set, await readResults(paths.results))),
-    ...(await new SessionLedger(paths.ledger).lines()),
+    ...evaluationLines(set, evaluationReport(set, results)),
+    ...expectationLines(set, results),
+    ...reserveLines((await ledger.read()).parts),
+    ...(await ledger.lines()),
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
   return 0;
@@ -1034,7 +1083,7 @@ export async function liveGate(args: readonly string[]): Promise<number> {
         case 'serve':
           return await serve(directory, signal, rest);
         case 'report':
-          return await report(directory);
+          return await report(directory, rest);
         case 'settle':
           return await settle(directory);
         case 'remeasure':

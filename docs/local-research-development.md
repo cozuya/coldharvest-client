@@ -1706,6 +1706,23 @@ suite or CI. Every invocation is `node scripts/live-gate.mts <absolute-gate-dire
   refused with any other profile.
 - `evaluate --route <provider> --only <id,id>` runs exactly the named targets again, for a rerun after a fix
   (the report reads a target's latest result on a route).
+- `evaluate --set v2` (and `report --set v2`) reads `test/fixtures/evaluation/screen-set-v2.json` instead: chosen
+  cases, each with its expectation (`expect.resolution`: the attempt's last screen reports a prior resolution, or no
+  screen of it does). `--set` is given once, as `--set v1` or `--set v2`; any other form is refused before anything
+  is admitted. The sets share the results file, and each set's report leaves the other's targets out. The report
+  marks each target's latest result on a route pass, FAIL or no result, and lists every screen's verdict, marking a
+  prior resolution that rests on a `known_result` lead alone (go-v2.64). Such a resolution counts only when the
+  screen before it, its confirmation's first screen, reported one too; an attempt with a screen that never ran (a
+  confirmation the ledger refused) has no result. The report then lists each evaluated target's spend against the
+  reserve it was admitted with and the session's spend over its cap; where spend was not measured in full, the
+  figures are lower bounds and what they do not prove is said to be unknown.
+- `evaluate --owner-approved-unbounded-screens` evaluates on a route that guarantees no spend bound per execution
+  (neither subscription route does), only with the owner's approval for that session. Each target is admitted only
+  with twice the worst measured evaluated target of the session so far (its confirmation screen included), at
+  least $1.00, left under the cap (read in the same locked step that admits it), and each of its screen-route executions only with that worst target's whole spend,
+  at least $0.50, left under what the target had. A running screen cannot be stopped at an amount, so the session
+  can pass its cap by what the last admitted target spends beyond its reserve; the report says so. No other gate
+  command takes the flag, and without it the route is refused as before.
 - `evaluate --route <provider> --count <n>` runs the next targets of the screen evaluation set
   (`test/fixtures/evaluation/screen-set-v1.json`: public problems, each labelled resolved with the resolving
   paper and its date, or open with a dated public list) through the real `target` flow: the resolver, the

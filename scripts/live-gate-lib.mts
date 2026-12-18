@@ -68,11 +68,13 @@ const ledgerSchema = z.strictObject({
   parts: z.array(partSchema).max(10_000),
 });
 export type SessionPart = z.infer<typeof partSchema>;
+/** A part's reserve read from the session's parts when it is admitted (`unboundedScreenReserves`). */
+export type PartReserve = (parts: readonly SessionPart[]) => number;
 /** Why a part was not started. The message is the whole reason, in words for the operator. */
 export class GateRefusal extends Error {
   override name = 'GateRefusal';
 }
-const dollars = (microusd: number) => `$${(microusd / 1e6).toFixed(2)}`;
+export const dollars = (microusd: number) => `$${(microusd / 1e6).toFixed(2)}`;
 /**
  * The spend of one check session. A part is admitted only while the session's spend can be counted and has
  * room for it: every earlier part has ended, every earlier part was measured, and the spend so far plus the
@@ -156,20 +158,22 @@ export class SessionLedger {
    */
   begin(
     name: string,
-    reserveMicrousd: number,
+    reserve: number | PartReserve,
     before: readonly string[] | (() => Promise<readonly string[]>) = [],
     now = new Date()
   ): Promise<number> {
-    return this.exclusively(() => this.admit(name, reserveMicrousd, before, now));
+    return this.exclusively(() => this.admit(name, reserve, before, now));
   }
   private async admit(
     name: string,
-    reserveMicrousd: number,
+    reserve: number | PartReserve,
     listed: readonly string[] | (() => Promise<readonly string[]>),
     now: Date
   ): Promise<number> {
     const ledger = await this.read();
     this.countable(ledger.parts);
+    // A reserve read from the session's own parts is read here, under the lock, from the snapshot that admits it.
+    const reserveMicrousd = typeof reserve === 'number' ? reserve : reserve(ledger.parts);
     // The directories that exist now are listed here, under the lock and once no part is open: a part that
     // ended a moment ago is not counted again as this one's.
     const before = typeof listed === 'function' ? await listed() : listed;
@@ -388,11 +392,17 @@ const targetSchema = z
       .strictObject({
         outcome: z.enum(['proved', 'disproved', 'computed']),
         url: z.url(),
-        date: z.string().regex(/^\d{4}-\d{2}(-\d{2})?$/),
+        // A year alone where the source gives no month.
+        date: z.string().regex(/^\d{4}(-\d{2}(-\d{2})?)?$/),
         note: z.string().min(1).max(500).optional(),
       })
       .optional(),
     open: z.strictObject({ list: z.string().min(1).max(60) }).optional(),
+    /**
+     * screen-evaluation-set-v2: what the attempt's screens must do. `resolution` true: its last screen reports a
+     * prior resolution; false: no screen of it reports one. `note` says what the best pass looks like.
+     */
+    expect: z.strictObject({ resolution: z.boolean(), note: z.string().min(1).max(500) }).optional(),
   })
   .refine(
     (target) => (target.label === 'resolved') === !!target.resolution && (target.label === 'open') === !!target.open,
@@ -402,13 +412,22 @@ const targetSchema = z
   );
 export const evaluationSetSchema = z
   .strictObject({
-    format: z.literal('screen-evaluation-set-v1'),
+    format: z.enum(['screen-evaluation-set-v1', 'screen-evaluation-set-v2']),
     verifiedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     note: z.string().min(1).max(2000),
     openLists: z.record(z.string(), sourceSchema),
-    targets: z.array(targetSchema).min(20).max(500),
+    targets: z.array(targetSchema).min(1).max(500),
   })
   .superRefine((set, ctx) => {
+    // v1 is the labelled survey (at least 20 targets, no expectations); v2 holds chosen cases, each with its own.
+    if (set.format === 'screen-evaluation-set-v1' && set.targets.length < 20)
+      ctx.addIssue({ code: 'custom', message: 'A v1 set has at least 20 targets.' });
+    for (const target of set.targets)
+      if ((set.format === 'screen-evaluation-set-v2') !== !!target.expect)
+        ctx.addIssue({
+          code: 'custom',
+          message: `Target ${target.id}: a v2 target states its expectation, a v1 one none.`,
+        });
     const ids = new Set<string>();
     for (const target of set.targets) {
       if (ids.has(target.id)) ctx.addIssue({ code: 'custom', message: `Duplicate target id ${target.id}.` });
@@ -419,7 +438,11 @@ export const evaluationSetSchema = z
   });
 export type EvaluationSet = z.infer<typeof evaluationSetSchema>;
 export type EvaluationTarget = EvaluationSet['targets'][number];
-export const evaluationSetFile = new URL('../test/fixtures/evaluation/screen-set-v1.json', import.meta.url);
+export const evaluationSetFiles = {
+  v1: new URL('../test/fixtures/evaluation/screen-set-v1.json', import.meta.url),
+  v2: new URL('../test/fixtures/evaluation/screen-set-v2.json', import.meta.url),
+} as const;
+export const evaluationSetFile = evaluationSetFiles.v1;
 export async function readEvaluationSet(file: string | URL = evaluationSetFile): Promise<EvaluationSet> {
   return evaluationSetSchema.parse(JSON.parse(await fs.readFile(file, 'utf8')));
 }
@@ -446,6 +469,11 @@ const screenSchema = z.strictObject({
   provider: z.enum(['openai', 'anthropic']),
   /** The verdict of its valid, accepted output; null when it ended without one. */
   verdict: z.enum(verdicts).nullable(),
+  /**
+   * go-v2.64 (run 50): true when that output reports a prior resolution resting on a known_result lead alone (no
+   * prior_resolution lead); absent otherwise, and before go-v2.64.
+   */
+  knownResult: z.literal(true).optional(),
 });
 /** What became of one evaluation target. */
 export const evaluationResultSchema = z.strictObject({
@@ -520,6 +548,92 @@ export function evaluationReport(set: EvaluationSet, results: readonly Evaluatio
       report.openFound.push({ targetId: target.id, title: target.title, route: last.provider });
   }
   return report;
+}
+/**
+ * screen-evaluation-set-v2: each target's latest result on each route against its expectation. A pass needs every
+ * screen accepted; a screen that reports a prior resolution where none may fails the target whatever else happened.
+ */
+export function expectationLines(set: EvaluationSet, results: readonly EvaluationResult[]): string[] {
+  const expected = set.targets.filter((target) => target.expect);
+  if (!expected.length) return [];
+  const latest = new Map<string, EvaluationResult>();
+  for (const result of results) latest.set(`${result.route}\0${result.targetId}`, result);
+  const lines = ['Expectations (latest result per route):'];
+  for (const target of expected) {
+    const ran = [...latest.values()].filter((result) => result.targetId === target.id);
+    if (!ran.length) lines.push(`  ${target.id}: not run`);
+    for (const result of ran) {
+      const found = result.screens.map((screen) => screen.verdict === 'prior_resolution_found');
+      // A resolution that rests on a known result alone is the service's only once its confirmation, the screen after
+      // the first that reported one, agrees (go-v2.64): a lone one, or a re-screen's no confirmation could check, is
+      // held as evidence and settles nothing.
+      const last = result.screens.at(-1);
+      const before = result.screens.at(-2);
+      const resolved =
+        last?.verdict === 'prior_resolution_found' &&
+        (!last.knownResult || (before?.verdict === 'prior_resolution_found' && !!before.knownResult));
+      const outcome =
+        !target.expect!.resolution && found.some(Boolean)
+          ? 'FAIL'
+          : result.end !== 'accepted'
+            ? `no result (${result.end})`
+            : target.expect!.resolution === resolved
+              ? 'pass'
+              : 'FAIL';
+      const screens = result.screens
+        .map(
+          (screen) =>
+            `${screen.provider} ${screen.verdict ?? 'no accepted output'}${screen.knownResult ? ' (known result)' : ''}`
+        )
+        .join(', ');
+      lines.push(
+        `  ${target.id} on ${result.route}: ${outcome} — ${screens || 'no screen'}. Expected: ${target.expect!.note}`
+      );
+    }
+  }
+  return lines;
+}
+/**
+ * Each evaluated target's spend against the reserve it was admitted with, and the session's against its cap. Where a
+ * part's spend was not measured in full (or a part never ended), its figure is a lower bound, and what it does not
+ * prove is said to be unknown.
+ */
+export function reserveLines(parts: readonly SessionPart[], capMicrousd = sessionCapMicrousd): string[] {
+  const evaluated = parts.filter((part) => part.name.startsWith('evaluate:'));
+  if (!evaluated.length) return [];
+  const whole = parts.every((part) => part.endedAt !== null && part.measured === true);
+  const spent = SessionLedger.spent(parts);
+  const known = (part: SessionPart) => part.endedAt !== null && part.measured === true;
+  const over = evaluated.filter((part) => (part.spendMicrousd ?? 0) > part.reserveMicrousd);
+  const unknown = evaluated.filter((part) => !known(part) && (part.spendMicrousd ?? 0) <= part.reserveMicrousd);
+  const plural = (count: number) => `${count} target${count === 1 ? '' : 's'}`;
+  const cap =
+    spent > capMicrousd
+      ? `${whole ? '' : 'at least '}${dollars(spent - capMicrousd)}`
+      : whole
+        ? 'none'
+        : 'unknown (some spend was not measured)';
+  const reserve = [
+    over.length
+      ? `${plural(over.length)} spent beyond ${over.length === 1 ? 'its' : 'their'} reserve`
+      : 'no target is known to have spent beyond its reserve',
+    ...(unknown.length ? [`${plural(unknown.length)} not measured, so not known to be within it`] : []),
+  ].join('; ');
+  return [
+    'Evaluated targets, spend against reserve:',
+    ...evaluated.map((part) => {
+      const spend = part.spendMicrousd ?? 0;
+      const figure = part.endedAt === null ? 'not ended' : `${known(part) ? 'about' : 'at least'} ${dollars(spend)}`;
+      const note =
+        spend > part.reserveMicrousd
+          ? ' (over its reserve)'
+          : known(part)
+            ? ''
+            : ' (not measured: may be over its reserve)';
+      return `  ${part.name.slice('evaluate:'.length)}: ${figure} of ${dollars(part.reserveMicrousd)}${note}`;
+    }),
+    `Over the cap: ${cap}; ${reserve}.`,
+  ];
 }
 export function evaluationLines(set: EvaluationSet, report: EvaluationReport): string[] {
   const lines = [
@@ -613,6 +727,45 @@ export interface Gate {
    */
   admit?: (phaseReserveMicrousd?: number) => Promise<string | null>;
   reservations?: ExecutionReservations;
+  /**
+   * Evaluation only, with the owner's approval (`evaluate --owner-approved-unbounded-screens`): a screen-role
+   * execution whose route guarantees no spend bound is admitted at this assumed cost instead of refused. A running
+   * one cannot be stopped at that amount; each target's own reserve is what keeps the session near its cap.
+   */
+  unboundedScreens?: { executionReserveMicrousd: number };
+}
+/**
+ * The bound an execution is admitted at: its route's own, or, under the owner's evaluation override, a screen role's
+ * assumed cost. Null where it may not start: no bound, and no override for this role.
+ */
+export function executionBound(
+  gate: Pick<Gate, 'unboundedScreens'>,
+  executor: Pick<LaunchExecutor, 'checkSpendUpperBound'>,
+  request: Pick<LaunchRequest, 'task'>
+): number | null {
+  const bound = checkSpendBound(executor, request.task.model.provider, request.task.model.modelId);
+  if (bound !== null) return bound;
+  return gate.unboundedScreens && screenRoles.has(request.task.launch.outputRole)
+    ? gate.unboundedScreens.executionReserveMicrousd
+    : null;
+}
+/**
+ * What the owner's evaluation override admits at (evaluation only): each target needs twice the worst measured
+ * evaluation target of this session so far (its confirmation screen included), at least $1.00, left under the cap;
+ * each of its executions needs that worst target's whole spend, at least $0.50, left under what the target had.
+ */
+export function unboundedScreenReserves(parts: readonly SessionPart[]) {
+  const worstMicrousd = Math.max(
+    0,
+    ...parts
+      .filter((part) => part.name.startsWith('evaluate:') && part.measured === true)
+      .map((part) => part.spendMicrousd ?? 0)
+  );
+  return {
+    worstMicrousd,
+    targetMicrousd: Math.max(1_000_000, 2 * worstMicrousd),
+    executionMicrousd: Math.max(500_000, worstMicrousd),
+  };
 }
 export const gatePaths = (directory: string) => ({
   state: path.join(directory, 'state'),
@@ -785,7 +938,7 @@ export async function gateCommand(
     const ask = async (directory: string, request: LaunchRequest) => {
       const model = request.task.model;
       if (model.mode !== 'subscription') return interrupt('live checks require subscription routes');
-      const bound = checkSpendBound(executor, model.provider, model.modelId);
+      const bound = executionBound(gate, executor, request);
       if (bound === null) return interrupt(unboundedCheckRoute(model.provider));
       if (bound > 0 && !gate.reservations) return interrupt('a bounded paid execution requires the session ledger');
       const refusal = await gate.admit?.(bound);
@@ -1033,18 +1186,38 @@ async function dispatched(gate: Gate, invocationId: string) {
 }
 
 /**
- * The verdict of an execution's retained, validated output, or null. The output is in the directory of the
- * session that produced it: the execution's own, or the last started repair request's (R1c).
+ * The verdict of an execution's retained, validated output, or null, and whether it has a known_result lead. The
+ * output is in the directory of the session that produced it: the execution's own, or the last started repair
+ * request's (R1c).
  */
-async function retainedVerdict(root: string, execution: Journaled['executions'][number]): Promise<Verdict | null> {
-  if (!execution.outputFile) return null;
+async function retainedScreen(
+  root: string,
+  execution: Journaled['executions'][number]
+): Promise<{ verdict: Verdict | null; knownResult: boolean }> {
+  if (!execution.outputFile) return { verdict: null, knownResult: false };
   const repair = execution.requests.findLast((request) => request.kind === 'repair' && request.started);
   const directory = path.join(
     root,
     repair ? repairExecutionId(execution.clientExecutionId, repair.index) : execution.clientExecutionId
   );
-  const verdict = (await readReceipt(directory))?.research?.output.verdict;
-  return verdicts.find((value) => value === verdict) ?? null;
+  const output = (await readReceipt(directory))?.research?.output;
+  return {
+    verdict: verdicts.find((value) => value === output?.verdict) ?? null,
+    knownResult: restsOnKnownResult(output),
+  };
+}
+/** Whether a screen's output reports a prior resolution resting on a known result alone (go-v2.64). */
+export function restsOnKnownResult(output: unknown): boolean {
+  const value = output as
+    | { verdict?: unknown; retrieval?: { materialLeads?: { disposition?: unknown }[] } }
+    | null
+    | undefined;
+  const leads = value?.retrieval?.materialLeads ?? [];
+  return (
+    value?.verdict === 'prior_resolution_found' &&
+    leads.some((lead) => lead.disposition === 'known_result') &&
+    !leads.some((lead) => lead.disposition === 'prior_resolution')
+  );
 }
 /**
  * Runs one evaluation target through the real `target` flow on the account's screen route: the resolver,
@@ -1096,6 +1269,7 @@ export async function evaluateTarget(
   if (gate.signal.aborted) why.push('interrupted');
   const signal = settling(gate);
   let read = false;
+  let unrun = 0;
   try {
     const session = await sessionOf(gate, entry.invocationId);
     const workflow = await session.refresh(signal);
@@ -1130,15 +1304,25 @@ export async function evaluateTarget(
     for (const screen of screens) {
       const ran = executions.filter((execution) => screen.tasks.includes(execution.taskId) && execution.dispatch);
       const provider = ran[0]?.provider;
-      // A screen task that no provider ran (the attempt was stopped before it) is not a screen that ran.
-      if (provider !== 'openai' && provider !== 'anthropic') continue;
+      // A screen task that no provider ran (the attempt was stopped before it) is not a screen that ran, and what the
+      // screens that did run report is not the attempt's whole check (a known result's confirmation that never ran).
+      if (provider !== 'openai' && provider !== 'anthropic') {
+        unrun++;
+        continue;
+      }
       const accepted = ran.findLast((execution) => execution.delivered === 'complete');
-      result.screens.push({ provider, verdict: accepted ? await retainedVerdict(root, accepted) : null });
+      const read = accepted ? await retainedScreen(root, accepted) : null;
+      result.screens.push({
+        provider,
+        verdict: read?.verdict ?? null,
+        ...(read?.verdict && read.knownResult && { knownResult: true as const }),
+      });
       if (!result.screens.at(-1)!.verdict)
         why.push(
           `screen on ${provider}: ${ran.at(-1)?.state ?? 'unknown'}, delivery ${ran.at(-1)?.delivered ?? 'none'}`
         );
     }
+    if (unrun) why.push(`${unrun} screen${unrun === 1 ? '' : 's'} of the attempt did not run`);
     read = true;
   } catch (error) {
     // What the attempt left could not be read in full: said by rule, and the screens read so far are kept.
@@ -1148,7 +1332,8 @@ export async function evaluateTarget(
   else {
     // The screen ran on the provider its executions name: the result is evidence about that route.
     result.route = result.screens[0]!.provider;
-    result.end = read && result.screens.every((screen) => screen.verdict !== null) ? 'accepted' : 'not_accepted';
+    result.end =
+      read && !unrun && result.screens.every((screen) => screen.verdict !== null) ? 'accepted' : 'not_accepted';
   }
   // Whatever happened, an interrupt included, no model works on this attempt after the screen.
   await closeAttempt(gate, entry.invocationId, 'evaluation_screen_only').catch(() => {
