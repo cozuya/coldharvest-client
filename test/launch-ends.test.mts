@@ -1,7 +1,15 @@
 // #67 H02: an attempt that ends without a research result says why, and proposal dates read at their precision.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { endedWithoutResearch, endLine, endReason, nothingLeftToRank, publicPageRows } from '../src/launch/ends.ts';
+import {
+  endedWithoutResearch,
+  endLine,
+  endReason,
+  nothingLeftToRank,
+  preparationKnownResult,
+  publicPageRows,
+  settledLine,
+} from '../src/launch/ends.ts';
 import { LOCAL_DEVELOPMENT, releaseProfile } from '../src/profile.ts';
 import { instantLine, launchProposalLines } from '../src/launch/proposal.ts';
 import { catalogResolution, launchOutput } from './helpers/launch-native.mts';
@@ -282,4 +290,55 @@ test('#189: the selection line names subfields and the fields that count whole',
     scoutingLine({ workTypes: ['open_problem'], fields: ['physics', 'mathematics'] }),
     'Open problem · Physics, Mathematics'
   );
+});
+
+// go-v2.64 (run 50): a GO whose preparation found the target settled says what settles it, and that nothing was solved.
+test('go-v2.64: a known result that ended the run is said with its source, and nothing was solved', () => {
+  const known = {
+    title: 'A synthetic known theorem',
+    url: 'https://example.org/synthetic/known-theorem',
+    locator: 'Theorem 2',
+  };
+  assert.equal(
+    settledLine(50, known, 'ch'),
+    'CH-50 is already settled: A synthetic known theorem, Theorem 2. Nothing was solved; run `ch go` again for another pick.'
+  );
+  // A GO with options of its own is named with them, and a one-off selection is kept, as `endLine` names them.
+  assert.match(
+    settledLine(50, known, 'ch', false, 'ch go --provider claude'),
+    /run `ch go --provider claude` again for/
+  );
+  assert.match(settledLine(50, known, 'ch', true), /run `ch go` with the same selection again for/);
+  // An untitled source is named by its address; an unnumbered target is "this target".
+  assert.equal(
+    settledLine(null, { ...known, title: null }),
+    'This target is already settled: https://example.org/synthetic/known-theorem, Theorem 2. Nothing was solved; run `coldharvest go` again for another pick.'
+  );
+  // Terminal control text in a source never reaches the screen.
+  assert.doesNotMatch(settledLine(50, { ...known, title: 'Title\u001b[31m red' }), /\u001b/);
+  assert.match(
+    endLine(end('completed', 'known_result', 'go')),
+    /found a known result that already settles it, so nothing was solved/
+  );
+  assert.match(endReason('known_result_unconfirmed'), /no independent screen remained to confirm it/);
+  // Read from a delivered preparation output; anything else has none.
+  const output = {
+    kind: 'solve_preparation',
+    targetVersionId: '00000000-0000-4000-8000-000000000002',
+    preparedPrompt: null,
+    knownResult: {
+      source: { url: known.url, title: known.title, locator: null, role: 'prior_art', sourceId: null },
+      reformulation: {
+        knownStatement: 'Synthetic.',
+        locator: 'Theorem 2',
+        direction: 'equivalent',
+        translation: ['Synthetic step.'],
+        bridges: [],
+      },
+      explanation: 'Synthetic.',
+    },
+  };
+  assert.deepEqual(preparationKnownResult(output), known);
+  assert.equal(preparationKnownResult({ ...output, knownResult: null }), undefined);
+  assert.equal(preparationKnownResult({ ...output, kind: 'novelty' }), undefined);
 });

@@ -56,9 +56,11 @@ export const checkWords: Record<Check, string> = {
   scout_picks_distinct: 'each menu part is picked at most once.',
   novelty_sources: 'a verdict other than check_incomplete needs at least one retrieved source.',
   novelty_exact_lead:
-    'prior_resolution_found needs a prior_resolution material lead whose source is a retrieved source matching the exact statement.',
+    'prior_resolution_found needs a prior_resolution material lead whose source is a retrieved source matching the exact statement, or a known_result material lead where the grammar has one.',
   novelty_unresolved:
-    'an unresolved lead (in unresolvedLeads or as a material lead) requires check_incomplete, and check_passed allows no prior_resolution lead.',
+    'an unresolved lead (in unresolvedLeads or as a material lead) requires check_incomplete, and check_passed allows no prior_resolution or known_result lead.',
+  novelty_known_result:
+    'a known_result lead gives its reformulation and every other lead a null one; a screen gives at most one known_result lead, the one that settles the target most directly.',
   novelty_incomplete_reason:
     'check_incomplete needs an unresolved lead, an unresolved material lead, or a material lead with unavailable access other than blocked_everywhere.',
   novelty_finding_evidence: 'each finding id occurs once; its sourceIndices are distinct and name existing sources.',
@@ -99,6 +101,8 @@ export const checkWords: Record<Check, string> = {
     'a statement review must also give targetVerdict, targetNote and every checklist item (quantifiers, domainsAndTypes, hypotheses, boundsAndConstants, edgeCases, junkValues), judged against the catalog problem.',
   verify_catalog_claim:
     'a statement review must also give catalogClaim: for targetVerdict stronger, whether the catalog problem’s claim follows from the Lean type and from which conjuncts or steps ({follows, note}); null for any other targetVerdict.',
+  preparation_known_result:
+    'preparedPrompt may be null only with a knownResult, and only when the task says a known result ends the run; otherwise write the prompt. A knownResult cites its full-text source with role prior_art.',
   verify_scope:
     'the scope needs at least one omission or cited hypothesis with distinct binders; a scope review has one assessment per hypothesis, matches_scoped needs every assessment faithful, and a review with a scope cannot simply match.',
 };
@@ -401,7 +405,7 @@ function referenceFindings(v: Json, c: Context | undefined): Located[] {
     for (const id of c.findingIds.filter((given) => !reviewed.includes(given)).slice(0, 20))
       out.push({ path: 'findings', detail: `has no review of finding "${id}"; review every given finding once.` });
   }
-  if (v.kind === 'solve_preparation' && !c.artifactIds.includes(v.preparedPrompt?.id))
+  if (v.kind === 'solve_preparation' && v.preparedPrompt !== null && !c.artifactIds.includes(v.preparedPrompt?.id))
     out.push({ path: 'preparedPrompt.id', detail: 'is not the supplied prepared-prompt artifact.' });
   return out;
 }
@@ -524,14 +528,45 @@ const locators: Partial<Record<Check | 'input_references', Locator>> = {
     }
     if (v.verdict === 'check_passed')
       list(r.materialLeads).forEach((l, i) => {
-        if (l?.disposition === 'prior_resolution')
+        if (l?.disposition === 'prior_resolution' || l?.disposition === 'known_result')
           out.push({
             path: pathOf(base, 'retrieval', 'materialLeads', i, 'disposition'),
-            detail: 'is prior_resolution, which check_passed does not allow.',
+            detail: `is ${l.disposition}, which check_passed does not allow.`,
           });
       });
     return out;
   },
+  // go-v2.64: at a lead, its reformulation against its disposition; at the output, each known_result lead after the
+  // first.
+  novelty_known_result: (v, base) => {
+    if (!('retrieval' in v))
+      return (v.disposition === 'known_result') === (v.reformulation != null)
+        ? []
+        : [
+            {
+              path: pathOf(base, 'reformulation'),
+              detail:
+                v.disposition === 'known_result'
+                  ? 'is missing; a known_result lead states how its result settles the target.'
+                  : `is given but the disposition is ${JSON.stringify(v.disposition ?? null)}; set it to null.`,
+            },
+          ];
+    const leads = list(v.retrieval?.materialLeads);
+    return leads
+      .flatMap((l, i) => (l?.disposition === 'known_result' ? [i] : []))
+      .slice(1)
+      .map((i) => ({
+        path: pathOf(base, 'retrieval', 'materialLeads', i, 'disposition'),
+        detail: 'is a second known_result lead; keep only the one that settles the target most directly.',
+      }));
+  },
+  // go-v2.64: at the known result, its source's role; at the output, the missing prompt.
+  preparation_known_result: (v, base) =>
+    !('kind' in v)
+      ? [{ path: pathOf(base, 'source', 'role'), detail: 'must be prior_art.' }]
+      : v.preparedPrompt === null && v.knownResult == null
+        ? [{ path: pathOf(base, 'preparedPrompt'), detail: 'is null without a knownResult; write the prompt.' }]
+        : [],
   finding_keys: (v, base) =>
     repeats(list(v.findings).map((f) => f?.key)).map((i) => ({
       path: pathOf(base, 'findings', i, 'key'),

@@ -69,6 +69,7 @@ import {
   supportsSessionRevoke,
   supportsSpendMinimum,
   runPreviewText,
+  type ExecutionProfile,
   type NoveltyCheck,
   type NoveltyLane,
   subfieldDiscipline,
@@ -160,7 +161,15 @@ import {
   type LaunchInvocation,
 } from './journal.ts';
 import { adoptBeforeCommand, developmentStateRoot } from './adoption.ts';
-import { endLine, endedWithoutResearch, nothingLeftToRank, publicPageRows } from './ends.ts';
+import {
+  endLine,
+  endedWithoutResearch,
+  nothingLeftToRank,
+  preparationKnownResult,
+  publicPageRows,
+  settledLine,
+  type KnownResultCitation,
+} from './ends.ts';
 import {
   attemptsForTarget,
   NoveltyIndex,
@@ -460,6 +469,62 @@ export { LAUNCH_CONTRIBUTION_NOTICE };
 type StartOperation = 'startGo' | 'startRun' | 'startTarget' | 'startCollection' | 'startRecritique';
 /** Admin commands that make no results folder and never solve: `seed` and `recritique` (R2) have no run of their own. */
 const runless = (command: string) => command === 'seed' || command === 'recritique';
+/**
+ * go-v2.64 (run 50): every profile a plan can dispatch: its role profiles and, where it pins one, the known-result
+ * confirmation (a screen on the preparation model), which a route check must cover too.
+ */
+export const planProfiles = (plan: {
+  roleProfiles: readonly ExecutionProfile[];
+  knownResultConfirmation?: ExecutionProfile | undefined;
+}) => [...plan.roleProfiles, ...(plan.knownResultConfirmation ? [plan.knownResultConfirmation] : [])];
+/**
+ * The completion records of this invocation the service acknowledged, newest first: an execution's record is uploaded
+ * before its completion is sent, and a completion the service refused delivered nothing.
+ */
+const acknowledgedRecords = <Artifact>(entry: {
+  uploads: readonly { label: string; artifact?: Artifact | null | undefined }[];
+  executions: readonly { clientExecutionId: string; delivered: 'complete' | 'failure' | null }[];
+}): { label: string; artifact: Artifact }[] => {
+  const delivered = new Set(
+    entry.executions
+      .filter((execution) => execution.delivered === 'complete')
+      .map((execution) => execution.clientExecutionId)
+  );
+  return [...entry.uploads].reverse().flatMap((upload) => {
+    const match = /^record:(.+):complete$/u.exec(upload.label);
+    return match && upload.artifact && delivered.has(match[1]!)
+      ? [{ label: upload.label, artifact: upload.artifact }]
+      : [];
+  });
+};
+/**
+ * go-v2.64 (run 50): a screen's known result, cited where its source proves it: the copy the screen read (the lead's own
+ * address when it is among the readings, else another copy of the same work), with the lead's title and the
+ * reformulation's locator.
+ */
+const knownCitation = (
+  lead: {
+    source: { url: string; title: string | null; locator: string | null; role: string; sourceId: string | null };
+    reformulation?: { locator: string } | null | undefined;
+  },
+  sources: readonly {
+    url: string;
+    title: string | null;
+    locator: string | null;
+    role: string;
+    sourceId: string | null;
+  }[]
+) => {
+  const read =
+    sources.find((s) => s.role === lead.source.role && s.url === lead.source.url) ??
+    sources.find((s) => s.role === lead.source.role && leadSourceMatches(s, lead.source));
+  return {
+    url: read?.url ?? lead.source.url,
+    title: lead.source.title ?? read?.title ?? null,
+    locator: lead.reformulation?.locator ?? lead.source.locator,
+    known: true as const,
+  };
+};
 /** How a journaled command is named to the participant. */
 const commandWords = (command: string) => (command === 'recritique' ? 'admin recritique' : command);
 type StartRequest = z.input<(typeof researchOperations)[StartOperation]['body']>;
@@ -4638,6 +4703,13 @@ async function launchOnce(
     if (result.delivered === 'complete') {
       if (result.preAttempt && result.preAttempt !== 'recorded')
         say(`${who}: the rating given before the attempt was not recorded (${preAttemptText[result.preAttempt]}).`);
+      // go-v2.64 (run 50): an explicit run is told of a known result its preparation found, and goes on without a
+      // question. A GO's run closes on it instead, and its end card says so.
+      const known = result.knownResult;
+      if (known && result.disposition === 'adopted' && result.workflow.command !== 'go')
+        say(
+          `${who}: found a known result that may already settle this target as stated: ${sanitizeTerminalText(known.title ?? known.url, { maxLength: 300 })}, ${sanitizeTerminalText(known.locator, { maxLength: 200 })}. The run goes on.`
+        );
     } else {
       say(`${who}: stopped (${result.settlement?.cause ?? 'unknown'}).`);
       // R1d: the validation message, as schema paths and rule names only.
@@ -5161,8 +5233,8 @@ async function launchOnce(
     /** What the check spent, for a probe that follows it under the same limit. */
     tally?: { spend: number; stopped?: true }
   ): Promise<'passed' | 'failed' | 'stopped'> => {
-    const routes = plan ? checkRoutes(plan.roleProfiles) : standalone;
-    const apiKeyRoutes = plan ? uncheckedApiKeyRoutes(plan.roleProfiles) : [];
+    const routes = plan ? checkRoutes(planProfiles(plan)) : standalone;
+    const apiKeyRoutes = plan ? uncheckedApiKeyRoutes(planProfiles(plan)) : [];
     if (apiKeyRoutes.length) await ui.line('API-key routes skipped: ' + apiKeyRoutes.map(routeName).join(', ') + '.');
     if (!routes.length) {
       await ui.line(
@@ -5271,7 +5343,7 @@ async function launchOnce(
     await ui.line(
       `Route check spend: ${measured ? 'about' : 'at least'} ${dollars(spend)} API-equivalent by the usage ledger.`
     );
-    const unchecked = plan ? uncheckedRoutes(plan.roleProfiles) : [];
+    const unchecked = plan ? uncheckedRoutes(planProfiles(plan)) : [];
     if (unchecked.length) await ui.line(`Not checked (no small task exists for their roles): ${unchecked.join(', ')}.`);
     if (stopped) {
       await ui.line(
@@ -5455,7 +5527,7 @@ async function launchOnce(
     let plan: z.infer<typeof invocationPlanSchema>, changes: string[];
     try {
       plan = await transfer.json((await session.entry()).workflow!.plan, invocationPlanSchema, signal);
-      const routes = checkRoutes(plan.roleProfiles);
+      const routes = checkRoutes(planProfiles(plan));
       if (!routes.length) return 'unchanged';
       const probe = nativeFor(
         path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'route-checks', accountId, 'probe')
@@ -5506,16 +5578,18 @@ async function launchOnce(
   };
   /**
    * The source of the prior resolution this invocation's own screen reported: the `prior_resolution` lead
-   * that matches an exact-statement source, from the newest delivered screen output that found one.
+   * that matches an exact-statement source, from the newest delivered screen output that found one. go-v2.64 (run 50):
+   * or a known result, only as the service adopts one: the newest screen of the selection's target version, where that
+   * selection's one re-screen was the known-result confirmation (`retryCause`) and it agreed. A confirmation that
+   * disagreed, a re-screen's known result no confirmation could check, or one held only as evidence is not cited.
    */
-  const priorResolutionSource = async (at: {
-    session: LaunchSession;
-    transfer: LaunchTransfer;
-    signal: AbortSignal;
-  }) => {
-    const uploads = (await at.session.entry()).uploads;
-    for (const upload of [...uploads].reverse()) {
-      if (!upload.label.startsWith('record:') || !upload.label.endsWith(':complete') || !upload.artifact) continue;
+  const priorResolutionSource = async (
+    at: { session: LaunchSession; transfer: LaunchTransfer; signal: AbortSignal },
+    selection: LaunchWorkflow['selection']
+  ) => {
+    const entry = await at.session.entry();
+    const screened = new Set<string>();
+    for (const upload of acknowledgedRecords(entry)) {
       // A record that cannot be read is passed over: an older one may still name the source.
       const read = await at.transfer.json(upload.artifact, completionRecordSchema, at.signal).catch((error) => {
         if (at.signal.aborted) throw error;
@@ -5523,8 +5597,18 @@ async function launchOnce(
       });
       if (!read) continue;
       const { output } = read;
-      if (output.kind !== 'novelty' || output.verdict !== 'prior_resolution_found') continue;
+      if (output.kind !== 'novelty' || !output.targetVersionId) continue;
+      const newest = !screened.has(output.targetVersionId);
+      screened.add(output.targetVersionId);
+      if (output.verdict !== 'prior_resolution_found') continue;
       const { sources, materialLeads } = output.retrieval;
+      const known = materialLeads.find((lead) => lead.disposition === 'known_result');
+      if (known && !materialLeads.some((lead) => lead.disposition === 'prior_resolution')) {
+        const confirmed =
+          newest && selection?.targetVersionId === output.targetVersionId && selection.retryCause === 'known_result';
+        if (confirmed) return knownCitation(known, sources);
+        continue;
+      }
       // go-v2.2 (#67 H05): the exact-statement reading may be another copy of the same work; the copy read is the
       // one named, since the lead's own address may be one that refused.
       for (const lead of materialLeads) {
@@ -5538,6 +5622,22 @@ async function launchOnce(
         const copy = matching.find((s) => leadSourceMatches(s, lead.source));
         if (copy) return copy;
       }
+    }
+    return null;
+  };
+  /** go-v2.64 (run 50): the known result this invocation's own solve preparation reported, from its delivery record. */
+  const preparationKnownSource = async (at: {
+    session: LaunchSession;
+    transfer: LaunchTransfer;
+    signal: AbortSignal;
+  }) => {
+    for (const upload of acknowledgedRecords(await at.session.entry())) {
+      const read = await at.transfer.json(upload.artifact, completionRecordSchema, at.signal).catch((error) => {
+        if (at.signal.aborted) throw error;
+        return null;
+      });
+      const known = read ? preparationKnownResult(read.output) : undefined;
+      if (known) return known;
     }
     return null;
   };
@@ -5763,15 +5863,14 @@ async function launchOnce(
     // #179: a `go` is named again with the options it was given (selection, --choose, providers), when it had any and
     // they can be spelled out.
     const repeat = selected() + ownProviders();
-    const ended = endLine(
-      workflow,
-      name,
+    const oneOff =
       command.kind === 'go'
         ? !!(command.fields?.length || command.subfields?.length)
         : workflow.command === 'go' &&
-            !!(sent as { scouting?: { subfields?: unknown[] } } | null)?.scouting?.subfields?.length,
-      command.kind === 'go' && repeat && !repeat.includes(' with the same ') ? name + ' go' + repeat : undefined
-    );
+          !!(sent as { scouting?: { subfields?: unknown[] } } | null)?.scouting?.subfields?.length;
+    const again =
+      command.kind === 'go' && repeat && !repeat.includes(' with the same ') ? name + ' go' + repeat : undefined;
+    const ended = endLine(workflow, name, oneOff, again);
     // R2: a re-critique reports its verdict, never a result headline of its own.
     const researched = !endedWithoutResearch(workflow) && workflow.command !== 'recritique';
     // A target whose standard is a disproof says "Refuted as stated". The card is read for that word only; a read
@@ -5788,15 +5887,18 @@ async function launchOnce(
             .catch(() => null)
         : false;
     const headline = researched ? resultHeadline(workflow.results, refutes) : null;
-    const title = headline?.title ?? ended;
+    let title = headline?.title ?? ended;
     // An attempt that ended without a research result is incomplete (▲) unless it was closed (■).
     const tone: CardTone =
       headline?.tone ??
       (workflow.status === 'closed'
         ? 'stop'
-        : endedWithoutResearch(workflow) && !nothingLeftToRank(workflow)
+        : endedWithoutResearch(workflow) && !nothingLeftToRank(workflow) && workflow.closeReason !== 'known_result'
           ? 'warning'
           : 'info');
+    // go-v2.64 (run 50): the known result the solve preparation reported, which ended a GO's run or which an explicit
+    // run was told about and went on past.
+    let known: KnownResultCitation | null = null;
     // #92 B2: the card is printed whatever happens while its rows are gathered: an interrupt or an error part way
     // through still shows the outcome and what was gathered, and says that the rest is missing.
     let selector: string | null = null;
@@ -5808,7 +5910,7 @@ async function launchOnce(
       // still said, as for an attempt that ended there.
       const prior =
         at && (workflow.closeReason === 'prior_resolution_found' || workflow.command === 'run')
-          ? await priorResolutionSource(at).catch(() => null)
+          ? await priorResolutionSource(at, workflow.selection).catch(() => null)
           : null;
       if (at && (workflow.closeReason === 'prior_resolution_found' || prior)) {
         const source = prior;
@@ -5816,10 +5918,22 @@ async function launchOnce(
         rows.push({
           label: 'Prior resolution',
           value: source
-            ? `${exactLine(source.title ?? 'Untitled source')} — ${exactLine(source.url)}${source.locator ? ` (${exactLine(source.locator)})` : ''}`
+            ? `${exactLine(source.title ?? 'Untitled source')} — ${exactLine(source.url)}${source.locator ? ` (${exactLine(source.locator)})` : ''}${'known' in source ? ' · a known result, stated differently' : ''}`
             : "on the target's prior-resolution record",
           exact: true,
         });
+      }
+      if (at && (workflow.closeReason === 'known_result' || workflow.command === 'run')) {
+        known = await preparationKnownSource(at).catch((error) => {
+          if (at.signal.aborted) throw error;
+          return null;
+        });
+        if (known)
+          rows.push({
+            label: 'Known result',
+            value: `${exactLine(known.title ?? 'Untitled source')} — ${exactLine(known.url)} (${exactLine(known.locator)})${workflow.closeReason === 'known_result' ? '' : ' · reported by its solve preparation; the run went on'}`,
+            exact: true,
+          });
       }
       if (workflow.command === 'seed')
         rows.push({ label: 'Cycles', value: `${workflow.cycles.consumed} of ${workflow.cycles.allowed}` });
@@ -6010,6 +6124,9 @@ async function launchOnce(
         );
       // A target shown only as a short card has its statement in target.md; with no results folder it is shown here.
       await showStatement();
+      // go-v2.64 (run 50): a GO whose preparation found the target already settled says so, with what settles it.
+      if (known && workflow.command === 'go' && workflow.closeReason === 'known_result')
+        title = settledLine(resultTarget?.targetNo ?? null, known, name, oneOff, again);
       const subject = resultTarget ? targetSubject(resultTarget) : '';
       const pages = resultTarget ? publicPageRows(context.profile, resultTarget.targetNo) : [];
       locations.push(...pages);

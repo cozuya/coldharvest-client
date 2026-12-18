@@ -13,6 +13,8 @@ import {
   compactSolveOutputSchema,
   revisionOutputChecks,
   supportsResultHeadline,
+  supportsKnownResult,
+  preparationKnownResultSchema,
   httpUrlSchema,
   idSchema,
   modelOutputGrammar,
@@ -220,17 +222,31 @@ export type ModelRole = z.infer<typeof modelRoleSchema>;
  * grow up to sevenfold) and must fit the 8 MiB request limit with everything else the solve is given.
  */
 export const preparedPromptBytes = 512 * 1024;
-/** The preparation returns its prompt as text; the client uploads it and delivers the reference. */
-export const localPreparationSchema = z.strictObject({
+// The limit is on the uploaded bytes, so a prompt over it is a correctable output, not a later refusal.
+const preparedPromptText = z
+  .string()
+  .min(1)
+  .max(preparedPromptBytes)
+  .refine((value) => Buffer.byteLength(value) <= preparedPromptBytes, 'field_shape');
+/** The preparation returns its prompt as text; the client uploads it and delivers the reference. Before go-v2.64. */
+export const localPreparationBeforeKnownResultSchema = z.strictObject({
   kind: z.literal('solve_preparation'),
   targetVersionId: idSchema,
-  // The limit is on the uploaded bytes, so a prompt over it is a correctable output, not a later refusal.
-  preparedPrompt: z
-    .string()
-    .min(1)
-    .max(preparedPromptBytes)
-    .refine((value) => Buffer.byteLength(value) <= preparedPromptBytes, 'field_shape'),
+  preparedPrompt: preparedPromptText,
 });
+/**
+ * Preparations of every revision. go-v2.64 (run 50) adds `knownResult`: a known result that settles the target. The
+ * prompt may then be null, which is never uploaded; the task's `requirePreparedPrompt` (a run that goes on) still
+ * asks for it, and an older plan's grammar has neither (`knownResultGrammar`).
+ */
+export const localPreparationSchema = z
+  .strictObject({
+    kind: z.literal('solve_preparation'),
+    targetVersionId: idSchema,
+    preparedPrompt: preparedPromptText.nullable(),
+    knownResult: preparationKnownResultSchema.nullable().optional(),
+  })
+  .refine((v) => v.preparedPrompt !== null || v.knownResult != null, 'preparation_known_result');
 export const helperOutput = z.strictObject({ lessons: z.array(helperLessonSchema).max(500) });
 const localSchemas = {
   helper: helperOutput,
@@ -530,7 +546,9 @@ export function modelGrammar(
       ? supportsResultHeadline(revision)
         ? compactSolveHeadlineGrammarSchema
         : compactSolveBeforeHeadlineSchema
-      : localSchemas[role];
+      : role === 'solve_preparation' && !supportsKnownResult(revision)
+        ? localPreparationBeforeKnownResultSchema
+        : localSchemas[role];
   return {
     name: `coldharvest_${role}_v2`,
     schema: projectGrammar(
@@ -616,11 +634,26 @@ function normalizeUrls(value: unknown, count: { n: number }, depth = 0): unknown
         return entry;
       }
     };
+    // go-v2.64 (run 50): a known result's reformulation cites its bridging facts' sources as well.
+    const lead = (entry: Json): Json => {
+      const reformulation = entry.reformulation;
+      return {
+        ...entry,
+        source: source(entry.source),
+        ...(record(reformulation) &&
+          Array.isArray(reformulation.bridges) && {
+            reformulation: {
+              ...reformulation,
+              bridges: reformulation.bridges.map((bridge) =>
+                record(bridge) ? { ...bridge, source: source(bridge.source) } : bridge
+              ),
+            },
+          }),
+      };
+    };
     result[key] =
       sourceBearing.includes(key) && Array.isArray(item)
-        ? item.map((entry) =>
-            key === 'materialLeads' && record(entry) ? { ...entry, source: source(entry.source) } : source(entry)
-          )
+        ? item.map((entry) => (key === 'materialLeads' && record(entry) ? lead(entry) : source(entry)))
         : key === 'source' || key === 'strongerSource'
           ? source(item)
           : normalizeUrls(item, count, depth + 1);
@@ -730,6 +763,14 @@ export function outputIssues(
     const issues = localIssues(role, value);
     if (issues.length || role === 'helper') return issues;
     if (role === 'inline_solve' && headlineMissing(value)) return [{ path: 'headline', rule: 'solve_headline' }];
+    // go-v2.64: a preparation whose run goes on after a known result still writes its prompt, as the contract's
+    // submission check names it.
+    if (
+      role === 'solve_preparation' &&
+      context.requirePreparedPrompt === true &&
+      (value as { preparedPrompt: unknown }).preparedPrompt === null
+    )
+      return [{ path: 'preparedPrompt', rule: 'preparation_known_result' }];
     return (value as { targetVersionId: string }).targetVersionId === context.targetVersionId
       ? []
       : [{ path: 'targetVersionId', rule: 'input_references' }];
@@ -914,6 +955,32 @@ export const issueText = (issues: readonly ValidationIssue[]) =>
 export type ReadOutput =
   | { valid: true; value: unknown; applied: Normalization[] }
   | { valid: false; issues: ValidationIssue[]; applied: Normalization[] };
+/**
+ * go-v2.64: whether the grammar this task was given has known results (a screen's lead `reformulation`, a
+ * preparation's `knownResult`). An older plan's has neither, and the service refuses either field from one.
+ */
+function knownResultGrammar(role: ModelRole, grammar: Json): boolean {
+  const properties = (node: unknown) => (record(node) && record(node.properties) ? node.properties : {});
+  if (role === 'solve_preparation') return Object.hasOwn(properties(grammar), 'knownResult');
+  const lead = (properties(properties(grammar).retrieval).materialLeads as Json | undefined)?.items;
+  return Object.hasOwn(properties(lead), 'reformulation');
+}
+/** The fields an older plan's grammar does not have, where a value gives them anyway (any value, null included). */
+function knownResultFields(role: ModelRole, value: unknown): string[] {
+  if (!record(value)) return [];
+  if (role === 'solve_preparation')
+    return [
+      ...('knownResult' in value ? ['knownResult'] : []),
+      ...(value.preparedPrompt === null ? ['preparedPrompt'] : []),
+    ];
+  const leads =
+    record(value.retrieval) && Array.isArray(value.retrieval.materialLeads) ? value.retrieval.materialLeads : [];
+  return leads.flatMap((lead, i) =>
+    record(lead) && ('reformulation' in lead || lead.disposition === 'known_result')
+      ? [`retrieval.materialLeads.${i}.${'reformulation' in lead ? 'reformulation' : 'disposition'}`]
+      : []
+  );
+}
 function permitsScoutMenuNotes(grammar: Json): boolean {
   const outcome = (grammar.properties as Record<string, Json> | undefined)?.outcome;
   return (
@@ -953,6 +1020,17 @@ export function readOutput(
     !permitsScoutMenuNotes(grammar)
   )
     return { valid: false, issues: [{ path: 'outcome.menuNotes', rule: 'scout_menu_notes' }], applied };
+  // go-v2.64: a known result under an older plan's grammar, which the service would refuse.
+  const unknownFields =
+    (role === 'novelty' || role === 'solve_preparation') && grammar && !knownResultGrammar(role, grammar)
+      ? knownResultFields(role, value)
+      : [];
+  if (unknownFields.length)
+    return {
+      valid: false,
+      issues: unknownFields.slice(0, issueLimit).map((path) => ({ path, rule: 'field_shape' })),
+      applied,
+    };
   if (!excludesOnlyBlocked(value, exclusions))
     return { valid: false, issues: [{ path: 'retrieval.materialLeads', rule: blockedEverywhereRule }], applied };
   if (role === 'novelty' && priorLeads?.length && !keepsPriorLeads(value, priorLeads))

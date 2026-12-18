@@ -1,5 +1,6 @@
 // #67 H02: why a go-v2 attempt ended, in plain words, for every end that is not a research result. The
 // service names the end by a key (`closeReason`); an end this client does not know is said by its key.
+import { preparationKnownResultSchema } from '@coldharvest/contracts/go-v2';
 import type { BuildProfile } from '../profile.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import type { CardRow } from '../ui/card.ts';
@@ -15,7 +16,12 @@ const ends: Readonly<Record<string, string>> = {
     'this target version is not ready for a solve: its catalog entry lacks a frozen exact statement, assumptions, resolution criteria, success standard or source locator',
   // #67 H08: the catalog admission end for a target whose record holds a proof or refutation.
   catalog_prior_resolved: 'this target already has a proof or refutation on record',
-  prior_resolution_found: 'its prior-resolution screen found that the exact statement is already resolved',
+  prior_resolution_found:
+    'its prior-resolution screen found that the target, as stated or through a known result that settles it, is already resolved',
+  // go-v2.64 (run 50): a known result that settles the target as stated, stated differently.
+  known_result: 'its solve preparation found a known result that already settles it, so nothing was solved',
+  known_result_unconfirmed:
+    'its prior-resolution screen reported a known result that settles it, and no independent screen remained to confirm it',
   check_incomplete:
     'its prior-resolution check is incomplete (a lead stayed unresolved or a source could not be read), so no solve was started',
   inactive_work_type: "the target's work type is not active",
@@ -140,4 +146,39 @@ export function publicPageRows(
 ): CardRow[] {
   if (profile.kind !== 'release' || targetNo === null) return [];
   return [{ label: 'Public page', value: new URL(`/catalog/${targetNo}`, profile.backendOrigin).href, exact: true }];
+}
+
+/** go-v2.64: a known result's source and where in it, as a preparation or a screen reported it. */
+export interface KnownResultCitation {
+  readonly title: string | null;
+  readonly url: string;
+  readonly locator: string;
+}
+/** go-v2.64: the known result a delivered preparation output reports, if any. */
+export function preparationKnownResult(output: unknown): KnownResultCitation | undefined {
+  const known = (output as { kind?: unknown; knownResult?: unknown } | null)?.knownResult;
+  const parsed = preparationKnownResultSchema.safeParse(known);
+  if ((output as { kind?: unknown } | null)?.kind !== 'solve_preparation' || !parsed.success) return undefined;
+  return {
+    title: parsed.data.source.title ?? null,
+    url: parsed.data.source.url,
+    locator: parsed.data.reformulation.locator,
+  };
+}
+/**
+ * go-v2.64 (run 50): a GO's run that its preparation found already settled: the target, what settles it (the source's
+ * title, else its address, and where in it), and that nothing was solved. `name` is the command to type.
+ */
+export function settledLine(
+  targetNo: number | null,
+  known: KnownResultCitation,
+  name = 'coldharvest',
+  oneOff = false,
+  again?: string
+): string {
+  const what = sanitizeTerminalText(known.title ?? known.url, { maxLength: 300 });
+  const where = sanitizeTerminalText(known.locator, { maxLength: 200 });
+  // The GO is named again as `endLine` names it: with its own options, or its one-off selection kept.
+  const goAgain = again ? `\`${again}\`` : oneOff ? `\`${name} go\` with the same selection` : `\`${name} go\``;
+  return `${targetNo ? `CH-${targetNo}` : 'This target'} is already settled: ${what}, ${where}. Nothing was solved; run ${goAgain} again for another pick.`;
 }

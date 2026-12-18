@@ -116,6 +116,25 @@ without a terminal and without `--yes`, the one attempt a selector names is take
 check of it says what it needs as with `--yes`, and nothing new starts (the command to type again names the attempt).
 The `Preparing the check…` step audits the installed Lean toolchain only for a check its harnesses let go on.
 
+go-v2.64 (run 50): a screen may report a known result, a result a full-text source proves that settles the target
+although it states it differently, as one `known_result` material lead with its reformulation (the known statement,
+where in the source, whether it is equivalent or implies the target, one to six checkable translation steps and up to
+three bridging facts). A solve preparation may report one too, as `knownResult`, and may then return a null prompt,
+which is never uploaded; a preparation whose run goes on (`knownResultCheck.endsRun` not true, or no check) is told it
+still owes its prompt (`requirePreparedPrompt`). The service confirms a screen's known result with an independent
+screen on the plan's pinned `knownResultConfirmation` profile, dispatched like any screen, and a route check covers
+that profile's route too. When a GO's preparation reports one, the run closes without a solve (`known_result`) and its
+end card says `CH-N is already settled: <source title, else its address>, <locator>. Nothing was solved; run `ch go`
+again for another pick.`, naming the GO with its own options (or its one-off selection) as any other end line does. An
+explicit `run` is told on one line, with the same citation, and goes on without a question; its end card has a Known
+result row saying what its preparation reported (the service may keep it only as evidence, as when the target already
+records a resolution). A screen's known result is cited on the Prior resolution row only where the service confirmed
+it: the newest screen of the selection's version, its one re-screen spent on the known-result confirmation
+(`retryCause`), which agreed; the copy the screen read is cited. Only completion records the service acknowledged are
+read for either row. An older plan's screens and preparations are read under their own grammar, and a known-result
+field from one is refused while the model can still correct it; a known result's bridging sources are normalized and
+checked for a repair as the lead's own source is.
+
 #192 W8b (go-v2.61 `supportsSuppliedProof`): `verify <CH-number or attempt ID> --proof MAIN.lean --proof
 Verification.lean` checks a formalization the person supplies, for one named result. Its main declaration is the main
 file's last top-level theorem (a hidden `--declaration NAME` names another), and is said before anything is spent. The

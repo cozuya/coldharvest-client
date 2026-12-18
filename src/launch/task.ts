@@ -67,6 +67,7 @@ import {
 } from './engine.ts';
 import type { LaunchExecution } from './journal.ts';
 import { failedCheck, modelRole, preparedPromptBytes, type Normalization, type ValidationIssue } from './output.ts';
+import { preparationKnownResult, type KnownResultCitation } from './ends.ts';
 import {
   captureSolve,
   citedEvidencePaths,
@@ -179,6 +180,11 @@ export interface LaunchTaskResult {
   /** R1d: the failed schema paths and rule names of an output the contract refused. */
   issues: readonly ValidationIssue[];
   observation: ExecutionObservation;
+  /**
+   * go-v2.64 (run 50): the known result a delivered preparation reported, which settles the target as stated: its
+   * source and where in it. A GO's run closes on it; an explicit run is told and goes on.
+   */
+  knownResult?: KnownResultCitation | undefined;
 }
 const outcomeFile = 'outcome.json';
 /** Present when this client refused to start the provider because the lease scope had closed. */
@@ -1227,6 +1233,7 @@ async function deliver(
       preAttempt: delivered === 'complete' && rated ? (rated.reason ?? 'recorded') : null,
       issues,
       observation,
+      ...(delivered === 'complete' && { knownResult: preparationKnownResult(outcome.research?.output) }),
     };
   };
   // A solve's produced files and command record are delivered whether or not it returned a valid answer.
@@ -1347,17 +1354,22 @@ async function deliver(
   }
   let output: unknown = research.output;
   if (research.role === 'solve_preparation') {
-    const prompt = await transfer.upload(
-      {
-        label: `prepared-prompt:${id}`,
-        taskId,
-        purpose: 'research_output',
-        scope: proof,
-        mediaType: 'text/plain',
-        source: { bytes: Buffer.from((research.output as { preparedPrompt: string }).preparedPrompt) },
-      },
-      scope
-    );
+    // go-v2.64: a known result that ends the run comes with no prompt, and nothing is uploaded for it.
+    const text = (research.output as { preparedPrompt: string | null }).preparedPrompt;
+    const prompt =
+      text === null
+        ? null
+        : await transfer.upload(
+            {
+              label: `prepared-prompt:${id}`,
+              taskId,
+              purpose: 'research_output',
+              scope: proof,
+              mediaType: 'text/plain',
+              source: { bytes: Buffer.from(text) },
+            },
+            scope
+          );
     output = { ...research.output, preparedPrompt: prompt };
   }
   if (research.role === 'compact_solve' || research.role === 'inline_solve') {

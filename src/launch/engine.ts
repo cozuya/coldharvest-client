@@ -15,6 +15,7 @@ import {
   supportsResultHeadline,
   supportsVerificationFidelity,
   supportsCatalogClaim,
+  supportsKnownResult,
   supportsScoutTriage,
   supportsComputationOff,
   budgetInstructions,
@@ -146,9 +147,18 @@ export function outputContext(task: LaunchTask, instructions: TaskInstructions, 
     ...(task.profile.role === 'solve' &&
       bindings.contractRevision &&
       supportsResultHeadline(bindings.contractRevision) && { requireHeadline: true as const }),
+    // go-v2.64 (run 50): a preparation whose known result does not end its run (its context's `knownResultCheck.endsRun`
+    // is not true, or it has none) still writes its prompt; the submit tool names `preparation_known_result`.
+    ...(task.profile.role === 'solve_preparation' &&
+      bindings.contractRevision &&
+      supportsKnownResult(bindings.contractRevision) &&
+      !endsRunOnKnownResult(instructions.context) && { requirePreparedPrompt: true as const }),
     producedPaths: [],
   });
 }
+/** go-v2.64: whether the task says a known result ends its run (a GO's preparation). */
+const endsRunOnKnownResult = (context: unknown) =>
+  z.object({ knownResultCheck: z.object({ endsRun: z.literal(true) }) }).safeParse(context).success;
 /**
  * go-v2.14 (#93): a menu scout's output may pick only the parts of its pinned menu. go-v2.27 (S1): a ranked scout's
  * verdicts and picks are also bound to each part's significance, as the service binds them at delivery.

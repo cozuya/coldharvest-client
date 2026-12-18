@@ -185,3 +185,77 @@ test('colliding Lean paths and unsupported novelty findings are named element by
   assert.match(novelty, /findings\.1\.sourceIndices\.0: is 3, but sources has 1\./);
   assert.match(novelty, /findings\.1\.sourceIndices\.1: repeats an index\./);
 });
+
+// go-v2.64 (run 50): a known result's rejections name the element and say the rule.
+test('go-v2.64: a known result without its reformulation, a second one, or a prompt the run still owes is named', () => {
+  const source = {
+    url: 'https://example.org/synthetic/known-theorem',
+    title: 'A synthetic known theorem',
+    locator: null,
+    role: 'prior_art' as const,
+    sourceId: null,
+  };
+  const reformulation = {
+    knownStatement: 'Every synthetic tournament has a synthetic ranking.',
+    locator: 'Theorem 2',
+    direction: 'equivalent' as const,
+    translation: ['Read each synthetic set as a tournament.'],
+    bridges: [],
+  };
+  const bound = context({ targetVersionId: fixtureId(2) });
+  const ending = {
+    kind: 'solve_preparation',
+    targetVersionId: fixtureId(2),
+    preparedPrompt: null,
+    knownResult: { source, reformulation, explanation: 'Synthetic explanation.' },
+  };
+  const owed = reply(
+    'solve_preparation',
+    ending,
+    context({ targetVersionId: fixtureId(2), requirePreparedPrompt: true })
+  );
+  assert.match(
+    owed,
+    /^rejected\npreparedPrompt: preparation_known_result — preparedPrompt may be null only with a knownResult/
+  );
+  assert.match(
+    reply('solve_preparation', { ...ending, knownResult: null }, bound),
+    /\n {2}preparedPrompt: is null without a knownResult; write the prompt\./
+  );
+  assert.match(
+    reply(
+      'solve_preparation',
+      { ...ending, knownResult: { ...ending.knownResult, source: { ...source, role: 'related' } } },
+      bound
+    ),
+    /\n {2}knownResult\.source\.role: must be prior_art\./
+  );
+
+  const screen = launchOutput('novelty');
+  screen.targetVersionId = fixtureId(2);
+  screen.verdict = 'prior_resolution_found';
+  screen.retrieval.sources.push({
+    ...source,
+    retrievedAt: screen.retrieval.checkedAt,
+    finding: 'Synthetic.',
+    matchesExactStatement: false,
+  });
+  const lead = {
+    id: 'known',
+    source,
+    access: 'full_text',
+    disposition: 'known_result',
+    comparison: 'Restated.',
+    reformulation,
+  };
+  screen.retrieval.materialLeads = [lead, { ...lead, id: 'another' }];
+  assert.match(
+    reply('novelty', screen, bound),
+    /\n {2}retrieval\.materialLeads\.1\.disposition: is a second known_result lead; keep only the one that settles the target most directly\./
+  );
+  screen.retrieval.materialLeads = [{ ...lead, reformulation: null }];
+  assert.match(
+    reply('novelty', screen, bound),
+    /\n {2}retrieval\.materialLeads\.0\.reformulation: is missing; a known_result lead states how its result settles the target\./
+  );
+});

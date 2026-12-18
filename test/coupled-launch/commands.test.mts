@@ -3635,6 +3635,150 @@ test('run says why it ended when both prior-resolution screens are incomplete (H
   });
 });
 
+// go-v2.64 (run 50): a known result that settles the target is cited, and a GO's preparation ends its run on one.
+const knownSource = {
+  url: 'https://example.org/synthetic/known-theorem',
+  title: 'A synthetic known theorem',
+  locator: null,
+  role: 'prior_art' as const,
+  sourceId: null,
+};
+const knownReformulation = {
+  knownStatement: 'Every synthetic tournament has a synthetic ranking.',
+  locator: 'Theorem 2',
+  direction: 'equivalent' as const,
+  translation: ['Read each synthetic set as a tournament.'],
+  bridges: [{ fact: 'A standard synthetic correspondence.', source: null }],
+};
+/** A preparation that reports the known result, with `prompt` (null where its run ends on it). */
+function knownPreparation(task: LaunchTask, prompt: string | null) {
+  const research = {
+    kind: 'solve_preparation',
+    targetVersionId: task.targetVersionId,
+    preparedPrompt: prompt,
+    knownResult: {
+      source: knownSource,
+      reformulation: knownReformulation,
+      explanation: 'Synthetic: the known theorem settles it.',
+    },
+  };
+  return { research, submissions: [research] };
+}
+/** Run 50's shape: a screen that finds the theorem settling the target in another form. */
+function knownScreen(task: LaunchTask) {
+  const original = roleScenario(task).research as { retrieval: Record<string, any> } & Record<string, unknown>;
+  const research = {
+    ...original,
+    verdict: 'prior_resolution_found',
+    explanation: 'Synthetic known result.',
+    retrieval: {
+      ...original.retrieval,
+      sources: [
+        ...original.retrieval.sources,
+        {
+          ...knownSource,
+          retrievedAt: original.retrieval.checkedAt,
+          finding: 'Proves the target in another form.',
+          matchesExactStatement: false,
+        },
+      ],
+      materialLeads: [
+        ...original.retrieval.materialLeads,
+        {
+          id: 'known-result',
+          source: knownSource,
+          access: 'full_text',
+          disposition: 'known_result',
+          comparison: 'Synthetic: the target, restated.',
+          reformulation: knownReformulation,
+        },
+      ],
+    },
+  };
+  return { research, submissions: [research] };
+}
+
+test('go-v2.64: a known result ends a GO unsolved and is cited; a run is told of one and goes on', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    await c.run({ kind: 'setup' });
+    const solves = async () => (await c.latest()).workflow!.calls.byRole.solve ?? 0;
+    const cited = `A synthetic known theorem — ${knownSource.url} (Theorem 2)`;
+    // A GO: its pick passes the screen, and its preparation reports a known result with no prompt. The run closes
+    // without a solve, and its card says what settles the target.
+    c.native.state.scenario = (task) =>
+      task.profile.role === 'solve_preparation' ? knownPreparation(task, null) : roleScenario(task);
+    const go = await c.run({ kind: 'go', path: null });
+    assert.equal(go.code, EXIT.ok, go.output);
+    const settled = (await c.latest()).workflow!;
+    assert.deepEqual([settled.status, settled.closeReason], ['completed', 'known_result'], go.output);
+    assert.equal(await solves(), 0, go.output);
+    assert.match(
+      go.output,
+      /CH-\d+ is already settled: A synthetic known theorem, Theorem 2\. Nothing was solved; run `ch go` again for another pick\./
+    );
+    assert(go.output.includes(`Known result: ${cited}\n`), go.output);
+    const targetId = settled.selection!.targetId;
+
+    // An explicit run of it: its preparation reports the known result with its prompt. The participant is told on one
+    // line, without a question, and the run goes on to solve.
+    c.native.state.scenario = (task) =>
+      task.profile.role === 'solve_preparation'
+        ? knownPreparation(task, 'Synthetic prepared solve prompt.')
+        : roleScenario(task);
+    const run = await c.run({ kind: 'run', target: targetId, fresh: true, yes: true });
+    assert.equal(run.code, EXIT.ok, run.output);
+    assert.match(
+      run.output,
+      /: found a known result that may already settle this target as stated: A synthetic known theorem, Theorem 2\. The run goes on\./
+    );
+    assert.match(run.output, ended);
+    assert.ok((await solves()) > 0, run.output);
+    assert(
+      run.output.includes(`Known result: ${cited} · reported by its solve preparation; the run went on`),
+      run.output
+    );
+    assert.doesNotMatch(run.output, /a known result, stated differently/);
+
+    // The target now records a resolution, which a later screen never replaces (go-v2.50): a screen's known result is
+    // only evidence, with no confirmation, and is not cited as settling anything.
+    const screens = async () => (await c.latest()).workflow!.calls.byRole.novelty ?? 0;
+    c.native.state.scenario = (task) => (task.profile.role === 'novelty' ? knownScreen(task) : roleScenario(task));
+    const evidence = await c.run({ kind: 'run', target: targetId, fresh: true, yes: true });
+    assert.equal(evidence.code, EXIT.ok, evidence.output);
+    assert.equal(await screens(), 1, evidence.output);
+    assert.doesNotMatch(evidence.output, /a known result, stated differently/);
+
+    // With no record of one, a run whose screen reports a known result that the service's independent confirmation
+    // agrees with: it is cited as the prior resolution, and the run goes on (go-v2.50).
+    const version = (await f.collection('targets').findOne({ _id: targetId })).currentVersionId;
+    const unrecorded = () => f.collection('novelty_heads').deleteMany({ targetVersionId: version });
+    await unrecorded();
+    const confirmed = await c.run({ kind: 'run', target: targetId, fresh: true, yes: true });
+    assert.equal(confirmed.code, EXIT.ok, confirmed.output);
+    assert.equal(await screens(), 2, 'the screen and its confirmation');
+    assert(
+      confirmed.output.includes(`Prior resolution: ${cited} · a known result, stated differently`),
+      confirmed.output
+    );
+    assert.doesNotMatch(confirmed.output, /may already settle this target/);
+
+    // A confirmation that disagrees: nothing is cited as settling the target, and the run goes on.
+    let screened = 0;
+    c.native.state.scenario = (task) =>
+      task.profile.role === 'novelty' && screened++ === 0 ? knownScreen(task) : roleScenario(task);
+    await unrecorded();
+    const disagreed = await c.run({ kind: 'run', target: targetId, fresh: true, yes: true });
+    assert.equal(disagreed.code, EXIT.ok, disagreed.output);
+    assert.equal(await screens(), 2, 'the screen and its confirmation');
+    assert.match(disagreed.output, ended);
+    assert.doesNotMatch(disagreed.output, /Prior resolution:|a known result, stated differently|Known result:/);
+  });
+});
+
 // #67 H08: a target whose record holds a proof is not attempted again, and an imported target that is not ready for
 // a solve is completed by `target` into a solve-ready version.
 /** Every scout answers as the first one did: it proposes the same candidate again. */

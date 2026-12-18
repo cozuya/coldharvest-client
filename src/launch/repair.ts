@@ -33,7 +33,14 @@ export const repairMinimumShownBytes = 16 * 1024;
 const leadEvidence = z.object({
   retrieval: z.object({
     sources: z.array(z.unknown()),
-    materialLeads: z.array(z.object({ disposition: materialLeadSchema.shape.disposition, source: z.unknown() })),
+    materialLeads: z.array(
+      z.object({
+        // go-v2.64 (run 50): a known result, with the sources its bridging facts cite.
+        disposition: z.union([materialLeadSchema.shape.disposition, z.literal('known_result')]),
+        source: z.unknown(),
+        reformulation: z.object({ bridges: z.array(z.object({ source: z.unknown() })) }).nullish(),
+      })
+    ),
   }),
 });
 const sourceIdentity = z.object({ url: sourceSchema.shape.url, sourceId: sourceSchema.shape.sourceId });
@@ -59,8 +66,14 @@ export function leadRepairNeedsRetrieval(refused: string | null): boolean {
   });
   return materialLeads.some((lead) => {
     if (lead.disposition === 'unresolved' || lead.disposition === 'blocked_everywhere') return false;
-    const identity = sourceIdentity.safeParse(lead.source);
-    return !identity.success || !readings.some((reading) => leadSourceMatches(reading, identity.data));
+    const cited = [
+      lead.source,
+      ...(lead.reformulation?.bridges ?? []).flatMap((bridge) => (bridge.source == null ? [] : [bridge.source])),
+    ];
+    return cited.some((source) => {
+      const identity = sourceIdentity.safeParse(source);
+      return !identity.success || !readings.some((reading) => leadSourceMatches(reading, identity.data));
+    });
   });
 }
 /**

@@ -162,8 +162,14 @@ test('the model-facing role and grammar leave out what only the application know
   const inline = modelGrammar('inline_solve', 'anthropic', 'subscription')!;
   assert.deepEqual((inline.schema.properties as any).snapshotId, { type: 'null' });
   assert(!JSON.stringify(inline.schema).includes('"oneOf"') && !JSON.stringify(inline.schema).includes('"const"'));
+  // go-v2.64: a preparation's prompt may be null with a known result; before it, always text.
   const preparation = modelGrammar('solve_preparation', 'openai', 'subscription')!;
-  assert.equal((preparation.schema.properties as any).preparedPrompt.type, 'string');
+  assert.deepEqual(
+    (preparation.schema.properties as any).preparedPrompt.anyOf.map((type: { type: string }) => type.type),
+    ['string', 'null']
+  );
+  const earlier = modelGrammar('solve_preparation', 'openai', 'subscription', 'go-v2.63')!;
+  assert.equal((earlier.schema.properties as any).preparedPrompt.type, 'string');
   // A native API-key route uses the same schema as a subscription route.
   assert.equal(modelGrammar('inline_solve', 'anthropic', 'api_key').name, 'coldharvest_inline_solve_v2');
   // Every other role is the contract's own projection.
@@ -186,6 +192,8 @@ test("the local grammar projection is the contract's own, for every role, provid
     solveHeadlineGrammarSchema,
     verifyReviewBeforeFidelitySchema,
     verifyReviewCatalogClaimOutputSchema,
+    noveltyBeforeKnownResultSchema,
+    preparationBeforeKnownResultSchema,
   } = await import('@coldharvest/contracts/go-v2');
   const { modelGrammar, projectGrammar } = await import('../src/launch/output.ts');
   for (const role of Object.keys(outputSchemas) as (keyof typeof outputSchemas)[])
@@ -206,7 +214,12 @@ test("the local grammar projection is the contract's own, for every role, provid
               : // go-v2.42 (VF): an earlier revision's statement review has no fidelity review.
                 role === 'verify_review'
                 ? verifyReviewBeforeFidelitySchema
-                : outputSchemas[role]
+                : // go-v2.64 (run 50): an earlier revision's screen and preparation have no known result.
+                  role === 'novelty'
+                  ? noveltyBeforeKnownResultSchema
+                  : role === 'solve_preparation'
+                    ? preparationBeforeKnownResultSchema
+                    : outputSchemas[role]
         );
         // Client-go S: from go-v2.25 the scout's model grammar is the concise one (validation is unchanged).
         const current =
@@ -521,7 +534,10 @@ test('a provider is sent no default keyword, and an Anthropic API-key grammar st
   for (const role of roles)
     for (const provider of ['openai', 'anthropic'] as const)
       for (const mode of ['subscription', 'api_key'] as const) {
-        const contract = modelOutputGrammar(role, provider, mode).schema as Record<string, unknown>;
+        // Only a plan from before native API keys (go-v2.20) sends a grammar to the provider's API itself: every later
+        // API-key profile is pinned to the native harness, which takes the subscription form.
+        const contract = modelOutputGrammar(role, provider, mode, mode === 'api_key' ? 'go-v2.20' : undefined)
+          .schema as Record<string, unknown>;
         const sent = providerGrammar(contract, provider, mode, role, [fixtureId(11)]);
         assert.doesNotMatch(JSON.stringify(sent), /"default"/u, `${role} ${provider} ${mode}`);
         if (provider === 'anthropic' && mode === 'api_key')
@@ -789,4 +805,157 @@ test('VF (go-v2.42): a statement review without its fidelity review is named whi
     ]);
     assert.deepEqual(outputIssues('verify_review', { ...review, ...fidelity, catalogClaim: null }, context), []);
   }
+});
+
+// go-v2.64 (run 50): a preparation may report a known result that settles the target. Its prompt may then be null (and
+// is never uploaded), but only where the run ends on it; an older plan's grammar has neither.
+test('go-v2.64: a preparation reports a known result, with its prompt where the run goes on', () => {
+  const source = {
+    url: 'https://example.org/synthetic/known-theorem',
+    title: 'A synthetic known theorem',
+    locator: null,
+    role: 'prior_art',
+    sourceId: null,
+  };
+  const knownResult = {
+    source,
+    reformulation: {
+      knownStatement: 'Every synthetic tournament has a synthetic ranking.',
+      locator: 'Theorem 2',
+      direction: 'equivalent',
+      translation: ['Read each synthetic set as a tournament.'],
+      bridges: [{ fact: 'A standard synthetic correspondence.', source: null }],
+    },
+    explanation: 'Synthetic explanation.',
+  };
+  const grammar = modelGrammar('solve_preparation', 'openai', 'subscription').schema;
+  const older = modelGrammar('solve_preparation', 'openai', 'subscription', 'go-v2.63').schema;
+  assert(Object.hasOwn(grammar.properties as object, 'knownResult'));
+  assert(!Object.hasOwn(older.properties as object, 'knownResult'));
+  const read = (value: unknown, change: Partial<OutputContext> = {}, given = grammar) => {
+    const result = readOutput(
+      'solve_preparation',
+      value,
+      context(change),
+      null,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      given
+    );
+    return result.valid ? [] : result.issues;
+  };
+  const ending = { kind: 'solve_preparation', targetVersionId: fixtureId(2), preparedPrompt: null, knownResult };
+  // A GO's preparation ends the run on it, with no prompt.
+  assert.deepEqual(read(ending), []);
+  // A run that goes on still owes its prompt, named while the model can write it; with the prompt it is delivered.
+  assert.deepEqual(read(ending, { requirePreparedPrompt: true }), [
+    { path: 'preparedPrompt', rule: 'preparation_known_result' },
+  ]);
+  assert.deepEqual(read({ ...ending, preparedPrompt: 'Synthetic prompt.' }, { requirePreparedPrompt: true }), []);
+  // No prompt and no known result is never an output, and the known result's source is prior art.
+  assert.deepEqual(read({ ...ending, knownResult: null }), [{ path: '(root)', rule: 'preparation_known_result' }]);
+  assert.deepEqual(read({ ...ending, knownResult: { ...knownResult, source: { ...source, role: 'related' } } }), [
+    { path: 'knownResult', rule: 'preparation_known_result' },
+  ]);
+  // Under an older plan's grammar the service refuses either field, even a null known result.
+  const prompt = { kind: 'solve_preparation', targetVersionId: fixtureId(2), preparedPrompt: 'Synthetic prompt.' };
+  assert.deepEqual(read(prompt, {}, older), []);
+  assert.deepEqual(read({ ...prompt, knownResult: null }, {}, older), [{ path: 'knownResult', rule: 'field_shape' }]);
+  assert.deepEqual(read({ ...ending, preparedPrompt: null }, {}, older), [
+    { path: 'knownResult', rule: 'field_shape' },
+    { path: 'preparedPrompt', rule: 'field_shape' },
+  ]);
+});
+
+// go-v2.64: a screen's known_result lead is read under the grammar its plan gave it; an older one has none.
+test('go-v2.64: a screen may settle the target through one known result; an older plan’s screen has none', async () => {
+  const { modelOutputGrammar: grammarOf } = await import('@coldharvest/contracts/go-v2');
+  const base = novelty();
+  const source = {
+    url: 'https://example.org/synthetic/known-theorem',
+    title: 'A synthetic known theorem',
+    locator: null,
+    role: 'prior_art',
+    sourceId: null,
+  };
+  const lead = {
+    id: 'known-result',
+    source,
+    access: 'full_text',
+    disposition: 'known_result',
+    comparison: 'The target, restated.',
+    reformulation: {
+      knownStatement: 'Every synthetic tournament has a synthetic ranking.',
+      locator: 'Theorem 2',
+      direction: 'equivalent',
+      translation: ['Read each synthetic set as a tournament.'],
+      bridges: [],
+    },
+  };
+  const screen = {
+    ...base,
+    verdict: 'prior_resolution_found',
+    retrieval: {
+      ...base.retrieval,
+      sources: [
+        ...base.retrieval.sources,
+        { ...source, retrievedAt: base.retrieval.checkedAt, finding: 'Synthetic.', matchesExactStatement: false },
+      ],
+      materialLeads: [lead],
+    },
+  };
+  const read = (value: unknown, revision?: 'go-v2.63') => {
+    const result = readOutput(
+      'novelty',
+      value,
+      context(),
+      null,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      grammarOf('novelty', 'openai', 'subscription', revision).schema
+    );
+    return result.valid ? [] : result.issues;
+  };
+  assert.deepEqual(read(screen), []);
+  assert.deepEqual(read(screen, 'go-v2.63'), [
+    { path: 'retrieval.materialLeads.0.reformulation', rule: 'field_shape' },
+  ]);
+  // A bridging fact's source address is normalized as the lead's own is, so the same reading matches it.
+  const bridged = {
+    ...screen,
+    retrieval: {
+      ...screen.retrieval,
+      sources: [
+        ...screen.retrieval.sources,
+        {
+          ...source,
+          url: 'https://example.org/b',
+          retrievedAt: base.retrieval.checkedAt,
+          finding: 'Synthetic.',
+          matchesExactStatement: false,
+        },
+      ],
+      materialLeads: [
+        {
+          ...lead,
+          reformulation: {
+            ...lead.reformulation,
+            bridges: [{ fact: 'A sourced fact.', source: { ...source, url: 'https://EXAMPLE.org/b' } }],
+          },
+        },
+      ],
+    },
+  };
+  assert.deepEqual(read(bridged), []);
+  // A passing check has no known result, and only a known result has a reformulation.
+  assert(read({ ...screen, verdict: 'check_passed' }).some((issue) => issue.rule === 'novelty_unresolved'));
+  const misplaced = {
+    ...screen,
+    retrieval: { ...screen.retrieval, materialLeads: [{ ...lead, disposition: 'does_not_resolve' }] },
+  };
+  assert(read({ ...misplaced, verdict: 'check_passed' }).some((issue) => issue.rule === 'novelty_known_result'));
 });

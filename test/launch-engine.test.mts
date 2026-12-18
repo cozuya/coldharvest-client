@@ -598,6 +598,43 @@ test('a material lead repair needs a prior reading of that work, and keeps the t
   assert.equal(leadRepairNeedsRetrieval(incomplete([reading])), false);
   assert.equal(leadRepairNeedsRetrieval(incomplete([{ url: 42 }, { ...reading, finding: null }])), false);
   assert.equal(leadRepairNeedsRetrieval(incomplete([{ ...reading, sourceId: '10.1234/different' }])), true);
+  // go-v2.64 (run 50): a known_result lead is repairable when its source and every bridging fact's source were read.
+  const bridge = { url: 'https://example.org/bridge', role: 'evidence', title: null, locator: null, sourceId: null };
+  const known = (bridges: object[]) =>
+    JSON.stringify({
+      retrieval: {
+        sources: [reading],
+        materialLeads: [
+          {
+            ...lead,
+            disposition: 'known_result',
+            reformulation: {
+              knownStatement: 'Synthetic.',
+              locator: 'Theorem 2',
+              direction: 'equivalent',
+              translation: ['Synthetic step.'],
+              bridges,
+            },
+          },
+        ],
+      },
+    });
+  assert.equal(leadRepairNeedsRetrieval(known([{ fact: 'A standard fact.', source: null }])), false);
+  assert.equal(leadRepairNeedsRetrieval(known([{ fact: 'A sourced fact.', source: bridge }])), true);
+  assert.equal(
+    leadRepairNeedsRetrieval(
+      JSON.stringify({
+        retrieval: {
+          sources: [
+            reading,
+            { ...bridge, retrievedAt: reading.retrievedAt, finding: 'Read.', matchesExactStatement: false },
+          ],
+          materialLeads: [JSON.parse(known([{ fact: 'A sourced fact.', source: bridge }])).retrieval.materialLeads[0]],
+        },
+      })
+    ),
+    false
+  );
   assert.equal(leadRepairNeedsRetrieval(JSON.stringify(output([reading]))), false);
   assert.equal(
     leadRepairNeedsRetrieval(
@@ -1079,4 +1116,26 @@ test('pinned lessons appear in a dedicated solve section exactly once', async ()
     { continuation: { fresh: true }, priorHints: [{ hint: { text: 'Stale idea' } }] }
   );
   assert.doesNotMatch(fresh.user, /subfieldHelpers|Check compactness|Stale idea|Lessons from earlier/);
+});
+
+// go-v2.64 (run 50): a preparation whose run goes on after a known result still owes its prompt; a GO's does not.
+test('go-v2.64: a preparation is told it owes its prompt unless its known result ends the run', async () => {
+  const profile = launchProfile('solve_preparation', 'anthropic');
+  const task = launchTask(profile);
+  const instructions = (endsRun: boolean | null) =>
+    launchInstructions(profile, endsRun === null ? {} : { knownResultCheck: { endsRun, instructions: 'Synthetic.' } });
+  const owed = (endsRun: boolean | null, contractRevision: 'go-v2.63' | 'go-v2.64' = 'go-v2.64') =>
+    outputContext(task, instructions(endsRun), { selectedFieldKeys: [], contractRevision }).requirePreparedPrompt;
+  assert.equal(owed(true), undefined);
+  assert.equal(owed(false), true);
+  // A standing record's preparation has no known-result check: its run never ends on one.
+  assert.equal(owed(null), true);
+  // Before go-v2.64 there is no known result, and the grammar itself requires the prompt.
+  assert.equal(owed(false, 'go-v2.63'), undefined);
+  const request = await launchRequest(task, instructions(false), randomUUID(), {
+    selectedFieldKeys: [],
+    contractRevision: 'go-v2.64',
+  });
+  assert.equal(request.task.launch.context.requirePreparedPrompt, true);
+  assert.ok(Object.hasOwn(request.task.launch.grammar.properties as object, 'knownResult'));
 });

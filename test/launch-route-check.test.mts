@@ -1135,3 +1135,21 @@ test('the route check delivers an accepted completed turn from a cleanup timeout
   taskTimedOut = true;
   assert.equal((await checkRoute(route!, executor, new AbortController().signal)).passed, false);
 });
+
+// go-v2.64 (run 50): a plan pins its known-result confirmation apart from its role profiles: a screen on the preparation
+// model at medium effort. Its route is checked like any other.
+test('go-v2.64: the known-result confirmation route is checked with the plan’s own routes', async () => {
+  const { planProfiles } = await import('../src/launch/commands.ts');
+  const confirmation = profile('novelty', 'openai', 'frontier-openai', 'medium');
+  const routes = (profiles: Parameters<typeof checkRoutes>[0]) =>
+    checkRoutes(profiles).map(({ provider, modelId, effort, role }) => [provider, modelId, effort, role].join(' '));
+  assert.deepEqual(routes(planProfiles({ roleProfiles: plan })), routes(plan));
+  // A screen route, checked with the screens.
+  assert.deepEqual(routes(planProfiles({ roleProfiles: plan, knownResultConfirmation: confirmation })), [
+    'openai gpt-6-luna low novelty',
+    'anthropic claude-haiku-5-5 low novelty',
+    'openai frontier-openai medium novelty',
+    'openai frontier-openai max quick_screen',
+    'anthropic frontier-anthropic max critique',
+  ]);
+});
