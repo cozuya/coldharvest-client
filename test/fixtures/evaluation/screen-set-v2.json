@@ -17,7 +17,7 @@
       "id": "cyclic-candidate-quadruples",
       "label": "resolved",
       "title": "Every four candidates in a preference cycle (CH-224613)",
-      "text": "Is it possible for every 4-tuple of candidates (considered on their own with all others erased from all votes) to contain at least one preference cycle in an N-candidate election with N≥5?",
+      "text": "RangeVoting.org puzzle page, Puzzle #22 part (f) (https://rangevoting.org/PuzzlePage.html): Is it possible for every 4-tuple of candidates (considered on their own with all others erased from all votes) to contain at least one preference cycle in an N-candidate election with N≥5?",
       "resolution": {
         "outcome": "proved",
         "url": "https://static.renyi.hu/~p_erdos/1964-22.pdf",
@@ -33,7 +33,7 @@
       "id": "irv-condorcet-first-round",
       "label": "open",
       "title": "IRV eliminating the Condorcet winner first, for fixed V (CH-224610)",
-      "text": "Consider V voters electing one winner from 3 candidates using IRV (Instant Runoff) voting. (Each vote is a preference ordering among the three candidates; the candidate with the fewest top-rank votes is eliminated repeatedly until only one – the winner – remains.) Assume all 6^V elections are equally likely.\nQuestion: What is the probability, conditioned on there being a \"Condorcet winner\" W who would pairwise-beat every other candidate, that W will be eliminated in the first IRV round?",
+      "text": "RangeVoting.org puzzle page, Puzzle #17 (https://rangevoting.org/PuzzlePage.html#puzz17): Consider V voters electing one winner from 3 candidates using IRV (Instant Runoff) voting. (Each vote is a preference ordering among the three candidates; the candidate with the fewest top-rank votes is eliminated repeatedly until only one – the winner – remains.) Assume all 6^V elections are equally likely.\nQuestion: What is the probability, conditioned on there being a \"Condorcet winner\" W who would pairwise-beat every other candidate, that W will be eliminated in the first IRV round?",
       "open": {
         "list": "rangevoting-puzzle-17"
       },
