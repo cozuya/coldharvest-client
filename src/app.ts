@@ -57,6 +57,7 @@ async function dispatch(command: Command, context: CliContext, options: RunOptio
           kind: 'run',
           target: command.problem.kind === 'number' ? command.problem.problemNo : command.problem.problemId,
           fresh: command.fresh,
+          ...(command.slot !== undefined && { slot: command.slot }),
           ...(command.yes && { yes: true as const }),
           ...(command.hint && { hint: command.hint }),
           ...(command.providers && { providers: command.providers }),

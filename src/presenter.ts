@@ -113,14 +113,15 @@ export function presentHelp(context: CliContext): void {
     '                       Add a public hint at the prompt, with --hint or with --hint-file (one text',
     '                       file up to 100 KB). Press Enter to skip. A hint skips the repeat question.',
     '                       --provider openai|anthropic (repeatable) uses only those of your providers.',
-    '  close                Discard the latest open attempt after confirmation.',
+    '                       Owner-only parallel runs: add --slot N (2–32, subject to server settings).',
+    '  close [--slot N]     Discard the latest open attempt in the named or default slot after confirmation.',
     ...(context.profile.kind === 'release'
       ? []
       : [
           '  helpers refresh [--due | --subfield KEY]',
           '                       Refresh due subfield helpers (admin): every due subfield, or the one named.',
         ]),
-    '  resume [--now]       Reconcile and continue only this account’s latest invocation.',
+    '  resume [--now] [--slot N]  Continue the latest invocation in the named or default slot.',
     '                       After a usage limit it waits for the reset; --now tries sooner.',
     '  check                Run one trivial task on each subscription route of the latest plan,',
     '                       with its real model, effort and output schema. This calls the providers.',

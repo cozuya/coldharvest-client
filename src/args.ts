@@ -1,6 +1,6 @@
 // Command-line parsing only: no terminal, filesystem, or network access happens here.
 import { parseProblemRef, transportLimits, type problemRefSchema } from '@coldharvest/contracts/go-v1';
-import { idSchema, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
+import { idSchema, maxRunSlot, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
 import { isVerificationPrefix } from './launch/verification-selector.ts';
 import { displayToken } from './text.ts';
@@ -48,6 +48,7 @@ export type Command =
       readonly kind: 'run';
       readonly problem: ProblemRef;
       readonly fresh: boolean;
+      readonly slot?: number;
       /** Answers Yes to "Run anyway?" after the preview's warnings, as a terminal would be asked. */
       readonly yes?: true;
       // go-v2.46: a human hint given on the command line, published with the run (text, a file path, or both).
@@ -58,8 +59,8 @@ export type Command =
   // go-v1.7: describe a problem in your own words; the text comes only from the interactive editor.
   | { readonly kind: 'target' }
   /** U1c: `--now` resumes a usage pause before the provider's stated reset. */
-  | { readonly kind: 'resume'; readonly now?: true }
-  | { readonly kind: 'close' }
+  | { readonly kind: 'resume'; readonly now?: true; readonly slot?: number }
+  | { readonly kind: 'close'; readonly slot?: number }
   // #57 R7c: runs a trivial task on each subscription route of the latest plan. It calls the providers.
   | { readonly kind: 'helpers'; readonly subfield?: string }
   | { readonly kind: 'check'; readonly novelty?: true; readonly verify?: true; readonly publish?: true }
@@ -139,6 +140,7 @@ interface Operands {
   readonly recheck: boolean;
   readonly choose: boolean;
   readonly now: boolean;
+  readonly slot?: number;
   readonly json: boolean;
   readonly acceptTerms: boolean;
   readonly noWait: boolean;
@@ -184,6 +186,7 @@ function operands(
   let recheck = false;
   let choose = false;
   let now = false;
+  let slot: number | undefined;
   let json = false;
   let acceptTerms = false;
   let noWait = false;
@@ -271,6 +274,15 @@ function operands(
     } else if (command === 'go' && arg === '--choose') {
       if (choose) return 'The go command accepts --choose only once.';
       choose = true;
+    } else if (
+      (command === 'run' || command === 'resume' || command === 'close') &&
+      (arg === '--slot' || arg.startsWith('--slot='))
+    ) {
+      if (slot !== undefined) return `The ${command} command accepts --slot only once.`;
+      const value = arg === '--slot' ? args[++i] : arg.slice('--slot='.length);
+      if (!value || !/^[1-9][0-9]?$/.test(value) || Number(value) < 2 || Number(value) > maxRunSlot)
+        return `--slot needs an integer from 2 to ${maxRunSlot}. Omit it for the default slot.`;
+      slot = Number(value);
     } else if (command === 'resume' && arg === '--now') {
       if (now) return 'The resume command accepts --now only once.';
       now = true;
@@ -339,6 +351,7 @@ function operands(
     recheck,
     choose,
     now,
+    ...(slot !== undefined && { slot }),
     json,
     acceptTerms,
     noWait,
@@ -413,6 +426,7 @@ function commandFor(
     recheck,
     choose,
     now,
+    slot,
     json,
     acceptTerms,
     noWait,
@@ -487,10 +501,10 @@ function commandFor(
     }
     case 'close':
       if (positionals.length) return fail('`close` takes no arguments; it closes only the latest open attempt.');
-      return ok({ kind: 'close' });
+      return ok({ kind: 'close', ...(slot !== undefined && { slot }) });
     case 'resume':
       if (positionals.length) return fail('`resume` takes no arguments; it resumes only the latest invocation.');
-      return ok({ kind: 'resume', ...(now ? { now: true as const } : {}) });
+      return ok({ kind: 'resume', ...(now ? { now: true as const } : {}), ...(slot !== undefined && { slot }) });
     case 'check':
       if (positionals.length) return fail('`check` takes no arguments; it checks the routes of the latest plan.');
       if (novelty && verify) return fail('`check` accepts either --novelty or --verify.');
@@ -597,6 +611,7 @@ function commandFor(
         kind: 'run',
         problem,
         fresh,
+        ...(slot !== undefined && { slot }),
         ...(yes && { yes: true as const }),
         ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
         ...(providers.length ? { providers } : {}),
