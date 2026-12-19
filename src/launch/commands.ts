@@ -461,6 +461,22 @@ export function pauseWords(reason: string | null): string | null {
       return null;
   }
 }
+/** This recovery cannot choose a numbered attempt through sync. Never suggest a command that can select a sibling. */
+export function retainedOnlyRecovery(name: string, slotOption: string, ended: boolean, exportToLinux: boolean) {
+  if (slotOption) {
+    if (ended) return { line: 'The attempt has ended. The recorded results folder was not written here.', next: null };
+    return {
+      line: `The attempt is still open. Use ${name} close${slotOption} to discard it, or ${name} resume${slotOption} where its recorded results folder can be used.`,
+      next: null,
+    };
+  }
+  const sync = name + (exportToLinux ? ' sync --path <directory>' : ' sync');
+  const next = exportToLinux ? null : sync;
+  if (ended) return { line: 'The attempt has ended. Run ' + sync + ' to write its results.', next };
+  const action = exportToLinux ? 'export available results to Linux' : 'write available results';
+  return { line: `Use ${sync} to ${action}, or ${name} close to discard the open attempt.`, next };
+}
+
 /** U1b (go-v2.33): a solve stopped at its time limit, with one more session held for `resume`. */
 export const timeLimitLine = (limit: { elapsedMs: number; deadlineMs: number }, name: string, slotOption = '') =>
   `Time limit reached after ${remaining(limit.elapsedMs)}. Your work is saved: run ${name} resume${slotOption} for one more ` +
@@ -683,10 +699,10 @@ export interface SignInHandOff {
  * started again; one that sent nothing is the same command again (with its results path, which `retry` omits), or,
  * after `go` handed off a picked candidate, that run, so no new search is spent.
  */
-export function busyJournalStep(name: string, attempted: boolean, handoffRun?: number): string {
+export function busyJournalStep(name: string, attempted: boolean, handoffRun?: number, slotOption = ''): string {
   return `If no other ${name} command is running, follow the journal recovery procedure in docs/local-research-development.md; never remove a live writer’s lock. Otherwise let it finish, then ${
     attempted
-      ? `run ${name} resume to reconcile retained work`
+      ? `run ${name} resume${slotOption} to reconcile retained work`
       : handoffRun !== undefined
         ? `run ${name} run CH-${handoffRun} in the directory where its results folder should be made`
         : 'run the same command again'
@@ -4810,31 +4826,12 @@ async function launchOnce(
         await ui.line(
           stop.delivered ? 'Saved provider receipts were delivered.' : 'No saved provider receipt was delivered.'
         );
-        const sync = name + (solveHost || folderBlockedResume ? ' sync --path <directory>' : ' sync');
-        // A delivered receipt can end the attempt; it is then finished, not open.
-        if (['completed', 'closed'].includes(stop.workflow.status)) {
-          await ui.line('The attempt has ended. Run ' + sync + ' to write its results.');
-          summary({ next: solveHost || folderBlockedResume ? null : sync });
-          return EXIT.ok;
-        }
-        const left =
-          solveHost || folderBlockedResume
-            ? 'Use ' +
-              name +
-              ' sync --path <directory> to export available results to Linux, or ' +
-              name +
-              ' close to discard the open attempt.'
-            : // #57: nothing new runs on this host; its results and the attempt stay available.
-              'Use ' +
-              name +
-              ' sync to write available results, or ' +
-              name +
-              ' close' +
-              slotOption +
-              ' to discard the open attempt.';
-        await ui.line(left);
-        summary({ message: left, next: solveHost || folderBlockedResume ? null : sync });
-        return EXIT.setup;
+        const ended = ['completed', 'closed'].includes(stop.workflow.status);
+        const exportToLinux = solveHost || folderBlockedResume;
+        const recovery = retainedOnlyRecovery(name, slotOption, ended, exportToLinux);
+        await ui.line(recovery.line);
+        summary({ ...(ended ? {} : { message: recovery.line }), next: recovery.next });
+        return ended ? EXIT.ok : EXIT.setup;
       }
       case 'finished': {
         const next = await results(stop.workflow, { session: decide.session, transfer, signal });
@@ -5789,12 +5786,18 @@ async function launchOnce(
         retainedPath ?? (entry.cwd ? path.join(entry.cwd, resultsFolderName(card.targetNo, workflow.runId)) : null);
       if (!destination) {
         await ui.line(
-          `This attempt's directory is not known. Run ${name} sync --path <directory> to write its results folder.`
+          slotOption
+            ? "This attempt's directory is not known. Its results folder was not written."
+            : `This attempt's directory is not known. Run ${name} sync --path <directory> to write its results folder.`
         );
         return null;
       }
       if (!(await resultsPathAllowed(destination))) {
-        await ui.line('Choose a Linux directory with ' + name + ' sync --path <directory>');
+        await ui.line(
+          slotOption
+            ? 'The recorded results location is not usable from WSL. Its results folder was not written.'
+            : 'Choose a Linux directory with ' + name + ' sync --path <directory>'
+        );
         return null;
       }
       // go-v2.52: a sign-in from before then is not handed every stored Lean check, so its exports are kept as written.
@@ -5854,7 +5857,7 @@ async function launchOnce(
         error instanceof ResultsFolderError && !['no_run', 'busy', 'stale'].includes(error.reason)
           ? `Run ${name} sync --path <directory> to write it elsewhere.`
           : `Run ${name} sync to write it.`;
-      await ui.line(`The results folder was not written: ${reason} ${where}`);
+      await ui.line(`The results folder was not written: ${reason}${slotOption ? '' : ' ' + where}`);
       return null;
     }
   };
@@ -6186,7 +6189,7 @@ async function launchOnce(
       (workflow.command === 'go' || workflow.command === 'run') &&
       continueTarget &&
       headlinePartial(workflow.results)
-        ? continuationStep(name, continueTarget + keepProviders('run', used))
+        ? continuationStep(name, continueTarget + slotOption + keepProviders('run', used))
         : null;
     const action = runAction(name, selector, guestResearch, continuation, keepProviders('novelty', used));
     summary({ next: action?.command ?? null });
@@ -6302,7 +6305,9 @@ async function launchOnce(
         command.kind === 'close' &&
         ['NOT_LATEST', 'LEASE_LOST', 'REVISION_CONFLICT', 'CONTENT_CONFLICT', 'INVALID_TRANSITION'].includes(error.code)
       ) {
-        await ui.line('The attempt changed before closure. Run ' + name + ' close again to review its current state.');
+        await ui.line(
+          `The attempt changed before closure. Run ${name} close${slotOption} again to review its current state.`
+        );
         return EXIT.setup;
       }
       if (signingIn && error.code === 'WORKFLOW_ACTIVE') return EXIT.setup;
@@ -6408,7 +6413,7 @@ async function launchOnce(
         await ui.path(`${file}.<UUID>.tmp`, 'Staged journal files:');
         await ui.line(
           busyJournal
-            ? busyJournalStep(name, attempted, handoff?.run)
+            ? busyJournalStep(name, attempted, handoff?.run, slotOption)
             : 'Follow the journal recovery procedure in docs/local-research-development.md. Preserve the journal, staged files and private evidence; never remove a live writer’s lock or repeat an uncertain provider call.'
         );
       }
