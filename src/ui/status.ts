@@ -260,6 +260,11 @@ export class StatusBoard {
       }
     return dropped;
   }
+  /** #179: a live step's work grew (the critique's step through the run's wrap-up): its row reads `label` from now. */
+  relabel(id: number, label: string): void {
+    const step = this.steps.get(id);
+    if (step) step.label = label;
+  }
   /** Closes a step and returns its elapsed time and lanes (every running lane ends with the step). */
   closeStep(id: number): { elapsed: number; lanes: LaneView[] } | null {
     const step = this.steps.get(id);

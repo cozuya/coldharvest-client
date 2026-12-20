@@ -71,7 +71,11 @@ const phases: Record<string, { readonly live: string; readonly done: string }> =
   solve_preparation: { live: 'Preparing the solve brief', done: 'Solve brief prepared' },
   solve: { live: 'Solving', done: 'Solver finished' },
   critique: { live: 'Critiquing', done: 'Critiqued' },
+  // #179: the run's wrap-up (a subfield helper refresh) after it is saved, where no critique step is open to hold it.
+  wrap_up: { live: 'Wrapping up', done: 'Wrapped up' },
 };
+/** #179 (the owner's call): the critique's step while the run's wrap-up runs in it, and its line once both are done. */
+export const critiqueWrapUp = 'Critique and wrap-up';
 // The ranked candidates' screens show in their list instead of a step of their own.
 const screens = new Set(['novelty', 'quick_screen']);
 const words = (value: string) => value.replaceAll('_', ' ');
@@ -81,7 +85,9 @@ interface Phase {
   readonly role: string;
   readonly step: LiveStep;
   // The step's live label, without its ellipsis.
-  readonly live: string;
+  live: string;
+  // #179: the step holds the run's wrap-up too; its line is its label with the step's own time.
+  wrapping?: boolean;
   // Lanes by provider name: true returned, false stopped, null still running (not settled).
   readonly lanes: Map<string, boolean | null>;
   // Lanes whose delivery was kept only as evidence: their outcome is said in the collapsed line too.
@@ -128,6 +134,8 @@ export class GoProgress {
   /** The catalog label already shown by the controller when this target was revealed. */
   subject = '';
   private readonly phases = new Map<string, Phase>();
+  // #179: the step kept open through the run's wrap-up, after the drive has stopped.
+  private held: Phase | null = null;
   private list: List | null = null;
   // The number of candidates the latest scout returned, for its collapsed line.
   private scouted: number | null = null;
@@ -475,6 +483,48 @@ export class GoProgress {
       await this.closeList(this.list.open ? 'Screening stopped' : 'No candidate passed the screen', 'error');
   }
 
+  /**
+   * #179 (the owner's call): a finished run whose wrap-up (a subfield helper refresh) may follow keeps its settled
+   * critique's step open while the run is saved. A critique whose lanes have not all settled is not held (the drive
+   * closes it). Call before `finish`, which then leaves the held step open.
+   */
+  async hold(): Promise<void> {
+    if (this.held) return;
+    const critique = this.phases.get('critique');
+    if (!critique || !settled(critique)) return;
+    this.phases.delete('critique');
+    this.held = critique;
+  }
+
+  /**
+   * #179: the run is saved and its wrap-up starts. The held critique's step reads "Critique and wrap-up", and its line,
+   * once `wrapped`, shows the combined time; with no critique held, the wrap-up is a step of its own.
+   */
+  async wrapUp(): Promise<void> {
+    if (this.held?.wrapping) return;
+    if (this.held) {
+      const critique = this.held;
+      critique.live = critiqueWrapUp;
+      critique.wrapping = true;
+      await critique.step.relabel?.(`${critiqueWrapUp}…`);
+      return;
+    }
+    this.held = await this.open('wrap_up');
+    this.phases.delete('wrap_up');
+    this.held.wrapping = true;
+  }
+
+  /**
+   * #179: the wrap-up is over (or an interrupt stopped it), or none ran: the held step collapses, with the combined time
+   * only when it held a wrap-up. A critique held for a wrap-up that never started closes as it would have.
+   */
+  async wrapped(interrupted = false): Promise<void> {
+    const phase = this.held;
+    if (!phase) return;
+    this.held = null;
+    await this.close(phase, 'interrupted', interrupted && phase.wrapping === true);
+  }
+
   private async open(role: string, estimate: string | null = null): Promise<Phase> {
     // A new search cycle: the candidates of the last one are over.
     let labels = phases[role] ?? { live: words(role), done: words(role) };
@@ -533,7 +583,12 @@ export class GoProgress {
    * Collapses a phase. It succeeded only when every lane returned; a lane still running when it closes was not
    * delivered here (an interrupt, or a receipt kept for later), and is never counted as returned.
    */
-  private async close(phase: Phase, cause: 'interrupted' | 'undelivered' = 'interrupted'): Promise<void> {
+  private async close(
+    phase: Phase,
+    cause: 'interrupted' | 'undelivered' = 'interrupted',
+    /** #179: an interrupt stopped the wrap-up the step held; its lanes had all settled. */
+    wrapUpInterrupted = false
+  ): Promise<void> {
     this.phases.delete(phase.role);
     const labels = {
       ...(phases[phase.role] ?? { live: words(phase.role), done: words(phase.role) }),
@@ -542,19 +597,38 @@ export class GoProgress {
     const outcomes = [...phase.lanes];
     const unsettled = outcomes.filter(([, value]) => value === null).map(([name]) => name);
     const stopped = outcomes.filter(([, value]) => value === false).map(([name]) => name);
+    // #179: a step held through the wrap-up shows its own time, the critique's and the wrap-up's together.
+    const shown = phase.wrapping ? { total: true } : undefined;
     for (const name of unsettled) await phase.step.lane(name, 'not delivered', 'cancel');
     if (unsettled.length)
-      return phase.step.done(`${labels.live} · ${cause === 'interrupted' ? 'interrupted' : 'not delivered'}`, 'cancel');
+      return phase.step.done(
+        `${labels.live} · ${cause === 'interrupted' ? 'interrupted' : 'not delivered'}`,
+        'cancel',
+        shown
+      );
     if (outcomes.length && stopped.length === outcomes.length)
-      return phase.step.done(`${labels.live} · stopped`, 'error');
+      return phase.step.done(
+        `${labels.live} · stopped${wrapUpInterrupted ? ' · wrap-up interrupted' : ''}`,
+        wrapUpInterrupted ? 'cancel' : 'error',
+        shown
+      );
+    // A wrap-up step of its own that an interrupt stopped did not finish.
+    if (wrapUpInterrupted && phase.role !== 'critique')
+      return phase.step.done(`${labels.live} · interrupted`, 'cancel', shown);
     const done =
-      phase.role === 'scout' && this.scouted !== null ? `Scouted ${plural(this.scouted, 'candidate')}` : labels.done;
+      phase.role === 'scout' && this.scouted !== null
+        ? `Scouted ${plural(this.scouted, 'candidate')}`
+        : phase.wrapping && phase.role === 'critique'
+          ? critiqueWrapUp
+          : labels.done;
     // Every lane outcome other than an ordinary return stays in the durable line.
     const notes = [
       ...(stopped.length ? [`${stopped.join(', ')} stopped`] : []),
       ...(phase.evidenceOnly.size ? [`${[...phase.evidenceOnly].join(', ')} kept as evidence only`] : []),
     ];
-    await phase.step.done(notes.length ? `${done} (${notes.join('; ')})` : done);
+    const line = notes.length ? `${done} (${notes.join('; ')})` : done;
+    if (wrapUpInterrupted) return phase.step.done(`${line} · wrap-up interrupted`, 'cancel', shown);
+    await phase.step.done(line, 'success', shown);
   }
 
   private async closeList(text: string, end: 'success' | 'error'): Promise<void> {

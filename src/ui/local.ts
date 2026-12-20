@@ -55,6 +55,11 @@ export interface LiveStep {
   /** Client-go F: leaves `ms` of waiting (for the participant's answer) out of the step's own timer. */
   exclude?(ms: number): Promise<void>;
   /**
+   * #179: the step's work grew, and its label says so from now (without a live region, as a line). Its timer goes on
+   * from when it opened.
+   */
+  relabel?(label: string): Promise<void>;
+  /**
    * Collapses the step to one durable line: `text` (by default the label without its ellipsis), then the
    * time of each lane, or else the step's own time. A step that did not succeed says it stopped.
    */
@@ -69,6 +74,8 @@ export interface StepDoneOptions {
   readonly hidden?: boolean;
   /** Remove a routine success only when its live label never became a durable line. */
   readonly transient?: boolean;
+  /** #179: the step's own time (from when it opened) instead of its lanes' times. */
+  readonly total?: boolean;
 }
 const cancellation = (error: unknown) =>
   (error instanceof TransportError && error.failure === 'aborted') ||
@@ -315,6 +322,17 @@ export class LocalUi {
     return {
       currentFooter: () => this.status.footerOf(id),
       exclude: (ms) => this.own(async () => this.status.excludeTime(id, ms), 'live'),
+      relabel: (next) =>
+        this.own(async () => {
+          if (next === label) return;
+          const printed = labelled || fellBack;
+          label = next;
+          this.status.relabel(id, next);
+          // A label already printed as a line is followed by the new one, so the record says what the step became. A
+          // longer label that no longer fits the live region falls back to lines, as more lanes would.
+          if (printed) await this.writeLine(next);
+          else await fallBack();
+        }, 'live'),
       lane: (name, state, end, options = {}) =>
         this.own(async () => {
           const timed = options.timed ?? true;
@@ -361,11 +379,13 @@ export class LocalUi {
           const times =
             options.elapsed === false || (options.lanes !== undefined && !timed.length)
               ? ''
-              : options.lanes?.length === 1 && timed.length === 1
-                ? ` · ${time(timed[0]!)}`
-                : timed.length
-                  ? timed.map((lane) => ` · ${lane.name} ${time(lane)}`).join('')
-                  : ` · ${elapsedText(result.elapsed)}`;
+              : options.total
+                ? ` · ${elapsedText(result.elapsed)}`
+                : options.lanes?.length === 1 && timed.length === 1
+                  ? ` · ${time(timed[0]!)}`
+                  : timed.length
+                    ? timed.map((lane) => ` · ${lane.name} ${time(lane)}`).join('')
+                    : ` · ${elapsedText(result.elapsed)}`;
           await this.writeStep(
             end === 'success' || text !== undefined
               ? subject + times

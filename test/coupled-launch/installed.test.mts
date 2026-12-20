@@ -5887,6 +5887,12 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       const file = path.join(launchJournalRoot(client.env), account.accountId + '.json');
       let stale = '';
       const legacy = String(researchContractRevision) === 'go-v2.58';
+      // #179: the run is saved (its results folder written) before its wrap-up asks for the helper's inputs. The
+      // installed client notes its own folder's entries as it sends that request.
+      const workspace = path.join(f.scratch, 'workspace');
+      const before = new Set(await fs.readdir(workspace));
+      const helperInputs = path.join(f.scratch, 'helper-inputs.jsonl');
+      Object.assign(client.env, { CH_TEST_HELPER_INPUTS: helperInputs });
       const run = await client.run(['run', targetId, ...(legacy ? [] : ['--hint', 'Try another basis.'])], {
         during: async (_child, signal) => {
           while (!signal.aborted) {
@@ -5900,10 +5906,18 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
           }
         },
       });
-      assert.match(run, /refresh the mathematics.additive-combinatorics helper/);
-      assert.match(run, /helper v2 published/);
-      assert.ok(run.indexOf('refresh the mathematics') < run.indexOf('Starting…'));
-      assert.ok(run.includes('Results:') && run.indexOf('Results:') < run.indexOf('Refreshing the mathematics'));
+      Reflect.deleteProperty(client.env, 'CH_TEST_HELPER_INPUTS');
+      const [atInputs] = (await fs.readFile(helperInputs, 'utf8')).trimEnd().split('\n');
+      const added = (JSON.parse(atInputs!) as [string, number | null][]).filter(([name]) => !before.has(name));
+      const savedFirst = added.length === 1 && (added[0]![1] ?? 0) > 0;
+      // #179 (the owner's call): the refresh is the run's wrap-up, in its critique's step, and the run says nothing of
+      // the helper; the card follows the step's line.
+      assert.equal(savedFirst, true);
+      assert.doesNotMatch(run, /Refreshing the|will also refresh|helper v\d|Could not publish/);
+      const wrapUp = run.indexOf('Critique and wrap-up…');
+      assert.ok(wrapUp > run.indexOf('Starting…'), run);
+      assert.ok(run.indexOf('Critique and wrap-up\n') > wrapUp);
+      assert.ok(run.indexOf('Critique and wrap-up\n') < run.indexOf('Results:'));
       const second = await f.collection('subfield_helpers').findOne({ version: 2 });
       const writer = await f.collection('runs').findOne({ _id: second.writerRunId });
       assert.equal(writer.hinted, legacy ? undefined : true);

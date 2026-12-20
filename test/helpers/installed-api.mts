@@ -2,7 +2,7 @@
 // denied except the redirected loopback backend, and provider HTTP is synthetic.
 import './network-guard.mjs';
 import * as fs from 'node:fs/promises';
-import { existsSync, appendFileSync, readFileSync } from 'node:fs';
+import { existsSync, appendFileSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
@@ -49,6 +49,19 @@ http.request = ((url: URL, options: http.RequestOptions, callback?: (response: h
     headers: { ...options.headers, host: `127.0.0.1:${process.env.CH_TEST_BACKEND_PORT}` },
   });
   const emit = pending.emit.bind(pending);
+  // #179: what the command's own folder holds when its wrap-up first asks for a helper's inputs (each entry with its
+  // file count), so a test can tell whether the run's results folder was written before the helper started.
+  const helperInputs = process.env.CH_TEST_HELPER_INPUTS;
+  if (helperInputs && options.method === 'POST' && /^\/v2\/helpers\/[^/]+\/inputs$/.test(url.pathname)) {
+    const count = (name: string) => {
+      try {
+        return readdirSync(path.join(process.cwd(), name)).length;
+      } catch {
+        return null;
+      }
+    };
+    appendFileSync(helperInputs, JSON.stringify(readdirSync(process.cwd()).map((name) => [name, count(name)])) + '\n');
+  }
   const blocked = process.env.CH_TEST_NOVELTY_MUTATION_BLOCK;
   const fault = blocked && existsSync(blocked) ? readFileSync(blocked, 'utf8') : null;
   const interruptRecovery = fault === 'interrupt-recovery-deliver';

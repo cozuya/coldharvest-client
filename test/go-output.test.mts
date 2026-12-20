@@ -1297,3 +1297,130 @@ test("the owner's CH-1 run: a partial result offers one way to continue, with gu
   assert.equal(runAction('ch', 'CH-1', true, next)?.command, 'ch login');
   assert.equal(continuationStep('coldharvest', 'CH-1').command, 'coldharvest run CH-1');
 });
+
+// #179 (the owner's call): a finished run's helper refresh is its wrap-up, in the critique's step, after the run is
+// saved. The step reads "Critique and wrap-up" while it runs, and its line shows the combined time.
+test('#179: the critique step holds the wrap-up and its line shows the combined time', async () => {
+  const { writes, ui, at } = setup(true, 80);
+  const progress = new GoProgress(ui);
+  await progress.running('critique', 'openai');
+  at(120_000);
+  await progress.delivered('critique', 'openai', true);
+  await progress.hold();
+  // The drive's own end leaves the held step open; it reads as the wrap-up only once the wrap-up starts.
+  await progress.finish('undelivered');
+  at(200_000);
+  await redraw();
+  assert.doesNotMatch(visible(writes.at(-1)!), /wrap-up/);
+  await progress.wrapUp();
+  at(300_000);
+  await redraw();
+  assert.match(visible(writes.at(-1)!), /Critique and wrap-up… · 5m 0s/);
+  assert.doesNotMatch(durable(writes), /Critiqued|Critique and wrap-up/);
+  await progress.wrapped();
+  await ui.close();
+  const lines = durable(writes);
+  assert.match(lines, /◇ {2}Critique and wrap-up · 5m 0s\n/);
+  assert.doesNotMatch(lines, /Critiqued|OpenAI 2m/);
+});
+
+test('#179: without a terminal the step says it became the wrap-up, and an interrupt stops only the wrap-up', async () => {
+  const { writes, ui } = setup(false);
+  const progress = new GoProgress(ui);
+  await progress.running('critique', 'openai');
+  await progress.delivered('critique', 'openai', true);
+  await progress.hold();
+  await progress.finish('undelivered');
+  await progress.wrapUp();
+  await progress.wrapped(true);
+  // Collapsed once: a later end of the drive adds nothing.
+  await progress.finish('interrupted');
+  await ui.close();
+  assert.deepEqual(writes.join('').split('\n').slice(1, -1), [
+    'Critiquing…',
+    'Critiquing · OpenAI: working',
+    'Critiquing · OpenAI: returned',
+    'Critique and wrap-up…',
+    'Critique and wrap-up · wrap-up interrupted',
+  ]);
+});
+
+test('#179: a wrap-up with no settled critique step to hold is a step of its own', async () => {
+  const { writes, ui, at } = setup(true, 80);
+  const progress = new GoProgress(ui);
+  await progress.running('solve', 'openai');
+  at(60_000);
+  await progress.delivered('solve', 'openai', true);
+  await progress.hold();
+  await progress.finish('undelivered');
+  at(120_000);
+  await progress.wrapUp();
+  at(300_000);
+  await progress.wrapped();
+  await ui.close();
+  const lines = durable(writes);
+  assert.match(lines, /◇ {2}Solver finished · OpenAI 1m 0s\n/);
+  assert.match(lines, /◇ {2}Wrapped up · 3m 0s\n/);
+  assert.doesNotMatch(lines, /Critique/);
+});
+
+test('#179: an interrupted wrap-up of its own does not read as wrapped up', async () => {
+  const { writes, ui } = setup(false);
+  const progress = new GoProgress(ui);
+  await progress.running('solve', 'openai');
+  await progress.delivered('solve', 'openai', true);
+  await progress.hold();
+  await progress.finish('undelivered');
+  await progress.wrapUp();
+  await progress.wrapped(true);
+  await ui.close();
+  const lines = writes.join('').split('\n').slice(1, -1);
+  assert.equal(lines.at(-1), 'Wrapping up · interrupted');
+  assert.ok(!lines.some((line) => line.startsWith('Wrapped up')), lines.join('\n'));
+});
+
+test('#179: a critique held for a wrap-up that never starts (the run was not saved) closes as it would have', async () => {
+  const { writes, ui } = setup(false);
+  const progress = new GoProgress(ui);
+  await progress.running('critique', 'openai');
+  await progress.delivered('critique', 'openai', true);
+  await progress.hold();
+  await progress.finish('undelivered');
+  // An interrupt while the run is saved is not the wrap-up's.
+  await progress.wrapped(true);
+  await ui.close();
+  const lines = writes.join('').split('\n').slice(1, -1);
+  assert.equal(lines.at(-1), 'Critiqued');
+  assert.doesNotMatch(lines.join('\n'), /wrap-up/);
+});
+
+test('#179: a held step whose longer label no longer fits the terminal falls back to lines', async () => {
+  const { writes, ui } = setup(true, 29, 4);
+  const progress = new GoProgress(ui);
+  await progress.running('critique', 'openai');
+  await progress.delivered('critique', 'openai', true);
+  assert.doesNotMatch(durable(writes), /Critiquing…/);
+  await progress.hold();
+  await progress.wrapUp();
+  await redraw();
+  assert.match(durable(writes), /Critique and wrap-up…/);
+  await progress.wrapped();
+  await ui.close();
+});
+
+test('#179: an interrupted wrap-up keeps the critique lane that stopped in its line', async () => {
+  const { writes, ui } = setup(false);
+  const progress = new GoProgress(ui);
+  await progress.running('critique', 'openai');
+  await progress.running('critique', 'anthropic');
+  await progress.delivered('critique', 'openai', false);
+  await progress.delivered('critique', 'anthropic', true, true);
+  await progress.hold();
+  await progress.wrapUp();
+  await progress.wrapped(true);
+  await ui.close();
+  assert.equal(
+    writes.join('').split('\n').slice(1, -1).at(-1),
+    'Critique and wrap-up (OpenAI stopped; Anthropic kept as evidence only) · wrap-up interrupted'
+  );
+});

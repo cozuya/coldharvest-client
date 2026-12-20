@@ -1942,16 +1942,26 @@ async function launchOnce(
     const sessionRevision = account.sessionRevision;
     const helperAllowed = !options.gateRoles && !options.executor;
     let helperBlocked = false;
-    const writeHelper = async (key: string, runId: string | null, route?: Parameters<typeof refreshHelper>[6]) => {
+    const writeHelper = async (
+      key: string,
+      runId: string | null,
+      route?: Parameters<typeof refreshHelper>[6],
+      /**
+       * #179 (the owner's call): a run's wrap-up says nothing of the helper; its outcome stays in the records (the
+       * usage ledger's `helper` role, a kept failure).
+       */
+      say: (text: string) => Promise<void> = (text) => ui.line(text)
+    ) => {
       if (!helperAllowed || helperBlocked || signal.aborted) return false;
-      await ui.line('Refreshing the ' + key + ' helper…');
+      // #179 (the owner's call): only `helpers refresh` names the refresh as it starts; a run's is its wrap-up.
+      if (runId === null) await ui.line('Refreshing the ' + key + ' helper…');
       try {
         const executor = nativeFor(path.join(workRoot(context, account!.accountId, randomUUID()), 'executions'));
         const access = runRoutes(account!)
           .filter((choice) => choice.mode === 'subscription')
           .map((choice) => choice.provider);
         const written = await refreshHelper(service, receipt, executor, key, runId, signal, route, access);
-        await ui.line(
+        await say(
           (written?.version
             ? key +
               ' helper v' +
@@ -1967,7 +1977,7 @@ async function launchOnce(
       } catch (error) {
         if (error instanceof HelperRouteError) {
           helperBlocked = true;
-          await ui.line(error.message);
+          await say(error.message);
           return false;
         }
         let kept = '';
@@ -1983,7 +1993,7 @@ async function launchOnce(
               () => ''
             );
         }
-        await ui.line('Could not publish ' + key + '. If still due, a later eligible run can retry.' + kept);
+        await say('Could not publish ' + key + '. If still due, a later eligible run can retry.' + kept);
         return false;
       }
     };
@@ -2216,11 +2226,9 @@ async function launchOnce(
       disclosuresByTarget.set(targetVersionId, disclosed);
       const current = await service.call('targetHelpers', { targetVersionId }, undefined, receipt, signal);
       if (!current.enabled) return;
-      for (const row of current.subfields) {
-        // Concurrent completions can make any of these keys due.
-        await ui.line('This run will also refresh the ' + row.subfieldKey + ' helper if due when research ends.');
-        disclosed.add(row.subfieldKey);
-      }
+      // Concurrent completions can make any of these keys due. #179 (the owner's call): the refresh is the run's
+      // wrap-up, in its critique's step, and is no longer announced here.
+      for (const row of current.subfields) disclosed.add(row.subfieldKey);
     };
     if (command.kind === 'close') {
       const workflow = (await service.call('latestWorkflow', {}, undefined, receipt, signal)).workflow;
@@ -3286,7 +3294,7 @@ async function launchOnce(
               !(error instanceof LaunchServiceError && error.code === 'NOT_FOUND' && error.operation === 'getTarget') ||
               signal.aborted
             ) {
-              if (!signal.aborted) await ui.line('Helper preview unavailable. Skipping automatic refresh.');
+              // #179 (the owner's call): a run names no helper, so the skipped refresh is not said either.
               skipRefresh = true;
             }
           }
@@ -3562,27 +3570,35 @@ async function launchOnce(
       solveUploadDirectory: () => transfer.store.blobDirectory(),
     });
     const decide = { session, clientVersion: context.version };
-    const helpersFor = async (workflow: LaunchWorkflow, finish = false) => {
-      const targetVersionId = workflow.selection?.targetVersionId;
-      if (!helperAllowed || skipRefresh || !targetVersionId || signal.aborted) return;
-      const disclosed = disclosuresByTarget.get(targetVersionId);
-      if (finish ? !disclosed?.size : !!disclosed) return;
+    const helperRoute = async (workflow: LaunchWorkflow) => {
       const plan = await transfer.json(workflow.plan, invocationPlanSchema, signal);
       const route = plan.models[0];
-      if (
-        !supportsSubfieldHelpers(plan.contractRevision) ||
+      return !supportsSubfieldHelpers(plan.contractRevision) ||
         (plan.hint && !sharesRunHistory(plan.contractRevision)) ||
         route?.mode !== 'subscription'
-      )
-        return;
-      if (!finish) return previewHelpers(targetVersionId);
-      if (!workflow.runId || !workflow.tasks.some((t) => t.role === 'solve')) return;
+        ? null
+        : route;
+    };
+    const helpersFor = async (workflow: LaunchWorkflow) => {
+      const targetVersionId = workflow.selection?.targetVersionId;
+      if (!helperAllowed || skipRefresh || !targetVersionId || signal.aborted) return;
+      if (disclosuresByTarget.has(targetVersionId) || !(await helperRoute(workflow))) return;
+      return previewHelpers(targetVersionId);
+    };
+    /** The helpers noted at this run's start that its finish makes due, with the route that writes them. */
+    const dueHelpers = async (workflow: LaunchWorkflow) => {
+      const targetVersionId = workflow.selection?.targetVersionId;
+      if (!helperAllowed || skipRefresh || !targetVersionId || signal.aborted) return null;
+      const disclosed = disclosuresByTarget.get(targetVersionId);
+      if (!disclosed?.size || !workflow.runId || !workflow.tasks.some((t) => t.role === 'solve')) return null;
+      const route = await helperRoute(workflow);
+      if (!route) return null;
       const current = await service.call('targetHelpers', { targetVersionId }, undefined, receipt, signal);
-      if (!current.enabled) return;
-      for (const row of current.subfields) {
-        if (disclosed?.has(row.subfieldKey) && row.due && row.eligibleCount >= 5)
-          await writeHelper(row.subfieldKey, workflow.runId, route);
-      }
+      if (!current.enabled) return null;
+      const keys = current.subfields
+        .filter((row) => disclosed.has(row.subfieldKey) && row.due && row.eligibleCount >= 5)
+        .map((row) => row.subfieldKey);
+      return keys.length ? { keys, route, runId: workflow.runId } : null;
     };
     reveal = async (workflow) => {
       progress.subject = '';
@@ -3856,6 +3872,18 @@ async function launchOnce(
           !heldElsewhere(stop.workflow, session.workerId) &&
           (outages < 10 || (!progressed && reconnections > 0));
         const decision = stop.kind === 'decision' || stop.kind === 'decision_refused';
+        // #179 (the owner's call): helpers this finished run makes due are written as its wrap-up, in the critique's
+        // step (held open meanwhile), once the run is saved (its results folder and attempt record written); the step
+        // reads "Critique and wrap-up" only then. An interrupt then stops only the wrap-up. An attempt whose evidence is
+        // still undelivered is not saved: it writes none.
+        const due =
+          stop.kind === 'finished' &&
+          !endedAtStart &&
+          mayWriteAfterResearch(stop.workflow.status, completedHere) &&
+          stop.workflow.command !== 'recritique'
+            ? await dueHelpers(stop.workflow).catch(() => null)
+            : null;
+        if (due) show(() => progress.hold());
         show(() =>
           decision || reconnect
             ? progress.pause()
@@ -3923,21 +3951,32 @@ async function launchOnce(
           await settled;
           await showStatement().catch(() => {});
         }
-        const next = await handle(stop, decide, transfer, signal, waited);
-        if (
-          !endedAtStart &&
-          (stop.kind === 'finished' || stop.kind === 'archive') &&
-          mayWriteAfterResearch(stop.workflow.status, completedHere) &&
-          stop.workflow.runId &&
-          stop.workflow.command !== 'recritique'
-        ) {
-          await helpersFor(stop.workflow, true).catch(() => {});
-          if (signal.aborted) return EXIT.interrupted;
-        }
+        let wrapped = false;
+        const wrapUp = due
+          ? async (write: boolean) => {
+              if (wrapped) return;
+              wrapped = true;
+              if (write && !signal.aborted) {
+                show(() => progress.wrapUp());
+                await settled;
+                for (const key of due.keys) {
+                  if (signal.aborted) break;
+                  await writeHelper(key, due.runId, due.route, async () => {}).catch(() => false);
+                }
+              }
+              show(() => progress.wrapped(signal.aborted));
+              await settled;
+            }
+          : undefined;
+        const next = await handle(stop, decide, transfer, signal, waited, wrapUp);
+        // An interrupt during the wrap-up stops only the wrap-up: the run was saved before it, and its card follows.
+        if (wrapUp && signal.aborted) return EXIT.interrupted;
         if (next !== null) return next;
       }
     } finally {
       for (const unsaved of await Promise.all(accessRecords)) if (unsaved) await ui.line(unsaved);
+      // #179: a wrap-up step an error left open collapses too.
+      show(() => progress.wrapped(signal.aborted));
       show(() => progress.finish(signal.aborted ? 'interrupted' : 'undelivered'));
       await settled;
       // Every other way the command ends (an interrupt, a lost session or lease, a block, a decision left for
@@ -4737,7 +4776,9 @@ async function launchOnce(
     transfer: LaunchTransfer,
     signal: AbortSignal,
     /** #164: the command waited for the service to answer again, and it did not. */
-    waited = false
+    waited = false,
+    /** #179: the finished run's wrap-up, run once its results are saved and before its card. */
+    wrapUp?: (write: boolean) => Promise<void>
   ): Promise<number | null> => {
     // #179: a stop of a started attempt is said in `go --json`'s summary as its end card would say it: open (or
     // ended), with its target, stages and lanes, never as setup that started nothing. The stops that print the end
@@ -4807,7 +4848,7 @@ async function launchOnce(
         return EXIT.setup;
       }
       case 'finished': {
-        const next = await results(stop.workflow, { session: decide.session, transfer, signal });
+        const next = await results(stop.workflow, { session: decide.session, transfer, signal }, wrapUp);
         // #156 (B4): a GO closed for another candidate whose run was never started (its close reply was lost, or the
         // command was interrupted) says how to start it.
         // Only a close the service acknowledged for that choice says so; a GO closed otherwise reports as itself.
@@ -5858,7 +5899,12 @@ async function launchOnce(
    */
   const results = async (
     workflow: LaunchWorkflow,
-    at?: { session: LaunchSession; transfer: LaunchTransfer; signal: AbortSignal }
+    at?: { session: LaunchSession; transfer: LaunchTransfer; signal: AbortSignal },
+    /**
+     * #179: the run's wrap-up. `true` once every row is gathered and the results folder and attempt record are
+     * written; `false` (after that, or instead of it) collapses its step before the card. It never throws.
+     */
+    wrapUp?: (write: boolean) => Promise<void>
   ): Promise<NextAction | null> => {
     const rows: CardRow[] = [];
     const locations: CardRow[] = [];
@@ -5915,6 +5961,25 @@ async function launchOnce(
     // Use the current catalog number for a repeat, regardless of whether the participant added a hint.
     let continueTarget: string | null = null;
     let gathered = false;
+    // The step the card's outro names, once read (before a wrap-up, which an interrupt may stop).
+    let action: { read: NextAction | null } | null = null;
+    // #179: whether this run's results folder and attempt record were both written (a wrap-up writes only then), and
+    // `go --json`'s lanes, read before the wrap-up for the same reason as the next step.
+    let saved = false;
+    let lanes: RunLane[] | null = null;
+    const nextAction = async () => {
+      if (runless(workflow.command)) return null;
+      // go-v2.63: an attempt that ran on only some of the saved providers keeps them in the next command it names.
+      const used = await attemptNarrowedTo(workflow, at);
+      const continuation =
+        researched &&
+        (workflow.command === 'go' || workflow.command === 'run') &&
+        continueTarget &&
+        headlinePartial(workflow.results)
+          ? continuationStep(name, continueTarget + keepProviders('run', used))
+          : null;
+      return runAction(name, selector, guestResearch, continuation, keepProviders('novelty', used));
+    };
     try {
       // RC1 (go-v2.50): a named run whose screen found a prior resolution goes on to its solves; the source it found is
       // still said, as for an attempt that ended there.
@@ -6063,6 +6128,7 @@ async function launchOnce(
         }
         folderWritten = shown.folder !== undefined;
         const attempt = await recordAttempt(workflow, at.session, written, at.signal);
+        saved = written !== null && attempt !== null;
         // The number the service names the target by now, read with the attempt (a run kept from before a renumbering
         // carries its old one in its card).
         if (attempt) {
@@ -6104,9 +6170,16 @@ async function launchOnce(
           if (week) rows.push({ label: 'Your week', value: 'now ' + week });
         }
       }
+      if (wrapUp) {
+        action = { read: await nextAction() };
+        if (options.summary && at) lanes = await summaryLanes(workflow, at);
+        // A run whose results folder or attempt record could not be written is not saved: its wrap-up writes nothing.
+        await wrapUp(saved);
+      }
       rows.push({ label: 'Time', value: `${elapsedText(performance.now() - commandStarted)} (this command)` });
       gathered = true;
     } finally {
+      await wrapUp?.(false);
       if (!gathered)
         rows.push(
           at?.signal.aborted
@@ -6131,7 +6204,7 @@ async function launchOnce(
             ? { id: resultTarget.targetNo ? `CH-${resultTarget.targetNo}` : null, title: resultTarget.title }
             : null,
           stages: [...new Set(workflow.tasks.map((task) => task.role))],
-          lanes: at ? await summaryLanes(workflow, at) : [],
+          lanes: lanes ?? (at ? await summaryLanes(workflow, at) : []),
           results: workflow.results.map((result) => ({
             outcome: result.outcome,
             review: result.review ?? null,
@@ -6145,18 +6218,9 @@ async function launchOnce(
       await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }
     if (runless(workflow.command)) return null;
-    // go-v2.63: an attempt that ran on only some of the saved providers keeps them in the next command it names.
-    const used = await attemptNarrowedTo(workflow, at);
-    const continuation =
-      researched &&
-      (workflow.command === 'go' || workflow.command === 'run') &&
-      continueTarget &&
-      headlinePartial(workflow.results)
-        ? continuationStep(name, continueTarget + keepProviders('run', used))
-        : null;
-    const action = runAction(name, selector, guestResearch, continuation, keepProviders('novelty', used));
-    summary({ next: action?.command ?? null });
-    return action;
+    const next = action ? action.read : await nextAction();
+    summary({ next: next?.command ?? null });
+    return next;
   };
   /**
    * #192 (W5): each task of the attempt with the model and route it ran on, read within the same short bound as the
