@@ -2375,9 +2375,11 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `c9b9b1e73f81f3a46c664ce25f712c95855678be`, tree
-`bafa95220eccfadc74510f031143d635727f450f` (go-v2.64: a screen or a solve preparation may report a known result that
-settles the target, run 50). The previous pins were `113fc248ffbfdfecd61c15e0d53a35e980847d3b` (go-v2.63: a command
+The current launch coupled pin is server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`, tree
+`33447c713d8edf74221ce4068a566e44e4d5b0d0`: the interim deploy 0.1.23 is released against, which serves the same go-v2.64
+contract artifact as the contract's source commit (`vendor/contracts-source.json`). The previous pins were
+`c9b9b1e73f81f3a46c664ce25f712c95855678be` (go-v2.64: a screen or a solve preparation may report a known result that
+settles the target, run 50), `113fc248ffbfdfecd61c15e0d53a35e980847d3b` (go-v2.63: a command
 may use only some of the saved providers, #192), `6eb33a1533a56be69660f39751d11804203b8f5e` (go-v2.62: `logout` ends its own session on the server,
 #192), `e2d035331245d3e192e85687d5b011b03cd47fb0` (go-v2.61: new attempts and guests say whether they were started
 from a terminal, and an operator switch can refuse the others, #192),
