@@ -13,6 +13,7 @@ import type { CliContext } from '../../src/context.ts';
 import { EXIT } from '../../src/exit-codes.ts';
 import { TransportError } from '../../src/http.ts';
 import { LaunchAccounts, launchAccountFile } from '../../src/launch/accounts.ts';
+import { resultsFolderWorkflow } from '../../src/launch/results.ts';
 import { routeCheckFile } from '../../src/launch/route-check.ts';
 import {
   LAUNCH_CONTRIBUTION_VERSION,
@@ -2564,6 +2565,9 @@ test('the route check is offered at a start, runs once per subscription route an
       /Route check: 5 subscription routes, one small task each\. This calls the providers\./
     );
     assert.match(checked.output, /Checking OpenAI synthetic-openai \(medium\) with a prior-resolution screen task…/);
+    assert.equal((checked.output.match(/with a prior-resolution screen task…/g) ?? []).length, 3);
+    assert.equal((checked.output.match(/with a solve preparation task…/g) ?? []).length, 2);
+    assert.doesNotMatch(checked.output, /with a scout task…/);
     assert.equal((checked.output.match(/: passed/g) ?? []).length, 5, checked.output);
     // The synthetic models are not in the price table: without a spend limit the check goes on. #179 W8l: a
     // participant's check says what passed, and no amounts.
@@ -2682,6 +2686,7 @@ test('a route check that fails at a start leaves the attempt paused with nothing
     c.place.cwd = f.scratch;
     assert.equal(failing.code, EXIT.setup, failing.output);
     assert.match(failing.output, /did not pass \(invalid_output/);
+    assert.equal((failing.output.match(/did not pass \(invalid_output/g) ?? []).length, 3);
     assert.match(failing.output, /The route check did not pass on 3 of 5 routes\./);
     assert.match(failing.output, /The attempt has started and is paused; no model has worked on it\./);
     // Only the check's own tasks called a provider; the attempt is paused under no lease.
@@ -3036,6 +3041,15 @@ test('#157: go --choose asks about the next candidate after ranking; another one
     assert.equal(runEntry.destination, destination);
     assert.ok((await fs.readdir(destination)).length > 0, 'the run wrote its results folder at the GO’s path');
     assert.match(go.output, ended);
+    // Both entries retain the destination. Only the selected run can own the missing results folder.
+    assert.equal(goEntry.destination, destination);
+    assert.equal(goEntry.workflow!.runId, null);
+    const calls = dispatched.length;
+    await fs.rename(destination, destination + '.away');
+    const restored = await c.run({ kind: 'sync', path: destination, attemptId: runEntry.workflow!.id });
+    assert.equal(restored.code, EXIT.ok, restored.output);
+    assert.equal(await resultsFolderWorkflow(destination), runEntry.workflow!.id);
+    assert.equal(dispatched.length, calls);
   });
 });
 
@@ -4412,6 +4426,246 @@ test('sync --path writes a copy without taking over where the attempt writes its
   });
 });
 
+for (const start of ['lost reply', 'recorded reply']) {
+  test(`sync respects a GO reservation before and after a close on another machine (${start})`, {
+    timeout: 240000,
+  }, async (t) => {
+    await withLaunchCoupled(t, async (f) => {
+      const parallelRunOwner = { participantId: f.account.participant.id, maxSlots: 2 };
+      f.store.access = { prelaunch: false, signupsPaused: false, parallelRunOwner };
+      await f.restart();
+      const here = await client(f);
+      const there = await client(f, path.join(f.scratch, 'other'));
+      for (const c of [here, there]) {
+        await c.run({ kind: 'login' });
+        await c.run({ kind: 'setup' });
+      }
+      // Leave a completed attempt in both slots. Neither may take over a missing GO destination.
+      const first = await here.run({ kind: 'go', path: null });
+      assert.equal(first.code, EXIT.ok, first.output);
+      const target = (await here.latest()).workflow!.selection!.targetId;
+      f.advance(1000);
+      const sibling = await here.run({ kind: 'run', target, fresh: false, yes: true, slot: 2 });
+      assert.equal(sibling.code, EXIT.ok, sibling.output);
+      const numbered = await here.latest();
+      assert.ok(numbered.startRequest && 'slot' in numbered.startRequest && numbered.startRequest.slot === 2);
+      const attemptId = numbered.workflow!.id;
+      const folder = path.join(f.scratch, 'reserved');
+      const go = { kind: 'go', path: folder } as const;
+      const sync = { kind: 'sync', path: folder, attemptId } as const;
+      const isStart = (exchange: { method: string; path: string }) =>
+        exchange.method === 'POST' && exchange.path === '/v2/target-requests';
+      if (start === 'lost reply') {
+        f.loseNext(isStart);
+        await died(here.run(go), /Synthetic lost response/);
+        assert.equal((await here.newest()).workflow, null);
+      } else {
+        const executor: LaunchOptions['executor'] = (task, root) => ({
+          ...here.native.executor(task, root),
+          dispatchLaunch: async () => {
+            throw new Error('Synthetic stop before native call.');
+          },
+        });
+        await died(here.run(go, { executor }), /Synthetic stop before native call/);
+        assert.equal((await here.newest()).workflow!.runId, null);
+      }
+      const pending = await here.newest();
+      assert.equal(pending.destination, folder);
+      const before = await here.native.audits();
+      const starts = f.exchanges.filter(isStart).length;
+      const refused = await here.run(sync);
+      assert.equal(refused.code, EXIT.setup, refused.output);
+      assert.match(refused.output, /different attempt/);
+      assert.doesNotMatch(refused.output, /ch (resume|close|sync)\b/);
+      const plain = await here.run({ kind: 'sync', path: folder });
+      assert.match(plain.output, /no run yet|reserved/);
+      await assert.rejects(fs.lstat(folder), { code: 'ENOENT' });
+      assert.deepEqual(await here.newest(), pending);
+      f.advance(100000);
+      const closed = await there.run({ kind: 'close' }, { prompts: { ...later, closeAttempt: async () => true } });
+      assert.equal(closed.code, EXIT.ok, closed.output);
+      assert.match(closed.output, /Attempt closed/);
+      // Only the service knows the GO ended without a run. Its now-vacant destination can be reused.
+      const restored = await here.run(sync);
+      assert.equal(restored.code, EXIT.ok, restored.output);
+      assert.equal(await resultsFolderWorkflow(folder), attemptId);
+      assert.equal(f.exchanges.filter(isStart).length, starts);
+      assert.deepEqual(await here.native.audits(), before);
+      assert.deepEqual(await there.native.audits(), []);
+    });
+  });
+}
+
+test('sync rechecks a numbered relocation when GO reserves its destination after selection', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const parallelRunOwner = { participantId: f.account.participant.id, maxSlots: 2 };
+    f.store.access = { prelaunch: false, signupsPaused: false, parallelRunOwner };
+    await f.restart();
+    const here = await client(f);
+    const other = await client(f, f.scratch, here.native);
+    await here.run({ kind: 'login' });
+    await here.run({ kind: 'setup' });
+    const first = await here.run({ kind: 'go', path: null });
+    assert.equal(first.code, EXIT.ok, first.output);
+    const target = (await here.latest()).workflow!.selection!.targetId;
+    f.advance(1000);
+    const sibling = await here.run({ kind: 'run', target, fresh: false, yes: true, slot: 2 });
+    assert.equal(sibling.code, EXIT.ok, sibling.output);
+    const numbered = await here.latest();
+    const attemptId = numbered.workflow!.id;
+    const folder = path.join(f.scratch, 'reserved');
+    const alias = path.join(f.scratch, 'alias');
+    await fs.symlink(f.scratch, alias, 'dir');
+    const before = await here.native.audits();
+    const isStart = (exchange: { method: string; path: string }) =>
+      exchange.method === 'POST' && exchange.path === '/v2/target-requests';
+    const starts = f.exchanges.filter(isStart).length;
+    let interrupted = false;
+    const httpClient: LaunchOptions['httpClient'] = {
+      async request(url, message, signal) {
+        // Selection is complete. The other terminal starts a GO and loses the service's reply.
+        if (!interrupted && url.pathname === `/v2/workflows/${attemptId}`) {
+          interrupted = true;
+          f.loseNext(isStart);
+          await died(other.run({ kind: 'go', path: folder }), /Synthetic lost response/);
+        }
+        return f.http.request(url, message, signal);
+      },
+    };
+    const result = await here.run(
+      { kind: 'sync', path: path.join(alias, 'reserved'), attemptId, relocate: true },
+      { httpClient }
+    );
+    assert.ok(interrupted);
+    const pending = await other.newest();
+    assert.equal(pending.destination, folder);
+    assert.equal(pending.workflow, null);
+    assert.equal(result.code, EXIT.setup, result.output);
+    assert.match(result.output, /reserved|different attempt/);
+    assert.doesNotMatch(result.output, /ch (?:resume|close|sync)(?:\.|\n|$)/);
+    await assert.rejects(fs.lstat(folder), { code: 'ENOENT' });
+    assert.deepEqual(
+      (await here.journal()).invocations.find((row) => row.workflow?.id === attemptId),
+      numbered
+    );
+    assert.equal(f.exchanges.filter(isStart).length, starts + 1);
+    assert.deepEqual(await here.native.audits(), before);
+  });
+});
+
+for (const when of ['while sync holds the folder lock', 'after sync fills the checked folder']) {
+  test(`GO refuses a competing destination ${when}`, { timeout: 180000 }, async (t) => {
+    await withLaunchCoupled(t, async (f) => {
+      const here = await client(f);
+      const other = await client(f, f.scratch, here.native);
+      await here.run({ kind: 'login' });
+      await here.run({ kind: 'setup' });
+      const first = await here.run({ kind: 'go', path: null });
+      assert.equal(first.code, EXIT.ok, first.output);
+      const earlier = await here.latest();
+      const folder = path.join(f.scratch, 'competing');
+      const before = await here.native.audits();
+      const sync = { kind: 'sync', path: folder } as const;
+      const go = { kind: 'go' as const, path: folder, workTypes: ['open_problem'] };
+      let exported: Awaited<ReturnType<typeof here.run>> | undefined;
+      let started: Awaited<ReturnType<typeof here.run>> | undefined;
+      let posted = false;
+      const httpClient: typeof f.http = {
+        async request(url, message, signal) {
+          if (message.method === 'POST' && url.pathname === '/v2/target-requests') {
+            posted = true;
+            throw new Error('Unexpected GO start.');
+          }
+          if (when === 'while sync holds the folder lock' && !started && url.pathname.endsWith('/evidence'))
+            started = await other.run(go, { httpClient });
+          if (when === 'after sync fills the checked folder' && !exported && url.pathname === '/v2/registries')
+            exported = await here.run(sync);
+          return f.http.request(url, message, signal);
+        },
+      };
+      if (when === 'while sync holds the folder lock') exported = await here.run(sync, { httpClient });
+      else started = await other.run(go, { httpClient });
+      assert.ok(started && exported);
+      assert.equal(exported.code, EXIT.ok, exported.output);
+      assert.equal(await resultsFolderWorkflow(folder), earlier.workflow!.id);
+      assert.equal(posted, false, started.output);
+      assert.match(started.output, /Nothing was started/);
+      assert.ok(started.code === EXIT.setup || started.code === EXIT.usage, started.output);
+      assert.deepEqual(await other.newest(), earlier);
+      assert.deepEqual(await here.native.audits(), before);
+    });
+  });
+}
+
+test('sync respects an in-flight GO but releases the destination of a start that never arrived', {
+  timeout: 180000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const here = await client(f);
+    const observer = await client(f, f.scratch, here.native);
+    await here.run({ kind: 'login' });
+    await here.run({ kind: 'setup' });
+    const initial = await here.run({ kind: 'go', path: null });
+    assert.equal(initial.code, EXIT.ok, initial.output);
+    const attemptId = (await here.latest()).workflow!.id;
+    const folder = path.join(f.scratch, 'pending');
+    const sync = { kind: 'sync', path: folder, attemptId } as const;
+    const before = await here.native.audits();
+    const httpClient: LaunchOptions['httpClient'] = {
+      async request(url, message, signal) {
+        if (message.method === 'POST' && url.pathname === '/v2/target-requests') {
+          const busy = await observer.run(sync);
+          assert.equal(busy.code, EXIT.setup, busy.output);
+          assert.match(busy.output, /start is still in progress/);
+          await assert.rejects(fs.lstat(folder), { code: 'ENOENT' });
+          throw new Error('Synthetic interruption before start.');
+        }
+        return f.http.request(url, message, signal);
+      },
+    };
+    await died(here.run({ kind: 'go', path: folder }, { httpClient }), /Synthetic interruption before start/);
+    assert.equal((await here.newest()).workflow, null);
+    const free = await observer.run(sync);
+    assert.equal(free.code, EXIT.ok, free.output);
+    assert.equal(await resultsFolderWorkflow(folder), attemptId);
+    assert.deepEqual(await here.native.audits(), before);
+  });
+});
+
+test('sync restores the most recent owner of a reused results path and refuses the older attempt', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    await c.run({ kind: 'setup' });
+    const folder = path.join(f.scratch, 'reused');
+    const finish = async (suffix: string) => {
+      const go = await c.run({ kind: 'go', path: folder });
+      assert.equal(go.code, EXIT.ok, go.output);
+      const id = (await c.latest()).workflow!.id;
+      assert.equal(await resultsFolderWorkflow(folder), id, go.output);
+      await fs.rename(folder, folder + suffix);
+      return id;
+    };
+    const older = await finish('.first');
+    const current = await finish('.second');
+    assert.notEqual(older, current);
+    const before = await c.native.audits();
+    const refused = await c.run({ kind: 'sync', path: folder, attemptId: older });
+    assert.equal(refused.code, EXIT.setup, refused.output);
+    assert.match(refused.output, /different attempt/);
+    await assert.rejects(fs.lstat(folder), { code: 'ENOENT' });
+    const restored = await c.run({ kind: 'sync', path: folder, attemptId: current });
+    assert.equal(restored.code, EXIT.ok, restored.output);
+    assert.equal(await resultsFolderWorkflow(folder), current);
+    assert.equal(await resultsFolderWorkflow(folder + '.first'), older);
+    assert.deepEqual(await c.native.audits(), before);
+  });
+});
+
 test('sync uses the latest run for a destination that never acquired a run (#68 F4)', {
   timeout: 240000,
 }, async (t) => {
@@ -4481,6 +4735,9 @@ test('sync uses the latest run for a destination that never acquired a run (#68 
       const reserved = await c.run({ kind: 'sync', path: finderFolder });
       assert.equal(reserved.code, EXIT.ok, reserved.output);
       assert.match(reserved.output, /attempt from this machine has no run yet/);
+      const explicit = await c.run({ kind: 'sync', path: finderFolder, attemptId: latest.id });
+      assert.equal(explicit.code, EXIT.setup, explicit.output);
+      assert.match(explicit.output, /belongs to a different attempt/);
       await assert.rejects(fs.lstat(finderFolder), { code: 'ENOENT' });
       const laterEmpty = await c.run({ kind: 'resume' }, { prompts: stopSearch });
       assert.equal(laterEmpty.code, EXIT.ok, laterEmpty.output);
@@ -4893,6 +5150,8 @@ test('close records the exact dispatched task and does not resume the scout', { 
     const closed = await c.run({ kind: 'close' }, { prompts: { ...later, closeAttempt: async () => true } });
     assert.equal(closed.code, EXIT.ok, closed.output);
     const entry = await c.latest();
+    assert.ok(closed.output.includes(`Latest go attempt ${entry.workflow!.id} (`), closed.output);
+    assert.ok(!closed.output.includes(`Latest go attempt ${entry.invocationId} (`));
     const op = entry.operations.find((item) => item.operation === 'closeAttempt')!;
     assert.equal(op.state, 'acknowledged');
     const body = op.body as { taskId: string; dispatchId: string; executionId: string };

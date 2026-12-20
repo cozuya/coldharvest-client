@@ -63,7 +63,10 @@ test('the short welcome points to the full command list in --help', () => {
       'alias',
     ])
   );
-  assert.match(helpCommands, /^  close +Discard the latest open attempt after confirmation\.$/m);
+  assert.match(
+    helpCommands,
+    /^  close \[--slot N\] +Discard the latest open attempt in the named or default slot after confirmation\.$/m
+  );
   // #179 (owner decision): publishing is for administrators and is advertised nowhere.
   assert.doesNotMatch(help.stdout, /publish/);
   assert.match(bare.stdout, /coldharvest go: Let ColdHarvest choose a problem/);

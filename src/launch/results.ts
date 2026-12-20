@@ -71,6 +71,8 @@ const reasons = {
     'The results path already holds files that are not this attempt’s results folder; nothing there was changed.',
   no_run: 'This attempt has no run yet, so it has no results folder.',
   busy: 'Another command is writing this results folder now; nothing was changed by this one.',
+  reserved:
+    'The results folder may be reserved by a different attempt. Nothing was written. Check the destination before retrying.',
   stale: 'The results folder already holds a newer state of this attempt; nothing was changed.',
 } as const;
 export class ResultsFolderError extends Error {
@@ -371,6 +373,8 @@ type ResultsOptions = {
   destination: string;
   /** Where the client keeps its per-folder write locks (its own state, never the folder). */
   lockRoot: string;
+  /** Sync must confirm an unclaimed folder is still available while holding the writer lock. */
+  canClaim?: (destination: string) => Promise<boolean>;
   noveltyRoot?: string;
   /**
    * go-v2.52: false when the session was signed in before the service could hand it every stored check (it leaves out
@@ -646,6 +650,8 @@ async function writeLockedResultsFolder(options: ResultsOptions): Promise<Result
   files.set('README.md', { bytes: Buffer.from(readme(card, workflow, lines, [...files.keys()])) });
 
   // Check ownership just before writing, in case the participant changed the directory during the read.
+  if (options.canClaim && !(await resultsFolderWorkflow(destination)) && !(await options.canClaim(destination)))
+    throw new ResultsFolderError('reserved');
   const previous = await ownedFolder(destination, workflow);
   await ensureDirectory(destination, '.');
   // The folder's own record: which attempt it belongs to and what it holds, so it can be rebuilt. It is written
@@ -887,6 +893,50 @@ async function readFolderRecord(folder: string) {
     return null;
   }
 }
+// Only parents may be links. A leaf's identity, when present, is the directory entry itself.
+async function folderIdentity(location: string, parent = false) {
+  const inspect = parent ? fs.stat : fs.lstat;
+  const info = await inspect(location, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+    throw error;
+  });
+  return info && `${info.dev}:${info.ino}`;
+}
+
+/** Compare two absolute results paths, even after their folder and manifest have disappeared. */
+export async function sameResultsFolder(given: string, recorded: string): Promise<boolean> {
+  if (given === recorded) return true;
+  const leaf = path.basename(given);
+  const other = path.basename(recorded);
+  // The transport key is only a filter. A case-sensitive volume can have both spellings.
+  if (transportPathKey(leaf) !== transportPathKey(other)) return false;
+  const parent = path.dirname(given);
+  const original = path.dirname(recorded);
+  if (parent !== original) {
+    const current = await folderIdentity(parent, true);
+    if (!current || current !== (await folderIdentity(original, true))) return false;
+  }
+  if (leaf === other) return true;
+  const a = await folderIdentity(given);
+  const b = await folderIdentity(recorded);
+  if (a || b) return a === b;
+
+  // Ask this filesystem about the exact pair of missing names. The private probe never creates
+  // either destination, follows a leaf link or removes any contents supplied by another writer.
+  const probe = await fs.mkdtemp(path.join(parent, '.ch-names-'));
+  const sample = path.join(probe, leaf);
+  try {
+    await fs.mkdir(sample, { mode: 0o700 });
+    try {
+      return (await folderIdentity(path.join(probe, other))) === (await folderIdentity(sample));
+    } finally {
+      await fs.rmdir(sample);
+    }
+  } finally {
+    await fs.rmdir(probe);
+  }
+}
+
 /** The attempt (workflow id) a results folder at `folder` was written for, from its record; null if none. */
 export async function resultsFolderWorkflow(folder: string): Promise<string | null> {
   return (await readFolderRecord(folder))?.workflowId ?? null;

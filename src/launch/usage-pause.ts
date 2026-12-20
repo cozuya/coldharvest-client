@@ -87,10 +87,11 @@ export function usageWaitLine(
   waiting: { provider: string; resetsAt: string },
   name: string,
   now: number,
-  timeZone?: string
+  timeZone?: string,
+  slotOption = ''
 ): string {
   return (
     `${providerName(waiting.provider)} usage limit · resets ${resetTime(waiting.resetsAt, timeZone)} local time ` +
-    `(in ${remaining(Date.parse(waiting.resetsAt) - now)}). Nothing started. Use ${name} resume --now to try sooner.`
+    `(in ${remaining(Date.parse(waiting.resetsAt) - now)}). Nothing started. Use ${name} resume${slotOption} --now to try sooner.`
   );
 }

@@ -207,6 +207,7 @@ import {
   resultsFolderName,
   relocationDestination,
   resultsFolderWorkflow,
+  sameResultsFolder,
   writeResultsFolder,
 } from './results.ts';
 import { catalogTargetsSchema, issueText } from './output.ts';
@@ -258,12 +259,13 @@ import {
 
 export type LaunchCommand =
   | { kind: 'helpers'; subfield?: string }
-  | { kind: 'logout' | 'close' | 'target' }
+  | { kind: 'logout' | 'target' }
+  | { kind: 'close'; slot?: number }
   /** #179: see `Command` in src/args.ts. */
   | { kind: 'setup'; recheck?: true }
   /** #192 W8: see `Command` in src/args.ts. */
   | { kind: 'login'; noWait?: true; json?: true }
-  | { kind: 'resume'; now?: true }
+  | { kind: 'resume'; now?: true; slot?: number }
   | { kind: 'publish'; all?: boolean; draftAttemptId?: string; selector?: string; formalizer?: ClientProvider }
   | { kind: 'check'; novelty?: true; verify?: true; publish?: true }
   | {
@@ -296,6 +298,7 @@ export type LaunchCommand =
       kind: 'run';
       target: string | number;
       fresh: boolean;
+      slot?: number;
       /** `--yes`: "Run anyway?" after the preview's warnings is answered Yes, in a terminal or outside one. */
       yes?: true;
       /** go-v2.46: `--hint` and `--hint-file`, read before anything is asked or started. */
@@ -306,7 +309,7 @@ export type LaunchCommand =
   | { kind: 'seed'; count: number }
   // R2 (go-v2.36): hidden admin command; one more critique of a stored result whose review is unavailable.
   | { kind: 'recritique'; resultRevisionId: string }
-  | { kind: 'sync'; path: string | null; relocate?: true };
+  | { kind: 'sync'; path: string | null; attemptId?: string; relocate?: true };
 /** What the participant is asked. Each answer of `null` means "not now": nothing is sent. */
 export interface LaunchPrompts {
   targetText(initial: string | undefined, signal: AbortSignal): Promise<string | null>;
@@ -460,16 +463,68 @@ export function pauseWords(reason: string | null): string | null {
       return null;
   }
 }
+const providerOptions = (providers?: readonly ClientProvider[]) =>
+  (providers ?? []).map((provider) => ' --provider ' + provider).join('');
+
+/** Keep the participant's slot and explicit options. Never echo the contents or path of a public hint. */
+export function attemptRetry(command: Extract<LaunchCommand, { kind: 'run' | 'resume' | 'close' }>, confirm = false) {
+  const slot = command.slot === undefined ? '' : ` --slot ${command.slot}`;
+  if (command.kind === 'close') return `close${slot}`;
+  if (command.kind === 'resume') return `resume${slot}${command.now ? ' --now' : ''}`;
+  const hint = command.hint ? ' with the same --hint/--hint-file options' : '';
+  return `run ${command.target}${slot}${command.fresh ? ' --fresh' : ''}${confirm || command.yes ? ' --yes' : ''}${providerOptions(command.providers)}${hint}`;
+}
+
+/** A known folder identifies a specific attempt even if the command itself has no slot flag. */
+export function syncRetry(command: Extract<LaunchCommand, { kind: 'sync' }>) {
+  if (command.path === null) return 'sync';
+  const attempt = command.attemptId ? ` --attempt ${command.attemptId}` : '';
+  const verbatim = sanitizeTerminalText(command.path, { maxLength: Number.MAX_SAFE_INTEGER }) === command.path;
+  const path = verbatim && command.path.startsWith('--') ? '--path=' : '--path ';
+  const folder = verbatim ? shellWord(command.path) : '<recorded-directory>';
+  return `sync ${path}${folder}${attempt}${command.relocate ? ' --relocate' : ''}`;
+}
+
+// A slot can be reused before the first successful export. Only the full attempt ID stays unambiguous.
+const exportAttempt = (name: string, id: string) => `${name} sync --path <directory> --attempt ${id}`;
+
+export function retainedOnlyRecovery(
+  name: string,
+  slotOption: string,
+  ended: boolean,
+  exportToLinux: boolean,
+  attemptId: string
+) {
+  if (slotOption) {
+    if (ended)
+      return { line: `The attempt has ended. Run ${exportAttempt(name, attemptId)} to write its results.`, next: null };
+    return {
+      line: `The attempt is still open. Use ${name} close${slotOption} to discard it, or ${name} resume${slotOption} where its recorded results folder can be used.`,
+      next: null,
+    };
+  }
+  const sync = name + (exportToLinux ? ' sync --path <directory>' : ' sync');
+  const next = exportToLinux ? null : sync;
+  if (ended) return { line: 'The attempt has ended. Run ' + sync + ' to write its results.', next };
+  const action = exportToLinux ? 'export available results to Linux' : 'write available results';
+  return { line: `Use ${sync} to ${action}, or ${name} close to discard the open attempt.`, next };
+}
+
 /** U1b (go-v2.33): a solve stopped at its time limit, with one more session held for `resume`. */
-export const timeLimitLine = (limit: { elapsedMs: number; deadlineMs: number }, name: string) =>
-  `Time limit reached after ${remaining(limit.elapsedMs)}. Your work is saved: run ${name} resume for one more ` +
-  `session (up to ${remaining(limit.deadlineMs)}), or ${name} close to finish here.`;
+export const timeLimitLine = (limit: { elapsedMs: number; deadlineMs: number }, name: string, slotOption = '') =>
+  `Time limit reached after ${remaining(limit.elapsedMs)}. Your work is saved: run ${name} resume${slotOption} for one more ` +
+  `session (up to ${remaining(limit.deadlineMs)}), or ${name} close${slotOption} to finish here.`;
 export const throttleLine = (seconds: number) =>
   `The ColdHarvest service asked this client to slow down; waiting ${waitWords(seconds)} before trying again.`;
 export { LAUNCH_CONTRIBUTION_NOTICE };
 type StartOperation = 'startGo' | 'startRun' | 'startTarget' | 'startCollection' | 'startRecritique';
 /** Admin commands that make no results folder and never solve: `seed` and `recritique` (R2) have no run of their own. */
 const runless = (command: string) => command === 'seed' || command === 'recritique';
+const invocationSlot = ({ startRequest }: LaunchInvocation) =>
+  startRequest && 'slot' in startRequest ? startRequest.slot : undefined;
+// An explicit, known folder still selects its own attempt. A plain sync or a new path follows the default slot.
+const defaultSyncAttempt = (value: LaunchInvocation) =>
+  !!value.workflow && !runless(value.command) && invocationSlot(value) === undefined;
 /**
  * go-v2.64 (run 50): every profile a plan can dispatch: its role profiles and, where it pins one, the known-result
  * confirmation (a screen on the preparation model), which a route check must cover too.
@@ -560,6 +615,66 @@ function recordedResultsPath(invocation: LaunchInvocation) {
 /** #114: whether the recorded path is the results folder itself, not the directory its command ran in. */
 const recordedFolder = (invocation: LaunchInvocation) => !!savedFolder(invocation);
 
+const reservesFolder = (workflow: LaunchWorkflow) =>
+  !!workflow.runId || (workflow.status !== 'closed' && workflow.status !== 'completed');
+
+// Without a manifest, find the newest run or live reservation. A GO that ended without a run may
+// have handed its path to another attempt. Another machine may also have closed it since our last read.
+async function resultsFolderOwner(
+  invocations: readonly LocalLaunchInvocation[],
+  given: string,
+  service: LaunchService,
+  receipt: string,
+  signal: AbortSignal,
+  attemptLocks: string
+) {
+  for (const entry of invocations.toReversed()) {
+    if (entry.startRejected || (entry.workflow && !reservesFolder(entry.workflow))) continue;
+    for (const folder of new Set([entry.relocated, entry.workspace?.path, entry.destination])) {
+      if (!folder) continue;
+      const same = await sameResultsFolder(given, folder).catch(() => null);
+      if (same === null) return 'uncertain';
+      if (!same) continue;
+      if (entry.workflow?.runId) return entry;
+      if (entry.workflow) {
+        const { workflow } = await service.call(
+          'getWorkflow',
+          { workflowId: entry.workflow.id },
+          undefined,
+          receipt,
+          signal
+        );
+        if (reservesFolder(workflow)) return entry;
+      } else {
+        // The start might still be in flight. Never replay a POST or adopt an attempt during sync.
+        const release = await acquirePathLock(attemptLocks, path.join(attemptLocks, entry.invocationId)).catch(
+          (error) => {
+            if (error instanceof PathLockBusy) return null;
+            throw error;
+          }
+        );
+        if (!release) return 'busy';
+        try {
+          const lane = invocationSlot(entry);
+          const { workflow } = await service.call(
+            'latestWorkflow',
+            {},
+            undefined,
+            receipt,
+            signal,
+            lane === undefined ? {} : { slot: String(lane) }
+          );
+          if (workflow?.invocationId === entry.invocationId && reservesFolder(workflow)) return entry;
+        } finally {
+          await release();
+        }
+      }
+      break;
+    }
+  }
+  return undefined;
+}
+
 function localResultPaths(invocations: readonly LaunchInvocation[]): Map<string, string> {
   const paths = new Map<string, string>();
   for (const invocation of invocations) {
@@ -569,8 +684,11 @@ function localResultPaths(invocations: readonly LaunchInvocation[]): Map<string,
   }
   return paths;
 }
+// The raw corruption message includes an unqualified sync instruction. Recovery depends on the selected attempt.
 const indexProblem = (error: unknown) =>
-  sanitizeTerminalText(error instanceof Error ? error.message : String(error), { maxLength: 200 });
+  error instanceof NoveltyIndexError && error.reason === 'corrupt'
+    ? 'The run index cannot be read.'
+    : sanitizeTerminalText(error instanceof Error ? error.message : String(error), { maxLength: 200 });
 
 export async function launchCommand(
   command: LaunchCommand,
@@ -679,13 +797,13 @@ export interface SignInHandOff {
 /**
  * #164: the last line of a busy-journal stop. A lock no live command explains is recovered; otherwise the other
  * command finishes first. A start that may already have reached the service is reconciled with `resume`, never
- * started again; one that sent nothing is the same command again (with its results path, which `retry` omits), or,
+ * started again; one that sent nothing is the same command again with its original options, or,
  * after `go` handed off a picked candidate, that run, so no new search is spent.
  */
-export function busyJournalStep(name: string, attempted: boolean, handoffRun?: number): string {
+export function busyJournalStep(name: string, attempted: boolean, handoffRun?: number, slotOption = ''): string {
   return `If no other ${name} command is running, follow the journal recovery procedure in docs/local-research-development.md; never remove a live writer’s lock. Otherwise let it finish, then ${
     attempted
-      ? `run ${name} resume to reconcile retained work`
+      ? `run ${name} resume${slotOption} to reconcile retained work`
       : handoffRun !== undefined
         ? `run ${name} run CH-${handoffRun} in the directory where its results folder should be made`
         : 'run the same command again'
@@ -693,10 +811,12 @@ export function busyJournalStep(name: string, attempted: boolean, handoffRun?: n
 }
 
 /** #164: a run-index stop ends with what to do: wait for the other command, or repair the index. */
-export function indexStopLine(error: NoveltyIndexError, name: string, again: string): string {
+export function indexStopLine(error: NoveltyIndexError, name: string, again: string, slotOption = ''): string {
   if (error.reason === 'busy') return `${error.message} Let it finish, then run ${name} ${again} again.`;
+  if (error.reason === 'corrupt' && slotOption)
+    return 'The run index cannot be read. Restore a readable local index before retrying this slot.';
   if (error.reason === 'corrupt')
-    return `The run index cannot be read. Run ${name} sync to rebuild it from the service.`;
+    return `The run index cannot be read. Run ${name} ${/^sync --path[ =]/.test(again) ? again : 'sync'} to rebuild it from the service.`;
   return `${error.message} Check that the run index files and their lock directory belong to this user and are private to it (docs/local-research-development.md, run index), then run ${name} ${again} again.`;
 }
 
@@ -748,12 +868,21 @@ async function launchOnce(
   handoff?: Handoff
 ): Promise<number> {
   const ui = new LocalUi(context);
+  const slot = 'slot' in command ? command.slot : undefined;
+  const slotQuery = slot === undefined ? {} : { slot: String(slot) };
+  const slotOption = slot === undefined ? '' : ` --slot ${slot}`;
+  const slotLabel = slot === undefined ? 'the default slot' : `slot ${slot}`;
   // What this terminal command has said, shared with the attempt it hands off to.
   const notices = handoff ?? next;
   // A release build names its service and origin where a development build names the local backend.
   const releaseBuild = context.profile.kind === 'release';
   const backend = releaseBuild ? 'ColdHarvest' : 'the local backend';
-  const accounts = options.accounts ?? new LaunchAccounts(launchAccountFile(context.env, context.profile));
+  const accounts =
+    options.accounts ??
+    new LaunchAccounts(launchAccountFile(context.env, context.profile), {
+      // Default commands share the same file with numbered runs.
+      waitForWriter: true,
+    });
   const indexFor = (
     participantId: string,
     service: LaunchService,
@@ -836,15 +965,18 @@ async function launchOnce(
   /** go-v2.63: the command's own `--provider` options, kept in any command it prints to be typed again. */
   const ownProviders = () =>
     command.kind === 'go' || command.kind === 'run' || command.kind === 'verify'
-      ? (command.providers ?? []).map((provider) => ' --provider ' + provider).join('')
+      ? providerOptions(command.providers)
       : '';
   const retry = () => {
     switch (command.kind) {
+      case 'sync':
+        return syncRetry(command);
       case 'helpers':
         return 'helpers refresh ' + (command.subfield ? '--subfield ' + command.subfield : '--due');
       case 'run':
-        // go-v2.46: a hint's own words are never echoed into a suggested command.
-        return `run ${command.target}${command.fresh ? ' --fresh' : ''}${command.yes ? ' --yes' : ''}${ownProviders()}${command.hint ? ' with the same --hint/--hint-file options' : ''}`;
+      case 'resume':
+      case 'close':
+        return attemptRetry(command);
       case 'seed':
         return `seed ${command.count}`;
       case 'recritique':
@@ -1115,6 +1247,8 @@ async function launchOnce(
     await ui.line('Solves need ' + nativeComputationPlatforms + '.');
     if (platform === 'linux' && isWsl1Kernel(release)) await ui.line(wsl1Conversion);
   };
+  const state = path.dirname(launchJournalRoot(context.env, context.profile));
+  const resultsLocks = path.join(state, 'results-locks');
   const work = async (signal: AbortSignal): Promise<number> => {
     const freshSolve =
       (command.kind === 'go' || command.kind === 'run' || command.kind === 'target') &&
@@ -1124,7 +1258,7 @@ async function launchOnce(
       return EXIT.setup;
     }
     const wsl = isWsl(context.env);
-    const state = path.dirname(launchJournalRoot(context.env, context.profile));
+    const attemptLocks = path.join(state, 'attempt-locks');
     const opensResearch = command.kind !== 'login' && command.kind !== 'logout' && command.kind !== 'setup';
     const journalOnly = command.kind === 'close';
     const savedDraft = command.kind === 'publish' && command.draftAttemptId;
@@ -1135,6 +1269,7 @@ async function launchOnce(
     const planCheck = command.kind === 'check' && !command.verify && !command.publish && !command.novelty;
     const privateRoots = [
       ...(opensResearch ? ['launch-journals'] : []),
+      ...(command.kind === 'sync' ? ['attempt-locks'] : []),
       ...(results || planCheck ? ['launch-work'] : []),
       ...(results ? ['novelty-checks', 'results-locks'] : []),
       // #114: resume never opens route checks (only go, run and target offer one), so it does not require them.
@@ -1818,6 +1953,11 @@ async function launchOnce(
       return EXIT.setup;
     }
     let guest = await accounts.guestState();
+    // An owner slot cannot use a guest identity. Stop before creating a guest or probing providers.
+    if (slot !== undefined && (!account?.receipt || guest?.participantId === account.accountId)) {
+      await ui.line(`Sign in to the owner account with ${name} login to use numbered slots.`);
+      return EXIT.setup;
+    }
     // #156 E2-5: `target` is admin-only, and a guest is never an admin: with no signed-in account, or a guest active,
     // it is refused before any notice, guest or setup question.
     if (
@@ -2059,7 +2199,7 @@ async function launchOnce(
     let syncHistory: LocalLaunchInvocation[] | undefined;
     if (command.kind === 'sync' && command.path === null && isWsl(context.env)) {
       syncHistory = await history();
-      const latest = syncHistory.findLast((value) => value.workflow && !runless(value.command));
+      const latest = syncHistory.findLast(defaultSyncAttempt);
       if (
         latest &&
         (!(await resultsPathAllowed(recordedResultsPath(latest), recordedFolder(latest))) ||
@@ -2077,10 +2217,12 @@ async function launchOnce(
           folderBlocked: boolean;
         }
       | undefined;
+    const latestForSlot = (signal: AbortSignal) =>
+      service.call('latestWorkflow', {}, undefined, receipt, signal, slotQuery);
     if ((wsl || !solveHost) && command.kind === 'resume') {
       // #156: an attempt adopted from the local-development profile is never resumed here.
       const invocations = ownInvocations(await journal.load(account.accountId));
-      const { workflow: latest } = await service.call('latestWorkflow', {}, undefined, receipt, signal);
+      const { workflow: latest } = await latestForSlot(signal);
       const local = latest && invocations.find((value) => value.invocationId === latest.invocationId);
       const folderBlocked =
         wsl &&
@@ -2260,16 +2402,18 @@ async function launchOnce(
       for (const row of current.subfields) disclosed.add(row.subfieldKey);
     };
     if (command.kind === 'close') {
-      const workflow = (await service.call('latestWorkflow', {}, undefined, receipt, signal)).workflow;
+      const workflow = (await latestForSlot(signal)).workflow;
       if (!workflow || (['completed', 'closed'].includes(workflow.status) && workflow.archive === 'complete')) {
-        await ui.line('There is no open attempt on this account.');
+        await ui.line(`There is no open attempt in ${slotLabel}.`);
         return EXIT.ok;
       }
       if (workflow.lease && Date.parse(workflow.lease.expiresAt) > Date.parse(live.serverTime)) {
         await ui.line(
           'Another command holds this attempt. Interrupt it on its machine or wait for its lease to expire, then run ' +
             name +
-            ' close.'
+            ' close' +
+            slotOption +
+            '.'
         );
         return EXIT.setup;
       }
@@ -2282,7 +2426,8 @@ async function launchOnce(
         return EXIT.setup;
       }
       const { task } = await service.call('getTask', { taskId: header.id }, undefined, receipt, signal);
-      await ui.line('Latest ' + workflow.command + ' attempt ' + workflow.invocationId + ' (' + workflow.status + ').');
+      // The attempt ID accepted by sync is the workflow ID. The invocation ID only identifies the local journal entry.
+      await ui.line('Latest ' + workflow.command + ' attempt ' + workflow.id + ' (' + workflow.status + ').');
       if (['completed', 'closed'].includes(workflow.status))
         await ui.line('Closing its unfinished archive gives up any missing uploads and keeps the completed results.');
       await ui.line(
@@ -2298,7 +2443,9 @@ async function launchOnce(
         await ui.line(
           'This machine has undelivered work. Closing gives up adopting it permanently. Run ' +
             name +
-            ' resume first to reconcile saved work.'
+            ' resume' +
+            slotOption +
+            ' first to reconcile saved work.'
         );
       } else {
         await ui.line(
@@ -2367,10 +2514,46 @@ async function launchOnce(
         command.path === null
           ? null
           : resolveResultsPath(context.invocationCwd ?? path.parse(command.path).root, command.path);
-      // #67 H03: a results folder names its attempt, so `sync --path <folder>` rebuilds that attempt's; otherwise the
-      // newest attempt of this machine, rebuilt where it was written (or at `--path`) once it has a run.
+      // An explicit ID must identify an attempt on this account and machine, even if a newer run reused the slot.
       const invocations = syncHistory ?? (await history());
-      const latest = invocations.findLast((value) => value.workflow && !runless(value.command));
+      const exact = command.attemptId
+        ? invocations.find((value) => value.workflow?.id === command.attemptId && !runless(value.command))
+        : undefined;
+      if (command.attemptId && (!exact || given === null)) {
+        await ui.line('Use a full attempt ID from this account on this machine and specify --path <directory>.');
+        return EXIT.setup;
+      }
+      if (given !== null && !(await resultsPathAllowed(given))) return EXIT.setup;
+      const named = given === null ? null : await resultsFolderWorkflow(given);
+      const byRecord =
+        named !== null
+          ? invocations.find((value) => value.workflow?.id === named)
+          : given === null
+            ? undefined
+            : await resultsFolderOwner(invocations, given, service, receipt, signal, attemptLocks);
+      if (byRecord === 'uncertain') {
+        await ui.line(
+          'Cannot confirm which attempt owns this results folder. Check directory access or choose another directory.'
+        );
+        return EXIT.setup;
+      }
+      if (byRecord === 'busy') {
+        await ui.line('A start is still in progress for this results folder. Let it finish before retrying.');
+        return EXIT.setup;
+      }
+      const owner = named ?? byRecord?.workflow?.id;
+      if (exact && (named !== null || byRecord) && owner !== command.attemptId) {
+        await ui.line('This results folder belongs to a different attempt. Choose another directory.');
+        return EXIT.setup;
+      }
+      if (byRecord && !byRecord.workflow) {
+        const lane = invocationSlot(byRecord);
+        const option = lane === undefined ? '' : ` --slot ${lane}`;
+        await ui.line(
+          `This results folder is reserved by an unacknowledged start. Run ${name} resume${option} to recover it.`
+        );
+        return EXIT.setup;
+      }
       const index = indexFor(account.accountId, service, receipt, account.claimedGuests, account.claimedIndexPending);
       const paths = localResultPaths(invocations);
       // N2b: a session signed in before go-v2.29 is never handed a check only the current rules accept, so its sync
@@ -2378,7 +2561,7 @@ async function launchOnce(
       const staleSession = !supportsResultHeadline(account.sessionRevision ?? null);
       if (staleSession)
         await ui.line(
-          `This sign-in was made by an earlier version of ${name}: novelty checks made under the current rules are left out of this sync, and pending ones are kept. Run ${name} login, then ${name} sync again.`
+          `This sign-in was made by an earlier version of ${name}: novelty checks made under the current rules are left out of this sync, and pending ones are kept. Run ${name} login, then ${name} ${retry()} again.`
         );
       const noveltyIncomplete = await syncPendingNovelty({
         root: noveltyRoot,
@@ -2476,7 +2659,7 @@ async function launchOnce(
         // C7: a publication the service declined to record is said, never skipped in silence.
         for (const repo of unconfirmed)
           await ui.line(
-            `The ColdHarvest service could not confirm ${sanitizeTerminalText(repo, { maxLength: 200 })} as public for its attempt, so it was not recorded. GitHub may not show it as public to the service yet; run ${name} sync again later.`
+            `The ColdHarvest service could not confirm ${sanitizeTerminalText(repo, { maxLength: 200 })} as public for its attempt, so it was not recorded. GitHub may not show it as public to the service yet; run ${name} ${retry()} again later.`
           );
         for (const repo of ineligible)
           await ui.line(
@@ -2488,51 +2671,34 @@ async function launchOnce(
             `The ColdHarvest service did not record ${sanitizeTerminalText(repo, { maxLength: 200 })}: publishing isn't available on this account.`
           );
         if (incomplete)
-          await ui.line('Publication synchronization could not finish. Run sync again to retry the remaining records.');
+          await ui.line(
+            `Publication synchronization could not finish. Run ${name} ${retry()} again to retry the remaining records.`
+          );
       }
-      // A folder that is gone is still known by where this machine wrote it, or was asked to write it.
-      const named = given === null ? null : await resultsFolderWorkflow(given);
-      const byRecord = named === null ? undefined : invocations.find((value) => value.workflow?.id === named);
-      const matching =
-        given === null || named !== null
-          ? []
-          : invocations
-              .filter(
-                (value) =>
-                  value.workflow &&
-                  (value.relocated === given || value.workspace?.path === given || value.destination === given)
-              )
-              .reverse();
-      const candidates = byRecord ? [byRecord] : [...matching, ...(latest ? [latest] : [])];
-      if (!candidates.length) {
-        await ui.line(`No attempt was started from this machine, so there is no results folder to write.`);
+      // #67 H03: a known folder selects its own attempt. Only unqualified requests fall back to the default slot.
+      const known = exact ?? byRecord ?? invocations.findLast(defaultSyncAttempt);
+      if (!known) {
+        await ui.line(
+          invocations.some((value) => value.workflow && invocationSlot(value) !== undefined)
+            ? 'No default-slot attempt was found here. For a numbered attempt, use --path with its existing folder or add --attempt <full ID> for a new folder.'
+            : 'No attempt was started from this machine, so there is no results folder to write.'
+        );
         return incompleteExit() ?? EXIT.ok;
       }
-      const selected = await ui.request(
-        'Reading the latest attempt from the service…',
+      const { workflow } = await ui.request(
+        exact ? 'Reading the selected attempt from the service…' : 'Reading the latest attempt from the service…',
         'Attempt read.',
-        async (): Promise<{ known: LocalLaunchInvocation; workflow: LaunchWorkflow } | null> => {
-          for (const known of new Set(candidates)) {
-            const { workflow } = await service.call(
-              'getWorkflow',
-              { workflowId: known.workflow!.id },
-              undefined,
-              receipt,
-              signal
-            );
-            if (workflow.runId) return { known, workflow };
-            // An open attempt may still get its own run and use this destination.
-            if (workflow.status !== 'closed' && workflow.status !== 'completed') break;
-          }
-          return null;
-        },
+        () => service.call('getWorkflow', { workflowId: known.workflow!.id }, undefined, receipt, signal),
         { transient: true }
       );
-      if (!selected) {
-        await ui.line(`The latest attempt from this machine has no run yet, so it has no results folder.`);
+      if (!workflow.runId) {
+        await ui.line(
+          exact
+            ? 'The selected attempt has no run yet, so it has no results folder.'
+            : 'The latest attempt from this machine has no run yet, so it has no results folder.'
+        );
         return incompleteExit() ?? EXIT.ok;
       }
-      const { known, workflow } = selected;
       const reader = new LaunchSession(
         journal,
         service,
@@ -2548,13 +2714,22 @@ async function launchOnce(
       );
       const store = invocationEvidence(known.localAccountId, known.invocationId);
       if (!(await evidenceAllowed(store))) return EXIT.setup;
-      const transfer = new LaunchTransfer(reader, store);
+      const writer = {
+        session: reader,
+        transfer: new LaunchTransfer(reader, store),
+        signal,
+        // Selection can predate another command's GO. Check again under the folder lock, without switching attempts.
+        async canClaim(destination: string) {
+          const owner = await resultsFolderOwner(await history(), destination, service, receipt, signal, attemptLocks);
+          return !owner || (typeof owner !== 'string' && owner.workflow?.id === workflow.id);
+        },
+      };
       if (!command.relocate || given === null) {
         const written = await ui.request(
           'Writing the results folder…',
           // A folder that could not be written already said why.
           (folder) => (folder === null ? 'Results folder not written.' : 'Results folder written.'),
-          () => resultsFolder(workflow, { session: reader, transfer, signal }, given),
+          () => resultsFolder(workflow, writer, given),
           { transient: true }
         );
         // Record the attempt's own folder after rebuild, also when the rebuild used an older snapshot of it. A copy at
@@ -2592,7 +2767,7 @@ async function launchOnce(
           return EXIT.setup;
         }
         const before = await reader.entry();
-        const written = await resultsFolder(workflow, { session: reader, transfer, signal }, given, undefined, true);
+        const written = await resultsFolder(workflow, writer, given, undefined, true);
         if (!written) return incompleteExit() ?? EXIT.setup;
         // A rerun that finishes an earlier relocation still names the folder the attempt had before it.
         const previous = !before.workspace
@@ -2606,9 +2781,7 @@ async function launchOnce(
           (!indexed || !(await recordAttempt(workflow, reader, written, signal)))
         ) {
           await ui.line(
-            'The run index still names the earlier folder. Run ' +
-              name +
-              ' sync --path <directory> --relocate again to finish the relocation.'
+            `The run index still names the earlier folder. Run ${name} ${retry()} again to finish the relocation.`
           );
           return incompleteExit() ?? EXIT.connectivity;
         }
@@ -2997,7 +3170,7 @@ async function launchOnce(
         });
       } catch (error) {
         if (!(error instanceof NoveltyIndexError)) throw error;
-        await ui.line(indexStopLine(error, name, retry()));
+        await ui.line(indexStopLine(error, name, retry(), slotOption));
         return EXIT.setup;
       }
     }
@@ -3027,11 +3200,13 @@ async function launchOnce(
           ? EXIT.ok
           : EXIT.setup;
       }
-      // The routes to check are those of the newest plan this machine holds: only a started attempt has
-      // one. Nothing of that attempt is touched; its plan is only read.
-      const known = (await localLaunchHistory(journal, account.accountId, account.claimedGuests)).findLast(
-        (value) => value.workflow
-      );
+      // A standalone check belongs to the default slot. A later numbered run may use other providers.
+      const plans = await localLaunchHistory(journal, account.accountId, account.claimedGuests);
+      const known = plans.findLast((value) => value.workflow && invocationSlot(value) === undefined);
+      if (!known && plans.some((value) => value.workflow)) {
+        await ui.line('There is no default-slot plan here. Numbered runs offer their own route check when they start.');
+        return EXIT.setup;
+      }
       if (!known) {
         await ui.line(
           `No attempt has been started from this machine, so the routes to check are not known yet. Start with ${name} go: the check is offered there before any model works.`
@@ -3074,18 +3249,16 @@ async function launchOnce(
       // invocation as the latest (its reply was lost), and one the service does not know stays unsent.
       // #156: an attempt adopted from the local-development profile is never resumed, nor taken for an unsent start.
       const invocations = wslResume?.invocations ?? ownInvocations(await journal.load(account.accountId));
-      const latest = wslResume
-        ? wslResume.latest
-        : (await service.call('latestWorkflow', {}, undefined, receipt, signal)).workflow;
+      const latest = wslResume ? wslResume.latest : (await latestForSlot(signal)).workflow;
       // A lost final reply can leave a locally active workflow. Reconciliation
       // of already finished research must never dispatch a provider.
       skipRefresh = !latest || ['closed', 'completed'].includes(latest.status) || !!wslResume?.retainedOnly;
       entry = latest ? (invocations.find((value) => value.invocationId === latest.invocationId) ?? null) : null;
-      // Only the newest local invocation can be a start that is still owed an answer.
-      const newest = invocations.at(-1);
+      // Only the newest local invocation in this slot can still be owed a start reply.
+      const newest = invocations.findLast((invocation) => invocationSlot(invocation) === slot);
       const unsent = newest && !newest.startRejected && !newest.workflow ? newest : null;
       const unacknowledged = (command: string) =>
-        `The last ${name} ${command} from this machine was never acknowledged, and another attempt is the account's latest. This command sent nothing for it; whether it ran cannot be told from this machine.`;
+        `The last ${name} ${command}${slotOption} from this machine was never acknowledged, and another attempt is the latest in ${slotLabel}. This command sent nothing for it; whether it ran cannot be told from this machine.`;
       if (
         !entry &&
         latest &&
@@ -3109,7 +3282,7 @@ async function launchOnce(
         // Started from another machine or state directory: this journal holds nothing that could continue
         // it, and an older local attempt is not reported in its place.
         await ui.line(
-          `The latest attempt on this account was not started from this machine's state, so ${name} resume cannot continue it here.`
+          `The latest attempt in ${slotLabel} was not started from this machine's state, so ${name} resume${slotOption} cannot continue it here.`
         );
       // A newer start of this machine that the service does not know is reported whatever else is resumed.
       if (unsent && unsent !== entry)
@@ -3119,13 +3292,14 @@ async function launchOnce(
               unacknowledged(commandWords(unsent.command))
             : // The service knows no attempt, or its latest is an older one of this machine: had this
               // request been accepted, it would be the latest.
-              `The last ${name} ${commandWords(unsent.command)} from this machine never reached the service. Nothing was started; run it again to start it.`
+              `The last ${name} ${commandWords(unsent.command)}${slotOption} from this machine never reached the service. Nothing was started; run it again to start it.`
         );
       // #57: on a host that cannot solve, running it again would be refused.
       if (unsent && unsent !== entry && !(latest && !entry) && !solveHost) await hostNeeds();
       if (!entry && (latest || unsent)) return latest ? EXIT.setup : EXIT.ok;
       if (!entry) {
-        if (solveHost) await ui.line(`Nothing to resume. Start with ${name} go`);
+        if (slot !== undefined) await ui.line(`Nothing to resume in ${slotLabel}.`);
+        else if (solveHost) await ui.line(`Nothing to resume. Start with ${name} go`);
         else {
           await ui.line('Nothing to resume.');
           await hostNeeds();
@@ -3217,7 +3391,7 @@ async function launchOnce(
         }
       }
       if (command.kind === 'run' && !handoff) {
-        const runAgain = `${name} run ${command.target}${command.fresh ? ' --fresh' : ''}${command.yes ? ' --yes' : ''}${ownProviders()}${command.hint ? ' with the same --hint/--hint-file options' : ''}`;
+        const runAgain = `${name} ${attemptRetry(command)}`;
         // go-v2.46: what a hint must not publish: every receipt, key and pending login kept on this machine, read when
         // the hint is screened. A store that cannot be read refuses the hint; an unhinted run does not read it.
         const screen = async (hint: RunHint) => {
@@ -3379,7 +3553,7 @@ async function launchOnce(
           if (answer !== true) {
             await ui.line(
               answer === null && !ui.interactive()
-                ? `Nothing was started. Run ${name} run ${command.target}${command.fresh ? ' --fresh' : ''} --yes${ownProviders()}${command.hint ? ' with the same --hint/--hint-file options' : ''} to start it anyway.`
+                ? `Nothing was started. Run ${name} ${attemptRetry(command, true)} to start it anyway.`
                 : 'Nothing was started.'
             );
             return EXIT.ok;
@@ -3560,6 +3734,7 @@ async function launchOnce(
                     ...base,
                     target: command.target,
                     fresh: command.fresh,
+                    ...(slot !== undefined && { slot }),
                     screenProvider: null,
                     ...(runHint && { hint: runHint }),
                   }
@@ -3567,15 +3742,12 @@ async function launchOnce(
       ) as LaunchInvocation['startRequest'];
       // #156 (B4): a `go --choose` owes its participant the Next question until it is answered, across a `resume` too.
       if (command.kind === 'go' && command.choose) entry.asksNext = true;
-      // The exact first request is journaled before it is sent: a lost reply is answered by replaying it.
-      await journal.create(account.accountId, entry);
     }
     const root = workRoot(context, account.accountId, entry.invocationId);
     // #164: one command at a time drives an attempt on this machine. A `resume` started while the command that began
     // (or resumed) it is still running would find that command's provider work unfinished and could only offer to
     // start it again; it stops here instead, before anything is reconciled or sent. A lock whose process has ended
     // is taken over.
-    const attemptLocks = path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'attempt-locks');
     try {
       releaseAttempt = await acquirePathLock(attemptLocks, path.join(attemptLocks, entry.invocationId));
     } catch (error) {
@@ -3586,6 +3758,40 @@ async function launchOnce(
           : `This attempt is still running in another ${name} command. Let it finish; it will tell you when to resume.`
       );
       return EXIT.setup;
+    }
+    if (command.kind !== 'resume') {
+      // Publish a GO or handoff destination while holding both locks. Once the folder lock is released,
+      // sync can see the journal entry and its live attempt lock even before the start reaches the service.
+      const folder = entry.destination;
+      let releaseFolder: (() => Promise<void>) | undefined;
+      if (folder) {
+        try {
+          releaseFolder = await acquirePathLock(resultsLocks, folder);
+        } catch (error) {
+          if (
+            !(error instanceof PathLockBusy) &&
+            !['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')
+          )
+            throw error;
+          await ui.line('The results folder is busy or its parent is unavailable. Nothing was started.');
+          return EXIT.setup;
+        }
+      }
+      try {
+        if (folder) {
+          const refused = await unusableResultsFolder(folder);
+          if (refused) {
+            await ui.line(refused);
+            await ui.path(folder);
+            await ui.line('Nothing was started. Choose another path.');
+            return EXIT.usage;
+          }
+        }
+        // The exact first request is journaled before it is sent: a lost reply is answered by replaying it.
+        await journal.create(account.accountId, entry);
+      } finally {
+        await releaseFolder?.();
+      }
     }
     const evidenceStore = invocationEvidence(account.accountId, entry.invocationId);
     const executionsRoot = path.join(root, 'executions');
@@ -3712,11 +3918,13 @@ async function launchOnce(
     if ((command.kind === 'go' || command.kind === 'run' || command.kind === 'target') && !endedAtStart) {
       const outcome = await offerRouteCheck(session, transfer, account.accountId, signal);
       if (outcome === 'failed' || outcome === 'stopped') {
-        await ui.line(
+        // Only the default slot can repeat its check as a standalone command.
+        const retryCheck = slotOption ? '' : `, or run ${name} check again first`;
+        const route =
           outcome === 'failed'
-            ? `The attempt has started and is paused; no model has worked on it. Fix the route, then run ${name} resume, or run ${name} check again first.`
-            : `The attempt has started and is paused; no model has worked on it. No route was found failing: the check did not finish. Run ${name} check again, or ${name} resume to continue without it.`
-        );
+            ? `Fix the route, then run ${name} resume${slotOption}${retryCheck}.`
+            : `No route was found failing: the check did not finish. Run ${slotOption ? '' : name + ' check again, or '}${name} resume${slotOption} to continue without it.`;
+        await ui.line(`The attempt has started and is paused; no model has worked on it. ${route}`);
         return EXIT.setup;
       }
     }
@@ -3855,7 +4063,7 @@ async function launchOnce(
                   .then(
                     () => null,
                     (error: unknown) =>
-                      `This machine could not save that your Claude plan can't use ${probedModelNames[refused.model] ?? refused.model} (${error instanceof PrivateStoreError ? error.reason : 'unknown'}). Run ${name} check before starting again, or the next run may be staged on it again.`
+                      `This machine could not save that your Claude plan can't use ${probedModelNames[refused.model] ?? refused.model} (${error instanceof PrivateStoreError ? error.reason : 'unknown'}). Run ${name} ${slotOption ? 'setup --recheck' : 'check'} before starting again, or the next run may be staged on it again.`
                   )
               );
             void present(event);
@@ -3985,7 +4193,7 @@ async function launchOnce(
             await settled;
             await showStatement().catch(() => {});
             await ui.line(
-              `Interrupted while waiting for the service. Finished provider work is saved on this machine. Run ${name} resume once the service is back: it delivers that work and continues, and nothing is redone or paid for twice.`
+              `Interrupted while waiting for the service. Finished provider work is saved on this machine. Run ${name} resume${slotOption} once the service is back: it delivers that work and continues, and nothing is redone or paid for twice.`
             );
             return EXIT.interrupted;
           }
@@ -3997,7 +4205,7 @@ async function launchOnce(
               const ref = stop.workflow.targetCard;
               summary({
                 ...startedParts(stop.workflow, ref ? await transfer.heldJson(ref, targetCardSchema) : null, []),
-                next: `${name} resume`,
+                next: `${name} resume${slotOption}`,
               });
             }
             throw back.error;
@@ -4486,7 +4694,7 @@ async function launchOnce(
               ? 'startRecritique'
               : 'startCollection';
     try {
-      const reply = await ui.request('Starting…', 'Started.', () =>
+      const reply = await ui.request('Starting…', slot === undefined ? 'Started.' : `Started in slot ${slot}.`, () =>
         session.service.call(operation, {}, request as never, session.receipt, signal)
       );
       await session.journal.update(session.accountId, session.invocationId, (value) => {
@@ -4516,14 +4724,25 @@ async function launchOnce(
       await session.journal.update(session.accountId, session.invocationId, (value) => {
         value.startRejected = true;
       });
+      const startSlot = 'slot' in request ? request.slot : undefined;
+      const startSlotOption = startSlot === undefined ? '' : ` --slot ${startSlot}`;
       const again = `${name} ${retry()}`;
       if (error.code === 'WORKFLOW_ACTIVE') {
         // U1b: the account's latest attempt, which `resume` would continue, says why it paused, in plain words,
         // with the same two ways on. A read that fails keeps the general wording.
-        const open = await session.service.call('latestWorkflow', {}, undefined, session.receipt, signal).then(
-          (reply) => reply.workflow,
-          () => null
-        );
+        const open = await session.service
+          .call(
+            'latestWorkflow',
+            {},
+            undefined,
+            session.receipt,
+            signal,
+            startSlot === undefined ? {} : { slot: String(startSlot) }
+          )
+          .then(
+            (reply) => reply.workflow,
+            () => null
+          );
         const why = open?.status === 'paused' ? pauseWords(open.pauseReason) : null;
         // R2: only when the account's latest workflow was read and has fully ended (its archive complete too) was a
         // re-critique refused because another workflow still owes this result's critique (the attempt's own, queued,
@@ -4541,8 +4760,8 @@ async function launchOnce(
         }
         await ui.line(
           why
-            ? `Another attempt is paused: ${why} Your work is saved: run ${name} resume to continue it, or ${name} close to end it.`
-            : `Another attempt is still open. Run ${name} resume to continue it or ${name} close to discard it.`
+            ? `Another attempt is paused: ${why} Your work is saved: run ${name} resume${startSlotOption} to continue it, or ${name} close${startSlotOption} to end it.`
+            : `Another attempt is still open. Run ${name} resume${startSlotOption} to continue it or ${name} close${startSlotOption} to discard it.`
         );
         return EXIT.setup;
       }
@@ -4870,16 +5089,16 @@ async function launchOnce(
     const later = async (what: string) => {
       await reportStarted();
       // #192 (W5): an answer only a person gives (continue an exhausted search, or settle uncertain work).
-      summary({ outcome: 'waiting_for_decision', next: `${name} resume` });
-      await ui.line(`${what} Run ${name} resume in an interactive terminal to decide.`);
+      summary({ outcome: 'waiting_for_decision', next: `${name} resume${slotOption}` });
+      await ui.line(`${what} Run ${name} resume${slotOption} in an interactive terminal to decide.`);
       return EXIT.ok;
     };
     const busy = async () => {
       await reportStarted();
       await ui.line(
-        `This work is active elsewhere (another run, or the target is held by another attempt). Try ${name} resume shortly.`
+        `This work is active elsewhere (another run, or the target is held by another attempt). Try ${name} resume${slotOption} shortly.`
       );
-      summary({ next: `${name} resume` });
+      summary({ next: `${name} resume${slotOption}` });
       return EXIT.setup;
     };
     if (!['finished', 'archive', 'interrupted', 'decision', 'decision_refused', 'switch'].includes(stop.kind))
@@ -4889,25 +5108,12 @@ async function launchOnce(
         await ui.line(
           stop.delivered ? 'Saved provider receipts were delivered.' : 'No saved provider receipt was delivered.'
         );
-        const sync = name + (solveHost || folderBlockedResume ? ' sync --path <directory>' : ' sync');
-        // A delivered receipt can end the attempt; it is then finished, not open.
-        if (['completed', 'closed'].includes(stop.workflow.status)) {
-          await ui.line('The attempt has ended. Run ' + sync + ' to write its results.');
-          summary({ next: solveHost || folderBlockedResume ? null : sync });
-          return EXIT.ok;
-        }
-        const left =
-          solveHost || folderBlockedResume
-            ? 'Use ' +
-              name +
-              ' sync --path <directory> to export available results to Linux, or ' +
-              name +
-              ' close to discard the open attempt.'
-            : // #57: nothing new runs on this host; its results and the attempt stay available.
-              'Use ' + name + ' sync to write available results, or ' + name + ' close to discard the open attempt.';
-        await ui.line(left);
-        summary({ message: left, next: solveHost || folderBlockedResume ? null : sync });
-        return EXIT.setup;
+        const ended = ['completed', 'closed'].includes(stop.workflow.status);
+        const exportToLinux = solveHost || folderBlockedResume;
+        const recovery = retainedOnlyRecovery(name, slotOption, ended, exportToLinux, stop.workflow.id);
+        await ui.line(recovery.line);
+        summary({ ...(ended ? {} : { message: recovery.line }), next: recovery.next });
+        return ended ? EXIT.ok : EXIT.setup;
       }
       case 'finished': {
         const next = await results(stop.workflow, { session: decide.session, transfer, signal }, wrapUp);
@@ -4968,7 +5174,9 @@ async function launchOnce(
         ];
         // U1b (go-v2.33): the plain case, a paused attempt with everything delivered, is one line.
         if (!kept.length && stop.confirmed && at.status === 'paused' && !at.lease) {
-          await ui.line(`Stopped. Your work is saved: run ${name} resume to continue, or ${name} close to end it.`);
+          await ui.line(
+            `Stopped. Your work is saved: run ${name} resume${slotOption} to continue, or ${name} close${slotOption} to end it.`
+          );
           return EXIT.interrupted;
         }
         await ui.line(
@@ -4976,7 +5184,7 @@ async function launchOnce(
             'Interrupted.',
             ...(kept.length ? kept : ['Completed work was delivered.']),
             state,
-            `Run ${name} resume to continue.`,
+            `Run ${name} resume${slotOption} to continue.`,
           ].join(' ')
         );
         return EXIT.interrupted;
@@ -4984,16 +5192,16 @@ async function launchOnce(
       case 'lease':
         if (stop.end.reason === 'authentication') {
           // The session ended; a provider that was running finished, and its output is retained.
-          const ended = `Your sign-in ended. Finished provider work is saved on this machine. Run ${name} login, then ${name} resume: it delivers that work and continues, and nothing is redone or paid for twice.`;
+          const ended = `Your sign-in ended. Finished provider work is saved on this machine. Run ${name} login, then ${name} resume${slotOption}: it delivers that work and continues, and nothing is redone or paid for twice.`;
           await ui.line(ended);
           summary({ message: ended, next: `${name} login` });
           return EXIT.setup;
         }
         const lost = heldElsewhere(stop.workflow, decide.session.workerId)
-          ? `This attempt is now held by another ${name} command, which carries it on. Finished provider work from this one is saved on this machine; once the other command ends, run ${name} resume to deliver it.`
-          : `${waited ? 'The service is still not answering.' : stop.end.reason === 'unreachable' ? 'Lost contact with the service.' : 'The service no longer holds this attempt for this command.'} Finished provider work is saved on this machine. Run ${name} resume${stop.end.reason === 'unreachable' ? ' once it is back' : ''}: it delivers that work and continues, and nothing is redone or paid for twice.`;
+          ? `This attempt is now held by another ${name} command, which carries it on. Finished provider work from this one is saved on this machine; once the other command ends, run ${name} resume${slotOption} to deliver it.`
+          : `${waited ? 'The service is still not answering.' : stop.end.reason === 'unreachable' ? 'Lost contact with the service.' : 'The service no longer holds this attempt for this command.'} Finished provider work is saved on this machine. Run ${name} resume${slotOption}${stop.end.reason === 'unreachable' ? ' once it is back' : ''}: it delivers that work and continues, and nothing is redone or paid for twice.`;
         await ui.line(lost);
-        summary({ message: lost, next: `${name} resume` });
+        summary({ message: lost, next: `${name} resume${slotOption}` });
         return EXIT.connectivity;
       case 'busy':
         if (stop.refused)
@@ -5003,23 +5211,23 @@ async function launchOnce(
         return busy();
       case 'archive': {
         await results(stop.workflow, { session: decide.session, transfer, signal });
-        const undelivered = `Some retained evidence is still undelivered. Restore any unreadable retained files, then run ${name} resume where the original uploads are held.`;
+        const undelivered = `Some retained evidence is still undelivered. Restore any unreadable retained files, then run ${name} resume${slotOption} where the original uploads are held.`;
         await ui.line(undelivered);
         // #192 (W5): delivering the evidence comes before anything the end card suggests.
-        summary({ message: undelivered, next: `${name} resume` });
+        summary({ message: undelivered, next: `${name} resume${slotOption}` });
         return EXIT.setup;
       }
       case 'waiting':
-        await ui.line(`Nothing is runnable here and the service has not moved. Run ${name} resume later.`);
+        await ui.line(`Nothing is runnable here and the service has not moved. Run ${name} resume${slotOption} later.`);
         // #192 (W5): the attempt is still open, however the command exits.
-        summary({ outcome: 'open', next: `${name} resume` });
+        summary({ outcome: 'open', next: `${name} resume${slotOption}` });
         return EXIT.ok;
       case 'usage_exhausted':
       case 'usage_wait': {
         // A simultaneous time limit gets an extra session on the same resume. Do not repeat the command per lane.
         const rows =
           stop.kind === 'usage_wait'
-            ? [usageWaitLine(stop.waiting, name, Date.now())]
+            ? [usageWaitLine(stop.waiting, name, Date.now(), undefined, slotOption)]
             : [
                 ...stop.stops.map((usage) => usageStopLine(usage)),
                 ...(stop.time ?? []).map(
@@ -5028,34 +5236,34 @@ async function launchOnce(
                 ),
               ];
         await ui.card({ compact: true, title: 'Paused · Work saved', tone: 'warning', rows });
-        summary({ outcome: 'open', next: `${name} resume` });
+        summary({ outcome: 'open', next: `${name} resume${slotOption}` });
         await ui.outro({
           label:
             stop.kind === 'usage_exhausted' && stop.stops.some((usage) => usage.mode === 'api_key')
               ? 'Continue when all providers have access again'
               : 'Continue after the usage limit resets',
-          command: `${name} resume`,
+          command: `${name} resume${slotOption}`,
         });
         return stop.kind === 'usage_wait' ? EXIT.ok : EXIT.setup;
       }
       case 'time_limit':
         // U1b (go-v2.33): another session is held for `resume`; what the stopped one kept is carried into it.
-        for (const limit of stop.stops) await ui.line(timeLimitLine(limit, name), Number.MAX_SAFE_INTEGER);
-        summary({ outcome: 'open', next: `${name} resume` });
+        for (const limit of stop.stops) await ui.line(timeLimitLine(limit, name, slotOption), Number.MAX_SAFE_INTEGER);
+        summary({ outcome: 'open', next: `${name} resume${slotOption}` });
         return EXIT.setup;
       case 'limit_paused':
         // #164: what was kept is delivered; the limit reached before the service went away is the participant's.
         await ui.line(
-          `This attempt paused while the service was away: ${pauseWords(stop.reason)} Your work is saved: run ${name} resume to continue.`,
+          `This attempt paused while the service was away: ${pauseWords(stop.reason)} Your work is saved: run ${name} resume${slotOption} to continue.`,
           Number.MAX_SAFE_INTEGER
         );
-        summary({ outcome: 'open', next: `${name} resume` });
+        summary({ outcome: 'open', next: `${name} resume${slotOption}` });
         return EXIT.setup;
       case 'blocked': {
-        const blocked = `A task cannot continue on this machine (${stop.detail ?? stop.reason}). Fix it, then run ${name} resume`;
+        const blocked = `A task cannot continue on this machine (${stop.detail ?? stop.reason}). Fix it, then run ${name} resume${slotOption}`;
         await ui.line(blocked);
         // #192 (W5): the attempt was started and stays open; the summary says what to fix.
-        summary({ outcome: 'open', message: blocked, next: `${name} resume` });
+        summary({ outcome: 'open', message: blocked, next: `${name} resume${slotOption}` });
         return EXIT.setup;
       }
       case 'decision_refused':
@@ -5065,9 +5273,11 @@ async function launchOnce(
         // #157: nothing after the ranking was dispatched. The attempt is closed, and the command goes on with the chosen one.
         const screen = nextUp(stop.workflow)?.task;
         if (!screen) {
-          await ui.line(`The attempt moved on before it could be closed. Run ${name} resume to continue it.`);
+          await ui.line(
+            `The attempt moved on before it could be closed. Run ${name} resume${slotOption} to continue it.`
+          );
           await reportStarted();
-          summary({ next: `${name} resume` });
+          summary({ next: `${name} resume${slotOption}` });
           return EXIT.setup;
         }
         // #156 (B4): the choice is saved before the close is sent: had its reply been lost, `resume` still names it.
@@ -5091,10 +5301,10 @@ async function launchOnce(
           // Not closed: the choice no longer stands, so `resume` continues the GO itself.
           await decide.session.note({ switchTo: undefined }).catch(() => {});
           await ui.line(
-            `The attempt moved on before it could be closed, so CH-${target} was not started. Run ${name} resume to continue it.`
+            `The attempt moved on before it could be closed, so CH-${target} was not started. Run ${name} resume${slotOption} to continue it.`
           );
           await reportStarted();
-          summary({ next: `${name} resume` });
+          summary({ next: `${name} resume${slotOption}` });
           return EXIT.setup;
         }
         const closedEntry = await decide.session.entry();
@@ -5247,7 +5457,7 @@ async function launchOnce(
         : null;
     if (waiting)
       await ui.line(
-        `Continuing would start work before your ${providerNames[waiting.provider] ?? waiting.provider} usage limit resets (${resetTime(waiting.resetsAt)}): run ${name} resume then to continue, or ${name} resume --now to continue sooner.`
+        `Continuing would start work before your ${providerNames[waiting.provider] ?? waiting.provider} usage limit resets (${resetTime(waiting.resetsAt)}): run ${name} resume${slotOption} then to continue, or ${name} resume${slotOption} --now to continue sooner.`
       );
     const replaceable = waiting ? false : supported;
     // reconcile_or_close: a provider call whose outcome is unknown and for which nothing is retained here.
@@ -5293,7 +5503,7 @@ async function launchOnce(
     if (!choice || !first) {
       if (!ui.interactive()) return later('The attempt is waiting for your decision.');
       await ui.line(
-        `Nothing was changed. Once the original work has finished, or if it is not running anywhere, run ${name} resume again to decide.`
+        `Nothing was changed. Once the original work has finished, or if it is not running anywhere, run ${name} resume${slotOption} again to decide.`
       );
       return EXIT.ok;
     }
@@ -5675,13 +5885,15 @@ async function launchOnce(
     // not offered and the attempt is not paused for it.
     if (checkLimit(context.env) === 'invalid') {
       await ui.line(
-        `COLDHARVEST_CHECK_LIMIT_USD is not an amount in dollars (for example 2.50), so the route check is not offered here. ${name} check runs it once the value is corrected.`
+        `COLDHARVEST_CHECK_LIMIT_USD is not an amount in dollars (for example 2.50), so the route check is not offered here.${slotOption ? '' : ' ' + name + ' check runs it once the value is corrected.'}`
       );
       return 'declined';
     }
     const run = await prompts.routeCheck(signal);
     if (!run) {
-      await ui.line(`The route check was not run. ${name} check runs it at any time.`);
+      await ui.line(
+        slotOption ? 'The route check was not run.' : `The route check was not run. ${name} check runs it at any time.`
+      );
       return 'declined';
     }
     // The check takes minutes and this worker would not be heartbeating: the lease is given back first, and
@@ -5842,28 +6054,44 @@ async function launchOnce(
    */
   const resultsFolder = async (
     workflow: LaunchWorkflow,
-    at: { session: LaunchSession; transfer: LaunchTransfer; signal: AbortSignal },
+    at: {
+      session: LaunchSession;
+      transfer: LaunchTransfer;
+      signal: AbortSignal;
+      canClaim?: (folder: string) => Promise<boolean>;
+    },
     given: string | null,
     // #92 B2: an attempt's own end shows the folder in its results card instead of these lines.
     shown?: (written: { path: string; written: number; kept: number; conflicts: readonly string[] }) => void,
     // #106: `given` becomes the attempt's own results folder once it is written.
     relocate = false
   ): Promise<string | null> => {
+    // A sync, verification or novelty refresh can select a numbered attempt by its record.
+    // Until we know which one it is, avoid suggesting a command that selects the default.
+    let defaultSlot = false;
     try {
       if (!workflow.runId || !workflow.targetCard) throw new ResultsFolderError('no_run');
       const entry = await at.session.entry();
+      defaultSlot =
+        slot === undefined && invocationSlot(entry) === undefined && !(command.kind === 'sync' && command.attemptId);
       const retainedPath = given ?? savedFolder(entry);
       const card = await at.transfer.json(workflow.targetCard, targetCardSchema, at.signal);
       const destination =
         retainedPath ?? (entry.cwd ? path.join(entry.cwd, resultsFolderName(card.targetNo, workflow.runId)) : null);
       if (!destination) {
         await ui.line(
-          `This attempt's directory is not known. Run ${name} sync --path <directory> to write its results folder.`
+          !defaultSlot
+            ? `This attempt's directory is not known. Run ${exportAttempt(name, workflow.id)} to write its results folder.`
+            : `This attempt's directory is not known. Run ${name} sync --path <directory> to write its results folder.`
         );
         return null;
       }
       if (!(await resultsPathAllowed(destination))) {
-        await ui.line('Choose a Linux directory with ' + name + ' sync --path <directory>');
+        await ui.line(
+          !defaultSlot
+            ? `Choose a Linux directory with ${exportAttempt(name, workflow.id)}`
+            : 'Choose a Linux directory with ' + name + ' sync --path <directory>'
+        );
         return null;
       }
       // go-v2.52: a sign-in from before then is not handed every stored Lean check, so its exports are kept as written.
@@ -5874,7 +6102,7 @@ async function launchOnce(
         workflow,
         destination,
         verificationHistory: !signedIn || supportsFidelityLabel(signedIn.sessionRevision ?? null),
-        lockRoot: path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'results-locks'),
+        lockRoot: resultsLocks,
         noveltyRoot: path.join(
           path.dirname(launchJournalRoot(context.env, context.profile)),
           'novelty-checks',
@@ -5918,12 +6146,20 @@ async function launchOnce(
         error instanceof ResultsFolderError
           ? error.message
           : `it could not be written (${sanitizeTerminalText(error instanceof Error ? error.message : String(error), { maxLength: 200 })}).`;
-      // A path that cannot hold the folder fails the same way again: only another path helps.
-      const where =
-        error instanceof ResultsFolderError && !['no_run', 'busy', 'stale'].includes(error.reason)
-          ? `Run ${name} sync --path <directory> to write it elsewhere.`
-          : `Run ${name} sync to write it.`;
-      await ui.line(`The results folder was not written: ${reason} ${where}`);
+      if (error instanceof ResultsFolderError && error.reason === 'reserved') {
+        await ui.line(error.message);
+        return null;
+      }
+      const needsNewFolder = error instanceof ResultsFolderError && !['no_run', 'busy', 'stale'].includes(error.reason);
+      let advice = '';
+      if (!needsNewFolder && command.kind === 'sync' && command.path !== null)
+        advice = ` Run ${name} ${syncRetry(command)} to retry this folder.`;
+      else if (defaultSlot)
+        advice = needsNewFolder
+          ? ` Run ${name} sync --path <directory> to write it elsewhere.`
+          : ` Run ${name} sync to write it.`;
+      else if (workflow.runId) advice = ` Run ${exportAttempt(name, workflow.id)} to write it elsewhere.`;
+      await ui.line(`The results folder was not written: ${reason}${advice}`);
       return null;
     }
   };
@@ -5951,7 +6187,11 @@ async function launchOnce(
       // A go that never selected a target has no attempt to index.
       if (error instanceof LaunchServiceError && error.code === 'NOT_FOUND' && error.operation === 'readNoveltyAttempt')
         return null;
-      await ui.line(`The run index could not be updated (${indexProblem(error)}). Run ${name} sync to rebuild it.`);
+      const advice =
+        slotOption || (command.kind === 'sync' && command.path !== null)
+          ? 'The attempt is saved on the service.'
+          : `Run ${name} sync to rebuild it.`;
+      await ui.line(`The run index could not be updated (${indexProblem(error)}). ${advice}`);
       return null;
     }
   };
@@ -6038,7 +6278,7 @@ async function launchOnce(
         (workflow.command === 'go' || workflow.command === 'run') &&
         continueTarget &&
         headlinePartial(workflow.results)
-          ? continuationStep(name, continueTarget + keepProviders('run', used))
+          ? continuationStep(name, continueTarget + slotOption + keepProviders('run', used))
           : null;
       return runAction(name, selector, guestResearch, continuation, keepProviders('novelty', used));
     };
@@ -6381,7 +6621,7 @@ async function launchOnce(
     ) {
       await ui.line(
         attempted
-          ? `Cancelled. No new provider work will start. Run ${name} resume to reconcile retained work.`
+          ? `Cancelled. No new provider work will start. Run ${name} resume${slotOption} to reconcile retained work.`
           : command.kind === 'verify'
             ? // #164: a cancelled check keeps its saved phases; the same command continues it.
               `Cancelled. No further requests were made. Run ${name} ${retry()} again to continue a saved check.`
@@ -6394,7 +6634,9 @@ async function launchOnce(
         command.kind === 'close' &&
         ['NOT_LATEST', 'LEASE_LOST', 'REVISION_CONFLICT', 'CONTENT_CONFLICT', 'INVALID_TRANSITION'].includes(error.code)
       ) {
-        await ui.line('The attempt changed before closure. Run ' + name + ' close again to review its current state.');
+        await ui.line(
+          `The attempt changed before closure. Run ${name} close${slotOption} again to review its current state.`
+        );
         return EXIT.setup;
       }
       if (signingIn && error.code === 'WORKFLOW_ACTIVE') return EXIT.setup;
@@ -6409,7 +6651,7 @@ async function launchOnce(
       if (['AUTH_EXPIRED', 'AUTH_REVOKED', 'AUTH_REQUIRED'].includes(error.code)) {
         if (attempted) {
           await ui.line('Your session has ended. Retained work is kept.');
-          await ui.line(`Run ${name} login, then ${name} resume`);
+          await ui.line(`Run ${name} login, then ${name} resume${slotOption}`);
         } else
           await ui.line(
             `Run ${name} login to begin. The service rejected this ${releaseBuild ? '' : 'development '}session; retained work is kept.`
@@ -6420,7 +6662,8 @@ async function launchOnce(
       const down = maintenanceRefusal(error);
       if (down) {
         await ui.line(down);
-        if (attempted) await ui.line(`Retained work is kept. Run ${name} resume to continue it after maintenance.`);
+        if (attempted)
+          await ui.line(`Retained work is kept. Run ${name} resume${slotOption} to continue it after maintenance.`);
         return EXIT.connectivity;
       }
       // C2: the service's own words come first whenever it sent some; this client's text stands in only without them.
@@ -6450,7 +6693,7 @@ async function launchOnce(
                     ? `${said} (${error.code})`
                     : `${releaseBuild ? 'Service' : 'Local service'} error: ${error.code}.`))
       );
-      if (attempted) await ui.line(`Retained work is kept. Run ${name} resume to reconcile it.`);
+      if (attempted) await ui.line(`Retained work is kept. Run ${name} resume${slotOption} to reconcile it.`);
       if (command.kind === 'verify')
         await ui.line(`Run ${name} ${retry()} again to reconcile saved verification work.`);
       return EXIT.connectivity;
@@ -6472,13 +6715,13 @@ async function launchOnce(
         );
       else
         await ui.line(
-          `${releaseBuild ? 'When ColdHarvest is reachable again,' : 'Start the local backend, then'} ${attempted ? `run ${name} resume to reconcile retained work` : `retry ${name} ${retry()}`}. ${automaticRetryWords(error)}`
+          `${releaseBuild ? 'When ColdHarvest is reachable again,' : 'Start the local backend, then'} ${attempted ? `run ${name} resume${slotOption} to reconcile retained work` : `retry ${name} ${retry()}`}. ${automaticRetryWords(error)}`
         );
       return EXIT.connectivity;
     }
     // #164: the run index's stop ends with what to do: wait for the other command, or repair it.
     if (error instanceof NoveltyIndexError) {
-      await ui.line(indexStopLine(error, name, retry()));
+      await ui.line(indexStopLine(error, name, retry(), slotOption));
       return EXIT.setup;
     }
     if (error instanceof LaunchJournalError || error instanceof PrivateStoreError) {
@@ -6499,7 +6742,7 @@ async function launchOnce(
         await ui.path(`${file}.<UUID>.tmp`, 'Staged journal files:');
         await ui.line(
           busyJournal
-            ? busyJournalStep(name, attempted, handoff?.run)
+            ? busyJournalStep(name, attempted, handoff?.run, slotOption)
             : 'Follow the journal recovery procedure in docs/local-research-development.md. Preserve the journal, staged files and private evidence; never remove a live writer’s lock or repeat an uncertain provider call.'
         );
       }
@@ -6511,7 +6754,7 @@ async function launchOnce(
     // Its cause is named (a full disk is not a client defect), as text only: no stack, nothing unprintable.
     if (error instanceof Error && error.message)
       await ui.line(`Cause: ${sanitizeTerminalText(error.message, { maxLength: 500 })}`);
-    if (attempted) await ui.line(`Retained work is kept. Run ${name} resume to reconcile it.`);
+    if (attempted) await ui.line(`Retained work is kept. Run ${name} resume${slotOption} to reconcile it.`);
     return EXIT.internal;
   } finally {
     await releaseAttempt?.().catch(() => {});

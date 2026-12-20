@@ -43,6 +43,7 @@ import { gitEnvironment } from '../../src/launch/publish/github.ts';
 import { publicationDocuments } from '../../src/launch/publish/package.ts';
 import { matchesVerificationPins } from '../../src/launch/verification-inputs.ts';
 import { verificationSha256 } from '../../src/launch/verification-snapshot.ts';
+import { resultsFolderName, resultsFolderWorkflow } from '../../src/launch/results.ts';
 import { acquirePathLock } from '../../src/persistence/path-lock.ts';
 import { runIndexRoot } from '../../src/persistence/run-index-file.ts';
 import { NoveltyIndex, noveltyIndexFile } from '../../src/launch/novelty-index.ts';
@@ -3808,6 +3809,165 @@ test('installed run completes an imported legacy target without changing its sou
         assert.deepEqual(await sourceSnapshot(), original);
       },
     }
+  );
+});
+
+test('installed numbered recovery keeps its folder, bypasses guest setup and never probes a sibling plan', {
+  timeout: 180000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const guest = await recoveryClient(f, undefined, 0, true, false, '-bare', false, true);
+      const args = ['run', 'CH-1', '--fresh', '--provider', 'openai', '--slot', '2'];
+      assert.match(await guest.run(args, { code: EXIT.setup }), /Sign in to the owner account/);
+      assert.equal(await new LaunchAccounts(launchAccountFile(guest.env)).guestState(), null);
+      assert.deepEqual(await guest.audits(), []);
+
+      const permission = { participantId: f.account.participant.id, maxSlots: 2 };
+      f.store.access = { prelaunch: false, signupsPaused: false, parallelRunOwner: permission };
+      await f.restart();
+      const fixture = f.server.launchFixtures();
+      await f.server.launchTransaction(f.store, async (session: unknown) => {
+        await f.server.insertLaunch(f.store, 'targets', fixture.targets, session);
+        await f.server.insertLaunch(f.store, 'target_versions', fixture.target_versions, session);
+      });
+      const client = await recoveryClient(f);
+      const output = await client.run(args);
+      assert.match(output, /Started in slot 2/);
+      assert.doesNotMatch(output, /ch check runs it/);
+      const [entry] = await client.invocations();
+      assert.equal(entry!.workflow!.archive, 'complete');
+      const folder = entry!.workspace!.path;
+      const before = await client.audits();
+      permission.maxSlots = 1;
+      assert.match(await client.run(['close', '--slot', '2']), /no open attempt in slot 2/);
+      const empty = await client.run(['resume', '--slot', '3']);
+      assert.match(empty, /Nothing to resume in slot 3/);
+      assert.doesNotMatch(empty, /Start with .* go/);
+      assert.match(await client.run(['check'], { code: EXIT.setup }), /no default-slot plan/);
+      const statement = path.join(folder, 'target.md');
+      const original = await fs.readFile(statement);
+      await fs.unlink(statement);
+      await client.run(['sync']);
+      await assert.rejects(fs.access(statement), { code: 'ENOENT' });
+      const locks = path.join(path.dirname(launchJournalRoot(client.env)), 'results-locks');
+      const release = await acquirePathLock(locks, folder);
+      const restore = ['sync', '--path', folder];
+      try {
+        const busy = await client.run(restore, { code: EXIT.setup });
+        assert.match(busy, /Another command is writing this results folder/);
+        assert.match(busy, /sync --path /);
+        assert.doesNotMatch(busy, /\bch sync\b(?! --path )/);
+      } finally {
+        await release();
+      }
+      await client.run(restore);
+      assert.deepEqual(await fs.readFile(statement), original);
+      assert.deepEqual(await client.audits(), before);
+    },
+    { wallClock: true, inventory: 0 }
+  );
+});
+
+test('installed numbered recovery exports a failed first write after slot reuse, with no fallback', {
+  timeout: 180000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const parallelRunOwner = { participantId: f.account.participant.id, maxSlots: 2 };
+      f.store.access = { prelaunch: false, signupsPaused: false, parallelRunOwner };
+      await f.restart();
+      const fixture = f.server.launchFixtures();
+      await f.server.launchTransaction(f.store, async (session: unknown) => {
+        await f.server.insertLaunch(f.store, 'targets', fixture.targets, session);
+        await f.server.insertLaunch(f.store, 'target_versions', fixture.target_versions, session);
+      });
+      const client = await recoveryClient(f);
+      const args = ['run', 'CH-1', '--fresh', '--provider', 'openai', '--slot', '2', '--yes'];
+      const failed = await client.run(args, {
+        during: async (_child, signal) => {
+          while (!signal.aborted) {
+            const run = await f.collection('runs').findOne({});
+            if (run) {
+              // The attempt has started. Block just its first export and damage the index before the final update.
+              await fs.writeFile(path.join(client.cwd, resultsFolderName(1, run._id)), 'occupied', { flag: 'wx' });
+              await fs.appendFile(noveltyIndexFile(client.env), 'damaged index row\n', { mode: 0o600 });
+              return;
+            }
+            await delay(20, undefined, { signal });
+          }
+        },
+      });
+      const [first] = await client.invocations();
+      const id = first!.workflow!.id;
+      assert.equal(first!.workflow!.archive, 'complete');
+      assert.equal(first!.workspace, null);
+      assert.equal(first!.destination, null);
+      assert.ok(failed.includes('sync --path <directory> --attempt ' + id), failed);
+      assert.match(failed, /index could not be updated .*cannot be read/);
+      assert.doesNotMatch(failed, /\bsync\b(?! --path )/i);
+      await client.run(['sync']);
+      await client.run(args);
+      const second = (await client.invocations()).at(-1)!;
+      const sibling = second.workspace!.path;
+      assert.notEqual(second.workflow!.id, id);
+      const before = await client.audits();
+      const copy = path.join(client.cwd, 'old results');
+      const sync = (folder: string, attempt: string) => ['sync', '--path', folder, '--attempt', attempt];
+      assert.match(await client.run(sync(copy, randomUUID()), { code: EXIT.setup }), /from this account/);
+      await assert.rejects(fs.access(copy), { code: 'ENOENT' });
+      assert.match(await client.run(sync(sibling, id), { code: EXIT.setup }), /different attempt/);
+      // A real run still owns its recorded location even if the folder and its manifest disappear.
+      await fs.rename(sibling, sibling + '.away');
+      assert.match(await client.run(sync(sibling, id), { code: EXIT.setup }), /different attempt/);
+      await assert.rejects(fs.access(sibling), { code: 'ENOENT' });
+      // A parent symlink names the same missing folder, both with an exact selector and without one.
+      const alias = path.join(f.scratch, 'parent\talias');
+      await fs.symlink(path.dirname(sibling), alias, 'dir');
+      const aliasFolder = path.join(alias, path.basename(sibling));
+      // The neighboring folder tells us how this volume treats case while the destination is absent.
+      const upper = path.join(alias, path.basename(sibling).toUpperCase());
+      assert.notEqual(upper, aliasFolder);
+      if (
+        await fs.stat(sibling + '.AWAY').then(
+          () => true,
+          (error) => {
+            assert.equal(error.code, 'ENOENT');
+            return false;
+          }
+        )
+      ) {
+        assert.match(await client.run(sync(upper, id), { code: EXIT.setup }), /different attempt/);
+      } else {
+        await client.run(sync(upper, id));
+        assert.equal(await resultsFolderWorkflow(upper), id);
+      }
+      await assert.rejects(fs.access(sibling), { code: 'ENOENT' });
+      assert.match(await client.run(sync(aliasFolder, id), { code: EXIT.setup }), /different attempt/);
+      await assert.rejects(fs.access(sibling), { code: 'ENOENT' });
+      await client.run(['sync', '--path', aliasFolder]);
+      assert.equal(await resultsFolderWorkflow(sibling), second.workflow!.id);
+      // A busy retry must not change the tab in the alias to a space and select another directory.
+      const locks = path.join(path.dirname(launchJournalRoot(client.env)), 'results-locks');
+      const release = await acquirePathLock(locks, sibling);
+      try {
+        const busy = await client.run(['sync', '--path', aliasFolder], { code: EXIT.setup });
+        assert.match(busy, /sync --path <recorded-directory> to retry this folder/);
+        assert.doesNotMatch(busy, /parent alias/);
+      } finally {
+        await release();
+      }
+      await client.run(sync(copy, id));
+      assert.equal(await resultsFolderWorkflow(copy), id);
+      assert.equal((await client.invocations())[0]!.workspace, null);
+      await client.run([...sync(copy, id), '--relocate']);
+      assert.equal((await client.invocations())[0]!.workspace!.path, copy);
+      assert.equal(await resultsFolderWorkflow(sibling), second.workflow!.id);
+      assert.deepEqual(await client.audits(), before);
+    },
+    { wallClock: true, inventory: 0 }
   );
 });
 

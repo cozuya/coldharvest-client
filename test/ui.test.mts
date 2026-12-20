@@ -159,9 +159,12 @@ test('help lists accurate syntax and separate alias commands', () => {
     '                       --doi adds a paper for review. Its identifier becomes public.',
     '  verify [CH-number, attempt ID or prefix] [--formalizer openai|anthropic] [--yes]',
     '  verify <run number or result ID> [--formalizer openai|anthropic] [--yes]',
-    '  sync [--path <directory>] [--relocate]',
-    '  resume [--now]       Reconcile and continue only this account’s latest invocation.',
+    '  sync [--path <directory> [--attempt <ID>]] [--relocate]',
+    '  close [--slot N]     Discard the latest open attempt in the named or default slot after confirmation.',
+    '  resume [--now] [--slot N]',
+    '                       Continue the latest invocation in the named or default slot.',
     '                       After a usage limit it waits for the reset; --now tries sooner.',
+    '  check                Run one small task per subscription route in the latest default-slot plan',
   ])
     assert(r.stdout.split('\n').includes(line), line);
   // HW-C (go-v2.39): `run` is open to every participant and listed; `target` stays admin-only and unlisted.

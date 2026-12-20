@@ -1,6 +1,6 @@
 // Command-line parsing only: no terminal, filesystem, or network access happens here.
 import { parseProblemRef, transportLimits, type problemRefSchema } from '@coldharvest/contracts/go-v1';
-import { idSchema, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
+import { idSchema, maxRunSlot, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
 import { isVerificationPrefix } from './launch/verification-selector.ts';
 import { displayToken } from './text.ts';
@@ -48,6 +48,7 @@ export type Command =
       readonly kind: 'run';
       readonly problem: ProblemRef;
       readonly fresh: boolean;
+      readonly slot?: number;
       /** Answers Yes to "Run anyway?" after the preview's warnings, as a terminal would be asked. */
       readonly yes?: true;
       // go-v2.46: a human hint given on the command line, published with the run (text, a file path, or both).
@@ -58,8 +59,8 @@ export type Command =
   // go-v1.7: describe a problem in your own words; the text comes only from the interactive editor.
   | { readonly kind: 'target' }
   /** U1c: `--now` resumes a usage pause before the provider's stated reset. */
-  | { readonly kind: 'resume'; readonly now?: true }
-  | { readonly kind: 'close' }
+  | { readonly kind: 'resume'; readonly now?: true; readonly slot?: number }
+  | { readonly kind: 'close'; readonly slot?: number }
   // #57 R7c: runs a trivial task on each subscription route of the latest plan. It calls the providers.
   | { readonly kind: 'helpers'; readonly subfield?: string }
   | { readonly kind: 'check'; readonly novelty?: true; readonly verify?: true; readonly publish?: true }
@@ -88,7 +89,7 @@ export type Command =
       readonly formalizer?: CommandProvider;
     }
   // #67 H03: writes, or rebuilds, the latest attempt's results folder from the service's public artifacts.
-  | { readonly kind: 'sync'; readonly path: string | null; readonly relocate?: true }
+  | { readonly kind: 'sync'; readonly path: string | null; readonly attemptId?: string; readonly relocate?: true }
   | { readonly kind: 'seed'; readonly count: number }
   // R2 (go-v2.36): hidden `admin recritique <result revision ID>`, one more critique of a stored result.
   | { readonly kind: 'recritique'; readonly resultRevisionId: string }
@@ -139,6 +140,8 @@ interface Operands {
   readonly recheck: boolean;
   readonly choose: boolean;
   readonly now: boolean;
+  readonly slot?: number;
+  readonly attemptId?: string;
   readonly json: boolean;
   readonly acceptTerms: boolean;
   readonly noWait: boolean;
@@ -184,6 +187,8 @@ function operands(
   let recheck = false;
   let choose = false;
   let now = false;
+  let slot: number | undefined;
+  let attemptId: string | undefined;
   let json = false;
   let acceptTerms = false;
   let noWait = false;
@@ -271,12 +276,26 @@ function operands(
     } else if (command === 'go' && arg === '--choose') {
       if (choose) return 'The go command accepts --choose only once.';
       choose = true;
+    } else if (
+      (command === 'run' || command === 'resume' || command === 'close') &&
+      (arg === '--slot' || arg.startsWith('--slot='))
+    ) {
+      if (slot !== undefined) return `The ${command} command accepts --slot only once.`;
+      const value = arg === '--slot' ? args[++i] : arg.slice('--slot='.length);
+      if (!value || !/^[1-9][0-9]?$/.test(value) || Number(value) < 2 || Number(value) > maxRunSlot)
+        return `--slot needs an integer from 2 to ${maxRunSlot}. Omit it for the default slot.`;
+      slot = Number(value);
     } else if (command === 'resume' && arg === '--now') {
       if (now) return 'The resume command accepts --now only once.';
       now = true;
     } else if (command === 'setup' && arg === '--recheck') {
       if (recheck) return 'The setup command accepts --recheck only once.';
       recheck = true;
+    } else if (command === 'sync' && (arg === '--attempt' || arg.startsWith('--attempt='))) {
+      if (attemptId !== undefined) return 'The sync command accepts --attempt only once.';
+      const parsed = idSchema.safeParse(arg === '--attempt' ? args[++i] : arg.slice('--attempt='.length));
+      if (!parsed.success) return 'sync --attempt needs a full attempt ID.';
+      attemptId = parsed.data;
     } else if (command === 'sync' && arg === '--relocate') {
       if (relocate) return 'The sync command accepts --relocate only once.';
       relocate = true;
@@ -317,7 +336,8 @@ function operands(
     } else if (acceptsPath && (arg === '--path' || arg.startsWith('--path='))) {
       if (path !== null) return `\`${command}\` accepts --path only once.`;
       const value = arg === '--path' ? args[++i] : arg.slice('--path='.length);
-      if (value === undefined) return `\`${command} --path\` needs a directory.`;
+      if (value === undefined || (arg === '--path' && value.startsWith('--')))
+        return `\`${command} --path\` needs a directory.`;
       path = value;
     } else {
       return `Unknown option for \`${command}\`: ${displayToken(arg)}`;
@@ -339,6 +359,8 @@ function operands(
     recheck,
     choose,
     now,
+    ...(slot !== undefined && { slot }),
+    ...(attemptId && { attemptId }),
     json,
     acceptTerms,
     noWait,
@@ -413,6 +435,8 @@ function commandFor(
     recheck,
     choose,
     now,
+    slot,
+    attemptId,
     json,
     acceptTerms,
     noWait,
@@ -486,13 +510,22 @@ function commandFor(
       return ok({ kind: 'alias', action: action as AliasAction });
     }
     case 'close':
-      if (positionals.length) return fail('`close` takes no arguments; it closes only the latest open attempt.');
-      return ok({ kind: 'close' });
+      if (positionals.length)
+        return fail(
+          '`close` takes no positional arguments. It closes only the latest open attempt in the selected slot.'
+        );
+      return ok({ kind: 'close', ...(slot !== undefined && { slot }) });
     case 'resume':
-      if (positionals.length) return fail('`resume` takes no arguments; it resumes only the latest invocation.');
-      return ok({ kind: 'resume', ...(now ? { now: true as const } : {}) });
+      if (positionals.length)
+        return fail(
+          '`resume` takes no positional arguments. It resumes only the latest invocation in the selected slot.'
+        );
+      return ok({ kind: 'resume', ...(now ? { now: true as const } : {}), ...(slot !== undefined && { slot }) });
     case 'check':
-      if (positionals.length) return fail('`check` takes no arguments; it checks the routes of the latest plan.');
+      if (positionals.length)
+        return fail(
+          '`check` takes no positional arguments. By default it checks the routes of the latest default-slot plan.'
+        );
       if (novelty && verify) return fail('`check` accepts either --novelty or --verify.');
       if (publish && (novelty || verify)) return fail('`check --publish` must be used by itself.');
       if (publish) return ok({ kind: 'check', publish: true });
@@ -580,7 +613,8 @@ function commandFor(
       if (positionals.length) return fail(`\`${first}\` takes no positional arguments; use --path <directory>.`);
       // #106: relocation names the Linux folder that becomes the attempt's results folder.
       if (relocate && path === null) return fail('Usage: sync --path <directory> --relocate.');
-      return ok({ kind: 'sync', path, ...(relocate && { relocate: true as const }) });
+      if (attemptId && path === null) return fail('Usage: sync --path <directory> --attempt <full attempt ID>.');
+      return ok({ kind: 'sync', path, ...(attemptId && { attemptId }), ...(relocate && { relocate: true as const }) });
     case 'run': {
       const [value, ...extra] = positionals;
       // The catalog label `CH-<n>` (as the preview shows it) names the same problem as the bare number.
@@ -597,6 +631,7 @@ function commandFor(
         kind: 'run',
         problem,
         fresh,
+        ...(slot !== undefined && { slot }),
         ...(yes && { yes: true as const }),
         ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
         ...(providers.length ? { providers } : {}),

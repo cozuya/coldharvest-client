@@ -4342,6 +4342,12 @@ async function resultsFolderMissing(resultsPath: string | null): Promise<boolean
 /** Whether the check's workspace is the attempt's own results folder, which carries its ownership record. */
 const ownsFolder = (options: Pick<Options, 'foreign' | 'folderless'>) => !options.foreign && !options.folderless;
 
+// A relocated or bound workspace must be rebuilt at its own path, even after its slot has been reused.
+function restoreResultsCommand(name: string, attemptId: string, folder: string) {
+  const verbatim = sanitizeTerminalText(folder, { maxLength: Number.MAX_SAFE_INTEGER }) === folder;
+  return `${name} sync --path ${verbatim ? shellWord(folder) : '<recorded-directory>'} --attempt ${attemptId}`;
+}
+
 async function runChosen(
   chosen: Candidate,
   entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
@@ -4387,11 +4393,7 @@ async function runChosen(
     const selectedFolder = chosen.attempt.resultsPath;
     if (relocated && (!selectedFolder || (await real(relocated)) !== (await real(selectedFolder)))) {
       await ui.line(
-        "This attempt's results folder was relocated. Run " +
-          options.commandName +
-          ' sync, then ' +
-          options.commandName +
-          ' verify again.'
+        `This attempt's results folder was relocated. Run ${restoreResultsCommand(options.commandName, attempt.attemptId, relocated)}, then retry verification.`
       );
       return EXIT.setup;
     }
@@ -4666,7 +4668,12 @@ async function runChosen(
     ) {
       await ui.line(
         error instanceof VerificationWorkspaceError
-          ? verificationWorkspaceMessage(error.reason, options.commandName)
+          ? verificationWorkspaceMessage(
+              error.reason,
+              ownsFolder(options) && attempt.resultsPath
+                ? restoreResultsCommand(options.commandName, attempt.attemptId, attempt.resultsPath)
+                : undefined
+            )
           : error.message
       );
       return EXIT.setup;

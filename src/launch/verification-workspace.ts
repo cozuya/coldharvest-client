@@ -6,11 +6,12 @@ import { resultsFolderWorkflow } from './results.ts';
 import { verificationPinFiles } from './verification-pins.ts';
 import { verificationSha256 } from './verification-snapshot.ts';
 
-/** What the participant is told, naming the command this run was invoked by (`ch` where none is known). */
-export const verificationWorkspaceMessage = (reason: 'missing' | 'foreign' | 'unsafe', commandName = 'ch') =>
+// Only the caller knows whether this is the attempt's public folder or a private verification workspace.
+export const verificationWorkspaceMessage = (reason: 'missing' | 'foreign' | 'unsafe', restore?: string) =>
   ({
-    missing: `The results folder is missing. Run ${commandName} sync first.`,
-    foreign: `The results folder belongs to another attempt or has no ColdHarvest ownership record. Run ${commandName} sync for this attempt.`,
+    missing: 'The results folder is missing.' + (restore ? ` Run ${restore} first.` : ''),
+    foreign:
+      'The results folder belongs to another attempt or has no ColdHarvest ownership record. Restore the original folder before retrying.',
     unsafe: 'The results folder or its lean workspace is a link or is not a directory.',
   })[reason];
 

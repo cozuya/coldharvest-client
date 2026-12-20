@@ -1083,14 +1083,48 @@ test('#106: verify stops, before starting, when the attempt was relocated after 
         ...f.options,
         async relocatedFolder(attemptId) {
           asked.push(attemptId);
-          return '/synthetic/relocated-results';
+          return '/synthetic/relocated results';
         },
       }
     ),
     EXIT.setup
   );
   assert.equal(asked.length, 1);
-  assert.match(f.shown.join('\n'), /results folder was relocated\. Run ch sync, then ch verify again/);
+  const said = f.shown.join('\n');
+  assert.ok(
+    said.includes(
+      `results folder was relocated. Run ch sync --path '/synthetic/relocated results' --attempt ${f.index.attemptId}`
+    ),
+    said
+  );
+  assert.doesNotMatch(said, /ch sync\b(?! --path )/);
+  assert.deepEqual(f.phases(), []);
+});
+
+test('#106: a missing relocated folder gets its exact restoration command before verification starts', async (t) => {
+  const f = await fixture(t);
+  await fs.rename(f.resultsPath, f.resultsPath + '.away');
+  const code = await runVerificationCommand(
+    { selector: 'CH-40', yes: true },
+    {
+      ...f.options,
+      commandName: 'npx coldharvest',
+      async relocatedFolder(id) {
+        assert.equal(id, f.index.attemptId);
+        return f.resultsPath;
+      },
+    }
+  );
+  const said = f.shown.join('\n');
+  assert.equal(code, EXIT.setup, said);
+  assert.ok(
+    said.includes(
+      `The results folder is missing. Run npx coldharvest sync --path ${f.resultsPath} --attempt ${f.index.attemptId} first.`
+    ),
+    said
+  );
+  assert.doesNotMatch(said, /coldharvest sync\b(?! --path )/);
+  assert.deepEqual(f.startBodies, []);
   assert.deepEqual(f.phases(), []);
 });
 
@@ -5046,6 +5080,7 @@ test('verification delivery refuses a results folder whose ownership changed', a
   f.state.replaceResultsOwnerOnFinish = true;
   assert.equal(await f.run(f.index.attemptId, true), EXIT.setup);
   assert.match(f.shown.join('\n'), /results folder belongs to another attempt/);
+  assert.doesNotMatch(f.shown.join('\n'), /\bch sync\b/);
   await assert.rejects(fs.lstat(path.join(f.resultsPath, 'lean')), { code: 'ENOENT' });
   await assert.rejects(f.saved('published.json'), { code: 'ENOENT' });
 });

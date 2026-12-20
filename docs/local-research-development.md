@@ -2378,9 +2378,11 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`, tree
-`33447c713d8edf74221ce4068a566e44e4d5b0d0`: the interim deploy 0.1.23 is released against, which serves the same go-v2.64
-contract artifact as the contract's source commit (`vendor/contracts-source.json`). The previous pins were
+The current launch coupled pin is server `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree
+`72831daecdbdd0298607a3710463b75ea1661bc6` (go-v2.65, owner-only numbered run slots).
+The immutable go-v2.65 artifact comes from `62d64795d2222d13cb71b5cfa5d160365b1adf11`
+(`vendor/contracts-source.json`). Release 0.1.23 used the interim server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`,
+tree `33447c713d8edf74221ce4068a566e44e4d5b0d0`, with the same go-v2.64 artifact as its predecessor. The previous pins were
 `c9b9b1e73f81f3a46c664ce25f712c95855678be` (go-v2.64: a screen or a solve preparation may report a known result that
 settles the target, run 50), `113fc248ffbfdfecd61c15e0d53a35e980847d3b` (go-v2.63: a command
 may use only some of the saved providers, #192), `6eb33a1533a56be69660f39751d11804203b8f5e` (go-v2.62: `logout` ends its own session on the server,

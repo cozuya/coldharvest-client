@@ -1144,6 +1144,12 @@ test('go-v2.64: the known-result confirmation route is checked with the plan’s
   const routes = (profiles: Parameters<typeof checkRoutes>[0]) =>
     checkRoutes(profiles).map(({ provider, modelId, effort, role }) => [provider, modelId, effort, role].join(' '));
   assert.deepEqual(routes(planProfiles({ roleProfiles: plan })), routes(plan));
+  // A scout has its own check until a screen also needs that provider, model and effort.
+  const scout = profile('scout', 'openai', 'frontier-openai', 'medium');
+  assert.deepEqual(routes(planProfiles({ roleProfiles: [scout] })), ['openai frontier-openai medium scout']);
+  assert.deepEqual(routes(planProfiles({ roleProfiles: [scout], knownResultConfirmation: confirmation })), [
+    'openai frontier-openai medium novelty',
+  ]);
   // A screen route, checked with the screens.
   assert.deepEqual(routes(planProfiles({ roleProfiles: plan, knownResultConfirmation: confirmation })), [
     'openai gpt-6-luna low novelty',

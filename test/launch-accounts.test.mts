@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { loginResponseSchema, researchContractRevision } from '@coldharvest/contracts/go-v2';
 import { LaunchAccounts } from '../src/launch/accounts.ts';
 
@@ -361,4 +362,24 @@ test('J: a standalone development login claims the retained guest without a brow
   assert.deepEqual(signedIn.claimedGuests, [guest.participant.id]);
   assert.equal(await restart.guestState(), null);
   assert.equal(await restart.retainedGuest(), null);
+});
+
+test('parallel run commands wait for short account writes and leave a held lock in place', async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-account-contention-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'launch-accounts.json');
+  const lock = file + '.lock';
+  const accounts = new LaunchAccounts(file, { waitForWriter: true });
+  await fs.writeFile(lock, 'another writer', { mode: 0o600 });
+  await assert.rejects(new LaunchAccounts(file).active(), { reason: 'busy' });
+  const [active, first] = await Promise.all([
+    accounts.active(),
+    accounts.loginAttempt(client('1.0.0')),
+    delay(100).then(() => fs.unlink(lock)),
+  ]);
+  assert.equal(active, null);
+  assert.deepEqual(await new LaunchAccounts(file).loginAttempt(client('1.0.0')), first);
+  await fs.writeFile(lock, 'still held', { mode: 0o600 });
+  await assert.rejects(accounts.active(), { reason: 'busy' });
+  assert.equal(await fs.readFile(lock, 'utf8'), 'still held');
 });

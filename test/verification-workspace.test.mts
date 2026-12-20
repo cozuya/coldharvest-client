@@ -20,7 +20,7 @@ test('verification locates the owned results path and creates lean only when req
   const attemptId = fixtureId(20);
   const entry = { attemptId, resultsPath };
   await assert.rejects(verificationWorkspace({ ...entry, resultsPath: null }), { reason: 'missing' });
-  await assert.rejects(verificationWorkspace(entry), /Run ch sync first/);
+  await assert.rejects(verificationWorkspace(entry), { reason: 'missing', message: 'The results folder is missing.' });
   await fs.mkdir(path.join(resultsPath, '.ch'), { recursive: true });
   const manifest = path.join(resultsPath, '.ch', 'results.json');
   await assert.rejects(verificationWorkspace(entry), { reason: 'foreign' });
@@ -78,13 +78,15 @@ test('verification refuses links for the results directory, ownership record and
   assert.deepEqual(await fs.readdir(outside), ['record.json']);
 });
 
-test('#156 B5: a workspace refusal names the command this run was invoked by', () => {
+test('a workspace refusal never defaults to another attempt or writes through a foreign record', () => {
+  const restore = `npx coldharvest sync --path /results --attempt ${fixtureId(20)}`;
   assert.equal(
-    verificationWorkspaceMessage('missing', 'npx coldharvest'),
-    'The results folder is missing. Run npx coldharvest sync first.'
+    verificationWorkspaceMessage('missing', restore),
+    `The results folder is missing. Run ${restore} first.`
   );
-  assert.match(verificationWorkspaceMessage('foreign', 'coldharvest'), /Run coldharvest sync for this attempt\.$/);
-  assert.equal(new VerificationWorkspaceError('missing').message, verificationWorkspaceMessage('missing', 'ch'));
+  for (const reason of ['foreign', 'unsafe'] as const)
+    assert.doesNotMatch(verificationWorkspaceMessage(reason, restore), /sync/);
+  assert.equal(new VerificationWorkspaceError('missing').message, 'The results folder is missing.');
 });
 
 test('a check’s evidence is found in the results folder, or in the private workspace of a check run without one', async (t) => {

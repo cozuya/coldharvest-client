@@ -4,6 +4,7 @@ import { type ModelAccessEntry, storedModelAccessSchema, withModelAccess } from 
 import { LOCAL_DEVELOPMENT, releaseStateFolder, type BuildProfile } from '../profile.ts';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
   accountSettingsSchema,
@@ -160,7 +161,9 @@ function applyLoginReply(
 
 export class LaunchAccounts {
   private readonly store: PrivateStore<State>;
-  constructor(file: string) {
+  private readonly waitForWriter: boolean;
+  constructor(file: string, options: { waitForWriter?: boolean } = {}) {
+    this.waitForWriter = options.waitForWriter === true;
     this.store = new PrivateStore(file, stateSchema, () => ({
       version: 1,
       active: null,
@@ -168,23 +171,43 @@ export class LaunchAccounts {
       loginAttempt: null,
     }));
   }
+  // Run slots share one account file. Like the journal, allow two seconds for a sibling's short write.
+  // PrivateStore reports busy before a write acquires its lock. Never replay other failures or clear a lock.
+  private async withWriterWait<T>(operation: () => Promise<T>): Promise<T> {
+    const deadline = performance.now() + 2000;
+    for (;;) {
+      try {
+        return await operation();
+      } catch (error) {
+        const remaining = deadline - performance.now();
+        if (!this.waitForWriter || !(error instanceof PrivateStoreError) || error.reason !== 'busy' || remaining <= 0)
+          throw error;
+        await delay(Math.min(25, remaining));
+      }
+    }
+  }
+  private read() {
+    return this.withWriterWait(() => this.store.read());
+  }
   /**
    * Every change to the state. #192 W8: the issued record of a pending grant copies its device code, so it never
    * outlives that grant, whichever change discards it (sign-in, logout, a guest, a new grant).
    */
   private change(apply: (state: State) => void): Promise<void> {
-    return this.store.update((state) => {
-      apply(state);
-      if (state.authorizationIssued && state.authorizationIssued.deviceCode !== state.authorization?.deviceCode)
-        state.authorizationIssued = null;
-    });
+    return this.withWriterWait(() =>
+      this.store.update((state) => {
+        apply(state);
+        if (state.authorizationIssued && state.authorizationIssued.deviceCode !== state.authorization?.deviceCode)
+          state.authorizationIssued = null;
+      })
+    );
   }
   /**
    * go-v2.46: every receipt and provider key this store keeps, for every account (signed out or not, the guest
    * included). Text that goes out as public research must hold none of them.
    */
   async retainedSecrets(): Promise<string[]> {
-    const state = await this.store.read();
+    const state = await this.read();
     return [
       ...state.accounts.flatMap((account) => [account.receipt, account.keys.openai, account.keys.anthropic]),
       // A browser login still pending: its device code signs this machine in, and its user code and link approve it.
@@ -199,7 +222,7 @@ export class LaunchAccounts {
   }
   /** The signed-in account, or null. An expired receipt is still returned: the service decides. */
   async active(): Promise<LaunchAccount | null> {
-    const state = await this.store.read();
+    const state = await this.read();
     const account = state.accounts.find((value) => value.accountId === state.active);
     return account?.receipt ? account : null;
   }
@@ -315,7 +338,7 @@ export class LaunchAccounts {
   }
   /** Existing ordinary guest receipt, even when a previous build signed in to another account. */
   async retainedGuest() {
-    const state = await this.store.read();
+    const state = await this.read();
     return (
       state.accounts.find((value) => value.accountId === state.guest?.participantId && value.receipt !== null) ?? null
     );
@@ -375,7 +398,7 @@ export class LaunchAccounts {
     return attempt as { guestParticipantId: string; guestReceipt: string; idempotencyKey: string } | null;
   }
   async guestState() {
-    return (await this.store.read()).guest ?? null;
+    return (await this.read()).guest ?? null;
   }
   async activateGuest(): Promise<LaunchAccount | null> {
     let account: LaunchAccount | null = null;
@@ -450,7 +473,7 @@ export class LaunchAccounts {
     return account;
   }
   async browserAuthorization() {
-    const state = await this.store.read();
+    const state = await this.read();
     const issued =
       state.authorization && state.authorizationIssued?.deviceCode === state.authorization.deviceCode
         ? state.authorizationIssued

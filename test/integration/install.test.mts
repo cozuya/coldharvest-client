@@ -106,8 +106,11 @@ test('install:local installs the exact tarball; ch and coldharvest run from anyw
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /LOCAL DEVELOPMENT/);
   assert.doesNotMatch(help.stdout, /\bseed\b/);
-  assert.match(help.stdout, /^ {2}resume \[--now\] +Reconcile and continue only this account’s latest invocation\.$/m);
-  assert.match(help.stdout, /^ {2}sync \[--path <directory>\] \[--relocate\]$/m);
+  assert.match(
+    help.stdout,
+    /^ {2}resume \[--now\] \[--slot N\]\n +Continue the latest invocation in the named or default slot\.$/m
+  );
+  assert.match(help.stdout, /^ {2}sync \[--path <directory> \[--attempt <ID>\]\] \[--relocate\]$/m);
   assert.match(
     help.stdout,
     /^ {2}verify \[CH-number, attempt ID or prefix\] \[--formalizer openai\|anthropic\] \[--yes\]$/m

@@ -13,6 +13,11 @@ export class PathLockBusy extends Error {
   }
 }
 
+// Resolve aliases of the parent without following the leaf. The destination itself may be missing.
+export async function physicalDestination(destination: string): Promise<string> {
+  return path.join(await fs.realpath(path.dirname(path.resolve(destination))), path.basename(destination));
+}
+
 /**
  * Publish a populated directory atomically. Rename can replace an empty directory,
  * but it cannot replace one with another writer's marker.
@@ -21,7 +26,7 @@ export async function acquirePathLock(lockRoot: string, destination: string): Pr
   await fs.mkdir(lockRoot, { recursive: true, mode: 0o700 });
   // Resolve parent aliases, and share locks across case and normalization variants
   // even before the folder exists. Distinct case-sensitive paths may contend.
-  const physical = path.join(await fs.realpath(path.dirname(path.resolve(destination))), path.basename(destination));
+  const physical = await physicalDestination(destination);
   const key = createHash('sha256').update(physical.normalize('NFC').toLowerCase().normalize('NFC')).digest('hex');
   const directory = path.join(lockRoot, `${key}.lock.d`);
   const marker = `${process.pid}-${randomUUID()}`;
