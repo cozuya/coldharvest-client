@@ -410,8 +410,7 @@ export function runAction(
 ): NextAction | null {
   if (selector && guest)
     return {
-      label:
-        'Sign in or create an account here and choose to attach this guest research before checking or publishing it.',
+      label: 'Sign in or create an account here and choose to attach this guest research before checking it.',
       command: `${command} login`,
     };
   if (continuation) return continuation;

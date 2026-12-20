@@ -283,6 +283,13 @@ export async function* readNoveltyAttempts(service: NoveltyReadService, receipt:
   } while (after !== null);
 }
 
+/**
+ * #179: runs a read of the service's records under a step that says what the command waits on (a large account's
+ * attempt list was a silent half-minute). Only reads that reach the service are wrapped.
+ */
+export type ServiceReading = <T>(work: () => Promise<T>) => Promise<T>;
+const unannounced: ServiceReading = (work) => work();
+
 export class NoveltyIndex {
   readonly file: string;
   private readonly lockRoot: string;
@@ -345,8 +352,12 @@ export class NoveltyIndex {
   }
 
   /** `read`, after the targets of rows kept from before the renumbering are named by their numbers now (#156). */
-  async readNumbered(signal: AbortSignal, recoverDetached = false): Promise<NoveltyIndexEntry[] | null> {
-    await this.numberTargets(signal, recoverDetached);
+  async readNumbered(
+    signal: AbortSignal,
+    recoverDetached = false,
+    reading: ServiceReading = unannounced
+  ): Promise<NoveltyIndexEntry[] | null> {
+    await this.numberTargets(signal, recoverDetached, reading);
     return this.read(recoverDetached);
   }
 
@@ -357,7 +368,11 @@ export class NoveltyIndex {
    * be read is tried next time, and a service that cannot be reached ends the reads. `recoverDetached`: read the index
    * as the caller then does.
    */
-  async numberTargets(signal: AbortSignal, recoverDetached = false): Promise<void> {
+  async numberTargets(
+    signal: AbortSignal,
+    recoverDetached = false,
+    reading: ServiceReading = unannounced
+  ): Promise<void> {
     if (this.claimIndexPending) return;
     const unread = (await this.readAll(recoverDetached).catch(() => null))?.filter(
       (entry) => entry.participantId === this.participantId && !entry.numberedAt && !entry.unlistedAt
@@ -365,35 +380,37 @@ export class NoveltyIndex {
     // Rows a claimed guest index still holds wait for the authoritative backfill, which numbers them as it writes.
     if (!unread?.length || this.claimIndexPending) return;
     const numbers = new Map<string, string | null>();
-    for (const targetId of new Set(unread.map((entry) => entry.problem.targetId))) {
-      signal.throwIfAborted();
-      try {
-        const { target: ref } = await this.service.call(
-          'getTarget',
-          { targetRef: targetId },
-          undefined,
-          this.receipt,
-          signal
-        );
-        const card = await readArtifactJson(this.service, this.receipt, ref, targetCardSchema, signal);
-        if (card.targetId !== targetId) throw new LaunchServiceError('INVALID_RESPONSE', null, 'getTarget');
-        numbers.set(targetId, 'CH-' + card.targetNo);
-      } catch (error) {
+    await reading(async () => {
+      for (const targetId of new Set(unread.map((entry) => entry.problem.targetId))) {
         signal.throwIfAborted();
-        // Only the catalog's own answer says the target is no longer public; a failed content read is tried again.
-        if (error instanceof LaunchServiceError && error.code === 'NOT_FOUND' && error.operation === 'getTarget')
-          numbers.set(targetId, null);
-        // One target's unusable card or missing content leaves only that target unread; any other failure (the service
-        // unreachable, refusing or busy) ends the reads.
-        else if (
-          error instanceof LaunchServiceError &&
-          (error.code === 'INVALID_RESPONSE' || error.code === 'NOT_FOUND')
-        )
-          continue;
-        else if (error instanceof LaunchServiceError || error instanceof TransportError) break;
-        else throw error;
+        try {
+          const { target: ref } = await this.service.call(
+            'getTarget',
+            { targetRef: targetId },
+            undefined,
+            this.receipt,
+            signal
+          );
+          const card = await readArtifactJson(this.service, this.receipt, ref, targetCardSchema, signal);
+          if (card.targetId !== targetId) throw new LaunchServiceError('INVALID_RESPONSE', null, 'getTarget');
+          numbers.set(targetId, 'CH-' + card.targetNo);
+        } catch (error) {
+          signal.throwIfAborted();
+          // Only the catalog's own answer says the target is no longer public; a failed content read is tried again.
+          if (error instanceof LaunchServiceError && error.code === 'NOT_FOUND' && error.operation === 'getTarget')
+            numbers.set(targetId, null);
+          // One target's unusable card or missing content leaves only that target unread; any other failure (the service
+          // unreachable, refusing or busy) ends the reads.
+          else if (
+            error instanceof LaunchServiceError &&
+            (error.code === 'INVALID_RESPONSE' || error.code === 'NOT_FOUND')
+          )
+            continue;
+          else if (error instanceof LaunchServiceError || error instanceof TransportError) break;
+          else throw error;
+        }
       }
-    }
+    });
     if (!numbers.size) return;
     const at = new Date().toISOString();
     // Numbering only names targets: an index another command holds is numbered next time rather than failing this one.
@@ -420,14 +437,18 @@ export class NoveltyIndex {
   }
 
   /** Backfill older rows once under the same lock used by sync and result writes. */
-  async readForVerification(paths: ReadonlyMap<string, string>, signal: AbortSignal): Promise<NoveltyIndexEntry[]> {
-    await this.numberTargets(signal, true);
+  async readForVerification(
+    paths: ReadonlyMap<string, string>,
+    signal: AbortSignal,
+    reading: ServiceReading = unannounced
+  ): Promise<NoveltyIndexEntry[]> {
+    await this.numberTargets(signal, true, reading);
     return this.locked(signal, async () => {
       const previous = (await this.readAll(true)) ?? [];
       const current = previous.filter((entry) => entry.participantId === this.participantId);
       if (!this.claimIndexPending && current.length && current.every((entry) => entry.verified !== null))
         return current;
-      const entries = await this.backfill(previous, paths, signal);
+      const entries = await reading(() => this.backfill(previous, paths, signal));
       this.backfilled = true;
       await this.write([...previous.filter((entry) => entry.participantId !== this.participantId), ...entries], signal);
       await this.claimIndexReady();
@@ -475,12 +496,20 @@ export class NoveltyIndex {
    * of the attempts indexed here (one made on another machine, say). It is an automatic read: a damaged index is kept
    * for an explicit `sync` to replace.
    */
-  async refresh(paths: ReadonlyMap<string, string>, signal: AbortSignal): Promise<NoveltyIndexEntry[]> {
-    // A backfill this command made already read the same list.
-    const rebuilt = this.backfilled ? null : await this.rebuild(paths, signal, undefined, false, true, true);
+  async refresh(
+    paths: ReadonlyMap<string, string>,
+    signal: AbortSignal,
+    reading: ServiceReading = unannounced
+  ): Promise<NoveltyIndexEntry[]> {
     // The rows it took in are numbered as `readNumbered` numbers any row not read yet: a target no longer public keeps
-    // its number, which may be another target's now, so its attempts are named only by their IDs.
-    return (await this.readNumbered(signal, true)) ?? rebuilt ?? [];
+    // its number, which may be another target's now, so its attempts are named only by their IDs. The list and the
+    // target reads that number its new rows are one announced read.
+    // A backfill this command made already read the same list.
+    if (this.backfilled) return (await this.readNumbered(signal, true, reading)) ?? [];
+    return reading(async () => {
+      const rebuilt = await this.rebuild(paths, signal, undefined, false, true, true);
+      return (await this.readNumbered(signal, true)) ?? rebuilt ?? [];
+    });
   }
 
   /** Resolve compact publication IDs against all retained identities, not only current rows. */
@@ -718,6 +747,11 @@ export class NoveltyIndex {
     retained?: NoveltyIndexEntry
   ) {
     const checks = new Map<string, NoveltyCheck>();
+    // #179: a check this index already holds, as the service's list still summarizes it, is not read again (two
+    // requests each, most of a rebuild's): a settled check does not change. Its headline is derived anew.
+    const cached = new Map(
+      (retained?.noveltyCheck ?? []).map(({ headline: _headline, lean: _lean, ...check }) => [check.id, check])
+    );
     let after: string | null = null;
     do {
       const page: LaunchResponse<'listAttemptNoveltyChecks'> = await this.service.call(
@@ -732,14 +766,21 @@ export class NoveltyIndex {
         throw new LaunchServiceError('INVALID_RESPONSE', null, 'listAttemptNoveltyChecks');
       after = page.next;
       for (const summary of page.checks) {
-        const { check: ref } = await this.service.call(
-          'readNoveltyCheck',
-          { checkId: summary.id },
-          undefined,
-          this.receipt,
-          signal
-        );
-        const check = await readArtifactJson(this.service, this.receipt, ref, noveltyCheckSchema, signal);
+        const kept = cached.get(summary.id);
+        const reused =
+          kept && kept.checkedAt === summary.checkedAt && kept.verdict === summary.verdict
+            ? await noveltyCheckSchema.safeParseAsync(kept)
+            : null;
+        const check = reused?.success
+          ? reused.data
+          : await readArtifactJson(
+              this.service,
+              this.receipt,
+              (await this.service.call('readNoveltyCheck', { checkId: summary.id }, undefined, this.receipt, signal))
+                .check,
+              noveltyCheckSchema,
+              signal
+            );
         if (
           check.id !== summary.id ||
           check.checkedAt !== summary.checkedAt ||

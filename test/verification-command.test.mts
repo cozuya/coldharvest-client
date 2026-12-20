@@ -689,11 +689,17 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     index: {
       file: path.join(root, '.coldharvest'),
       readForVerification: async () => entries,
-      refresh: async () => {
-        refreshes++;
-        entries.push(...remote.splice(0));
-        return entries;
-      },
+      // The service's list is read (and the read announced) on each refresh here.
+      refresh: async (
+        _paths: unknown,
+        _signal: unknown,
+        reading: <T>(work: () => Promise<T>) => Promise<T> = (work) => work()
+      ) =>
+        reading(async () => {
+          refreshes++;
+          entries.push(...remote.splice(0));
+          return entries;
+        }),
       upsert: async (_attemptId: string, recorded: string | null) => {
         if (fixtureOptions.foreign) assert.fail('Another participant’s result is not indexed.');
         upserts.push(recorded);
@@ -1117,6 +1123,26 @@ test('no eligible candidates, an inexact selector, and ambiguous --yes spend not
   await assert.rejects(fs.stat(f.root), { code: 'ENOENT' });
 });
 
+test('#179: verify says what it waits on while it reads the service attempt list, and only then', async (t) => {
+  const f = await fixture(t);
+  f.options.routes = [];
+  const waits: string[] = [];
+  f.options.ui = {
+    ...f.options.ui,
+    request: (async (label: string, _success: unknown, work: () => Promise<unknown>) => {
+      waits.push(label);
+      return work();
+    }) as NonNullable<typeof f.options.ui.request>,
+  };
+  // An indexed attempt reads nothing from the service: no step is shown.
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual(waits, []);
+  // A selector the index lacks reads the service's list under a step that names it.
+  assert.equal(await f.run('CH-41', true), EXIT.ok);
+  assert.deepEqual(waits, ['Reading your attempts from the service…']);
+  assert.equal(f.refreshes(), 1);
+});
+
 test('#179 W8g: an attempt made on another machine is read from the service once before a selector names nothing', async (t) => {
   const f = await fixture(t);
   f.options.routes = [];
@@ -1207,7 +1233,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   // Approved before go-v2.57: no recorded label; the review's stronger-with-claim-following rule names it.
   assert.equal(
     f.shown.at(-1),
-    'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked). Run ch novelty CH-40 before publishing it.'
+    'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked). Run ch novelty CH-40 to search for earlier work on it.'
   );
   // A go-v2.57 label is said as recorded.
   f.index.verified = [{ ...passed, fidelity: { label: 'matches', unread: [] } } as unknown as typeof passed];
@@ -1222,7 +1248,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   ];
   assert.equal(await f.run('CH-40', true), EXIT.ok);
   assert.match(f.shown.at(-1)!, /\(passed 2026-12-15, under cited hypotheses\)\./u);
-  // A re-reviewed pass with its novelty check is not sent to publish, which has no local approval for it.
+  // A re-reviewed pass with its novelty check suggests nothing further (#179: publishing is suggested nowhere).
   f.index.verified = [{ ...passed, inheritedProof: { checkId: fixtureId(91) } } as unknown as typeof passed];
   f.index.noveltyCheck = [{ id: fixtureId(92), verdict: 'inconclusive' }] as unknown as typeof f.index.noveltyCheck;
   assert.equal(await f.run('CH-40', true), EXIT.ok);
@@ -1239,7 +1265,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   assert.equal(await f.run('CH-40', true), EXIT.ok);
   assert.equal(
     f.shown.at(-1),
-    'CH-40 is already Lean-checked (passed 2026-12-15, matches the problem as stated). Run ch novelty CH-40 before publishing it.'
+    'CH-40 is already Lean-checked (passed 2026-12-15, matches the problem as stated). Run ch novelty CH-40 to search for earlier work on it.'
   );
   // A second attempt on CH-40: the hint names this attempt, never the number another attempt shares.
   f.index.verified = [passed];
@@ -1247,7 +1273,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   assert.equal(await f.run(f.index.attemptId, true), EXIT.ok);
   assert.match(
     f.shown.at(-1)!,
-    /^CH-40 \([0-9a-f]{8,}\) is already Lean-checked .* Run ch novelty [0-9a-f]{8,} before/u
+    /^CH-40 \([0-9a-f]{8,}\) is already Lean-checked .* Run ch novelty [0-9a-f]{8,} to search/u
   );
   f.entries.pop();
   // Without a selector, and for a check that did not pass, nothing changes.

@@ -1850,6 +1850,45 @@ test('sync detects conflicting server bindings on reads and on concurrent writes
   }
 });
 
+test('#179 (owner decision): a repository the service will not record for this account is declined, not retried', async (t) => {
+  const local = record('local', 2);
+  const attempt = indexedPublications([local]);
+  const lookup: typeof fetch = async (input) => {
+    const name = new URL(String(input)).pathname.slice('/repos/'.length);
+    return Response.json({ full_name: name, id: 2, private: false, visibility: 'public' });
+  };
+  const refusing = (retryAfterSeconds: number | null) =>
+    ({
+      async call(op: string) {
+        if (op === 'listAttemptPublications') return { publications: [], next: null };
+        throw new LaunchServiceError(
+          'FORBIDDEN',
+          null,
+          'recordPublicPublication',
+          null,
+          undefined,
+          retryAfterSeconds,
+          retryAfterSeconds === null ? "Publishing isn't available on this account." : null
+        );
+      },
+    }) as Pick<LaunchService, 'call'>;
+  // Publishing is for administrators: an unrecorded repository (or another binding of a recorded one) is refused for
+  // good, so it is reported as not eligible and the next sync does not try it again.
+  assert.deepEqual(await syncPublications([attempt], refusing(null), 'synthetic', t.signal, lookup), {
+    recorded: 0,
+    conflicts: 0,
+    unconfirmed: [],
+    ineligible: [],
+    declined: [local.repo],
+    incomplete: false,
+    progress: { next: null, retry: [] },
+  });
+  // A request budget (FORBIDDEN with a retry hint, from an older contract) is still one to retry.
+  const throttled = await syncPublications([attempt], refusing(30), 'synthetic', t.signal, lookup);
+  assert.equal(throttled.declined, undefined);
+  assert.equal(throttled.incomplete, true);
+});
+
 test('CH-74 ignores printed poser names and retains the collection editors', async (t) => {
   // Shape-only fixture from client #62. The recorded target locator is the TeX filename.
   const text = await fs.readFile(new URL('./fixtures/publication/kourovka/entries.txt', import.meta.url), 'utf8');

@@ -7,7 +7,7 @@ import { parseArguments } from '../src/args.ts';
 import { outputIssues } from '../src/launch/output.ts';
 import { noveltyDelivery } from '../src/launch/novelty-pending.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
-import { runNoveltyCommand, selectNoveltyAttempt } from '../src/launch/novelty-command.ts';
+import { leanCheckedRevision, runNoveltyCommand, selectNoveltyAttempt } from '../src/launch/novelty-command.ts';
 import type { NoveltyIndexEntry } from '../src/launch/novelty-index.ts';
 import { PromptCancelled } from '../src/ui/local.ts';
 import { verificationHintSelector } from '../src/launch/verification-selector.ts';
@@ -66,6 +66,17 @@ const silent = {
   },
   async line() {},
 };
+
+test('#179: after a novelty check, verify is suggested only for a result whose current Lean check did not pass', () => {
+  const check = (id: string, resultRevisionId: string, status: string) => ({ id, resultRevisionId, status });
+  const entry = (...verified: ReturnType<typeof check>[]) => ({ verified }) as never;
+  assert.equal(leanCheckedRevision(entry(check('a', 'r1', 'passed')), 'r1'), true);
+  // Not checked, failed, an older revision's pass, or a pass superseded by a later check of another revision.
+  assert.equal(leanCheckedRevision({ verified: null } as never, 'r1'), false);
+  assert.equal(leanCheckedRevision(entry(check('a', 'r1', 'failed')), 'r1'), false);
+  assert.equal(leanCheckedRevision(entry(check('a', 'r0', 'passed')), 'r1'), false);
+  assert.equal(leanCheckedRevision(entry(check('a', 'r1', 'passed'), check('b', 'r2', 'failed')), 'r1'), false);
+});
 
 test('novelty CLI accepts the catalog name and exact attempt ID with explicit consent', () => {
   assert.deepEqual(parseArguments(['novelty', 'ch-40', '--yes']), {

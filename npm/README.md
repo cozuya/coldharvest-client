@@ -33,7 +33,7 @@ The first run shows one notice, then asks which provider access to use and which
 past the notice accepts the Terms of Use at coldharvest.io/terms and the Privacy Policy at coldharvest.io/privacy.
 
 Until you create an account at coldharvest.io and sign in, you run as a guest: your runs are public and shown as
-"anonymous", and guests have a smaller storage quota. `novelty`, `verify` and `publish` need you to sign in first.
+"anonymous", and guests have a smaller storage quota. `novelty` and `verify` need you to sign in first.
 Signing in on the same install offers to move its guest runs to your account; finish or close an open guest
 run first.
 
@@ -103,7 +103,7 @@ or Codex in `coldharvest setup` uses npm; without it, install them with their ow
 | `resume` | Continue your latest attempt after an interruption. |
 | `close` | Discard your latest open attempt (asks first). |
 | `check` | Make one small call on each subscription route to check it works. |
-| `novelty`, `verify`, `publish` | Search for earlier work on a solve, check it in Lean, and publish a checked result. |
+| `novelty`, `verify` | Search for earlier work on a solve, and check it in Lean. |
 | `sync` | Write or rebuild the latest attempt's results folder. |
 
 If you know of an earlier paper, add its public DOI to the search with `coldharvest novelty CH-40 --doi 10.1234/example.1`.

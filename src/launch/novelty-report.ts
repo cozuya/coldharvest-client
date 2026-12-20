@@ -460,13 +460,15 @@ export function noveltyCard(
   return { compact: true, subject, tone, title, rows };
 }
 
-/** #92 B4: what to do next after a check: read the earlier work it found, else verify the result. */
+/**
+ * #92 B4: what to do next after a check: read the earlier work it found, else verify the result. #179 (owner
+ * decision): publishing is for administrators and is suggested nowhere.
+ */
 export function noveltyNext(
   check: NoveltyCheck,
   command: string,
   selector: string,
   report: string | null,
-  publish: 'publish' | null = null,
   verifiable = true,
   target: string | null = null
 ): string | NextAction {
@@ -475,7 +477,6 @@ export function noveltyNext(
   if (outcome === 'labelled' && check.verdict === 'prior_found')
     return 'Review the earlier work flagged in ' + (report ?? 'the report');
   if (outcome !== 'clear') return { label: 'Search again for earlier work', command: `${command} novelty ${selector}` };
-  if (publish) return { label: 'Prepare a private GitHub repository', command: `${command} publish ${selector}` };
   if (verifiable) return { label: 'Check the proof in Lean', command: `${command} verify ${selector}` };
   if (check.input.claim.outcome === 'partial' && target) return continuationStep(command, target);
   return (

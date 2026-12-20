@@ -225,11 +225,11 @@ export async function offerDevelopmentAdoption(options: AdoptionOptions): Promis
   if (!candidates.length) return null;
   if (!candidates.some((entry) => !state.declined.includes(entry.invocationId))) return null;
 
-  const question = `${plural(candidates.length, 'attempt', 'attempts')} this account started under the local-development profile on this machine ${candidates.length === 1 ? 'is' : 'are'} not in this profile. Bring ${candidates.length === 1 ? 'it' : 'them'} here so ${candidates.length === 1 ? 'it' : 'they'} can be verified and published? The local-development files are copied and stay as they are.`;
+  const question = `${plural(candidates.length, 'attempt', 'attempts')} this account started under the local-development profile on this machine ${candidates.length === 1 ? 'is' : 'are'} not in this profile. Bring ${candidates.length === 1 ? 'it' : 'them'} here so ${candidates.length === 1 ? 'it' : 'they'} can be verified here? The local-development files are copied and stay as they are.`;
   const answer = await ui.confirm(question, signal);
   if (answer === null) {
     await ui.line(
-      `${plural(candidates.length, 'attempt', 'attempts')} started under the local-development profile can be brought into this profile. Run ${options.commandName} publish in a terminal to do it.`
+      `${plural(candidates.length, 'attempt', 'attempts')} started under the local-development profile can be brought into this profile. Run ${options.commandName} verify in a terminal to do it.`
     );
     return null;
   }

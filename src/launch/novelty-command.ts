@@ -1,5 +1,4 @@
 import type { StageEstimateLine } from './stage-estimates.ts';
-import { publicationNextCommand } from './publish/evidence.ts';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -346,6 +345,15 @@ function reportSettlement(ui: Options['ui'], state: 'cancelled' | 'expired') {
       ? 'The pending novelty check was cancelled.'
       : 'The service can no longer finish the retained novelty check. Its evidence is kept locally.'
   );
+}
+
+/**
+ * #179: whether this result revision's current Lean check passed: the attempt's latest check is of it and passed. Such
+ * a result is not sent to verify again after its novelty check.
+ */
+export function leanCheckedRevision(entry: Pick<NoveltyIndexEntry, 'verified'>, resultRevisionId: string) {
+  const last = entry.verified?.findLast((check) => check.resultRevisionId === resultRevisionId);
+  return last?.status === 'passed' && entry.verified?.at(-1)?.id === last.id;
 }
 
 export async function syncPendingNovelty(options: Recovery): Promise<void> {
@@ -712,12 +720,13 @@ async function reportRecoveredCheck(
   const { check } = result;
   options.onStored?.(check);
   let indexed = false;
-  let publish: ReturnType<typeof publicationNextCommand> = null;
   // go-v2.56 (#148): whether Lean can state this attempt's problem, as the service says when the attempt is read again
   // below (the run index does not keep it); unread, it is unknown and verification is offered as before.
   let leanDiscipline = attempt.leanDiscipline;
   // The target's number as the service names it now, read with the attempt below; unread, it is not named.
   let currentTarget: string | null = null;
+  // #179: whether this result's current Lean check passed, as the refreshed index says; unread, verify is still offered.
+  let leanChecked = false;
   try {
     const refreshed = await index.upsert(
       attempt.attemptId,
@@ -730,7 +739,7 @@ async function reportRecoveredCheck(
     indexed = true;
     leanDiscipline = refreshed.leanDiscipline;
     currentTarget = refreshed.problem.target;
-    publish = leanDiscipline === 'other' ? null : publicationNextCommand(refreshed);
+    leanChecked = leanCheckedRevision(refreshed, check.resultRevisionId);
   } catch {
     await ui.line('The check is stored. Run ' + options.commandName + ' sync to refresh the local index.');
   }
@@ -762,19 +771,18 @@ async function reportRecoveredCheck(
   const time = noveltyTimeText(started);
   if (ui.card) {
     await ui.card(noveltyCard(check, { time, report, target: currentTarget }));
-    // Only publish knows where the checked evidence lives. A synchronized results folder can
-    // support publication even if the solve is absent from this machine's launch journal.
     if (!signal.aborted && ui.outro) {
       // A problem Lean cannot state (another discipline's) is not offered verification; unknown or absent still is.
       const verifiable =
         leanDiscipline !== 'other' &&
+        !leanChecked &&
         attempt.solves.some((s) => s.resultRevisionId === check.resultRevisionId && eligibleVerificationSolve(s));
-      const needsSelector = !publish && verifiable && noveltyOutcome(check) === 'clear';
+      const needsSelector = verifiable && noveltyOutcome(check) === 'clear';
       const selector = needsSelector
         ? verificationHintSelector(attempt, (await index.read().catch(() => null)) ?? [])
         : attempt.attemptId;
       if (!signal.aborted)
-        await ui.outro(noveltyNext(check, options.commandName, selector, report, publish, verifiable, currentTarget));
+        await ui.outro(noveltyNext(check, options.commandName, selector, report, verifiable, currentTarget));
     }
   } else {
     for (const line of noveltyReportLines(check)) await ui.line(line, headlineLineMaxLength);

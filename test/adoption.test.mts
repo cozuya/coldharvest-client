@@ -301,7 +301,7 @@ test('a declined or unanswerable offer copies nothing and is not repeated for th
   const quiet = uiFor(null);
   assert.equal(await offerDevelopmentAdoption(f.options(quiet, service)), null);
   assert.deepEqual(quiet.lines, [
-    '1 attempt started under the local-development profile can be brought into this profile. Run ch publish in a terminal to do it.',
+    '1 attempt started under the local-development profile can be brought into this profile. Run ch verify in a terminal to do it.',
   ]);
   const declined = uiFor(false);
   assert.equal(await offerDevelopmentAdoption(f.options(declined, service)), null);

@@ -231,7 +231,7 @@ type Options = {
   providerSubsets?: boolean;
   ui: StageUi &
     Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
-    Partial<Pick<LocalUi, 'card' | 'outro'>>;
+    Partial<Pick<LocalUi, 'card' | 'outro' | 'request'>>;
   service: Pick<LaunchService, 'call' | 'getContent' | 'putVerificationChunk'>;
   receipt: string;
   index: Pick<NoveltyIndex, 'file' | 'readForVerification' | 'refresh' | 'upsert'> &
@@ -278,8 +278,6 @@ type Options = {
    * own. Nothing is written to a results folder, and the run index keeps the folder it named.
    */
   folderless?: true;
-  /** Whether this machine ran the attempt's solve (publication needs its record of the solve's private inputs). */
-  solvedHere?: (attemptId: string) => Promise<boolean>;
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
   stageEstimate?: StageEstimateLine;
   /**
@@ -390,7 +388,7 @@ async function alreadyCheckedLine(
   { selector }: Selection,
   entries: readonly NoveltyIndexEntry[],
   named: ReadonlySet<string> | undefined,
-  options: Pick<Options, 'commandName' | 'solvedHere'>
+  options: Pick<Options, 'commandName'>
 ) {
   if (!selector) return null;
   const passed = entries.flatMap((entry) => {
@@ -411,11 +409,7 @@ async function alreadyCheckedLine(
       : provesMoreThanAsked(check)
         ? 'proves more than asked'
         : null;
-  // A re-reviewed pass has no local approval to publish from; an attempt solved elsewhere cannot be published here.
-  // #192 W8f: a supplied formalization is published as a drafted one is.
-  const elsewhere =
-    !!check.inheritedProof || (options.solvedHere ? !(await options.solvedHere(entry.attemptId)) : false);
-  const next = verifiedNextStep(entry, elsewhere);
+  const next = verifiedNextStep(entry);
   const name = verificationHintSelector(entry, entries);
   const subject = name === entry.problem.target ? name : entry.problem.target + ' (' + name + ')';
   return (
@@ -424,10 +418,8 @@ async function alreadyCheckedLine(
     ['passed' + (check.checkedAt ? ' ' + check.checkedAt.slice(0, 10) : ''), ...(label ? [label] : [])].join(', ') +
     ').' +
     (next === 'novelty'
-      ? ' Run ' + options.commandName + ' novelty ' + name + ' before publishing it.'
-      : next
-        ? ' Run ' + options.commandName + ' publish ' + name + ' to publish it.'
-        : '')
+      ? ' Run ' + options.commandName + ' novelty ' + name + ' to search for earlier work on it.'
+      : '')
   );
 }
 
@@ -4035,7 +4027,13 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     },
   };
   const { signal, ui } = options;
-  let entries = await options.index.readForVerification(await options.localPaths(), signal);
+  // #179: a read of the service's records says what the command waits on while it waits; a large account's attempt
+  // list was a silent half-minute before "Nothing to verify".
+  const reading = <T>(work: () => Promise<T>) =>
+    ui.request
+      ? ui.request('Reading your attempts from the service…', 'Attempts read.', work, { transient: true })
+      : work();
+  let entries = await options.index.readForVerification(await options.localPaths(), signal, reading);
   // #179 W8g: an attempt made on another machine is missing from this one's index until the service's attempt list is
   // read again. A selector that names none of the indexed attempts reads it once, as `sync` does, before anything is
   // said about it. A run number is looked up on the service anyway: the attempt it turns out to be is read then.
@@ -4043,7 +4041,8 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   const refreshFor = async (selector: string | null) => {
     if (refreshed || !selector || !namesNoAttempt(entries, selector)) return;
     refreshed = true;
-    entries = await options.index.refresh(await options.localPaths(), signal);
+    const paths = await options.localPaths();
+    entries = await options.index.refresh(paths, signal, reading);
   };
   // #114: the account's verification journals, including each saved run, are checked before any is read or written,
   // for another participant's result too.

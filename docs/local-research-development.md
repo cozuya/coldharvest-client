@@ -529,6 +529,14 @@ go-v2.25 receipts are kept as `vendor/contracts-source-go-v2.29.json`, `vendor/c
 
 ### Publication eligibility (go-v2.34, client-go N3)
 
+Publishing is for administrators (#179, the owner's decision). The service refuses anyone else its publication
+lane, eligibility and record calls (403 `FORBIDDEN` with no `retryAfterSeconds`); an attempt's list of earlier
+publications stays readable. `ch publish` reads its lane first and
+`ch check --publish` reads it too, so either says only "This command isn't available." before anything else is read
+or asked; a guest or a signed-out install is refused before any call. `ch sync` takes the same refusal of a local
+repository the service never recorded as not eligible, not as one to retry. `publish` is named nowhere else: not in
+`--help`, the READMEs, setup and sign-in text, or any next-step suggestion.
+
 `ch publish` asks the service (`readPublicationEligibility`, with the attempt, its verified result revision and the
 selected verify and novelty checks) whether it would record the publication, before anything else: no route is
 resolved, no GitHub login made, no consent asked and nothing drafted for one it would refuse. It asks again at the

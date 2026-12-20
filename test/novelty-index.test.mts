@@ -1106,6 +1106,9 @@ async function fixture(t: TestContext, match: 'exact' | 'weaker' = 'exact', lean
     emptyAttempts: false,
     singleAttempt: false,
     verificationLists: 0,
+    // #179: how many novelty checks were read, and a summary the service now gives the newer check.
+    noveltyCheckReads: 0,
+    newerVerdict: null as string | null,
     // #156: each target's catalog number now (by target id), and how many times one was read.
     numbers: new Map<string, number>(),
     targetReads: 0,
@@ -1162,11 +1165,17 @@ async function fixture(t: TestContext, match: 'exact' | 'weaker' = 'exact', lean
         const card = { ...catalogResolution().card, targetId: p[4]!, targetNo };
         return json({ target: ref(card), summary: ref(card) });
       }
-      if (p[3] === 'checks') return json({ check: readings.get(p[4]!) });
+      if (p[3] === 'checks') {
+        state.noveltyCheckReads++;
+        return json({ check: readings.get(p[4]!) });
+      }
       if (p[5] === 'checks') {
         if (p[4] !== first.attemptId) return json({ checks: [], next: null });
         const { id, checkedAt, verdict } = after ? older : newer;
-        return json({ checks: [{ id, checkedAt, verdict }], next: after ? null : newer.id });
+        return json({
+          checks: [{ id, checkedAt, verdict: (!after && state.newerVerdict) || verdict }],
+          next: after ? null : newer.id,
+        });
       }
       if (p[4]) return json({ attempt: attempts.get(p[4]) });
       if (state.emptyAttempts) return json({ attempts: [], next: null });
@@ -1250,6 +1259,48 @@ test('rebuild pages all attempts, recovers a missing or malformed file, and keep
   assert.equal(await f.makeIndex(fixtureId(402)).read(), null);
 });
 
+test('#179: a rebuild reads again only the novelty checks the index lacks or the service now summarizes otherwise', async (t) => {
+  const f = await fixture(t);
+  const index = f.makeIndex();
+  const first = await index.rebuild(new Map(), f.signal);
+  assert.equal(f.state.noveltyCheckReads, 2);
+  // Every check is held as the service lists it: none is read again, and the rows are the same.
+  assert.deepEqual(await index.rebuild(new Map(), f.signal), first);
+  assert.equal(f.state.noveltyCheckReads, 2);
+  // A held check the service now summarizes otherwise is read again; the stored copy is not trusted.
+  f.state.newerVerdict = f.newer.verdict === 'prior_found' ? 'no_prior_found' : 'prior_found';
+  await assert.rejects(
+    index.rebuild(new Map(), f.signal),
+    (error) => error instanceof LaunchServiceError && error.code === 'INVALID_RESPONSE'
+  );
+  assert.equal(f.state.noveltyCheckReads, 3);
+  // A row an older client wrote without its checks reads them all.
+  f.state.newerVerdict = null;
+  const rows = (await fs.readFile(f.file, 'utf8'))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => ({ ...JSON.parse(line), noveltyCheck: [] }));
+  await fs.writeFile(f.file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  assert.deepEqual(await index.rebuild(new Map(), f.signal), first);
+  assert.equal(f.state.noveltyCheckReads, 5);
+});
+
+test('#179: reading the index for verify announces only the reads that reach the service', async (t) => {
+  const f = await fixture(t);
+  const index = f.makeIndex();
+  let announced = 0;
+  const reading = async <T,>(work: () => Promise<T>) => {
+    announced++;
+    return work();
+  };
+  // The first read backfills from the service.
+  const first = await index.readForVerification(new Map(), f.signal, reading);
+  assert.equal(announced, 1);
+  // The next is the index alone.
+  assert.deepEqual(await index.readForVerification(new Map(), f.signal, reading), first);
+  assert.equal(announced, 1);
+});
+
 test('#179 W8g: refresh reads an attempt made on another machine into the index once, confirms its number, and keeps a damaged index for sync', async (t) => {
   const f = await fixture(t);
   await f.makeIndex().rebuild(new Map(), f.signal);
@@ -1301,6 +1352,35 @@ test('#179 W8g: refresh reads an attempt made on another machine into the index 
   await fs.writeFile(f.file, 'not json\n', { mode: 0o600 });
   await assert.rejects(f.makeIndex().refresh(new Map(), f.signal), { reason: 'corrupt' });
   assert.equal(await fs.readFile(f.file, 'utf8'), 'not json\n');
+  {
+    // Its target reads are announced with the list (one step), never after it ends.
+    await fs.writeFile(
+      f.file,
+      rows
+        .filter((row) => row.attemptId !== f.second.attemptId)
+        .map((row) => JSON.stringify({ ...row, unlistedAt, numberedAt: undefined }))
+        .join('\n') + '\n',
+      { mode: 0o600 }
+    );
+    const again = f.makeIndex();
+    await again.readForVerification(new Map(), f.signal);
+    let announced = 0;
+    let inside = 0;
+    const before = f.state.targetReads;
+    const reading = async <T,>(work: () => Promise<T>) => {
+      announced++;
+      const start = f.state.targetReads;
+      try {
+        return await work();
+      } finally {
+        inside += f.state.targetReads - start;
+      }
+    };
+    await again.refresh(new Map(), f.signal, reading);
+    assert.equal(announced, 1);
+    assert.equal(inside, 1, 'the new row target is read inside the announced step');
+    assert.equal(f.state.targetReads, before + 1);
+  }
 });
 
 test('#179 W8g: a number the service gives an indexed target anew is confirmed before a refresh trusts it', async (t) => {
@@ -2313,12 +2393,6 @@ test('#92 B4: the novelty card says the verdict and gaps in fixed words, never a
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',
   });
-  // #92: an attempt publish can already take is pointed at publish.
-  // 0.1.10: the hint names the result, which publish offers whether or not it was published before.
-  assert.deepEqual(noveltyNext(parsed, 'ch', 'CH-40', '/x/novelty.md', 'publish'), {
-    label: 'Prepare a private GitHub repository',
-    command: 'ch publish CH-40',
-  });
   // Only a cited readable proof of the same result is a record. The other labels change nothing; prior_found still
   // refuses publication (as the server does), so it warns and never leads to verify.
   for (const verdict of ['no_prior_found', 'prior_partial'] as const) {
@@ -2620,7 +2694,7 @@ test('N2b: a prior_found label without a readable record, and a check with no re
   failed.providers[0]!.delivery.failure = 'Provider timed out';
   const none = noveltyCheckSchema.parse(failed);
   assert.equal(noveltyCard(none, { time: null, report: null }).tone, 'warning');
-  assert.deepEqual(noveltyNext(none, 'ch', attempt.attemptId, null, 'publish'), {
+  assert.deepEqual(noveltyNext(none, 'ch', attempt.attemptId, null), {
     label: 'Search again for earlier work',
     command: `ch novelty ${attempt.attemptId}`,
   });
@@ -2759,7 +2833,7 @@ test("the owner's CH-1 run: a partial result's novelty check ends with the run t
   ];
   check.providers[0]!.delivery.output!.findings = [];
   // A partial result can be continued with no new hint.
-  const partial = noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, false, 'CH-40');
+  const partial = noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', false, 'CH-40');
   assert(typeof partial !== 'string');
   assert.equal(partial.command, 'ch run CH-40');
   assert.equal(
@@ -2768,18 +2842,18 @@ test("the owner's CH-1 run: a partial result's novelty check ends with the run t
       ? 'Build on earlier work. A new hint is optional.'
       : 'To include work from hinted runs, give a hint at the prompt or with --hint.'
   );
-  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', null, true, 'CH-40'), {
+  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', '/x/novelty.md', true, 'CH-40'), {
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',
   });
   // A result that met the standard, or no target number to name, is said as before.
   check.input.claim.outcome = 'standard_met';
-  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', null, null, true, 'CH-40'), {
+  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', null, true, 'CH-40'), {
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',
   });
   check.input.claim.outcome = 'partial';
-  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', null, null, true), {
+  assert.deepEqual(noveltyNext(check as never, 'ch', 'CH-40', null, true), {
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',
   });

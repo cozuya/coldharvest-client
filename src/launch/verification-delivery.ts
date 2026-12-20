@@ -3,7 +3,6 @@ import { basisPays, shownCause } from './money-display.ts';
 import { provesMoreThanAsked, verificationOutcome, verificationSpendBasis } from './verify-output.ts';
 import { elapsedText } from '../ui/stage.ts';
 import { displayPath } from '../text.ts';
-import { publicationNextCommand, solvedElsewhere } from './publish/evidence.ts';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -91,8 +90,6 @@ type DeliveryOptions = {
   };
   /** The owner's own attempt checked in a private workspace: no results folder here, and the index keeps its folder. */
   folderless?: true;
-  /** Whether this machine ran the attempt's solve (publication needs its record of the solve's private inputs). */
-  solvedHere?: (attemptId: string) => Promise<boolean>;
 };
 
 // All journal readers use the same local shape. An unmarked start keeps its historical
@@ -236,13 +233,11 @@ export function repairSeedStop(check: {
 }
 
 /**
- * The step a passed check suggests: publish when publish can take this attempt here; otherwise the novelty check, only
- * when the service holds none for the attempt (the entry lists its checks). One that found no earlier record, or one
- * that did, is not suggested again (the owner's CH-220193, 2026-12-13).
+ * The step a passed check suggests: the novelty check, only when the service holds none for the attempt (the entry
+ * lists its checks). One that found no earlier record, or one that did, is not suggested again (the owner's CH-220193,
+ * 2026-12-13). #179 (owner decision): publishing is for administrators and is suggested nowhere.
  */
-export function verifiedNextStep(entry: NoveltyIndexEntry, publishesElsewhere: boolean): 'publish' | 'novelty' | null {
-  const publish = publishesElsewhere ? null : publicationNextCommand(entry);
-  if (publish) return publish;
+export function verifiedNextStep(entry: NoveltyIndexEntry): 'novelty' | null {
   return entry.noveltyCheck.length ? null : 'novelty';
 }
 
@@ -1064,34 +1059,15 @@ async function publishVerificationResult(
       if (summary && listed) rows.push({ label: 'Summary', value: displayPath(summary), exact: true });
       const subject = options.foreign ? 'Public run ' + options.foreign.runNumber : entry?.problem.target;
       await ui.card({ compact: true, subject: subject ? 'Verify · ' + subject : 'Verify', tone, title, rows });
-      // The hint names publish only when publish can take this attempt; otherwise the novelty check it still needs.
+      // The hint names the novelty check the attempt still needs, if any (#179: publishing is suggested nowhere).
       const name = options.commandName ?? 'coldharvest';
       if (options.foreign && check.status === 'passed')
-        await ui.outro?.(
-          'Your Lean check is credited to you on the run ' +
-            options.foreign.runNumber +
-            ' page. Only the solver can publish.'
-        );
+        await ui.outro?.('Your Lean check is credited to you on the run ' + options.foreign.runNumber + ' page.');
       else if (entry && check.status === 'passed' && !signal.aborted && !options.retainedOnly) {
-        // A re-reviewed pass has no local approval to publish from (its publication follows the earlier check's).
-        // A check run without a results folder keeps its Lean evidence in its private workspace, where publish reads it.
-        const elsewhere =
-          options.folderless && options.solvedHere ? !(await options.solvedHere(check.attemptId)) : false;
-        if (elsewhere && publicationNextCommand(entry)) await ui.line(solvedElsewhere);
-        // #192 W8f: a supplied formalization is published as a drafted one is.
-        const next = verifiedNextStep(entry, !!check.inheritedProof || elsewhere);
-        if (next === 'novelty')
+        if (verifiedNextStep(entry) === 'novelty')
           await ui.outro?.({
             label: 'Search for earlier work on this result',
             command: name + ' novelty ' + ((await options.attemptSelector?.()) ?? check.attemptId),
-          });
-        else if (next)
-          await ui.outro?.({
-            label:
-              tone === 'warning'
-                ? 'Review the statement before preparing a private GitHub repository'
-                : 'Prepare a private GitHub repository',
-            command: name + ' publish ' + ((await options.attemptSelector?.()) ?? check.attemptId),
           });
         else if (tone === 'warning') await ui.outro?.('Review the statement and its assumptions before sharing.');
       }

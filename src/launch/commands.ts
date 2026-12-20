@@ -196,6 +196,7 @@ import {
 } from './publish/recovery.ts';
 import { openPublicationHandoff } from './publish/handoff.ts';
 import { runPublicationCommand } from './publish/command.ts';
+import { publishUnavailable, publishUnavailableLine } from './publish/evidence.ts';
 import type { LookupReader } from './novelty-http.ts';
 import type { VerificationPhaseExecutor, VerificationSessionBudget } from './verification-phase.ts';
 import { verificationHttpClient } from './verification-http.ts';
@@ -1826,6 +1827,14 @@ async function launchOnce(
       await ui.line(`This command isn't available yet. Use ${name} go (or ${name} go --choose to pick a candidate).`);
       return EXIT.setup;
     }
+    // #179 (owner decision): publishing is for administrators, and a guest is never one.
+    if (
+      ((command.kind === 'publish' && !command.draftAttemptId) || (command.kind === 'check' && command.publish)) &&
+      (!account?.receipt || (guest?.participantId !== undefined && account.accountId === guest.participantId))
+    ) {
+      await ui.line(publishUnavailableLine);
+      return EXIT.setup;
+    }
     const guestStart = ['go', 'run', 'setup'].includes(command.kind);
     const ordinary =
       guestStart ||
@@ -2108,6 +2117,23 @@ async function launchOnce(
       );
       return EXIT.setup;
     }
+    // #179 (owner decision): publishing is for administrators. The service refuses anyone else at its first publication
+    // read, which comes first here: before setup, adoption or anything else is asked.
+    if ((command.kind === 'publish' && !command.draftAttemptId) || (command.kind === 'check' && command.publish)) {
+      const refused = await service.call('readPublicationLane', {}, undefined, receipt, signal).then(
+        () => false,
+        (error: unknown) => {
+          if (publishUnavailable(error)) return true;
+          // A lane this account cannot use for another reason is said where the command reads it again.
+          if (error instanceof LaunchServiceError && error.code === 'CAPABILITY_UNAVAILABLE') return false;
+          throw error;
+        }
+      );
+      if (refused) {
+        await ui.line(publishUnavailableLine);
+        return EXIT.setup;
+      }
+    }
     if (command.kind === 'setup') return setup(accounts, service, account, signal, 'setup');
     // #192: providers a person named are ones this machine is set up to use, checked before setup can reach any of
     // them; none is ever added. With none set up yet, setup takes the named ones. go-v2.63: naming some of the saved
@@ -2371,10 +2397,17 @@ async function launchOnce(
       let unreadablePublicationReceipts = 0;
       let indexSetupFailed = !!recovered.localFailure;
       let publicationIncomplete = recovered.incomplete;
-      const indexed = await index
-        .rebuild(paths, signal, (count) => {
-          unreadablePublicationReceipts = count;
-        })
+      // #179: each read of the service says what `sync` waits on while it waits; it used to run in silence.
+      const indexed = await ui
+        .request(
+          'Reading your attempts from the service…',
+          'Attempts read.',
+          () =>
+            index.rebuild(paths, signal, (count) => {
+              unreadablePublicationReceipts = count;
+            }),
+          { transient: true }
+        )
         .catch(async (error: unknown) => {
           signal.throwIfAborted();
           if (error instanceof LaunchServiceError || error instanceof TransportError) publicationIncomplete = true;
@@ -2399,14 +2432,14 @@ async function launchOnce(
         const position = indexed.some(({ published }) => published?.length)
           ? await cursor.read().catch(() => null)
           : null;
-        const { recorded, conflicts, unconfirmed, ineligible, incomplete, progress } = await syncPublications(
-          indexed,
-          service,
-          receipt,
-          signal,
-          fetch,
-          position
-        );
+        const sync = () => syncPublications(indexed, service, receipt, signal, fetch, position);
+        const { recorded, conflicts, unconfirmed, ineligible, declined, incomplete, progress } = indexed.some(
+          ({ published }) => published?.length
+        )
+          ? await ui.request('Checking your published repositories…', 'Repositories checked.', sync, {
+              transient: true,
+            })
+          : await sync();
         publicationIncomplete = incomplete || recovered.incomplete;
         const previous = position ?? { next: null, retry: [] };
         if (!isDeepStrictEqual(previous, progress)) {
@@ -2435,6 +2468,11 @@ async function launchOnce(
           await ui.line(
             `The ColdHarvest service did not record ${sanitizeTerminalText(repo, { maxLength: 200 })}: its result or checks no longer qualify for public publication.`
           );
+        // #179 (owner decision): publishing is for administrators; this account's repository is not recorded.
+        for (const repo of declined ?? [])
+          await ui.line(
+            `The ColdHarvest service did not record ${sanitizeTerminalText(repo, { maxLength: 200 })}: publishing isn't available on this account.`
+          );
         if (incomplete)
           await ui.line('Publication synchronization could not finish. Run sync again to retry the remaining records.');
       }
@@ -2456,22 +2494,26 @@ async function launchOnce(
         await ui.line(`No attempt was started from this machine, so there is no results folder to write.`);
         return incompleteExit() ?? EXIT.ok;
       }
-      let selected: { known: LocalLaunchInvocation; workflow: LaunchWorkflow } | null = null;
-      for (const known of new Set(candidates)) {
-        const { workflow } = await service.call(
-          'getWorkflow',
-          { workflowId: known.workflow!.id },
-          undefined,
-          receipt,
-          signal
-        );
-        if (workflow.runId) {
-          selected = { known, workflow };
-          break;
-        }
-        // An open attempt may still get its own run and use this destination.
-        if (workflow.status !== 'closed' && workflow.status !== 'completed') break;
-      }
+      const selected = await ui.request(
+        'Reading the latest attempt from the service…',
+        'Attempt read.',
+        async (): Promise<{ known: LocalLaunchInvocation; workflow: LaunchWorkflow } | null> => {
+          for (const known of new Set(candidates)) {
+            const { workflow } = await service.call(
+              'getWorkflow',
+              { workflowId: known.workflow!.id },
+              undefined,
+              receipt,
+              signal
+            );
+            if (workflow.runId) return { known, workflow };
+            // An open attempt may still get its own run and use this destination.
+            if (workflow.status !== 'closed' && workflow.status !== 'completed') break;
+          }
+          return null;
+        },
+        { transient: true }
+      );
       if (!selected) {
         await ui.line(`The latest attempt from this machine has no run yet, so it has no results folder.`);
         return incompleteExit() ?? EXIT.ok;
@@ -2494,7 +2536,13 @@ async function launchOnce(
       if (!(await evidenceAllowed(store))) return EXIT.setup;
       const transfer = new LaunchTransfer(reader, store);
       if (!command.relocate || given === null) {
-        const written = await resultsFolder(workflow, { session: reader, transfer, signal }, given);
+        const written = await ui.request(
+          'Writing the results folder…',
+          // A folder that could not be written already said why.
+          (folder) => (folder === null ? 'Results folder not written.' : 'Results folder written.'),
+          () => resultsFolder(workflow, { session: reader, transfer, signal }, given),
+          { transient: true }
+        );
         // Record the attempt's own folder after rebuild, also when the rebuild used an older snapshot of it. A copy at
         // --path does not replace the attempt's location in the journal or the index.
         if (written && indexed && given === null && paths.get(workflow.id) !== written)
@@ -2553,7 +2601,7 @@ async function launchOnce(
         await ui.line(
           previous === written
             ? 'This folder already is the attempt’s results folder.'
-            : 'This folder is now the attempt’s results folder. verify, novelty and publish use it from now on.'
+            : 'This folder is now the attempt’s results folder. verify and novelty use it from now on.'
         );
         // The earlier folder may be on a Windows drive: it is neither read nor changed, so edits made there stay there.
         if (previous && previous !== written) {

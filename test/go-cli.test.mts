@@ -522,6 +522,15 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   assert.match(visible(target.io.raw), /This command isn't available yet\. Use \S+ go \(or \S+ go --choose/);
   assert.doesNotMatch(target.io.raw, /Continue\?|Your runs are public/);
   assert.equal(server.requests.length, 0, server.requests.join('\n'));
+  // #179 (owner decision): publishing is for administrators, and a guest never is one: signed out, `publish` and its
+  // route check are refused the same way, naming nothing else.
+  for (const command of ['publish', 'check --publish']) {
+    const refused = start(command);
+    assert.equal(await refused.io.exit, 3, refused.io.raw);
+    assert.match(visible(refused.io.raw), /This command isn't available\./);
+    assert.doesNotMatch(refused.io.raw, /Continue\?|Your runs are public|login/);
+  }
+  assert.equal(server.requests.length, 0, server.requests.join('\n'));
   // Client-go E: a new guest the service refuses over its Terms version says to update, and its attempt is retired, so
   // the next accepted notice sends a new request instead of repeating the refused one.
   server.control.refuseGuests = 1;

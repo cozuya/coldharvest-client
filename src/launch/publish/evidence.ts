@@ -385,9 +385,19 @@ export function publicationAttempts(entries: readonly NoveltyIndexEntry[]): Publ
   });
 }
 
+/** #179 (owner decision): what a participant who may not publish is told; the command is named nowhere else. */
+export const publishUnavailableLine = "This command isn't available.";
 /**
- * #92: whether publish can take this attempt now (its latest checks qualify), for the next-step hints of verify
- * and novelty. The same rule as publish's own selection.
+ * #179: the service's refusal of publishing to anyone but an administrator (coldharvest `PublishUnavailable`): FORBIDDEN
+ * with no retry hint, which a request budget (FORBIDDEN with one, for an older contract) never is.
+ */
+export function publishUnavailable(error: unknown): boolean {
+  return error instanceof LaunchServiceError && error.code === 'FORBIDDEN' && error.retryAfterSeconds === null;
+}
+
+/**
+ * #92: whether publish can take this attempt now (its latest checks qualify). The same rule as publish's own selection;
+ * since #179 no next-step hint names publish.
  */
 export function publicationNextCommand(entry: NoveltyIndexEntry): 'publish' | null {
   const ready = publicationAttempts([entry]).some(

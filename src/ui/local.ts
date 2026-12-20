@@ -504,7 +504,7 @@ export class LocalUi {
         ),
       defaultProvider: async (enabled, initial) => {
         await this.line(
-          `This provider solves problems for ${this.context.commandName} go and is preselected for verify, novelty and publish.`
+          `This provider solves problems for ${this.context.commandName} go and is preselected for verify and novelty.`
         );
         return result(
           await p.select({

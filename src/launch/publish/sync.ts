@@ -12,6 +12,7 @@ import { syncDirectory } from '../../persistence/atomic-file.ts';
 import { acquirePathLock } from '../../persistence/path-lock.ts';
 import { privateDirectory, readPrivateBytes, writeExclusive } from '../../providers/storage.ts';
 import type { NoveltyIndexEntry } from '../novelty-index.ts';
+import { publishUnavailable } from './evidence.ts';
 import { launchMutation, LaunchServiceError, type LaunchResponse, type LaunchService } from '../service.ts';
 
 const githubPrefix = 'https://github.com/';
@@ -167,6 +168,8 @@ export async function syncPublications(
   // `ineligible`: the result or checks no longer qualify for a public publication.
   const unconfirmed: string[] = [];
   const ineligible: string[] = [];
+  // #179 (owner decision): repositories the service will not record because this account may not publish.
+  const declined: string[] = [];
   const candidates = entries.flatMap((attempt) =>
     (attempt.published ?? []).map((item) => {
       const position = { attemptId: attempt.attemptId, githubRepositoryId: item.githubRepositoryId };
@@ -192,6 +195,7 @@ export async function syncPublications(
     conflicts,
     unconfirmed,
     ineligible,
+    ...(declined.length && { declined }),
     incomplete: next !== null || retry.size > 0,
     progress: { next, retry: [...retry.values()] },
   });
@@ -269,6 +273,11 @@ export async function syncPublications(
         // The server may have hidden the attempt or rejected the current eligibility during recording.
         if (error.code === 'NOT_FOUND' || error.code === 'REVISION_CONFLICT') {
           (error.code === 'NOT_FOUND' ? unconfirmed : ineligible).push(item.repo);
+          continue;
+        }
+        // #179 (owner decision): an account that may no longer publish has a new repository declined, not retried.
+        if (publishUnavailable(error)) {
+          declined.push(item.repo);
           continue;
         }
         if (error.code === 'IDEMPOTENCY_CONFLICT') {
