@@ -18,8 +18,10 @@ import {
 import { checklistLabels, provesMoreThanAsked, scopedPassLabel, verificationScopeDetails } from './verify-output.ts';
 import {
   verificationStatementReusable,
+  disputedByUnavailable,
   fidelityLine,
   fidelityTitle,
+  type BlindCheckCause,
   unreadCitations,
   verificationFidelityLabel,
   type Fidelity,
@@ -77,7 +79,9 @@ import {
   attemptsForTarget,
   targetSelectorLine,
   needsFidelityRereview,
+  needsJudgeRereview,
   needsNativeVerificationInventory,
+  statementRereviewable,
   verificationCandidates,
   type NoveltyIndex,
   type NoveltyIndexEntry,
@@ -317,7 +321,11 @@ function candidateDetail({ attempt, lastCheck }: Candidate) {
       ? ' · Recheck needed for publication'
       : lastCheck && needsFidelityRereview(lastCheck, attempt.published)
         ? ' · Fidelity review needed'
-        : '')
+        : lastCheck && needsJudgeRereview(lastCheck, attempt.published)
+          ? (disputedByUnavailable(lastCheck) === 'translation'
+              ? ' · Back-translation unavailable'
+              : ' · Judge unavailable') + ': re-review offered'
+          : '')
   );
 }
 
@@ -403,7 +411,7 @@ async function alreadyCheckedLine(
   const { entry, check } = passed[0]!;
   const scope = check.statement?.scope;
   const label = check.fidelity
-    ? fidelityTitle(check.fidelity.label).replace(/^Lean-checked · /u, '')
+    ? fidelityTitle(check.fidelity.label, disputedByUnavailable(check)).replace(/^Lean-checked · /u, '')
     : scope
       ? scopedPassLabel(scope).replace(/^Lean-checked /u, '')
       : provesMoreThanAsked(check)
@@ -857,7 +865,14 @@ async function backTranslate(
   const { definitions, complete } = resolved;
   // A translation of a type whose definitions cannot all be sent could agree by accident; nothing is dispatched.
   if (!complete)
-    return { backTranslation: undefined, spendMicrousd: 0, stopped: unsendableDefinitions, earlier: [], paused: null };
+    return {
+      backTranslation: undefined,
+      spendMicrousd: 0,
+      stopped: unsendableDefinitions,
+      earlier: [],
+      paused: null,
+      cause: null,
+    };
   const translated = await runStage(
     ui,
     'Translating the Lean type back to mathematics without the problem…',
@@ -887,7 +902,9 @@ async function backTranslate(
           ? { text: 'The back-translation was interrupted', end: 'cancel' }
           : parsedTranslation(value.output) !== null
             ? 'Back-translated from the Lean type alone · ' + provider
-            : { text: 'The back-translation was not usable', end: 'error' }
+            : value.failure === 'refusal'
+              ? { text: 'Back-translation unavailable (provider refusal) · ' + provider, end: 'error' }
+              : { text: 'The back-translation was not usable', end: 'error' }
   );
   phase.signal.throwIfAborted();
   const earlier = translated.earlier ? [translated.earlier] : [];
@@ -939,9 +956,12 @@ async function backTranslate(
           if (value.interrupted || value.unsent)
             return { text: 'The back-translation judge was interrupted', end: 'cancel' };
           const judgement = parsedJudgement(value.output);
+          // #179 (CH-5741): a provider stop is never a verdict, even after the judge's submission was accepted.
           return judgement
             ? 'Back-translation judged · ' + provider + ': ' + judgement.verdict
-            : { text: 'The back-translation judge was not usable', end: 'error' };
+            : value.failure === 'refusal'
+              ? { text: 'Judge unavailable (provider refusal) · ' + provider, end: 'error' }
+              : { text: 'The back-translation judge was not usable', end: 'error' };
         }
       );
       phase.signal.throwIfAborted();
@@ -951,6 +971,15 @@ async function backTranslate(
     }
   }
   const backTranslation = backTranslationRecord(statement.typeSha256, translated, judged);
+  // #179: why the blind check gave no verdict, as this run saw it (the record does not carry it yet).
+  const cause: BlindCheckCause =
+    (translation === null
+      ? translated.failure
+      : judged && parsedJudgement(judged.output) === null
+        ? judged.failure
+        : null) === 'refusal'
+      ? 'refusal'
+      : null;
   return {
     backTranslation,
     spendMicrousd: verificationSpend([
@@ -960,6 +989,7 @@ async function backTranslate(
     stopped,
     earlier,
     paused,
+    cause,
   };
 }
 
@@ -1026,7 +1056,9 @@ function unapprovedOutcome(
   backTranslation: VerifyBackTranslation | undefined,
   /** A declining review ends a re-review of a passed check as `failed`; a first review leaves it `incomplete`. */
   declined: 'failed' | 'incomplete' = 'incomplete',
-  against = ''
+  against = '',
+  /** #179: why the blind check gave no verdict, as this run saw it. */
+  blindCause: BlindCheckCause = null
 ): { status: 'failed' | 'incomplete'; cause: string } {
   if (!verificationReviewApproves(statement, review))
     return {
@@ -1065,10 +1097,23 @@ function unapprovedOutcome(
     };
   }
   if (!backTranslation) return { status: 'incomplete', cause: 'The statement was not back-translated.' };
+  // #179 (CH-5741): a provider stop is said as one; it is never a verdict.
   if (backTranslation.translation.statement === null)
-    return { status: 'incomplete', cause: 'The back-translation returned no usable statement.' };
+    return {
+      status: 'incomplete',
+      cause:
+        blindCause === 'refusal'
+          ? 'The back-translation was unavailable (provider refusal).'
+          : 'The back-translation returned no usable statement.',
+    };
   if (!backTranslation.judge?.verdict)
-    return { status: 'incomplete', cause: 'The back-translation judge returned no usable verdict.' };
+    return {
+      status: 'incomplete',
+      cause:
+        blindCause === 'refusal'
+          ? 'The back-translation judge was unavailable (provider refusal), so it gave no verdict.'
+          : 'The back-translation judge returned no usable verdict.',
+    };
   return {
     status: 'failed',
     cause:
@@ -1713,16 +1758,29 @@ async function prepareStatement(
     !options.verificationStatementSpike &&
     rereviewBase &&
     rereviewBase.resultRevisionId === chosen.resultRevisionId &&
-    needsFidelityRereview(rereviewBase, latest.published)
+    statementRereviewable(rereviewBase, latest.published)
       ? rereviewBase.id
       : undefined;
-  if (rereviewCandidate && !selection.yes) {
+  if (rereviewCandidate && rereviewBase && !selection.yes) {
+    // #179 (CH-5741): a pass whose judge gave no verdict is labelled disputed for that alone; a fresh review keeps it.
+    const unavailable = needsJudgeRereview(rereviewBase, latest.published) ? disputedByUnavailable(rereviewBase) : null;
     const choice = await ui.choose(
       'Check ' +
         rereviewCandidate +
-        ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?',
+        (unavailable
+          ? ' passed Lean, but its independent ' +
+            (unavailable === 'judge' ? 'judge' : 'back-translation') +
+            ' gave no verdict, so its statement match is unconfirmed. Review the same statement afresh?'
+          : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?'),
       [
-        { value: 'rereview', label: 'Re-review the same statement; its proof stands if the review approves' },
+        {
+          value: 'rereview',
+          label: unavailable
+            ? 'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+              rereviewCandidate +
+              ' keeps its record and label'
+            : 'Re-review the same statement; its proof stands if the review approves',
+        },
         { value: 'fresh', label: 'Draft, review and prove a new statement' },
         { value: 'cancel', label: 'Cancel' },
       ],
@@ -2204,7 +2262,7 @@ async function prepareStatement(
     const decided = await readVerificationJson(directory, 'rereview.json', z.object({ use: z.boolean() }));
     const prior = latest.verified?.find((check) => check.id === rereviewId);
     if (decided?.use !== false) {
-      if (!prior || !needsFidelityRereview(prior, latest.published))
+      if (!prior || !statementRereviewable(prior, latest.published))
         throw new VerificationDraftError(
           'The earlier passing check is unavailable. Sync the attempt before continuing.'
         );
@@ -2383,6 +2441,7 @@ async function prepareStatement(
     if (verdict.success && !reviewApproved) await showReviewIssues(ui, statement, review);
     let backTranslation: VerifyBackTranslation | undefined;
     let stop: string | null = null;
+    let blindCause: BlindCheckCause = null;
     if (reviewApproved) {
       const paid = [...retried.map(({ receipt }) => receipt.spendMicrousd), review.spendMicrousd];
       const room = await phaseRoom(directory, 'backtranslate', paid, cap, selection, options, true, rereviewBasis);
@@ -2422,6 +2481,7 @@ async function prepareStatement(
           }
         );
         ({ backTranslation } = translated);
+        blindCause = translated.cause;
         stop = translated.stopped;
         // A re-review is offered again rather than paused: its retried calls are recorded with it.
         retried.push(...translated.earlier);
@@ -2485,7 +2545,14 @@ async function prepareStatement(
             }
           : stop
             ? { status: 'incomplete' as const, cause: stop }
-            : unapprovedOutcome(statement, review, backTranslation, 'failed', ' against the catalog problem');
+            : unapprovedOutcome(
+                statement,
+                review,
+                backTranslation,
+                'failed',
+                ' against the catalog problem',
+                blindCause
+              );
     const pending = await stageVerificationDelivery(
       directory,
       outcome
@@ -3601,6 +3668,8 @@ async function prepareStatement(
   await retainVerificationJson(directory, 'review.json', { review, sameProvider });
   let backTranslation: VerifyBackTranslation | undefined;
   let backTranslationStop: string | null = null;
+  // #179: why the blind check gave no verdict in this run, where it was seen.
+  let blindCause: BlindCheckCause = null;
   if (reviewApproved && !retireReview) {
     const paid = [...retryReceipts(), checkpoint.estimate, statementExecution, review].flatMap((receipt) =>
       receipt ? [receipt.spendMicrousd] : []
@@ -3663,6 +3732,7 @@ async function prepareStatement(
         }
       );
       ({ backTranslation } = translated);
+      blindCause = translated.cause;
       backTranslationStop = translated.stopped;
       retriedExecutions.push(...translated.earlier);
       if (backTranslation && !translated.paused) await showBackTranslation(ui, review, backTranslation);
@@ -3700,7 +3770,10 @@ async function prepareStatement(
   }
   const approved = !!fidelity && backTranslationStop === null;
   if (approved)
-    await ui.line(fidelityLine(fidelity.label, review, backTranslation, unread, statement, 'Statement fidelity'), 320);
+    await ui.line(
+      fidelityLine(fidelity.label, review, backTranslation, unread, statement, 'Statement fidelity', blindCause),
+      320
+    );
   if (retireReview || !approved) {
     await ui.line('Verification stopped before proof.');
     if (!retireReview && options.onStatementCheckpoint) {
@@ -3712,7 +3785,7 @@ async function prepareStatement(
       ? { status: 'incomplete' as const, cause: retireCause }
       : backTranslationStop
         ? { status: 'incomplete' as const, cause: backTranslationStop }
-        : unapprovedOutcome(statement, review, backTranslation);
+        : unapprovedOutcome(statement, review, backTranslation, undefined, undefined, blindCause);
     const pending = await stageVerificationDelivery(
       directory,
       {

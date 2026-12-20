@@ -107,7 +107,13 @@ import {
   submitServerCommand,
 } from '../src/launch/submit.ts';
 import { refusedOutputFile } from '../src/launch/repair.ts';
-import { backTranslationLanes } from '../src/launch/verification-backtranslation.ts';
+import {
+  backTranslationLanes,
+  backTranslationRecord,
+  parsedJudgement,
+} from '../src/launch/verification-backtranslation.ts';
+import { completedSubmission } from '../src/launch/submit.ts';
+import { verificationFidelityLabel } from '../src/launch/verification-fidelity.ts';
 import { launchRequestSchema, parseLaunchResearch, type LaunchRequest } from '../src/providers/types.ts';
 import { SubscriptionExecutor } from '../src/providers/subscription.ts';
 import { ProfileBudget } from '../src/providers/profile-budget.ts';
@@ -2185,6 +2191,230 @@ test('VF2 (hardening): the back-translation and its judge get the review’s sin
         assert.notEqual(result.earlier?.receipt.executionId, result.receipt.executionId);
       } else if (problem === 'refusal') assert.equal(result.earlier, null);
     }
+  }
+});
+
+/** #179 (CH-5741): the provider's stop of the judge, before its submission or after the submission tool accepted one. */
+function refusedJudge(
+  result: Awaited<ReturnType<ReturnType<Options['executor']>['dispatchLaunch']>>,
+  submitted: boolean
+) {
+  const refusals = [{ category: 'flagged', explanation: 'The provider flagged the prompt.', continued: false }];
+  if (!submitted)
+    return { ...result, failure: 'refusal', research: null, launch: { refusals } } as never as typeof result;
+  // Its submission was accepted (the research it carries), then the provider failed the turn: a completed submission
+  // would otherwise count as the output.
+  const stopped = {
+    ...result,
+    failure: 'transport',
+    profile: {
+      termination: null,
+      control: {
+        clientExecutionId: result.identity.executionId,
+        terminal: {
+          harness: 'codex',
+          status: 'completed',
+          providerRequestId: result.identity.requestId,
+          providerSessionId: result.identity.sessionId,
+        },
+      },
+    },
+    launch: { submitted: true, terminalStatus: 'completed', refusals },
+  } as never as typeof result;
+  assert.equal(completedSubmission(stopped as never), true);
+  return stopped;
+}
+
+test('#179 (CH-5741): a provider stop is never the judge’s verdict, and a negative verdict still is one', async (t) => {
+  for (const problem of ['submitted then refused', 'refused before submission', 'negative verdict'] as const) {
+    const f = await fixture(t, { judgeVerdict: 'different' });
+    const directory = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'phase-'));
+    const create = f.options.executor;
+    const executor: Options['executor'] = (...args) => {
+      const native = create(...args);
+      return {
+        ...native,
+        async dispatchLaunch(...args) {
+          const result = await native.dispatchLaunch(...args);
+          return problem === 'negative verdict' ? result : refusedJudge(result, problem === 'submitted then refused');
+        },
+      };
+    };
+    const typeSha256 = await verificationTypeDigest('True');
+    const statement = {
+      declaration: 'main',
+      relativePath: 'Main.lean',
+      elaboratedType: 'True',
+      typeSha256,
+      source: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+      origin: { kind: 'written' as const },
+    };
+    const translation = 'Synthetic back-translation of the Lean type.';
+    const judged = await runVerificationPhase(
+      { phase: 'backjudge', context: f.context, statement, translation },
+      backTranslationLanes(f.lanes.review as never).judge,
+      {},
+      {
+        directory,
+        executor,
+        checkId: fixtureId(9),
+        contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+        targetVersionId: f.context.attempt.problem.targetVersionId,
+        remainingMicrousd: 10_000_000,
+        signal: t.signal,
+      }
+    );
+    const receipt = { ...judged.receipt, executionId: fixtureId(95) };
+    const record = backTranslationRecord(
+      typeSha256,
+      { receipt, output: { kind: 'verify_backtranslate', statement: translation } },
+      judged
+    );
+    const review = {
+      ...receipt,
+      executionId: fixtureId(96),
+      typeSha256,
+      verdict: 'matches' as const,
+      note: 'Matches the claim.',
+      ...storedFidelity('faithful'),
+    };
+    const label = verificationFidelityLabel(statement as never, review as never, record, []);
+    if (problem === 'negative verdict') {
+      assert.equal(judged.failure, null);
+      assert.equal(parsedJudgement(judged.output)?.verdict, 'different');
+      assert.equal(record.judge?.verdict, 'different');
+      // A contrary verdict: the label is disputed, and the line names the judge's finding (see the fidelity tests).
+      assert.equal(label, 'disputed');
+      continue;
+    }
+    // The stop is kept as the phase's failure, and nothing it carried becomes the verdict.
+    assert.equal(judged.failure, 'refusal', problem);
+    assert.equal(judged.output, null, problem);
+    assert.deepEqual([record.judge?.verdict, record.judge?.reason], [null, null], problem);
+    assert.equal(label, 'disputed');
+  }
+});
+
+/** #179 (CH-5741, run 73): a labelled pass whose review approved it and whose judge gave no verdict. */
+async function judgeUnavailablePass(f: Awaited<ReturnType<typeof fixture>>) {
+  const passed = await passBeforeFidelity(f);
+  const route = passed.prior.review!.route;
+  const blind = (id: number) => ({ executionId: fixtureId(id), route, elapsedMs: 5, spendMicrousd: 3 });
+  const prior = {
+    ...passed.prior,
+    review: { ...passed.prior.review!, ...storedFidelity('faithful') },
+    backTranslation: {
+      typeSha256: passed.prior.statement!.typeSha256,
+      translation: { ...blind(86), statement: 'Synthetic back-translation of the Lean type.' },
+      judge: { ...blind(87), verdict: null, reason: null },
+    },
+    fidelity: { label: 'disputed', unread: [], redraft: null },
+  } as unknown as typeof passed.prior;
+  f.index.verified = [prior];
+  // Published, as `passBeforeFidelity` leaves it: a re-reviewed check has no local approval to publish from.
+  return { ...passed, prior };
+}
+
+test('#179 (CH-5741): an unpublished pass whose judge gave no verdict is not re-reviewed, so it stays publishable', async (t) => {
+  const f = await fixture(t);
+  await judgeUnavailablePass(f);
+  f.index.published = [];
+  assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  // Offered only as a new check (here declined), never as a re-review, and nothing is dispatched.
+  assert.ok(!f.picks.flat().some((choice) => choice.value === 'rereview'), JSON.stringify(f.picks));
+  assert.ok(
+    !f.picks.flat().some((choice) => /re-review offered/u.test((choice as { hint?: string }).hint ?? '')),
+    JSON.stringify(f.picks)
+  );
+  assert.deepEqual(f.phases(), []);
+});
+
+test('#179 (CH-5741): the picker names the blind step that gave no verdict', async (t) => {
+  for (const translated of [true, false]) {
+    const f = await fixture(t);
+    const { prior } = await judgeUnavailablePass(f);
+    if (!translated)
+      f.index.verified = [
+        {
+          ...prior,
+          backTranslation: {
+            ...prior.backTranslation!,
+            translation: { ...prior.backTranslation!.translation, statement: null },
+            judge: null,
+          },
+        },
+      ];
+    await f.run();
+    assert.match(
+      (f.picks[0]![0] as { hint?: string }).hint ?? '',
+      translated ? / · Judge unavailable: re-review offered$/u : / · Back-translation unavailable: re-review offered$/u,
+      JSON.stringify(f.picks)
+    );
+  }
+});
+
+test('#179 (CH-5741): a pass disputed only because its judge gave no verdict is offered a fresh review, and keeps its proof when both approve', async (t) => {
+  const f = await fixture(t);
+  const { prior } = await judgeUnavailablePass(f);
+  f.budgetReplies.push('');
+  assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  assert.ok(
+    f.picks.some(
+      (choices) =>
+        choices[0]?.value === 'rereview' &&
+        choices[0].label ===
+          'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+            prior.id +
+            ' keeps its record and label'
+    ),
+    JSON.stringify(f.picks)
+  );
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  assert.equal(finish.rereviewedFrom, prior.id);
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.equal(finish.inheritedProof, true);
+  assert.deepEqual(finish.proofExecutions, prior.proofExecutions);
+  assert.equal(finish.backTranslation.judge.verdict, 'faithful');
+  // A fresh review: none of the earlier check's receipts is reused.
+  assert.notEqual(finish.review.executionId, prior.review!.executionId);
+  assert.notEqual(finish.backTranslation.judge.executionId, fixtureId(87));
+});
+
+test('#179 (CH-5741): a fresh review whose judge the provider stops again says so, and leaves the earlier pass as it was', async (t) => {
+  for (const submitted of [false, true]) {
+    const f = await fixture(t);
+    const { prior } = await judgeUnavailablePass(f);
+    const create = f.options.executor;
+    f.options.executor = (...args) => {
+      const native = create(...args);
+      return {
+        ...native,
+        async dispatchLaunch(prepared, ...rest) {
+          const result = await native.dispatchLaunch(prepared, ...rest);
+          return prepared.request.task.launch.outputRole === 'verify_backjudge'
+            ? refusedJudge(result, submitted)
+            : result;
+        },
+      };
+    };
+    f.budgetReplies.push('');
+    // An incomplete re-review is recorded and ends as any incomplete check does.
+    assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+    // The provider is named, and the judge is not retried after a refusal.
+    assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+    assert.ok(
+      f.shown.some((line) => /^Judge unavailable \(provider refusal\) · /u.test(line)),
+      f.shown.join('\n')
+    );
+    const finish = JSON.parse(f.state.finishBodies[0]!);
+    assert.equal(finish.rereviewedFrom, prior.id);
+    assert.equal(finish.status, 'incomplete');
+    assert.equal(finish.cause, 'The back-translation judge was unavailable (provider refusal), so it gave no verdict.');
+    assert.equal(finish.inheritedProof, undefined);
+    assert.deepEqual([finish.backTranslation.judge.verdict, finish.backTranslation.judge.reason], [null, null]);
+    // The earlier pass keeps its record: it is still the one a later run re-reviews.
+    assert.equal(f.state.checkpointBodies.length, 0);
   }
 });
 

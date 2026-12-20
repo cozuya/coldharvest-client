@@ -138,7 +138,7 @@ checked for a repair as the lead's own source is.
 #192 W8b (go-v2.61 `supportsSuppliedProof`): `verify <CH-number or attempt ID> --proof MAIN.lean --proof
 Verification.lean` checks a formalization the person supplies, for one named result. Its main declaration is the main
 file's last top-level theorem (a hidden `--declaration NAME` names another), and is said before anything is spent. The
-files are read as given and pass the privacy check first; a legacy header with no `module` then gets a converted copy
+files are read as given and pass the privacy check first, then the final check's lexical source audit on both files as given (#179: each refusal names its file and line, and a refused attribute is named as written, with the supported `@[simp]` and `@[expose]` and, for `@[ext]`, a direct equality lemma to prove instead); a legacy header with no `module` then gets a converted copy
 beside them, owner-only where the filesystem keeps permissions (a Windows drive does not), in `module-form/`, to review and supply instead (nothing is converted silently). A
 session signed in before go-v2.61 starts nothing, and a saved supplied check continues only under a newer one. Before anything is started,
 recorded or spent, they are checked locally with the pinned Lean and Mathlib: the main file alone is frozen under the
@@ -146,7 +146,7 @@ final check's source audit (its own instances allowed), then both files are chec
 (restatement, a witness when the theorem has hypotheses, axioms, kernel replay); its type must also show verbatim in
 a terminal, as it is shown for review. A live `Preparing the check…` step covers the provider harness and installed-toolchain
 checks between the introduction and the first Lean step (nothing in it asks), so no stretch of the command is silent. A failure stops there and says what to
-fix; a check Lean did not finish says to run it again. Only then does the check start: its statement origin is `{kind: 'supplied', sourceSha256, declaration}`, it names no
+fix (Lean's first message at a source position, a `--wfail` warning included, with the lines that continue it, then its other error lines); a check Lean did not finish says to run it again. Only then does the check start: its statement origin is `{kind: 'supplied', sourceSha256, declaration}`, it names no
 formalizer and runs no estimate, drafting, reuse or proof rounds; the statement review and blind back-translation (and
 their spend) are the only model work, after which Lean checks both files again in a project of their own, and the check
 is delivered with the exact supplied source (an early stop delivers both files too). A pass needs its known review

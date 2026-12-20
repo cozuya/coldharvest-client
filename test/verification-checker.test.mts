@@ -49,6 +49,7 @@ import { checkerLimitsRecheck, moduleFormRecheck, typeMatchRecheck } from '../sr
 import {
   assertVerificationSourceInventory,
   auditVerificationSource,
+  forbiddenSourceCause,
   verificationModuleName,
   captureVerificationSources,
   VerificationSourceTreeError,
@@ -285,7 +286,7 @@ test('a reserved local name reports its first source line before later attribute
   for (const [text, hint] of [
     ['example : True := by sorry', 'Replace the placeholder with a proof'],
     ['attribute [instance] foo', 'use haveI, letI or inferInstanceAs'],
-    ['@[ext] def x := 1', 'Remove the unsupported attribute'],
+    ['@[ext] def x := 1', 'Remove @[ext]: only the @[simp] and @[expose] attributes are supported.'],
     ['#eval 1', 'Remove this command'],
     ['example := eval% 2', 'ordinary Lean term'],
     ['example := "a{b}"', 'Check delimiters'],
@@ -296,6 +297,72 @@ test('a reserved local name reports its first source line before later attribute
     assert.doesNotMatch(audit.hint, /rename/i);
   }
   assert.equal(auditVerificationSource(Buffer.from('-- comment\nexample := "unclosed')).line, 2);
+});
+
+test('#179 (CH-55329): a refused attribute is named as written, with the supported ones and what to do instead', () => {
+  const cause = (text: string, statement = false) => {
+    const audit = auditVerificationSource(Buffer.from(text), statement);
+    assert.equal(audit.forbidden, 'attribute', text);
+    return forbiddenSourceCause('Main.lean', audit);
+  };
+  const ext = cause('theorem a : True := trivial\n\n@[ext]\nstructure Block where\n  x : Nat\n');
+  assert.match(
+    ext,
+    /^Main\.lean:3: Forbidden Lean source mechanism: attribute\. Remove @\[ext\]: only the @\[simp\] and @\[expose\] attributes are supported\. Instead of @\[ext\], state the extensionality lemma as an ordinary theorem whose conclusion is the equality /u
+  );
+  assert.doesNotMatch(ext, /typeclass|instance/u);
+  // Within a list, with arguments, or as a command; a statement draft is told the same.
+  assert.match(
+    cause('@[simp,  ext 100] theorem t : True := trivial'),
+    /Remove ext 100 from @\[simp, ext 100\]: only the @\[simp\] and @\[expose\] attributes are supported\. Instead of @\[ext\]/u
+  );
+  // Only the unsupported items of a list are named for removal.
+  assert.equal(
+    cause('@[simp, to_additive (attr := simp)] def x := 1'),
+    'Main.lean:1: Forbidden Lean source mechanism: attribute. Remove to_additive (attr := simp) from @[simp, to_additive (attr := simp)]: only the @[simp] and @[expose] attributes are supported.'
+  );
+  // The command is refused whatever it names: all of it is removed.
+  assert.match(
+    cause('attribute [local ext] Block', true),
+    /Remove the command attribute \[local ext\]: only the @\[simp\] and @\[expose\] attributes are supported, written on a declaration\. Instead of @\[ext\]/u
+  );
+  assert.equal(
+    cause('attribute [simp] f'),
+    'Main.lean:1: Forbidden Lean source mechanism: attribute. Remove the command attribute [simp]: only the @[simp] and @[expose] attributes are supported, written on a declaration.'
+  );
+  // Supported attributes in one list are written apart; a closing bracket inside an argument, or a word in a comment,
+  // is read as Lean reads it.
+  assert.equal(
+    cause('@[simp, expose] def f := 1'),
+    'Main.lean:1: Forbidden Lean source mechanism: attribute. Write @[simp, expose] as @[simp] @[expose]: only the @[simp] and @[expose] attributes are supported, each in its own @[…].'
+  );
+  assert.equal(
+    cause('@[simp, aesop (rule_sets := [Foo])] def f := 1'),
+    'Main.lean:1: Forbidden Lean source mechanism: attribute. Remove aesop (rule_sets := [Foo]) from @[simp, aesop (rule_sets := [Foo])]: only the @[simp] and @[expose] attributes are supported.'
+  );
+  assert.equal(
+    cause('@[simp /- ext -/, aesop] def f := 1'),
+    'Main.lean:1: Forbidden Lean source mechanism: attribute. Remove aesop from @[simp /- ext -/, aesop]: only the @[simp] and @[expose] attributes are supported.'
+  );
+  // `ext` must be the attribute, not part of another name.
+  assert.equal(
+    cause('@[extensible] def x := 1'),
+    'Main.lean:1: Forbidden Lean source mechanism: attribute. Remove @[extensible]: only the @[simp] and @[expose] attributes are supported.'
+  );
+  // An instance keeps its typeclass advice, which depends on the kind of file.
+  assert.match(
+    cause('attribute [instance] foo'),
+    /Remove the command attribute \[instance\]: .* Declare a typeclass instance with instance,/u
+  );
+  assert.match(
+    cause('@[instance] def i := 1', true),
+    /Remove @\[instance\]: .* use haveI, letI or inferInstanceAs inside the proof\.$/u
+  );
+  // One that cannot be shown whole is not quoted.
+  assert.match(
+    cause('@[simp, ' + 'a'.repeat(200) + '] def x := 1'),
+    /attribute\. Remove the unsupported attribute: only the @\[simp\]/u
+  );
 });
 
 test('the source audit handles nested Lean comments with a bounded forward scan', () => {

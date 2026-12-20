@@ -17,7 +17,13 @@ import { stageVerificationStatement, writeVerificationSource } from './verificat
 import { codeOf, proofMainSource } from './verification-main-file.ts';
 import type { VerificationCommandRun } from './verification-runner.ts';
 import { readVerificationJson, retainVerificationJson } from './verification-phase.ts';
-import { maxVerificationSourceBytes, verificationModuleName, verificationSha256 } from './verification-snapshot.ts';
+import {
+  auditVerificationSource,
+  forbiddenSourceCause,
+  maxVerificationSourceBytes,
+  verificationModuleName,
+  verificationSha256,
+} from './verification-snapshot.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
 /**
@@ -191,6 +197,24 @@ export async function readSuppliedProof(
       `The main file's name must be a Lean module name (letters, digits and underscores, then .lean): ${relativePath} is not. Rename it, and its import in Verification.lean. ${nothing}`,
     ]);
   }
+  // #179 (CH-55329): the final check's source audit, on both files as given, before anything is prepared: the check
+  // itself still audits the exact files it freezes.
+  const refused = [
+    { name: relativePath, bytes: mainBytes },
+    { name: path.basename(proof.verification), bytes: verificationBytes },
+  ].flatMap(({ name, bytes }) => {
+    try {
+      const audit = auditVerificationSource(bytes, false);
+      return audit.forbidden ? ['  ' + forbiddenSourceCause(name, audit)] : [];
+    } catch {
+      return ['  ' + name + ': Lean source syntax could not be safely audited.'];
+    }
+  });
+  if (refused.length)
+    throw new SuppliedProofStop([
+      `The supplied ${refused.length > 1 ? 'files use' : 'proof uses'} Lean source the check refuses. Change it and run this again. ${nothing}`,
+      ...refused,
+    ]);
   const converted = [
     { file: proof.main, bytes: mainBytes },
     { file: proof.verification, bytes: verificationBytes },
@@ -267,13 +291,47 @@ export function suppliedDisplayStop(declaration: string, elaboratedType: string)
       ]);
 }
 
-/** The Lean errors of a failed command, for the person to fix: its `error:` lines, at most a dozen. */
-function leanErrors(runs: readonly (VerificationCommandRun | null | undefined)[]): string[] {
+/** A Lean message at a source position, as Lean (`F.lean:1:2: error: …`) or Lake (`error: F.lean:1:2: …`) prints it. */
+const positioned = (kind: 'error' | 'warning') =>
+  new RegExp(`^(?:${kind}:\\s+\\S+?\\.lean:\\d+:\\d+:|\\S+?\\.lean:\\d+:\\d+:\\s+${kind}\\b)`, 'u');
+/** A line that starts another entry of a build's output: a message, or one of Lake's progress and summary lines. */
+const entry =
+  /^(?:(?:error|warning|info|trace|note):|\S+?\.lean:\d+:\d+:|[✖⚠✔ℹ] \[|Build completed|Some required|- \S+$)/u;
+const maxContinuation = 24;
+
+/**
+ * The Lean diagnostics of a failed command, for the person to fix (#179, CH-55329): the first error at a source position
+ * (or, when there is none, the first warning, which a `--wfail` build fails on) with the lines that continue it (a goal,
+ * an expected type), then the other `error:` lines; at most a dozen entries besides the continuation.
+ */
+export function leanErrors(runs: readonly (VerificationCommandRun | null | undefined)[]): string[] {
   const lines = runs
     .flatMap((run) => (run ? (run.stdout + '\n' + run.stderr).split('\n') : []))
-    .filter((line) => /\berror\b/iu.test(line))
-    .map((line) => '  ' + line.trim().slice(0, 300));
-  return [...new Set(lines)].slice(0, 12);
+    .map((line) => line.replace(/\p{Cc}/gu, ' ').trimEnd());
+  const shown = (line: string) => '  ' + line.slice(0, 300);
+  // A build without --wfail can warn before the error that failed it.
+  const at = (kind: 'error' | 'warning') => lines.findIndex((line) => positioned(kind).test(line.trim()));
+  const firstError = at('error');
+  const first = firstError >= 0 ? firstError : at('warning');
+  const kept: string[] = [];
+  // The first message and every line read as its continuation.
+  let consumed = first;
+  if (first >= 0) {
+    kept.push(shown(lines[first]!.trim()));
+    const continuation: string[] = [];
+    for (const line of lines.slice(first + 1)) {
+      if (entry.test(line.trim()) || continuation.length === maxContinuation) break;
+      continuation.push('  ' + shown(line));
+    }
+    consumed = first + continuation.length;
+    while (continuation.length && !continuation.at(-1)!.trim()) continuation.pop();
+    kept.push(...continuation);
+  }
+  const others = lines
+    .filter((line, index) => (first < 0 || index < first || index > consumed) && /\berror\b/iu.test(line))
+    .map((line) => shown(line.trim()));
+  const unique = [...new Set(others)].filter((line) => line !== kept[0]);
+  return [...kept, ...unique.slice(0, 12 - (first >= 0 ? 1 : 0))];
 }
 
 /** The pinned versions a supplied file must build with. */

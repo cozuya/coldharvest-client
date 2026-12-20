@@ -6,6 +6,7 @@
 import {
   verificationBackTranslationApproves,
   verificationCheckApproves,
+  verificationFidelityApproves,
   verificationFidelityLabel,
   verificationProofAdmitted,
   type VerificationCheck,
@@ -18,6 +19,31 @@ export type Fidelity = NonNullable<VerificationCheck['fidelity']>;
 export type FidelityLabel = Fidelity['label'];
 export type UnreadCitation = Fidelity['unread'][number];
 export { verificationFidelityLabel };
+/** #179: why the blind check gave no verdict, where known (the run that saw it); records do not carry it yet. */
+export type BlindCheckCause = 'refusal' | null;
+
+/**
+ * #179 (CH-5741, run 73): the blind check that gave no verdict on the frozen type: the translation the judge reads, or
+ * the judge itself (its call failed, or its provider stopped it, even after a submission). Null when the judge gave a
+ * verdict, or for a record without a back-translation of this type. A missing verdict is not a finding: it is shown
+ * apart from a judge that disagreed.
+ */
+export function blindCheckUnavailable(
+  statement: Statement | null | undefined,
+  backTranslation: VerifyBackTranslation | null | undefined
+): 'translation' | 'judge' | null {
+  if (!statement || !backTranslation || backTranslation.typeSha256 !== statement.typeSha256) return null;
+  if (backTranslation.translation.statement === null) return 'translation';
+  return backTranslation.judge?.verdict ? null : 'judge';
+}
+
+/** A disputed label that stands only on a missing blind verdict reads as that, never as a disagreement. */
+function unavailableText(which: 'translation' | 'judge', cause: BlindCheckCause) {
+  return (
+    (which === 'judge' ? 'judge unavailable' : 'back-translation unavailable') +
+    (cause === 'refusal' ? ' (provider refusal)' : '')
+  );
+}
 
 /** The cited editions the review could not read, by the citation's own locator. */
 export function unreadCitations(
@@ -74,7 +100,8 @@ export function fidelityLine(
   unread: readonly UnreadCitation[],
   statement: Statement,
   /** Before the proof, the line describes the statement alone. */
-  prefix = 'Lean-checked'
+  prefix = 'Lean-checked',
+  cause: BlindCheckCause = null
 ) {
   const rests = statement.scope?.hypotheses.length
     ? '; it rests on ' + statement.scope.hypotheses.map((item) => item.theorem + ' (' + item.paper + ')').join(', ')
@@ -107,6 +134,20 @@ export function fidelityLine(
       return prefix + ' · this proves a different statement from the catalog problem' + (note ? ': ' + note : '');
     }
     case 'disputed': {
+      // The review approved it: only the missing blind verdict keeps the label from a match. A review that disputed it
+      // is reported as before, with whatever the judge gave.
+      const unavailable =
+        review && verificationFidelityApproves(statement, review)
+          ? blindCheckUnavailable(statement, backTranslation)
+          : null;
+      if (unavailable && review)
+        return (
+          prefix +
+          ' · ' +
+          unavailableText(unavailable, cause) +
+          '; the statement review found it ' +
+          review.targetVerdict
+        );
       const reviewer = review?.targetVerdict ?? 'no verdict';
       const judge =
         backTranslation?.translation.statement != null
@@ -132,28 +173,51 @@ export function fidelityLine(
 export const verificationStatementStands = verificationProofAdmitted;
 
 /** The short heading for a check Lean passed; `fidelityLine` gives the whole sentence. */
-export function fidelityTitle(label: FidelityLabel) {
+export function fidelityTitle(label: FidelityLabel, unavailable: 'translation' | 'judge' | null = null) {
   return (
     'Lean-checked · ' +
-    {
-      matches: 'matches the problem as stated',
-      stronger: 'proves more than asked',
-      disputed: 'fidelity disputed',
-      weaker: 'weaker than asked',
-      different: 'a different statement',
-    }[label]
+    (label === 'disputed' && unavailable
+      ? unavailableText(unavailable, null)
+      : {
+          matches: 'matches the problem as stated',
+          stronger: 'proves more than asked',
+          disputed: 'fidelity disputed',
+          weaker: 'weaker than asked',
+          different: 'a different statement',
+        }[label])
   );
+}
+
+/** #179: the blind check a disputed label stands on the absence of, or null. */
+export function disputedByUnavailable(
+  check: Pick<VerificationCheck, 'statement' | 'review' | 'backTranslation' | 'fidelity'>
+) {
+  return check.fidelity?.label === 'disputed' &&
+    check.review &&
+    check.statement &&
+    verificationFidelityApproves(check.statement, check.review)
+    ? blindCheckUnavailable(check.statement, check.backTranslation)
+    : null;
 }
 
 /** A passed go-v2.57 check's fidelity heading and sentence, or null for any other check. */
 export function passedFidelity(
-  check: Pick<VerificationCheck, 'status' | 'statement' | 'review' | 'backTranslation' | 'fidelity'>
+  check: Pick<VerificationCheck, 'status' | 'statement' | 'review' | 'backTranslation' | 'fidelity'>,
+  cause: BlindCheckCause = null
 ) {
   const { fidelity, statement } = check;
   if (check.status !== 'passed' || !fidelity || !statement) return null;
   return {
-    title: fidelityTitle(fidelity.label),
-    line: fidelityLine(fidelity.label, check.review, check.backTranslation, fidelity.unread, statement),
+    title: fidelityTitle(fidelity.label, disputedByUnavailable(check)),
+    line: fidelityLine(
+      fidelity.label,
+      check.review,
+      check.backTranslation,
+      fidelity.unread,
+      statement,
+      undefined,
+      cause
+    ),
   };
 }
 

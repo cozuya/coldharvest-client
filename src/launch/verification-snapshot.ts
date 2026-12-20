@@ -498,12 +498,84 @@ function sourceCode(source: string): { code: string; quotedIdentifiers: boolean 
  */
 const proofInstance = (name: string) => name === 'instance';
 
-function sourceRepairHint(name: string, stagedStatement: boolean): string {
+/**
+ * #179 (CH-55329): what to do about an attribute the audit refuses, naming it as written (`@[ext]`,
+ * `attribute [instance] f`) when it could be read.
+ */
+function attributeHint(written: WrittenAttribute | null, stagedStatement: boolean): string {
+  const supported = (name: string) => name === 'simp' || name === 'expose';
+  const unsupported = written?.names.filter((name) => !supported(name)) ?? [];
+  const allowed = ': only the @[simp] and @[expose] attributes are supported';
+  const refused = !written
+    ? 'Remove the unsupported attribute' + allowed + '.'
+    : written.command
+      ? // The command itself is refused, whatever it names.
+        'Remove the command ' + written.shown + allowed + ', written on a declaration.'
+      : !unsupported.length
+        ? 'Write ' +
+          written.shown +
+          ' as ' +
+          written.names.map((name) => '@[' + name + ']').join(' ') +
+          allowed +
+          ', each in its own @[…].'
+        : unsupported.length < written.names.length
+          ? 'Remove ' + unsupported.join(', ') + ' from ' + written.shown + allowed + '.'
+          : 'Remove ' + written.shown + allowed + '.';
+  const named = (word: string) => written?.names.some((name) => name.split(' ').includes(word)) ?? false;
+  if (named('ext'))
+    return (
+      refused +
+      ' Instead of @[ext], state the extensionality lemma as an ordinary theorem whose conclusion is the equality (for example theorem T.ext {x y : T} (h : x.1 = y.1) : x = y), prove it directly, and apply it where the ext tactic used it.'
+    );
+  if (written && !named('instance')) return refused;
+  return stagedStatement
+    ? refused + ' For a typeclass instance, use haveI, letI or inferInstanceAs inside the proof.'
+    : refused + ' Declare a typeclass instance with instance, or use haveI, letI or inferInstanceAs inside the proof.';
+}
+
+/**
+ * An attribute as written from `index` (`@[…]`, or an `attribute […]` command) to its closing `]`: as shown (the
+ * source, whitespace collapsed) and its top-level items read from the scan (comments and literals blanked, so a word in
+ * a comment is never taken for an attribute).
+ */
+type WrittenAttribute = { shown: string; names: string[]; command: boolean };
+function writtenAttribute(source: string, scan: string, index: number): WrittenAttribute | null {
+  const opening = /@\[|attribute\s*\[/uy;
+  opening.lastIndex = index;
+  if (!opening.test(scan)) return null;
+  const names: string[] = [];
+  let depth = 0;
+  let item = '';
+  let end = -1;
+  for (let at = opening.lastIndex; at < scan.length && at - index <= 160; at++) {
+    const c = scan[at]!;
+    if (c === ']' && depth === 0) {
+      end = at;
+      break;
+    }
+    if (c === ',' && depth === 0) {
+      names.push(item);
+      item = '';
+      continue;
+    }
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth = Math.max(0, depth - 1);
+    item += c;
+  }
+  if (end < 0) return null;
+  names.push(item);
+  const shown = source.slice(index, end + 1).replace(/\s+/gu, ' ');
+  if (shown.length > 128 || /\p{Cc}/u.test(shown)) return null;
+  return {
+    shown,
+    names: names.map((name) => name.replace(/\s+/gu, ' ').trim()).filter(Boolean),
+    command: !scan.startsWith('@', index),
+  };
+}
+
+function sourceRepairHint(name: string, stagedStatement: boolean, attribute: WrittenAttribute | null = null): string {
   if (name === 'instance') return 'Use haveI, letI or inferInstanceAs inside the proof for typeclass evidence.';
-  if (name === 'attribute')
-    return stagedStatement
-      ? 'Remove the unsupported attribute. For a typeclass instance, use haveI, letI or inferInstanceAs inside the proof.'
-      : 'Remove the unsupported attribute. Declare a typeclass instance with instance, or use haveI, letI or inferInstanceAs inside the proof.';
+  if (name === 'attribute') return attributeHint(attribute, stagedStatement);
   if (name === 'admit' && stagedStatement) return 'Use sorry as the statement draft’s proof placeholder.';
   if (name === 'sorry' || name === 'admit') return 'Replace the placeholder with a proof.';
   if (name === 'native' || name === 'native_decide') return 'Remove native evaluation from the statement draft.';
@@ -522,12 +594,13 @@ export function auditVerificationSource(
   let code: string;
   let quotedIdentifiers: boolean;
   let unsupported: number | undefined;
+  let scan = '';
   const hit = (name: string, index: number) => ({
     code,
     quotedIdentifiers,
     // The public cause also contains a path and a hint. A model-controlled token may span the entire file.
     forbidden: name.length > 128 ? name.slice(0, 127) + '…' : name,
-    hint: sourceRepairHint(name, stagedStatement),
+    hint: sourceRepairHint(name, stagedStatement, name === 'attribute' ? writtenAttribute(source, scan, index) : null),
     line: source.slice(0, index).split('\n').length,
   });
   try {
@@ -538,7 +611,7 @@ export function auditVerificationSource(
     // A later malformed literal must not hide an earlier reserved word.
     ({ code, quotedIdentifiers } = sourceCode(source.slice(0, unsupported)));
   }
-  const scan = code.replace(/#print\s+axioms\b|\bopen\s+scoped\b/gu, blank);
+  scan = code.replace(/#print\s+axioms\b|\bopen\s+scoped\b/gu, blank);
   // Look for each lexical form, then report the first match in source order.
   const attribute = /@\[(?!\s*(?:simp|expose)\s*\])/u.exec(scan);
   let first = attribute ? { index: attribute.index, name: 'attribute' } : null;

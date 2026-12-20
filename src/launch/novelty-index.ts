@@ -15,6 +15,7 @@ import {
   targetCardSchema,
   verificationCheckApproves,
   verificationCheckSchema,
+  verificationFidelityApproves,
   type NoveltyAttempt,
   type NoveltyCheck,
   type NoveltyHeadline,
@@ -37,6 +38,7 @@ import {
   UnsafeRunIndexPath,
 } from '../persistence/run-index-file.ts';
 import { readArtifactJson } from './artifacts.ts';
+import { blindCheckUnavailable } from './verification-fidelity.ts';
 import { LaunchServiceError, type LaunchResponse, type LaunchService } from './service.ts';
 import { TransportError } from '../http.ts';
 import {
@@ -214,6 +216,48 @@ export function needsFidelityRereview(
   );
 }
 
+/**
+ * #179 (CH-5741, run 73): a labelled pass whose statement review approved it, labelled disputed only because the blind
+ * judge (or the translation it reads) gave no verdict. Its frozen statement can be reviewed afresh as a go-v2.42
+ * re-review: the proof stands if both reviews approve it, and the check keeps its record and label either way. As for
+ * `needsFidelityRereview`, only a published pass: a re-reviewed check has no local approval to publish from.
+ */
+export function needsJudgeRereview(
+  check: Pick<
+    VerificationCheck,
+    | 'id'
+    | 'status'
+    | 'statement'
+    | 'review'
+    | 'manifest'
+    | 'checker'
+    | 'proofExecutions'
+    | 'backTranslation'
+    | 'fidelity'
+  >,
+  published: NoveltyIndexEntry['published']
+): boolean {
+  return (
+    check.status === 'passed' &&
+    !!published?.some((record) => record.verifyCheckId === check.id) &&
+    !!check.manifest &&
+    !!check.review &&
+    check.proofExecutions.length > 0 &&
+    check.fidelity?.label === 'disputed' &&
+    blindCheckUnavailable(check.statement, check.backTranslation) !== null &&
+    verificationFidelityApproves(check.statement, check.review) &&
+    !needsNativeVerificationInventory(check.checker)
+  );
+}
+
+/** A pass whose statement can be re-reviewed with its proof kept: approved before the fidelity review, or its judge was unavailable. */
+export function statementRereviewable(
+  check: Parameters<typeof needsFidelityRereview>[0] & Parameters<typeof needsJudgeRereview>[0],
+  published: NoveltyIndexEntry['published']
+) {
+  return needsFidelityRereview(check, published) || needsJudgeRereview(check, published);
+}
+
 export function verificationCandidates(entries: readonly NoveltyIndexEntry[], exactRecheckId?: string) {
   return entries.flatMap((attempt) => {
     const resultRevisionId = attempt.eligibleResultId;
@@ -229,7 +273,7 @@ export function verificationCandidates(entries: readonly NoveltyIndexEntry[], ex
       attempt.verified.at(-1)?.id === lastCheck.id &&
       lastCheck.id !== exactRecheckId &&
       !needsNativeVerificationInventory(lastCheck.checker) &&
-      !needsFidelityRereview(lastCheck, attempt.published)
+      !statementRereviewable(lastCheck, attempt.published)
     )
       return [];
     return [{ attempt, resultRevisionId, lastCheck }];

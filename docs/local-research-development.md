@@ -451,7 +451,7 @@ service neither checkpoints nor accepts a proof of it); the next check drafts af
 
 An approval without the fidelity review and the back-translation is never reused. A published pass approved before
 go-v2.43 is offered again ("Fidelity review needed") as a re-review (an unpublished one is published first, since a
-re-reviewed check has no local approval to publish from): the check starts with no estimate and no re-draft, reads the earlier
+re-reviewed check has no local approval to publish from). #179: so is a published pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a stopped response is never taken as the judge's verdict. The re-review: the check starts with no estimate and no re-draft, reads the earlier
 check's review input (type representation, cited sources, informal proof) and files back from the service, and
 reviews the same frozen statement with `rereviewedFrom`, then back-translates it. The archived review input must
 be bound to that exact statement (its surface, a compiler representation, one source per cited hypothesis in order,

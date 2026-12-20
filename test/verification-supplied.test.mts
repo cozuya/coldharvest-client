@@ -9,7 +9,9 @@ import {
   suppliedDisplayStop,
   SuppliedProofStop,
   suppliedPreflight,
+  leanErrors,
 } from '../src/launch/verification-supplied.ts';
+import type { VerificationCommandRun } from '../src/launch/verification-runner.ts';
 import { verificationSha256 } from '../src/launch/verification-snapshot.ts';
 import { ensureVerificationToolchain } from '../src/launch/verification-toolchain.ts';
 
@@ -140,6 +142,138 @@ test('#192 W8b: the main declaration is the last top-level theorem, named within
     ),
     'N.claim'
   );
+});
+
+test('#179 (CH-55329): supplied files get the source audit before anything is prepared, naming each file, line and attribute', async (t) => {
+  const directory = await folder(t);
+  const main = path.join(directory, 'Kourovka1035.lean');
+  const verification = path.join(directory, 'Verification.lean');
+  const body = [
+    'module',
+    '',
+    'public import Mathlib.Data.Nat.Basic',
+    '',
+    '@[ext]',
+    'structure Block where',
+    '  x : Nat',
+    '',
+  ];
+  await fs.writeFile(main, body.join('\n') + 'public theorem main (n : Nat) : n = n := rfl\n');
+  await fs.writeFile(
+    verification,
+    'module\n\npublic import Kourovka1035\n\ntheorem restatement (n : Nat) : n = n := main n\n'
+  );
+  const lines = await stopped(readSuppliedProof({ main, verification }));
+  assert.equal(
+    lines[0],
+    'The supplied proof uses Lean source the check refuses. Change it and run this again. Nothing was started or recorded, and nothing was spent.'
+  );
+  assert.equal(lines.length, 2);
+  assert.match(
+    lines[1]!,
+    /^ {2}Kourovka1035\.lean:5: Forbidden Lean source mechanism: attribute\. Remove @\[ext\]: only the @\[simp\] and @\[expose\] attributes are supported\. Instead of @\[ext\], /u
+  );
+  // Both files, each with its first refusal; a legacy header is not converted while the audit refuses it.
+  await fs.writeFile(main, 'import Mathlib.Data.Nat.Basic\n\n@[ext]\nstructure Block where\n  x : Nat\n');
+  await fs.writeFile(verification, 'module\n\npublic import Kourovka1035\n\nattribute [instance] foo\n');
+  const both = await stopped(readSuppliedProof({ main, verification }));
+  assert.match(both[0]!, /^The supplied files use Lean source the check refuses\./u);
+  assert.deepEqual(
+    both.slice(1).map((line) => line.split(': Forbidden')[0]),
+    ['  Kourovka1035.lean:3', '  Verification.lean:5']
+  );
+  assert.match(both[2]!, /Remove the command attribute \[instance\]: .* Declare a typeclass instance with instance/u);
+  await assert.rejects(fs.stat(path.join(directory, 'module-form')), { code: 'ENOENT' });
+  // A file whose literals cannot be read safely is refused too.
+  await fs.writeFile(main, 'module\n\ndef s := "unclosed\n');
+  await fs.writeFile(verification, 'module\n\npublic import Kourovka1035\n');
+  assert.match(
+    (await stopped(readSuppliedProof({ main, verification })))[1]!,
+    /^ {2}Kourovka1035\.lean:3: Forbidden Lean source mechanism: unsupported string or comment syntax\./u
+  );
+});
+
+test('#179 (CH-55329): a failed supplied check shows the first diagnostic at a position with its continuation, warnings included', () => {
+  const run = (stdout: string, stderr = '') => ({ stdout, stderr }) as unknown as VerificationCommandRun;
+  // Lake under --wfail: the warning is what failed the build, and has no "error" in it.
+  assert.deepEqual(
+    leanErrors([
+      run(
+        [
+          '⚠ [2/3] Built Main',
+          "warning: ././Main.lean:7:8: declaration uses 'sorry'",
+          'error: build failed',
+          'Some required targets logged failures:',
+          '- Main',
+        ].join('\n')
+      ),
+    ]),
+    ["  warning: ././Main.lean:7:8: declaration uses 'sorry'", '  error: build failed']
+  );
+  // An error's goal continues it, up to the next entry; trailing blank lines are dropped.
+  assert.deepEqual(
+    leanErrors([
+      run(
+        [
+          '✖ [2/3] Building Main',
+          'trace: .> LEAN_PATH=/x lean ././Main.lean',
+          'error: ././Main.lean:5:2: unsolved goals',
+          'n : Nat',
+          '⊢ n + 0 = n',
+          '',
+          'error: ././Main.lean:9:0: unknown identifier ' + "'foo'",
+          'error: Lean exited with code 1',
+          'error: build failed',
+        ].join('\n'),
+        'error: build failed\n'
+      ),
+    ]),
+    [
+      '  error: ././Main.lean:5:2: unsolved goals',
+      '    n : Nat',
+      '    ⊢ n + 0 = n',
+      "  error: ././Main.lean:9:0: unknown identifier 'foo'",
+      '  error: Lean exited with code 1',
+      '  error: build failed',
+    ]
+  );
+  // A continuation line that says "error" is not repeated among the other error lines.
+  assert.deepEqual(
+    leanErrors([run('error: ./Main.lean:5:2: type mismatch\n  x : error type\nerror: Lean exited with code 1')]),
+    ['  error: ./Main.lean:5:2: type mismatch', '      x : error type', '  error: Lean exited with code 1']
+  );
+  // Without --wfail a warning can come first: the error that failed the build leads, with its continuation.
+  assert.deepEqual(
+    leanErrors([
+      run(
+        [
+          'warning: ././Main.lean:5:8: Nat.foo has been deprecated',
+          'error: ././Main.lean:30:2: type mismatch',
+          '  h',
+          'has type',
+          '  a = b : Prop',
+          'error: Lean exited with code 1',
+        ].join('\n')
+      ),
+    ]),
+    [
+      '  error: ././Main.lean:30:2: type mismatch',
+      '      h',
+      '    has type',
+      '      a = b : Prop',
+      '  error: Lean exited with code 1',
+    ]
+  );
+  // Lean's own form, a long continuation bounded, and no positioned message at all.
+  const long = leanErrors([
+    run(['Main.lean:3:2: error: type mismatch', ...Array.from({ length: 40 }, (_, i) => '  line ' + i)].join('\n')),
+  ]);
+  assert.equal(long[0], '  Main.lean:3:2: error: type mismatch');
+  assert.equal(long.length, 25);
+  assert.deepEqual(leanErrors([run('error: unknown package Foo\nerror: build failed')]), [
+    '  error: unknown package Foo',
+    '  error: build failed',
+  ]);
 });
 
 test('#192 W8c: a supplied type a terminal cannot show verbatim stops before the check starts', () => {

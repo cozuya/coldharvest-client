@@ -8,6 +8,8 @@ import { verificationCheckApproves } from '@coldharvest/contracts/go-v2';
 
 import {
   fidelityLine,
+  fidelityTitle,
+  passedFidelity,
   unreadCitations,
   verificationFidelityLabel,
   verificationStatementReusable,
@@ -253,6 +255,81 @@ test('panel b1-r2: a dispute between agreeing verdicts names what the review fou
     fidelityLine('disputed', differs, judged('weaker'), [], s),
     /the statement review found it faithful; the independent judge found it weaker$/u
   );
+});
+
+test('#179 (CH-5741): a label disputed only by a missing blind verdict reads as judge unavailable, never as a disagreement', () => {
+  const s = statement(false);
+  const faithful = review({ verdict: 'matches', target: 'faithful' });
+  // The judge gave no verdict (its provider stopped it, or its call failed): the record holds no cause, so it is
+  // "judge unavailable"; the run that saw the stop names it.
+  for (const [backTranslation, which] of [
+    [judged(null), 'judge'],
+    [{ ...(judged('faithful') as object), judge: { verdict: null, reason: null } } as never, 'judge'],
+    [judged(null, false), 'back-translation'],
+  ] as const) {
+    assert.equal(verificationFidelityLabel(s, faithful, backTranslation, []), 'disputed');
+    assert.equal(
+      fidelityLine('disputed', faithful, backTranslation, [], s),
+      `Lean-checked · ${which} unavailable; the statement review found it faithful`
+    );
+    assert.equal(
+      fidelityLine('disputed', faithful, backTranslation, [], s, 'Model review', 'refusal'),
+      `Model review · ${which} unavailable (provider refusal); the statement review found it faithful`
+    );
+    const check = {
+      status: 'passed' as const,
+      statement: s,
+      review: faithful,
+      backTranslation,
+      fidelity: { label: 'disputed' as const, unread: [], redraft: null },
+    };
+    assert.equal(passedFidelity(check)?.title, `Lean-checked · ${which} unavailable`);
+    assert.equal(verificationOutcome(check).title, `Statement match unconfirmed: ${which} unavailable`);
+    assert.doesNotMatch(JSON.stringify(verificationOutcome(check)), /disputed|no verdict/);
+  }
+  // A review that did not approve it is its own dispute, reported as without the judge change, never as "unavailable".
+  for (const declined of [
+    review({ verdict: 'matches', target: 'faithful', clean: false }),
+    review({ verdict: 'matches', target: 'weaker' }),
+  ]) {
+    assert.equal(verificationFidelityLabel(s, declined, judged(null), []), 'disputed');
+    const check = {
+      status: 'passed' as const,
+      statement: s,
+      review: declined,
+      backTranslation: judged(null),
+      fidelity: { label: 'disputed' as const, unread: [], redraft: null },
+    };
+    assert.equal(passedFidelity(check)?.title, 'Lean-checked · fidelity disputed');
+    assert.equal(verificationOutcome(check).title, 'Statement match disputed');
+    assert.match(passedFidelity(check)!.line, /^Lean-checked · fidelity disputed/u);
+    assert.doesNotMatch(passedFidelity(check)!.line, /unavailable|did not match the solve/u);
+  }
+  assert.match(
+    fidelityLine('disputed', review({ verdict: 'matches', target: 'weaker' }), judged(null), [], s),
+    /the statement review found it weaker/u
+  );
+  // A judge that gave a verdict is still a finding: a negative verdict against the review's is a dispute between the
+  // two checks, named as such; both negative, a different statement.
+  for (const verdict of ['different', 'weaker']) {
+    assert.equal(verificationFidelityLabel(s, faithful, judged(verdict), []), 'disputed');
+    const check = {
+      status: 'passed' as const,
+      statement: s,
+      review: faithful,
+      backTranslation: judged(verdict),
+      fidelity: { label: 'disputed' as const, unread: [], redraft: null },
+    };
+    assert.equal(passedFidelity(check)?.title, 'Lean-checked · fidelity disputed');
+    assert.equal(verificationOutcome(check).title, 'Statement match disputed');
+    assert.equal(
+      fidelityLine('disputed', faithful, judged(verdict), [], s),
+      `Lean-checked · fidelity disputed: the statement review found it faithful; the independent judge found it ${verdict}`
+    );
+  }
+  const differs = review({ verdict: 'matches', target: 'different' });
+  assert.equal(verificationFidelityLabel(s, differs, judged('different'), []), 'different');
+  assert.equal(fidelityTitle('different'), 'Lean-checked · a different statement');
 });
 
 test('panel b1-r3: each label says only what the checks found', () => {

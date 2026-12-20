@@ -4,7 +4,7 @@ import type { VerificationCheck } from '@coldharvest/contracts/go-v2';
 import { expandedStatementLink, leanSourceBlock, resultStatementFile } from './verification-statement-text.ts';
 import { providerName } from '../ui/names.ts';
 import type { CardRow, CardTone } from '../ui/card.ts';
-import { passedFidelity, fidelityLine } from './verification-fidelity.ts';
+import { disputedByUnavailable, passedFidelity, fidelityLine } from './verification-fidelity.ts';
 
 import { spendBasis } from './spend-label.ts';
 
@@ -74,12 +74,18 @@ export function verificationOutcome(
   let tone: CardTone = status === 'passed' ? 'success' : status === 'failed' ? 'stop' : 'warning';
   let title = status === 'passed' && scope ? scopedPassLabel(scope) : 'Lean verification ' + status;
   if (status === 'passed' && fidelity && statement) {
+    // #179: a label disputed only by a missing blind verdict says so; it is not a disagreement.
+    const unavailable = disputedByUnavailable(check);
     const limitation = {
       matches: null,
       stronger: null,
       weaker: 'Weaker than the original claim',
       different: 'Different from the original claim',
-      disputed: 'Statement match disputed',
+      disputed: unavailable
+        ? unavailable === 'judge'
+          ? 'Statement match unconfirmed: judge unavailable'
+          : 'Statement match unconfirmed: back-translation unavailable'
+        : 'Statement match disputed',
     }[fidelity.label];
     title = limitation ?? 'Lean checked the proof locally';
     if (limitation) {
