@@ -356,16 +356,22 @@ export function leanCheckedRevision(entry: Pick<NoveltyIndexEntry, 'verified'>, 
   return last?.status === 'passed' && entry.verified?.at(-1)?.id === last.id;
 }
 
-export async function syncPendingNovelty(options: Recovery): Promise<void> {
+/**
+ * Settles each pending check from its saved receipts. Returns whether a check stayed pending because the service
+ * could not settle it (a failed or uncertain service call), which leaves the sync incomplete. Local damage is said
+ * and kept, and is not counted.
+ */
+export async function syncPendingNovelty(options: Recovery): Promise<boolean> {
   let attempts: string[];
+  let incomplete = false;
   try {
     attempts = await pendingNoveltyAttempts(options.root);
   } catch {
     options.signal.throwIfAborted();
     await options.ui.line('Pending novelty check files could not be read. Their local evidence was kept.');
-    return;
+    return false;
   }
-  if (options.staleSession) return;
+  if (options.staleSession) return false;
   // #156: a pending check names the number its target had then; the message names the number it has now. The numbers
   // are read only once a check has settled, so reading them never delays its delivery.
   let indexed: Promise<readonly NoveltyIndexEntry[] | null> | undefined;
@@ -403,6 +409,7 @@ export async function syncPendingNovelty(options: Recovery): Promise<void> {
         } catch (error) {
           options.signal.throwIfAborted();
           if (!(error instanceof LaunchServiceError) && !uncertainNoveltyMutation(error)) throw error;
+          incomplete = true;
           await reportNoveltyTime(options.ui, started);
           await options.ui.line(
             'Novelty check evidence is still pending for ' + (await numbered(attemptId, pending.target))
@@ -416,6 +423,7 @@ export async function syncPendingNovelty(options: Recovery): Promise<void> {
       );
     }
   }
+  return incomplete;
 }
 
 export async function runNoveltyCommand(selection: Selection, options: Options): Promise<number> {

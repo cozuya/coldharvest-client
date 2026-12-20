@@ -550,7 +550,9 @@ Publishing is for administrators (#179, the owner's decision). The service refus
 lane, eligibility and record calls (403 `FORBIDDEN` with no `retryAfterSeconds`); an attempt's list of earlier
 publications stays readable. `ch publish` reads its lane first and
 `ch check --publish` reads it too, so either says only "This command isn't available." before anything else is read
-or asked; a guest or a signed-out install is refused before any call. `ch sync` takes the same refusal of a local
+or asked; a guest or a signed-out install is refused before any call. Only an administrator gets past that refusal, so
+a service with no publication lane staged (`POLICY_UNAVAILABLE`) is said to one as "ch publish isn't set up on this
+server." `ch sync` takes the same refusal of a local
 repository the service never recorded as not eligible, not as one to retry. `publish` is named nowhere else: not in
 `--help`, the READMEs, setup and sign-in text, or any next-step suggestion.
 
@@ -1123,7 +1125,8 @@ eligible attempt on that target. Use its attempt ID to select a specific run. Wh
 are eligible, `--yes` requires a selector. Each provider searches independently with the same frozen
 claim and lookup receipt. Complete checks append to server history and the index. If delivery or
 finalization is interrupted by a service failure, `ch sync` uses the retained provider receipts to
-finish the check without running the providers again. Ctrl+C requests cancellation of a new check,
+finish the check without running the providers again. A check the service still cannot settle stays pending, and
+that sync exits 4, as an unfinished publication sync does. Ctrl+C requests cancellation of a new check,
 and `ch sync` retries a pending cancellation after a connection failure. A check committed before
 cancellation remains in history. Interrupting recovery keeps the pending check available for `ch sync`.
 

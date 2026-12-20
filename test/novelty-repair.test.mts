@@ -185,7 +185,7 @@ test('N2b: sync keeps a pending check unsettled for a sign-in made before go-v2.
   const pending = path.join(root, 'pending', '00000000-0000-4000-8000-0000000000a1.json');
   await writeFile(pending, '{"not":"read"}', { mode: 0o600 });
   const lines: string[] = [];
-  await syncPendingNovelty({
+  const incomplete = await syncPendingNovelty({
     root,
     service: null as never,
     receipt: 'unused',
@@ -193,6 +193,8 @@ test('N2b: sync keeps a pending check unsettled for a sign-in made before go-v2.
     ui: { line: async (text: string) => void lines.push(text) } as never,
     staleSession: true,
   });
+  // The caller already said why the check is kept; the service was not asked, so the sync is not incomplete for it.
+  assert.equal(incomplete, false);
   assert.deepEqual(lines, []);
   assert.equal(await readFile(pending, 'utf8'), '{"not":"read"}');
 });

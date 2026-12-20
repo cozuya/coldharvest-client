@@ -3442,6 +3442,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
           'returned'
         );
       }
+      // The stored check cannot be read, so the pending check is not settled: the sync is incomplete for it.
       await fs.writeFile(blocked, 'read-check');
       const disconnected = await client.run(['sync'], { code: 4 });
       assert.match(disconnected, /Check time (?:\d+h )?(?:\d+m )?\d+[sm] this session\./);
@@ -3541,7 +3542,8 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
         false
       );
     },
-    { wallClock: true, noveltyCheck: true }
+    // A staged publication lane, so publish reaches its sign-in check (#179: the lane is read first).
+    { wallClock: true, noveltyCheck: true, publish: true }
   );
 });
 

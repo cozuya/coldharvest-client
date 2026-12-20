@@ -2555,14 +2555,15 @@ test('the route check is offered at a start, runs once per subscription route an
     assert.match(declined.output, ended);
     const before = (await c.native.audits()).filter((row) => row.kind === 'dispatch').length;
     // `check` runs one small task on each subscription route of that plan: two frontier, two screen routes, and
-    // (K3, go-v2.28) the scout's own medium-effort route, checked with a one-entry menu.
+    // (K3, go-v2.28) the scout's own medium-effort route. The synthetic policy also serves the prior-resolution screen
+    // there, so that route is checked with the screen's task (the most telling role first, route-check.ts).
     const checked = await c.run({ kind: 'check' });
     assert.equal(checked.code, EXIT.ok, checked.output);
     assert.match(
       checked.output,
       /Route check: 5 subscription routes, one small task each\. This calls the providers\./
     );
-    assert.match(checked.output, /Checking OpenAI synthetic-openai \(medium\) with a scout task…/);
+    assert.match(checked.output, /Checking OpenAI synthetic-openai \(medium\) with a prior-resolution screen task…/);
     assert.equal((checked.output.match(/: passed/g) ?? []).length, 5, checked.output);
     // The synthetic models are not in the price table: without a spend limit the check goes on. #179 W8l: a
     // participant's check says what passed, and no amounts.
@@ -2575,6 +2576,14 @@ test('the route check is offered at a start, runs once per subscription route an
     const quiet = await c.run({ kind: 'run', target, fresh: false });
     assert.equal(quiet.code, EXIT.ok, quiet.output);
     assert.doesNotMatch(quiet.output, /route check/i);
+    // #179: this service stages no publication lane, which an administrator (only one gets past the refusal) is told
+    // plainly, before anything else is read, asked or dispatched.
+    const dispatched = (await c.native.audits()).filter((row) => row.kind === 'dispatch').length;
+    const unstaged = await c.run({ kind: 'publish' });
+    assert.equal(unstaged.code, EXIT.setup, unstaged.output);
+    assert.match(unstaged.output, /\nch publish isn't set up on this server\.\n/);
+    assert.doesNotMatch(unstaged.output, /POLICY_UNAVAILABLE|Local service error/);
+    assert.equal((await c.native.audits()).filter((row) => row.kind === 'dispatch').length, dispatched);
   });
 });
 
@@ -2656,7 +2665,8 @@ test('a route check that fails at a start leaves the attempt paused with nothing
     const formerCwd = path.join(f.scratch, 'old-attempt');
     await fs.mkdir(formerCwd);
     c.place.cwd = formerCwd;
-    // One route's model returns an output its schema refuses.
+    // The prior-resolution screen's model returns an output its schema refuses, on each of the three routes checked
+    // with that task (both screen routes and the scout's, which also serves the screen).
     const failing = await c.run(
       { kind: 'go', path: null },
       {
@@ -2672,7 +2682,7 @@ test('a route check that fails at a start leaves the attempt paused with nothing
     c.place.cwd = f.scratch;
     assert.equal(failing.code, EXIT.setup, failing.output);
     assert.match(failing.output, /did not pass \(invalid_output/);
-    assert.match(failing.output, /The route check did not pass on 2 of 5 routes\./);
+    assert.match(failing.output, /The route check did not pass on 3 of 5 routes\./);
     assert.match(failing.output, /The attempt has started and is paused; no model has worked on it\./);
     // Only the check's own tasks called a provider; the attempt is paused under no lease.
     assert.equal((await c.native.audits()).filter((row) => row.kind === 'dispatch').length, 5);

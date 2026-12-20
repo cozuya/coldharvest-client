@@ -2121,16 +2121,19 @@ async function launchOnce(
     // read, which comes first here: before setup, adoption or anything else is asked.
     if ((command.kind === 'publish' && !command.draftAttemptId) || (command.kind === 'check' && command.publish)) {
       const refused = await service.call('readPublicationLane', {}, undefined, receipt, signal).then(
-        () => false,
+        () => null,
         (error: unknown) => {
-          if (publishUnavailable(error)) return true;
+          if (publishUnavailable(error)) return publishUnavailableLine;
+          // Only an administrator gets past that refusal, so a service with no publication lane staged is said plainly.
+          if (error instanceof LaunchServiceError && error.code === 'POLICY_UNAVAILABLE')
+            return `${name} publish isn't set up on this server.`;
           // A lane this account cannot use for another reason is said where the command reads it again.
-          if (error instanceof LaunchServiceError && error.code === 'CAPABILITY_UNAVAILABLE') return false;
+          if (error instanceof LaunchServiceError && error.code === 'CAPABILITY_UNAVAILABLE') return null;
           throw error;
         }
       );
       if (refused) {
-        await ui.line(publishUnavailableLine);
+        await ui.line(refused);
         return EXIT.setup;
       }
     }
@@ -2377,7 +2380,15 @@ async function launchOnce(
         await ui.line(
           `This sign-in was made by an earlier version of ${name}: novelty checks made under the current rules are left out of this sync, and pending ones are kept. Run ${name} login, then ${name} sync again.`
         );
-      await syncPendingNovelty({ root: noveltyRoot, service, receipt, signal, ui, staleSession, index });
+      const noveltyIncomplete = await syncPendingNovelty({
+        root: noveltyRoot,
+        service,
+        receipt,
+        signal,
+        ui,
+        staleSession,
+        index,
+      });
       const recoveryRoot = path.join(
         path.dirname(launchJournalRoot(context.env, context.profile)),
         'publication',
@@ -2424,7 +2435,10 @@ async function launchOnce(
         indexSetupFailed = true;
         await ui.line('Some saved publication receipts could not be read. Their local files were preserved.');
       }
-      const incompleteExit = () => (indexSetupFailed ? EXIT.setup : publicationIncomplete ? EXIT.connectivity : null);
+      // A novelty check the service could not settle stays pending, so this sync is incomplete as an unfinished
+      // publication sync is.
+      const incompleteExit = () =>
+        indexSetupFailed ? EXIT.setup : publicationIncomplete || noveltyIncomplete ? EXIT.connectivity : null;
       if (indexed) {
         await ui.line(`Run index rebuilt with ${indexed.length} ${indexed.length === 1 ? 'attempt' : 'attempts'}.`);
         await ui.path(index.file, 'Run index:');
