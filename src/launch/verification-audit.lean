@@ -19,6 +19,17 @@ structure InstanceElision where
   imports : Array String
   deriving ToJson
 
+structure DraftRestatement where
+  main : Option String
+  witness : Option String
+  deriving ToJson
+
+/-- #179 (CH-55329): a predicate of the pinned library the frozen type uses, as its declaration's source lines. -/
+structure LibraryDefinition where
+  name : String
+  source : String
+  deriving ToJson
+
 structure Observation where
   declaration : String
   elaboratedType : String
@@ -26,13 +37,21 @@ structure Observation where
   axioms : Array String
   role : String
   instanceElision : Option InstanceElision := none
+  draftRestatement : Option DraftRestatement := none
+  /-- Why Lean stopped the generated restatement check (a runtime limit, such as the recursion depth). -/
+  draftRestatementStop : Option String := none
+  libraryDefinitions : Array LibraryDefinition := #[]
 
 instance : ToJson Observation where
   toJson obs := Json.mkObj ([
     ("declaration", toJson obs.declaration), ("elaboratedType", toJson obs.elaboratedType),
     ("typeRepresentation", toJson obs.typeRepresentation), ("axioms", toJson obs.axioms),
     ("role", toJson obs.role)
-  ] ++ obs.instanceElision.toList.map (fun check => ("instanceElision", toJson check)))
+  ] ++ obs.instanceElision.toList.map (fun check => ("instanceElision", toJson check))
+    ++ obs.draftRestatement.toList.map (fun check => ("draftRestatement", toJson check))
+    ++ obs.draftRestatementStop.toList.map (fun stop => ("draftRestatementStop", toJson stop))
+    ++ (if obs.libraryDefinitions.isEmpty then [] else
+      [("libraryDefinitions", toJson obs.libraryDefinitions)]))
 
 structure RejectedWitness where
   declaration : String
@@ -86,6 +105,60 @@ partial def typeDefinitions (env : Environment) (pending : List Name)
   let refs := info.type.getUsedConstants ++ (value.map (·.getUsedConstants)).getD #[] ++ ctors
   typeDefinitions env (refs.toList ++ tail) (seen.insert name)
     (definitions.push (name, info.levelParams, info.type, value))
+
+/-- The source file of a library module: Lake keeps a package's built modules in `<package>/.lake/build/lib/lean`,
+beside its sources. -/
+def librarySourcePath (modul : Name) : IO (Option System.FilePath) := do
+  let relative := "/".intercalate (modul.components.map toString)
+  let suffix := "/.lake/build/lib/lean"
+  for entry in ← searchPathRef.get do
+    let directory := entry.toString
+    if directory.endsWith suffix && (← (entry / (relative ++ ".olean")).pathExists) then
+      return some (System.FilePath.mk (directory.dropEnd suffix.length).toString / (relative ++ ".lean"))
+  return none
+
+def propValued (type : Expr) : MetaM Bool :=
+  forallTelescopeReducing type fun _ body => return body.isProp
+
+def maxLibraryDefinitions : Nat := 16
+def maxLibrarySource : Nat := 32 * 1024
+
+/-- #179 (CH-55329): the pinned library's predicates the theorem type uses, directly or through the project
+definitions it uses: Mathlib's Prop-valued definitions, classes and structures, each as its declaration's source lines,
+for the blind back-translation (which otherwise reads only their names). The theorem type's own come first, then
+those of its project definitions, each group in name order; at most `maxLibraryDefinitions`. -/
+def libraryDefinitions (info : ConstantInfo) : MetaM (Array LibraryDefinition) := do
+  let env ← getEnv
+  let used ← typeDefinitions env info.type.getUsedConstants.toList {} #[]
+  let sorted (names : Array Name) := names.qsort (fun a b => toString a < toString b)
+  let direct := sorted info.type.getUsedConstants
+  let indirect := sorted (used.foldl (fun names (_, _, type, value) =>
+    names ++ type.getUsedConstants ++ (value.map (·.getUsedConstants)).getD #[]) #[])
+  let mut seen : NameSet := {}
+  let mut found : Array LibraryDefinition := #[]
+  for name in direct ++ indirect do
+    if found.size >= maxLibraryDefinitions then break
+    if seen.contains name then continue
+    seen := seen.insert name
+    let some modul := moduleName env name | continue
+    unless (`Mathlib).isPrefixOf modul do continue
+    let some constant := env.find? name | continue
+    unless (match constant with | .defnInfo _ | .inductInfo _ => true | _ => false) do continue
+    unless (← propValued constant.type) do continue
+    let some ranges ← findDeclarationRanges? name | continue
+    let some path ← librarySourcePath modul | continue
+    let first := ranges.range.pos.line
+    let last := ranges.range.endPos.line
+    if first == 0 || last < first then continue
+    -- An aid to reading only: a source that cannot be read leaves it out, never the freeze.
+    let text? ← try pure (some (← IO.FS.readFile path)) catch _ => pure none
+    let some text := text? | continue
+    let source := "\n".intercalate (((text.splitOn "\n").drop (first - 1)).take (last - first + 1))
+    let shown := toString name
+    -- The client counts UTF-16 units; a UTF-8 size bounds them.
+    if source.isEmpty || source.utf8ByteSize > maxLibrarySource || shown.utf8ByteSize > 500 then continue
+    found := found.push { name := shown, source }
+  return found
 
 abbrev ExpressionTable := ExprStructMap Nat × Array Json
 
@@ -480,6 +553,9 @@ def render (axiomCache : AxiomCache) (info : ConstantInfo) (role : String) (comp
       some <$> typeRepresentation info draft compact else pure none
     axioms := axioms.map toString
     role
+    -- Only a freeze reads them, for the blind back-translation of the type it freezes.
+    libraryDefinitions := ← if role == "main" && representation && draft then
+      libraryDefinitions info else pure #[]
   }
 
 def getNativeSite (env : Environment) (axiomName : Name) : MetaM (Option NativeSite) := do
@@ -587,6 +663,55 @@ def matchesType (candidate : ConstantInfo) (expected : Expr) (flexible : List Na
   let expected := expected.instantiateLevelParams flexible (← flexible.mapM fun _ => mkFreshLevelMVar)
   withOptions (fun options => smartUnfolding.set options false) <|
     withTransparency .all (isDefEq candidateType expected)
+
+/-- CH-125565. A project inductive at the head of a surviving type cannot unfold to
+trusted constants. Reduce the whole application first: a wrapper, projection or unused
+argument can erase the dependency. Proof irrelevance permits different proof terms,
+but the propositions they prove still have to match. -/
+partial def projectInductive (env : Environment) (e : Expr) :
+    MonadCacheT Expr (Option Name) MetaM (Option Name) :=
+  checkCache e fun _ => withIncRecDepth do
+    if trustedType env e || (← isProof e) then return none
+    let reduced := (← whnf e).consumeMData
+    match reduced with
+    | .forallE name domain body bi | .lam name domain body bi =>
+      if let some found ← projectInductive env domain then return some found
+      withLocalDecl name bi domain fun x => projectInductive env (body.instantiate1 x)
+    | _ =>
+      match reduced.getAppFn with
+      | .const name _ =>
+        if !trustedConstant env name then
+          match env.find? name with
+          | some (.inductInfo _) => return some name
+          | some (.ctorInfo ctor) => return some ctor.induct
+          | _ => pure ()
+      | .proj _ _ base =>
+        if let some found ← projectInductive env base then return some found
+      | _ => pure ()
+      for arg in reduced.getAppArgs do
+        if let some found ← projectInductive env arg then return some found
+      return none
+
+/-- This negative check runs only for generated drafts. Avoid unfolding a whole
+mathematical development when its definition closure contains no project inductive.
+The final audit still requires actual trusted theorems matching both types. -/
+def checkDraftRestatement (env : Environment) (type : Expr) (required : Option Expr) :
+    MetaM DraftRestatement := do
+  let used ← typeDefinitions env type.getUsedConstants.toList {} #[]
+  unless used.any (fun (name, _) => (env.find? name).any (· matches .inductInfo _)) do
+    return ⟨none, none⟩
+  -- Cited groups were checked before rendering. Only uncited drafts still need their telescope.
+  let required ← if required.isSome then pure required else witnessType env type #[]
+  let check (e : Expr) := do
+    let found ← (projectInductive env e).run
+    pure (found.map fun name => toString (userName name))
+  withOptions (fun options => smartUnfolding.set options false) <|
+    withTransparency .all do
+      let main ← check type
+      let witness ← match required with
+        | some expected => check expected
+        | none => pure none
+      return ⟨main, witness⟩
 
 def findLibraryMain (env : Environment) (projectModule : Name) (identifier : String)
     (libraryModule : Name) : MetaM ConstantInfo := do
@@ -696,7 +821,8 @@ def restatementSignature (info : ConstantInfo) : MetaM (Option String) := do
 
 def scan (mainModule : Name) (identifier : String) (final compact qualified : Bool) (projectModules : List String)
     (libraryModule : Option Name) (groups : Array (Array Nat)) (representation : Bool := true)
-    (forExport : Bool := false) (imports : Option (Array Name) := none) : MetaM Audit := do
+    (forExport : Bool := false) (imports : Option (Array Name) := none)
+    (generatedDraft : Bool := false) : MetaM Audit := do
   let env ← getEnv
   let modules := projectModules.toArray.filter fun name => env.header.moduleNames.contains name.toName
   let main ← match libraryModule with
@@ -708,6 +834,16 @@ def scan (mainModule : Name) (identifier : String) (final compact qualified : Bo
   let mut declarations := #[← render axiomCache main "main" compact qualified (draft := !final)
     (representation := representation) (imports := imports)]
   if !final then
+    if generatedDraft then
+      -- An exhausted reduction cannot certify a clear draft. An interrupt ends the audit; any other stop is
+      -- reported, and the client ends the check with it: the same draft would stop the same way again (#179).
+      let (result, stop) ← tryCatchRuntimeEx
+        (do pure (some (← checkDraftRestatement env main.type required), (none : Option String))) fun ex => do
+          if ex.isInterrupt then throw ex
+          let text ← ex.toMessageData.toString
+          return (none, some (String.ofList (text.toList.take 500)))
+      declarations := declarations.modify 0 fun obs =>
+        { obs with draftRestatement := result, draftRestatementStop := stop }
     return { declarations, nativeSites := #[], modules, hasRestatement := false, witnessRequired := false, witnessed := false }
   let verification := (declarationsIn env `Verification).filter (·.name != main.name)
   let sorted := verification.qsort (fun a b => toString a.name < toString b.name)
@@ -829,7 +965,7 @@ unsafe def main (args : List String) : IO Unit := do
       pure (some modules)
   let (report, _, _) ← (ColdHarvestAudit.scan modul.toName declaration isFinal compact qualified projectModules
       libraryModule groups (representation := !(displayOnly && !isFinal)) (forExport := forExport)
-      (imports := displayImports)).toIO
+      (imports := displayImports) (generatedDraft := phase == "generated-draft")).toIO
     -- No heartbeat limit: the axiom walk allocates across the whole import closure, and Lean
     -- compares the thread's cumulative count; the sandbox's time limit bounds the audit instead.
     { fileName := "<coldharvest-audit>", fileMap := default, maxHeartbeats := 0,

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   backTranslationDefinitions,
+  backTranslationFailure,
   backTranslationRecord,
   stripLeanComments,
+  withLibraryDefinitions,
 } from '../src/launch/verification-backtranslation.ts';
 
 /** The definitions for a statement in the first source file (unless another is named). */
@@ -314,20 +316,22 @@ test('the compiler decides which section variables a definition has, and an uncl
   assert.equal(prefix('T.shadow'), null);
   assert.equal(prefix('T.listed'), 'variable {α : Type}');
   // One of two unnamed instance variables: which one is not known here (#156).
-  assert.deepEqual(only('T.picked'), { definitions: [], complete: false });
+  assert.deepEqual(only('T.picked'), { definitions: [], complete: false, unclearVariables: ['T.picked'] });
 });
 
-test('CH-19492: two unnamed instance variables still send nothing (#156)', () => {
-  // Telling them apart by the compiler's type for each is not done here yet: a written type may name another class
-  // than the compiler's by a namespace, or be written in a form not compared.
-  assert.deepEqual(
-    definitionsOf(
-      [{ relativePath: 'S.lean', text: fixture('ch19492.lean') }],
-      fixture('ch19492.table.json'),
-      'SquareInterval.square_interval'
-    ),
-    { definitions: [], complete: false }
+test('CH-19492: only a unique ordered match of Lean’s unnamed instances is sent', () => {
+  const recovered = definitionsOf(
+    [{ relativePath: 'S.lean', text: fixture('ch19492.lean') }],
+    fixture('ch19492.table.json'),
+    'SquareInterval.square_interval'
   );
+  assert.equal(recovered.complete, true);
+  assert.equal(recovered.definitions.length, 15);
+  for (const name of ['equivariant', 'shift', 'action']) {
+    const source = recovered.definitions.find((item) => item.name === 'SquareInterval.' + name)?.source;
+    assert.equal(source?.split('\n\n')[0], 'variable {U V : Type*} [Group U] [Group V] (R : U → V → Prop)');
+  }
+  assert.doesNotMatch(JSON.stringify(recovered.definitions), /Proof note|square_interval|sorry/);
   const text = fixture('instances.lean');
   const table = JSON.parse(fixture('instances.table.json'));
   const only = (name: string) =>
@@ -336,12 +340,173 @@ test('CH-19492: two unnamed instance variables still send nothing (#156)', () =>
       JSON.stringify({ ...table, definitions: table.definitions.filter((entry: string[]) => entry[0] === '`' + name) }),
       'I.main'
     );
-  for (const name of ['I.both', 'I.second', 'I.twice'])
-    assert.deepEqual(only(name), { definitions: [], complete: false }, name);
+  assert.deepEqual(only('I.both'), {
+    definitions: [{ name: 'I.both', source: 'variable {U V : Type} [W U] [W V]\n\ndef both : U × V := (W.v, W.v)' }],
+    complete: true,
+  });
+  // With one of two adjacent instances absent, neither a class-name suffix nor its printed arguments prove which.
+  for (const name of ['I.second', 'I.twice'])
+    assert.deepEqual(only(name), { definitions: [], complete: false, unclearVariables: [name] }, name);
   // A definition Lean gave neither instance is sent with the variables it has.
   const { definitions, complete } = only('I.related');
   assert.equal(complete, true);
   assert.equal(definitions[0]!.source.split('\n\n')[0], 'variable {U V : Type} (R : U → V → Prop)');
+});
+
+test('CH-124192: named binders anchor anonymous instances across scopes without exposing unrelated source', () => {
+  const prelude = [
+    'module',
+    'public import Mathlib',
+    '@[expose] public section',
+    'namespace Example',
+    'variable (A : Type) [Inhabited A] -- private comment',
+    'section',
+    'variable {B : Type} [Inhabited B] {C : Type} [Inhabited C]',
+  ];
+  const body = 'def triple (x : B) : A × B × C := (default, default, default)';
+  const text = [
+    ...prelude,
+    '/- private hint -/',
+    body,
+    'def skipped : Nat := 17',
+    'end',
+    'def first : A := default',
+    'theorem hidden : True := by trivial',
+    'end Example',
+  ].join('\n');
+  const instance: [null, string] = [null, 'instImplicit'];
+  const match = (binders: [string | null, string][], source = text) =>
+    definitionsOf(
+      [{ relativePath: 'S.lean', text: source }],
+      binderTable({
+        'Example.triple': binders,
+        'Example.first': [['A', 'default'], instance],
+      }),
+      'Example.hidden'
+    );
+  const all: [string | null, string][] = [
+    ['A', 'default'],
+    instance,
+    ['B', 'implicit'],
+    instance,
+    ['C', 'implicit'],
+    instance,
+    ['x', 'default'],
+  ];
+  assert.deepEqual(match(all), {
+    definitions: [
+      {
+        name: 'Example.triple',
+        source: 'variable (A : Type) [Inhabited A] {B : Type} [Inhabited B] {C : Type} [Inhabited C]\n\n' + body,
+      },
+      { name: 'Example.first', source: 'variable (A : Type) [Inhabited A]\n\ndef first : A := default' },
+    ],
+    complete: true,
+  });
+  // A variable's own binder can anchor the following instance even when the preceding instance is omitted.
+  const fewer = text.replace('A × B × C := (default, default, default)', 'A × B × C := (default, x, default)');
+  const picked = match(
+    all.filter((_, i) => i !== 3),
+    fewer
+  );
+  assert.equal(picked.complete, true);
+  assert.equal(
+    picked.definitions[0]!.source.split('\n\n')[0],
+    'variable (A : Type) [Inhabited A] {B : Type} {C : Type} [Inhabited C]'
+  );
+  for (const change of ['include A', 'omit A', 'variable {A : Type}', 'variable [Inhabited C]']) {
+    const refused = match(all, text.replace(body, change + '\n' + body));
+    assert.equal(refused.complete, false, change);
+    assert.deepEqual(refused.definitions, [], change);
+  }
+});
+
+test('ambiguous anonymous instances, including namespace aliases, never send a partial definition list', () => {
+  const representation = binderTable({
+    safe: [],
+    pick: [
+      ['V', 'implicit'],
+      [null, 'instImplicit'],
+    ],
+  });
+  for (const context of ['[W V] [I.W (V)]', '[I.W (V)] [W V]', '[W V] [W V]', '[W V] [Inhabited V]']) {
+    const text = 'def safe : Nat := 1\nvariable {V : Type} ' + context + '\ndef pick : V := W.v\n';
+    const refused = definitionsOf([{ relativePath: 'S.lean', text }], representation, 'main');
+    assert.deepEqual(refused, { definitions: [], complete: false, unclearVariables: ['pick'] });
+    assert.match(backTranslationFailure(refused), /section binders directly on pick/);
+  }
+});
+
+test('CH-125752: section instances stay distinct from a definition’s own header and local instances', () => {
+  const section = 'variable {A : Type} [Inhabited A] [BEq A]';
+  const body = [
+    'def decidePair (a : A) (B : Type) [Inhabited B] [BEq B] : Bool :=',
+    '  letI : Inhabited (A × B) := ⟨(a, default)⟩',
+    '  (default : A × B) == (default, default)',
+  ].join('\n');
+  const text = ['section', section, body, 'end', 'theorem ignored : True := trivial'].join('\n');
+  const anon: [null, string] = [null, 'instImplicit'];
+  const table = binderTable({
+    decidePair: [['A', 'implicit'], anon, anon, ['a', 'default'], ['B', 'default'], anon, anon],
+    'decidePair._proof_1': [],
+  });
+  assert.deepEqual(definitionsOf([{ relativePath: 'S.lean', text }], table, 'main'), {
+    complete: true,
+    definitions: [{ name: 'decidePair', source: section + '\n\n' + body }],
+  });
+});
+
+test('anonymous instance positions need intact compiler names, binder info and domain references', () => {
+  const text = 'variable {V : Type} [Inhabited V] [BEq V]\ndef pick : V × Bool := (default, (default : V) == default)';
+  const original = binderTable({
+    pick: [
+      ['V', 'implicit'],
+      [null, 'instImplicit'],
+      [null, 'instImplicit'],
+    ],
+  });
+  const resolve = (table: string) => definitionsOf([{ relativePath: 'S.lean', text }], table, 'main');
+  assert.equal(resolve(original).complete, true);
+  for (const [index, value] of [
+    [1, '`inst'],
+    [1, 'Lean.Name.mkNum unrelated'],
+    [1, {}],
+    [2, 1],
+    [4, 'unknown.instImplicit'],
+    [4, 'Lean.BinderInfo.implicit'],
+  ] as const) {
+    const broken = JSON.parse(original);
+    broken.nodes[1][index] = value;
+    const rejected = resolve(JSON.stringify(broken));
+    assert.equal(rejected.complete, false);
+    assert.deepEqual(rejected.definitions, []);
+  }
+});
+
+test('diagnostics show only a few ordinary names and no binder or definition text', () => {
+  const names = ['«private-value»', 'x'.repeat(500), 'first', 'second', 'third', 'fourth'];
+  const text = [
+    'variable {V : Type} [First V] [Other V]',
+    ...names.map((name) => 'def ' + name + ' : V := secretBody'),
+  ].join('\n');
+  const table = binderTable(
+    Object.fromEntries(
+      names.map((name) => [
+        name,
+        [
+          ['V', 'implicit'],
+          [null, 'instImplicit'],
+        ],
+      ])
+    )
+  );
+  const rejected = definitionsOf([{ relativePath: 'S.lean', text }], table, 'main');
+  assert.equal(rejected.complete, false);
+  assert.deepEqual(rejected.definitions, []);
+  assert.deepEqual(rejected.unclearVariables, ['first', 'second', 'third']);
+  const reason = backTranslationFailure(rejected);
+  assert.doesNotMatch(reason, /fourth|private-value|xxxx|secretBody|First V|Other V/);
+  assert.ok(reason.length <= 512);
 });
 
 test('a binder the written type gives itself is not taken for the section variable of its name', () => {
@@ -354,8 +519,8 @@ test('a binder the written type gives itself is not taken for the section variab
       'R.main'
     );
   // Lean gave each of these the leading binder `n : Nat` of its own type, not the section's `n : Bool`.
-  assert.deepEqual(only('R.viaForall'), { definitions: [], complete: false });
-  assert.deepEqual(only('R.viaTypeOf'), { definitions: [], complete: false });
+  assert.deepEqual(only('R.viaForall'), { definitions: [], complete: false, unclearVariables: ['R.viaForall'] });
+  assert.deepEqual(only('R.viaTypeOf'), { definitions: [], complete: false, unclearVariables: ['R.viaTypeOf'] });
   // The section's `n` before a binder the type writes under another name is sent.
   const { definitions, complete } = only('R.usesVariable');
   assert.equal(complete, true);
@@ -503,4 +668,106 @@ test('section variables: names, groups and scopes are read exactly, and an uncer
     ['variable (n : ℕ)\ndef T : ℕ := n\n', [['n', 'unknown']]],
   ] as const)
     assert.equal(one(uncertain, { T: binders as unknown as [string | null, string][] }).complete, false, uncertain);
+});
+
+test('#179 (CH-55329): the library predicates a type uses follow its project definitions, whole and comment-free', () => {
+  const torsionFree = [
+    '/-- A monoid is torsion-free if powers by non-zero `n` are injective on commuting pairs. -/',
+    '@[to_additive, mk_iff]',
+    'class IsMulTorsionFree (M : Type*) [Monoid M] where',
+    '  eq_of_pow_eq_pow_of_commute ⦃n : ℕ⦄ (hn : n ≠ 0) ⦃a b : M⦄ (hab : Commute a b)',
+    '    (hn : a ^ n = b ^ n) : a = b',
+  ].join('\n');
+  const uniqueRoots = [
+    '/-- A monoid has unique roots if exponentiation by every non-zero `n : ℕ` is injective. -/',
+    '@[mk_iff]',
+    'class HasUniqueRoots (M : Type*) [Monoid M] where',
+    '  -- every pair, commuting or not',
+    '  pow_left_injective ⦃n : ℕ⦄ (hn : n ≠ 0) : Injective fun a : M ↦ a ^ n',
+  ].join('\n');
+  const project = { name: 'Main.p', source: 'def p (G : Type) [Group G] : Prop := IsMulTorsionFree G' };
+  const library = [
+    { name: 'HasUniqueRoots', source: uniqueRoots },
+    { name: 'IsMulTorsionFree', source: torsionFree },
+    // `to_additive` generates it with its original's source, which does not declare it.
+    { name: 'IsAddTorsionFree', source: torsionFree },
+    // A project definition of the same name is the one sent.
+    { name: 'Main.p', source: 'def p : Prop := True' },
+    // A literal that reads as a comment cannot be sent without comments.
+    { name: 'Quoted', source: 'def Quoted : Prop := "a--b" = "c"' },
+    { name: 'Long', source: 'def Long : Prop := ' + 'True ∧ '.repeat(4000) + 'True' },
+  ];
+  const sent = withLibraryDefinitions({ definitions: [project], complete: true }, library);
+  assert.equal(sent.complete, true);
+  assert.deepEqual(
+    sent.definitions.map(({ name }) => name),
+    ['Main.p', 'HasUniqueRoots', 'IsMulTorsionFree']
+  );
+  assert.equal(
+    sent.definitions[2]!.source,
+    [
+      '@[to_additive, mk_iff]',
+      'class IsMulTorsionFree (M : Type*) [Monoid M] where',
+      '  eq_of_pow_eq_pow_of_commute ⦃n : ℕ⦄ (hn : n ≠ 0) ⦃a b : M⦄ (hab : Commute a b)',
+      '    (hn : a ^ n = b ^ n) : a = b',
+    ].join('\n')
+  );
+  assert.equal(
+    sent.definitions[1]!.source,
+    [
+      '@[mk_iff]',
+      'class HasUniqueRoots (M : Type*) [Monoid M] where',
+      '  pow_left_injective ⦃n : ℕ⦄ (hn : n ≠ 0) : Injective fun a : M ↦ a ^ n',
+    ].join('\n')
+  );
+  // An incomplete set sends nothing more (no translation is requested); the contract's count is kept.
+  const incomplete = { definitions: [project], complete: false };
+  assert.equal(withLibraryDefinitions(incomplete, library), incomplete);
+  const many = Array.from({ length: 63 }, (_, i) => ({ name: 'P' + i, source: 'def P' + i + ' : Prop := True' }));
+  assert.deepEqual(
+    withLibraryDefinitions({ definitions: many, complete: true }, library)
+      .definitions.map(({ name }) => name)
+      .slice(-2),
+    ['P62', 'HasUniqueRoots']
+  );
+});
+
+test('#179 (B2 panel): a library aid is the declaration its header names, never a mention of the name', () => {
+  const send = (name: string, source: string) =>
+    withLibraryDefinitions({ definitions: [] as { name: string; source: string }[], complete: true }, [
+      { name, source },
+    ]).definitions.map((item) => item.source);
+  // `to_additive` names the copy; the source declares the original.
+  assert.deepEqual(send('IsAddFoo', '@[to_additive IsAddFoo]\ndef IsMulFoo (M : Type) : Prop := True'), []);
+  assert.deepEqual(send('Subadditive', '@[to_additive Subadditive]'), []);
+  assert.deepEqual(send('IsMulFoo', '@[to_additive IsAddFoo]\ndef IsMulFoo (M : Type) : Prop := True'), [
+    '@[to_additive IsAddFoo]\ndef IsMulFoo (M : Type) : Prop := True',
+  ]);
+  // A qualified header, or the last component inside its namespace.
+  assert.deepEqual(send('Set.Foo', 'def Set.Foo (s : Set Nat) : Prop := True').length, 1);
+  assert.deepEqual(send('Set.Foo', 'protected def Foo (s : Set Nat) : Prop := True').length, 1);
+  assert.deepEqual(send('Set.Foo', 'def Bar (Foo : Nat) : Prop := True'), []);
+  assert.deepEqual(send('Foo', 'theorem Foo : True := trivial'), []);
+});
+
+test('#179 (B2 panel): an anonymous instance binder whose domain is not a node leaves the table unread', () => {
+  const text = fixture('instances.lean');
+  const table = JSON.parse(fixture('instances.table.json'));
+  const both = table.definitions.find((entry: unknown[]) => entry[0] === '`I.both');
+  let index = both[2] as number;
+  for (let node = table.nodes[index]; node?.[0] === 'forall' || node?.[0] === 'metadata'; node = table.nodes[index]) {
+    if (node[0] === 'metadata') {
+      index = node[2];
+      continue;
+    }
+    if (/instImplicit/u.test(node[4])) table.nodes[node[2]] = null;
+    index = node[3];
+  }
+  const resolved = backTranslationDefinitions(
+    [{ relativePath: 'S.lean', text }],
+    JSON.stringify({ ...table, definitions: [both] }),
+    'I.main',
+    'S.lean'
+  );
+  assert.equal(resolved.complete, false);
 });

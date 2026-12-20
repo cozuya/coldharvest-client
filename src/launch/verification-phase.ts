@@ -129,7 +129,7 @@ export const phaseInstructions = {
     'Make one brief planning estimate before any drafting or proof work. Use the supplied existing Lean and comparable observed checks if present. Existing Lean with a null source was not read.',
   statement:
     verificationSourceInstructions(true) +
-    ' ' +
+    ' The main type and any joint witness must unfold to Lean or Mathlib terms by definitional equality. Avoid project structures, classes and inductive types that survive unfolding in either type. Express new predicates as transparent defs spelling out the same laws. ' +
     'When an archived proof is supplied, read it and identify the theorem its argument establishes directly. Draft that strongest expressible theorem alone in the solve’s own terms, with its original universe quantification. When the summary also names an equivalent formulation obtained by a separate published equivalence, keep the translation in the explanation. Do not conjoin that corollary, replace the direct theorem with it, or add a hypothesis just to derive it. Record every metamathematical omission and published hypothesis in scope. Cite the full text containing the theorem. The independent review retrieves each cited edition itself, without credentials or a subscription, and reads only that edition. Cite an edition of the paper anyone can open, such as an arXiv revision, an author or institutional copy, or an open-access publication, and give the theorem locator as that edition numbers it. Cite a paywalled version of record only when the paper has no open edition; its review then stops unread. Prefer the archived proof’s actual paper link and its resolved revision in archivedCitationEditions when it supports the hypothesis. Name that revision as the edition and retain the publication reference in the paper field. An issue or volume contents page does not identify the theorem text. Prefer types, categories, and homomorphisms already present in the pinned library. The source audit rejects instance declarations, including local ones, as well as custom notation and attributes. For a new structure, use explicit operations, hom types, identity and composition maps with their laws, or pass existing typeclass dictionaries as binders. Do not assume the conclusion as one of these laws. Write a theorem in a project .lean file, with sorry as the only proof placeholder. Do not use native_decide.',
   proof:
     verificationSourceInstructions(false) +
@@ -441,6 +441,18 @@ export async function readVerificationPhaseReceipt(directory: string, phase: Ver
   return (await locateVerificationPhase(directory, phase)).receipt;
 }
 
+/** A blocked draft can only reconcile a phase call that may already have run. */
+export async function translationStarted(directory: string, phase: VerificationPhaseInput['phase'], evidence: string) {
+  const attempt = await locateVerificationPhase(directory, phase, evidence);
+  if (attempt.receipt) return true;
+  const dispatch = await readPhaseDispatch(attempt.directory, phase, false);
+  return (
+    !!dispatch &&
+    (!!(await readVerificationJson(attempt.directory, phase + '-provider-start.json', providerStartSchema)) ||
+      (await executionLeftEvidence(attempt.directory, evidence, phase, dispatch.executionId)))
+  );
+}
+
 /**
  * #92 B5: the phases a saved run finished with measured spend (those a resumed run restores rather than repeats),
  * in order, and their total spend. A phase that cannot be read counts as unfinished.
@@ -614,7 +626,14 @@ export async function runVerificationPhase(
     return { ...first, earlier: null };
   let retryDirectory = path.join(options.directory, phase + '-operational-retry');
   let remainingMicrousd = options.remainingMicrousd - spend;
-  if (options.recoverOnly && !(await exists(retryDirectory))) return { ...first, earlier: null };
+  // #179 (B2 panel): a recovery follows only a retry that may have run. One prepared and never started (no start
+  // marker, no execution evidence) cost nothing, and the paid first call settles as it is.
+  if (
+    options.recoverOnly &&
+    (!(await exists(retryDirectory)) ||
+      !(await translationStarted(retryDirectory, phase, options.evidenceDirectory ?? options.directory)))
+  )
+    return { ...first, earlier: null };
   if (phase === 'review' && options.apiRetryRoom) {
     // Each denied API reservation is unsent. A raised cap continues the same single paid retry.
     await privateDirectory(retryDirectory, true);

@@ -6,6 +6,7 @@ import {
   verificationContextSchema,
   verifyLeanSourcePathSchema,
   verifyStatementEvidenceSchema,
+  type verifyStatementOutputSchema,
   type VerificationLane,
   type verifyManifestSchema,
 } from '@coldharvest/contracts/go-v2';
@@ -36,6 +37,7 @@ import {
   type VerificationSource,
 } from './verification-snapshot.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
+import { proofMainSource } from './verification-main-file.ts';
 
 export type VerificationContext = z.infer<typeof verificationContextSchema>;
 export type StatementOrigin = z.infer<typeof verifyStatementEvidenceSchema>['origin'];
@@ -47,6 +49,17 @@ export type StatementProposal = SourceFile & {
   libraryModule?: string;
   scope?: z.infer<typeof verifyStatementEvidenceSchema>['scope'];
 };
+
+/** Use the proof workspace's exact main file for every check of a newly generated statement. The submitted
+ * output itself stays in the phase evidence. Existing declarations and participant-supplied files bypass this. */
+export function generatedStatementProposal(draft: z.infer<typeof verifyStatementOutputSchema>): StatementProposal {
+  return {
+    declaration: draft.declaration,
+    relativePath: draft.relativePath,
+    bytes: Buffer.from(proofMainSource(draft.source)),
+    ...(draft.scope !== undefined && { scope: draft.scope }),
+  };
+}
 const leadLimit = 256 * 1024;
 // Keep the read-only estimate brief even when the run already has a large Lean workspace.
 const estimateSourceBytes = 24 * 1024;

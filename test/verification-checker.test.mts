@@ -44,6 +44,7 @@ import {
   type VerificationCommandRun,
 } from '../src/launch/verification-runner.ts';
 import { publicationReplayScope } from '../src/launch/publish/replay-limits.ts';
+import { withLibraryDefinitions } from '../src/launch/verification-backtranslation.ts';
 import { latestRecheck } from '../src/launch/publish/evidence.ts';
 import { checkerLimitsRecheck, moduleFormRecheck, typeMatchRecheck } from '../src/launch/verification-proof.ts';
 import {
@@ -685,6 +686,141 @@ const coreHeader = 'module\nimport Mathlib.Data.Nat.Basic\n\n';
 const restatementHeader = 'module\nimport Main\n\n';
 const theorem = 'public theorem main : (List.range 20).length = 20 := by ';
 const restatement = restatementHeader + 'theorem restatement : (List.range 20).length = 20 := main\n';
+
+test('CH-125565: only surviving project inductives obstruct the generated restatement or witness', {
+  skip: !toolchainRoot,
+  timeout: 5 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const folder = await fixture(t);
+  const options = { ...folder, toolchain, signal: t.signal };
+  const main = path.join(folder.leanPath, 'Main.lean');
+  const verification = path.join(folder.leanPath, 'Verification.lean');
+  const law =
+    [
+      'module',
+      '@[expose] public section',
+      'structure Law (n : Nat) : Prop where',
+      '  zero : n = 0',
+      '  refl : n = n',
+      'def Hidden (n : Nat) : Prop := Law n',
+    ].join('\n') + '\n';
+  const claim = 'theorem main (n : Nat) (h : Hidden n) : ∃ m : Nat, Law m ∧ n = m := ⟨n, h, rfl⟩\n';
+  const freeze = (groups?: number[][]) =>
+    freezeVerificationType({ ...options, checkDraftRestatement: true, citedBinders: groups }, 'main', 'Main.lean');
+  await fs.writeFile(main, law + claim);
+  const legacy = await freezeVerificationType(options, 'main', 'Main.lean');
+  const blocked = await freeze();
+  assert.equal(legacy.restatementIssue, undefined);
+  assert.deepEqual(blocked.frozen, legacy.frozen);
+  assert.equal(blocked.typeRepresentation, legacy.typeRepresentation);
+  assert.match(blocked.restatementIssue!, /restatement and joint witness.*Law.*transparent predicates/);
+  assert.match((await freeze([[1, 2]])).restatementIssue!, /restatement and joint witness.*Law/);
+
+  // The final audit must still refuse both copies. One names the structure and one
+  // proves equivalent laws by transport. Neither is a trusted definitional match.
+  const trustedWitness = 'theorem joint : ∃ n : Nat, ∃ _ : n = 0 ∧ n = n, True := ⟨0, ⟨rfl, rfl⟩, trivial⟩\n';
+  const expanded = 'theorem expanded (n : Nat) (h : n = 0 ∧ n = n) : ∃ m : Nat, (m = 0 ∧ m = m) ∧ n = m := ';
+  await fs.writeFile(
+    verification,
+    restatementHeader +
+      'theorem copy (n : Nat) (h : Law n) : ∃ m : Nat, Law m ∧ n = m := main n h\n' +
+      'theorem exactJoint : ∃ n : Nat, ∃ _ : Law n, True := ⟨0, ⟨rfl, rfl⟩, trivial⟩\n' +
+      'theorem laws (n : Nat) : Law n = (n = 0 ∧ n = n) :=\n' +
+      '  propext ⟨fun h => ⟨h.zero, h.refl⟩, fun h => ⟨h.1, h.2⟩⟩\n' +
+      expanded +
+      'by\n  obtain ⟨m, t, r⟩ := main n (Eq.mpr (laws n) h)\n  exact ⟨m, Eq.mp (laws m) t, r⟩\n' +
+      trustedWitness
+  );
+  const rejected = await checkVerificationProject(options, legacy.frozen);
+  assert.equal(rejected.checker.build?.exitCode, 0, rejected.cause ?? '');
+  assert.equal(rejected.cause, restatementRefusal);
+  assert.equal(rejected.checker.kernelReplay, null);
+  assert.ok(rejected.checker.declarations.every(({ role }) => role === 'main' || role === 'helper'));
+  await fs.unlink(verification);
+  await fs.writeFile(main, law + 'theorem main (n : Nat) : Law n → True := by sorry\n');
+  assert.match((await freeze()).restatementIssue!, /restatement and joint witness.*Law/);
+  await fs.writeFile(main, law + 'theorem main (n : Nat) : ∃ m : Nat, Law m ∧ m = n := by sorry\n');
+  assert.match((await freeze()).restatementIssue!, /restatement would require a project inductive Law/);
+  await fs.writeFile(
+    main,
+    law + 'inductive Carrier where | point\n' + 'theorem main (x : Carrier) : x = x := by sorry\n'
+  );
+  assert.match((await freeze()).restatementIssue!, /restatement and joint witness.*Carrier/);
+
+  // The closure still contains Law. Reduction throws away its argument, and
+  // unfolding a transparent predicate really does produce the trusted types.
+  await fs.writeFile(
+    main,
+    law +
+      'def keepSecond (_ q : Prop) : Prop := q\n' +
+      'def Good (n : Nat) : Prop := keepSecond (Law n) (n = 0 ∧ n = n)\n' +
+      claim.replace('Hidden n', 'Good n').replace('Law m', 'Good m')
+  );
+  const control = await freeze();
+  assert.match(control.typeRepresentation, /Law/);
+  assert.equal(control.restatementIssue, undefined);
+  await fs.writeFile(verification, restatementHeader + expanded + 'main n h\n' + trustedWitness);
+  const verified = await checkVerificationProject(options, control.frozen);
+  assert.equal(verified.status, 'passed', verified.cause ?? '');
+  assert.equal(verified.checker.kernelReplay?.exitCode, 0);
+});
+
+test('#179 (CH-55329): a freeze reads the pinned library predicates its type uses, with their fields and premises', {
+  timeout: 4 * 60_000,
+  skip: toolchainRoot ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to a verified disposable installer root.',
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('The real fixture requires a previously verified install.'),
+  });
+  assert.ok(toolchain);
+  const folder = await fixture(t);
+  const options = { ...folder, toolchain, signal: t.signal };
+  await fs.writeFile(
+    path.join(folder.leanPath, 'Main.lean'),
+    'module\npublic import Mathlib.Algebra.Group.Monoid\n\npublic theorem main (M : Type) [Monoid M] [HasUniqueRoots M] :\n    IsMulTorsionFree M := by sorry\n'
+  );
+  const observed = await freezeVerificationType(options, 'main', 'Main.lean');
+  const read = new Map(observed.libraryDefinitions.map(({ name, source }) => [name, source]));
+  // Prop-valued predicates only: `Monoid` is a structure of data.
+  assert.deepEqual([...read.keys()].sort(), ['HasUniqueRoots', 'IsMulTorsionFree']);
+  const sent = new Map(
+    withLibraryDefinitions(
+      { definitions: [] as { name: string; source: string }[], complete: true },
+      observed.libraryDefinitions
+    ).definitions.map(({ name, source }) => [name, source])
+  );
+  // The field assumes the two elements commute; unique roots holds for every pair.
+  assert.ok(
+    sent
+      .get('IsMulTorsionFree')!
+      .endsWith(
+        'class IsMulTorsionFree (M : Type*) [Monoid M] where\n  eq_of_pow_eq_pow_of_commute ⦃n : ℕ⦄ (hn : n ≠ 0) ⦃a b : M⦄ (hab : Commute a b)\n    (hn : a ^ n = b ^ n) : a = b'
+      ),
+    sent.get('IsMulTorsionFree')
+  );
+  assert.ok(
+    sent
+      .get('HasUniqueRoots')!
+      .endsWith(
+        'class HasUniqueRoots (M : Type*) [Monoid M] where\n  pow_left_injective ⦃n : ℕ⦄ (hn : n ≠ 0) : Injective fun a : M ↦ a ^ n'
+      ),
+    sent.get('HasUniqueRoots')
+  );
+  for (const source of sent.values()) assert.doesNotMatch(source, /--|\/-/u);
+  // The same read every time: a resumed check sends what the first run sent.
+  assert.deepEqual(
+    (await freezeVerificationType(options, 'main', 'Main.lean')).libraryDefinitions,
+    observed.libraryDefinitions
+  );
+});
 
 test('the Lean audit shares repeated subexpressions in a large draft', {
   timeout: 2 * 60_000,

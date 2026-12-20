@@ -29,11 +29,14 @@ import {
 import { rereviewInputs } from './verification-rereview.ts';
 import {
   backTranslationDefinitions,
+  backTranslationFailure,
+  stagedBackTranslationDefinitions,
   backTranslationLanes,
   backTranslationReceipts,
   backTranslationRecord,
   parsedJudgement,
   parsedTranslation,
+  withLibraryDefinitions,
 } from './verification-backtranslation.ts';
 import { runStage, type StageUi } from '../ui/stage.ts';
 import type { CardRow } from '../ui/card.ts';
@@ -113,6 +116,7 @@ import {
 import {
   estimateVerificationSources,
   existingStatementProposal,
+  generatedStatementProposal,
   selectExistingVerificationOrigin,
   readExistingVerificationSource,
   stageVerificationStatement,
@@ -121,11 +125,13 @@ import {
   verificationObservations,
   writeVerificationSource,
 } from './verification-inputs.ts';
+import { moduleConversion } from './verification-main-file.ts';
 import {
   readVerificationJson,
   dispatchedProofs,
   type VerificationPhaseExecutor,
   readVerificationPhaseReceipt,
+  translationStarted,
   readVerificationPhaseResearch,
   historicalReviewAttempt,
   retainVerificationJson,
@@ -174,6 +180,7 @@ import {
 import {
   localVerificationApprovalIds,
   localVerificationApprovalDirectories,
+  approvalNeedsRedraft,
   verificationApprovalMatches,
   retainSourceAuditRepair,
   runVerificationProof,
@@ -837,9 +844,6 @@ type RecordedReview = NonNullable<VerificationCheck['review']>;
  * `paused` says why the paid work so far is kept for a later run rather than settled: a call interrupted before it was
  * sent, or a judge the cap cannot admit.
  */
-const unsendableDefinitions =
-  'The definitions the Lean type uses cannot all be sent to the blind translator, so this statement cannot be back-translated.';
-
 async function backTranslate(
   ui: Options['ui'],
   statement: ReviewedStatement,
@@ -868,7 +872,7 @@ async function backTranslate(
     return {
       backTranslation: undefined,
       spendMicrousd: 0,
-      stopped: unsendableDefinitions,
+      stopped: backTranslationFailure(resolved),
       earlier: [],
       paused: null,
       cause: null,
@@ -922,7 +926,14 @@ async function backTranslate(
   // go-v2.57: a call rejected before it ran leaves no phase evidence, and the service finishes a labelled check only
   // with evidence for each back-translation receipt; so the check stops before a paid proof it could not deliver.
   if (paused === null && translated.unsent) stopped = 'The back-translation was not sent.';
-  if (paused === null && stopped === null && translation !== null && paid !== null) {
+  if (
+    paused === null &&
+    stopped === null &&
+    translation !== null &&
+    paid !== null &&
+    (!phase.recoverOnly ||
+      (await translationStarted(phase.directory, 'backjudge', phase.evidenceDirectory ?? phase.directory)))
+  ) {
     let left = remainingMicrousd - paid - failedFirst;
     // The same reserve as any later phase: the largest observed cost on this route, with the floor.
     const judgeFloor = Math.max(paid, failedFirst, reserveFloor);
@@ -1736,6 +1747,7 @@ async function prepareStatement(
     last &&
     last.status !== 'passed' &&
     last.proofExecutions.length &&
+    !last.cause?.includes(approvalNeedsRedraft) &&
     !last.cause?.includes('stopped the proof under its safety policy') &&
     !last.cause?.startsWith('Formalizer stopped: refusal') &&
     last.resultRevisionId === chosen.resultRevisionId &&
@@ -2960,6 +2972,7 @@ async function prepareStatement(
   }
 
   let proposal: StatementProposal;
+  let draftPreparation: VerificationFrozenCheckpoint['draftPreparation'];
   let displayRepair:
     | { cause: string; replacement: boolean; response?: 'submitted' | 'unchanged' | 'none' | 'unconfirmed' | undefined }
     | undefined;
@@ -3065,12 +3078,25 @@ async function prepareStatement(
       return EXIT.connectivity;
     }
     signal.throwIfAborted();
-    proposal = {
-      declaration: output.data.declaration,
-      relativePath: output.data.relativePath,
-      bytes: Buffer.from(output.data.source),
-      ...(output.data.scope !== undefined && { scope: output.data.scope }),
-    };
+    proposal = generatedStatementProposal(output.data);
+    const submitted = Buffer.from(output.data.source);
+    // A checkpoint predating module preparation was frozen from the submitted bytes. A crash can also leave
+    // statement.lean published just before statement.json. Never change either historical choice on resume.
+    let legacy = !!oldCheckpoint && !oldCheckpoint.draftPreparation;
+    if (retained && !oldCheckpoint && !submitted.equals(proposal.bytes)) {
+      const limit = Math.max(submitted.length, proposal.bytes.length);
+      const kept = await settlePublishedFile(directory, 'statement.lean')
+        .then(() => readPrivateBytes(directory, 'statement.lean', limit))
+        .catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+      legacy = kept?.equals(submitted) ?? false;
+      if (kept && !legacy && !kept.equals(proposal.bytes))
+        throw new VerificationDraftError('The retained Lean statement differs from the submitted draft.');
+    }
+    if (legacy) proposal.bytes = submitted;
+    else draftPreparation = { converter: moduleConversion, submittedSourceSha256: verificationSha256(submitted) };
   }
 
   // A statement-only run stops after local freezing. It needs settled spend within
@@ -3206,6 +3232,7 @@ async function prepareStatement(
                 (item) => item.binders
               ),
               suppliedSource: !!supplied,
+              checkDraftRestatement: origin.kind === 'written',
             },
             proposal.declaration,
             relativePath,
@@ -3314,7 +3341,7 @@ async function prepareStatement(
     }
     throw error;
   }
-  const { frozen, source, typeRepresentation } = observation;
+  const { frozen, source, typeRepresentation, restatementIssue, libraryDefinitions } = observation;
   if (!source.equals(proposal.bytes) || !sameVerificationSources(sources, await captureVerificationSources(staging))) {
     await ui.line('The Lean snapshot changed during statement preparation.');
     return EXIT.setup;
@@ -3350,22 +3377,35 @@ async function prepareStatement(
   const statement = parsedStatement.data;
   // go-v2.43 (VF2): an approval needs the blind back-translation, which is sent every project definition the type uses.
   // A statement whose definitions cannot all be sent can never be approved, so no review is paid for.
-  const resolvedDefinitions = backTranslationDefinitions(
-    sources
-      .filter(({ relativePath }) => relativePath.endsWith('.lean'))
-      .map(({ relativePath, bytes }) => ({ relativePath, text: bytes.toString('utf8') })),
-    typeRepresentation,
-    frozen.declaration,
-    frozen.relativePath
+  // #179 (CH-55329): and the pinned library's predicates it uses, after them, so the translation reads what they mean.
+  const resolvedDefinitions = withLibraryDefinitions(
+    stagedBackTranslationDefinitions(sources, typeRepresentation, frozen),
+    libraryDefinitions
   );
-  // A statement-only run stops at freezing and pays for no review, so it is not held to this.
-  if (!resolvedDefinitions.complete && !oldCheckpoint && !previousReview && !options.onFrozenStatement) {
-    const settled = await failDraft(unsendableDefinitions, sources);
+  const reviewRoot = upgraded ? path.join(directory, 'qualified-review') : directory;
+  // A statement-only run pays for no review. If resumed for review, it must pass extraction first as well.
+  // A review already started must still be reconciled, including its spend, without paying for a new one.
+  if (restatementIssue && options.onFrozenStatement) {
+    await ui.line(restatementIssue);
+    return EXIT.setup;
+  }
+  const unsendable = (!!restatementIssue || !resolvedDefinitions.complete) && !options.onFrozenStatement;
+  if (
+    unsendable &&
+    !previousReview &&
+    !savedReview &&
+    (!oldCheckpoint || !(await historicalReviewAttempt(reviewRoot)).started)
+  ) {
+    const cause = restatementIssue ?? backTranslationFailure(resolvedDefinitions);
+    const settled = await failDraft(cause, sources);
     if (settled !== null) return settled;
-    await retainVerificationJson(directory, 'closed.json', { reason: 'unsendable definitions' });
-    throw new VerificationDraftError(unsendableDefinitions);
+    await retainVerificationJson(directory, 'closed.json', {
+      reason: restatementIssue ? 'project inductive' : 'unsendable definitions',
+    });
+    throw new VerificationDraftError(cause);
   }
   const checkpoint = {
+    ...(draftPreparation && { draftPreparation }),
     ...(oldCheckpoint
       ? oldCheckpoint.projectDirectory
         ? { projectDirectory: oldCheckpoint.projectDirectory }
@@ -3405,7 +3445,6 @@ async function prepareStatement(
   }
   const spentBeforeReview = verificationSpend([...retryReceipts(), checkpoint.estimate, statementExecution]);
   if (spentBeforeReview === null) return EXIT.setup;
-  const reviewRoot = upgraded ? path.join(directory, 'qualified-review') : directory;
   if (upgraded) await fs.mkdir(reviewRoot, { recursive: true, mode: 0o700 });
   const historicalCap =
     historicalAttempt && historicalAttempt.directory !== directory
@@ -3503,7 +3542,7 @@ async function prepareStatement(
         {
           ...execute,
           directory: reviewAttempt.directory,
-          recoverOnly: !!previousReview,
+          recoverOnly: !!previousReview || unsendable,
           ...(reviewer.mode === 'api_key' && {
             apiRetryRoom: async (root: string, paid: number) => {
               const spent = spentBeforeReview + paid;
@@ -3667,10 +3706,16 @@ async function prepareStatement(
   }
   await retainVerificationJson(directory, 'review.json', { review, sameProvider });
   let backTranslation: VerifyBackTranslation | undefined;
-  let backTranslationStop: string | null = null;
+  // An older client may already have paid for review or translation. Recover that evidence,
+  // but never admit another provider call on a statement Lean cannot restate.
+  let backTranslationStop: string | null = restatementIssue ?? null;
   // #179: why the blind check gave no verdict in this run, where it was seen.
   let blindCause: BlindCheckCause = null;
-  if (reviewApproved && !retireReview) {
+  if (
+    reviewApproved &&
+    !retireReview &&
+    (!restatementIssue || (await translationStarted(reviewAttempt.directory, 'backtranslate', directory)))
+  ) {
     const paid = [...retryReceipts(), checkpoint.estimate, statementExecution, review].flatMap((receipt) =>
       receipt ? [receipt.spendMicrousd] : []
     );
@@ -3705,7 +3750,7 @@ async function prepareStatement(
         context,
         reviewLane,
         resolvedDefinitions,
-        { ...execute, directory: reviewAttempt.directory },
+        { ...execute, directory: reviewAttempt.directory, recoverOnly: !!restatementIssue },
         room.remaining,
         async (dispatchDirectory, _spent, reserve) => {
           await options.sessionBudget?.admit(
@@ -3732,8 +3777,8 @@ async function prepareStatement(
         }
       );
       ({ backTranslation } = translated);
-      blindCause = translated.cause;
-      backTranslationStop = translated.stopped;
+      blindCause = restatementIssue ? null : translated.cause;
+      backTranslationStop = restatementIssue ?? translated.stopped;
       retriedExecutions.push(...translated.earlier);
       if (backTranslation && !translated.paused) await showBackTranslation(ui, review, backTranslation);
       if (translated.spendMicrousd === null) {

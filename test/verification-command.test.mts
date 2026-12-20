@@ -79,6 +79,8 @@ import {
   ownWorkspaceRoute,
 } from '../src/launch/verification-command.ts';
 import { selectExistingVerificationOrigin, type VerificationContext } from '../src/launch/verification-inputs.ts';
+import { proofMainSource } from '../src/launch/verification-main-file.ts';
+import { auxiliaryProofDifference, definitionDrift } from '../src/launch/verification-drift.ts';
 import { verificationMathlibPin } from '../src/launch/verification-pins.ts';
 import {
   readVerificationPhaseReceipt,
@@ -89,7 +91,13 @@ import {
   spendMinimumFile,
   savedVerificationProgress,
 } from '../src/launch/verification-phase.ts';
-import { runVerificationProof, verificationApproval, verificationInventory } from '../src/launch/verification-proof.ts';
+import {
+  deriveModuleStatement,
+  ModuleStatementFailure,
+  runVerificationProof,
+  verificationApproval,
+  verificationInventory,
+} from '../src/launch/verification-proof.ts';
 import { prepareClaude } from '../src/providers/claude.ts';
 import { captureVerificationSources, verificationSha256 } from '../src/launch/verification-snapshot.ts';
 import { ensureVerificationToolchain, type VerificationToolchain } from '../src/launch/verification-toolchain.ts';
@@ -602,9 +610,9 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
             requestIdHeader: fixtureId(97),
           };
         }
-        const { idempotencyKey, review, statement, backTranslation } = JSON.parse(String(request.body));
-        // go-v2.52: a stronger approval stands on its back-translation, so the one sent is validated with it.
-        await verifyApprovedStatementSchema.parseAsync({ statement, review, backTranslation });
+        const { idempotencyKey, review, statement, backTranslation, fidelity } = JSON.parse(String(request.body));
+        // Check the actual approval under its own rule, including a go-v2.57 disputed label when present.
+        await verifyApprovedStatementSchema.parseAsync({ statement, review, backTranslation, fidelity });
         return json({ idempotencyKey, replayed: false });
       }
       if (url.pathname === '/v2/verify/checks/' + state.checkId + '/finish') {
@@ -5653,6 +5661,64 @@ test('a measured operational failure gets one retry and a safety stop keeps its 
   }
 });
 
+test('#179 (B2 panel): a recovered review settles its paid first call when its retry was prepared and never started', async (t) => {
+  const f = await fixture(t);
+  f.state.reviewSpend = 100;
+  const directory = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'phase-'));
+  const create = f.options.executor;
+  let calls = 0;
+  const executor: Options['executor'] = (...args) => {
+    const native = create(...args);
+    return {
+      ...native,
+      async dispatchLaunch(...args) {
+        calls++;
+        if (calls === 2) throw new Error('Stopped.');
+        const result = await native.dispatchLaunch(...args);
+        return { ...result, failure: 'rate_limited', research: null };
+      },
+    };
+  };
+  const statement = {
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    elaboratedType: 'True',
+    typeSha256: await verificationTypeDigest('True'),
+    source: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+    origin: { kind: 'written' as const },
+  };
+  const run = (recoverOnly: boolean) =>
+    runVerificationPhase(
+      { phase: 'review', context: f.context, statement },
+      f.lanes.review,
+      { typeRepresentation: 'True' },
+      {
+        directory,
+        executor,
+        recoverOnly,
+        checkId: fixtureId(9),
+        contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+        remainingMicrousd: 10_000_000,
+        signal: t.signal,
+      }
+    );
+  // A client stopped between preparing the retry and starting its provider left only its dispatch.
+  assert.equal((await run(false)).earlier?.receipt.spendMicrousd, 100);
+  assert.equal(calls, 2);
+  const retry = path.join(directory, 'review-operational-retry');
+  const { executionId } = JSON.parse(await fs.readFile(path.join(retry, 'review-dispatch.json'), 'utf8'));
+  for (const name of ['review-receipt.json', 'review-provider-start.json', 'review'])
+    await fs.rm(path.join(retry, name), { recursive: true });
+  for (const name of await fs.readdir(directory))
+    if (name.startsWith('phase-' + executionId + '-')) await fs.rm(path.join(directory, name));
+  assert.deepEqual(await fs.readdir(retry), ['review-dispatch.json']);
+  const recovered = await run(true);
+  assert.equal(calls, 2);
+  assert.equal(recovered.failure, 'rate_limited');
+  assert.equal(recovered.receipt.spendMicrousd, 100);
+  assert.equal(recovered.earlier, null);
+});
+
 test('unknown usage on a safety stop reconciles the original receipt without resubmission', async (t) => {
   const f = await fixture(t);
   f.state.unmeasured = true;
@@ -6100,6 +6166,7 @@ test('pre-approval legacy drafts reuse their source and reconcile old reviews wi
         'compact'
       );
       assert.notEqual(historical.frozen.elaboratedType, checkpoint.frozen.elaboratedType);
+      delete checkpoint.draftPreparation;
       checkpoint.frozen = historical.frozen;
       Object.assign(checkpoint.statement, {
         typeSha256: historical.frozen.typeSha256,
@@ -6326,6 +6393,449 @@ test('pre-approval legacy drafts reuse their source and reconcile old reviews wi
   }
 });
 
+test('CH-186214 and CH-124192: one module from draft through resumed review, blind translation and proof', {
+  skip: !toolchainRoot,
+  timeout: 5 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const f = await fixture(t, { toolchain, verdict: 'stronger' });
+  const draft = [
+    'import Mathlib.Data.Nat.Basic',
+    'structure Mapping where',
+    '  f : Nat → Nat',
+    '  law : ∀ n, f n = n',
+    'def simple : Mapping where',
+    '  f n := 0 + n',
+    '  law n := by simp',
+    'section',
+    'variable {A B : Type} [Inhabited A] [Inhabited B] -- do not disclose',
+    'def pair : A × B := (default, default)',
+    'end',
+    'theorem unrelated : True := trivial',
+    'theorem exactClaim : simple.f 1 = 1 ∧ (pair : Nat × Bool) = (0, false) := by sorry',
+    '',
+  ].join('\n');
+  const prepared = proofMainSource(draft);
+  assert.notEqual(draft, prepared);
+  f.state.draftedSource = draft;
+  f.options.onFrozenStatement = () => {};
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  const directory = f.state.lastDirectory;
+  const checkpoint = await f.saved('statement.json');
+  const original = await fs.readFile(path.join(directory, 'statement.lean'), 'utf8');
+  assert.equal(original, prepared);
+  assert.equal(checkpoint.statement.source.sha256, verificationSha256(prepared));
+  assert.equal(checkpoint.draftPreparation.submittedSourceSha256, verificationSha256(draft));
+  assert.deepEqual(f.phases(), ['verify_statement']);
+
+  // The same theorem as a legacy file has the same printed type, but Lean abstracts the field proof differently.
+  const legacy = path.join(directory, 'legacy');
+  await fs.mkdir(legacy, { mode: 0o700 });
+  await fs.writeFile(path.join(legacy, 'Main.lean'), draft, { mode: 0o600 });
+  const before = await freezeVerificationType(
+    { leanPath: legacy, scratchRoot: directory, toolchain, signal: t.signal },
+    'exactClaim',
+    'Main.lean'
+  );
+  assert.equal(before.frozen.typeSha256, checkpoint.frozen.typeSha256);
+  assert.notEqual(before.frozen.typeRepresentationSha256, checkpoint.frozen.typeRepresentationSha256);
+
+  delete f.options.onFrozenStatement;
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  const approval = verificationApproval.parse(await f.saved('approval.json'));
+  assert.deepEqual(approval.frozen, checkpoint.frozen);
+  assert.equal(approval.fidelity?.label, 'disputed');
+  assert.equal(await fs.readFile(path.join(f.resultsPath, 'lean', 'Main.lean'), 'utf8'), prepared);
+  const input = (index: number) => JSON.parse(f.requests[index]!.user.split('Task input (JSON):\n')[1]!);
+  const review = input(1);
+  assert.equal(review.statement.source.sha256, verificationSha256(prepared));
+  assert.equal(verificationSha256(review.typeRepresentation), approval.frozen.typeRepresentationSha256);
+  assert.equal(auxiliaryProofDifference(before.typeRepresentation, review.typeRepresentation), null);
+  assert.ok(
+    definitionDrift(before.typeRepresentation, review.typeRepresentation, 'exactClaim')?.some(
+      (item) => item.declaration === 'simple' && item.change === 'value'
+    )
+  );
+  const blind = input(2);
+  assert.deepEqual(Object.keys(blind).sort(), ['definitions', 'elaboratedType', 'phase', 'typeSha256']);
+  assert.equal(blind.elaboratedType, approval.frozen.elaboratedType);
+  assert.equal(blind.typeSha256, approval.frozen.typeSha256);
+  assert.deepEqual(
+    blind.definitions.map((d: { name: string }) => d.name),
+    ['Mapping', 'simple', 'pair']
+  );
+  assert.equal(
+    blind.definitions[2].source,
+    'variable {A B : Type} [Inhabited A] [Inhabited B]\n\ndef pair : A × B := (default, default)'
+  );
+  assert.doesNotMatch(
+    f.requests[2]!.user,
+    /do not disclose|unrelated|exactClaim|sorry|Synthetic independent review|Every natural/
+  );
+
+  // The next invocation must re-elaborate before it even prepares the proof. Stop at that boundary.
+  delete f.options.onStatementCheckpoint;
+  const create = f.options.executor;
+  const stop = new AbortController();
+  f.options.signal = stop.signal;
+  let seen = 0;
+  f.options.executor = (...args) => {
+    const adapter = create(...args);
+    return {
+      ...adapter,
+      async prepareLaunch(request, signal) {
+        if (request.task.launch.outputRole !== 'formalize') return adapter.prepareLaunch(request, signal);
+        const recheck = JSON.parse(await fs.readFile(path.join(directory, 'module-statement.json'), 'utf8'));
+        assert.equal(recheck.outcome, 'equal');
+        assert.equal(recheck.typeRepresentationSha256, approval.frozen.typeRepresentationSha256);
+        assert.equal(recheck.approvedSourceSha256, recheck.convertedSourceSha256);
+        assert.equal(args[2]?.find((file) => file.relativePath === 'Main.lean')?.bytes.toString(), prepared);
+        assert.equal(JSON.parse(request.user.split('Task input (JSON):\n')[1]!).approvedMain.source, prepared);
+        seen++;
+        stop.abort();
+        throw new DOMException('This operation was aborted', 'AbortError');
+      },
+    };
+  };
+  await f.run('CH-40', true).catch((error) => {
+    if (error.name !== 'AbortError') throw error;
+  });
+  assert.equal(seen, 1, f.shown.join('\n'));
+  assert.equal(await deriveModuleStatement(directory, approval, null as never, t.signal), null);
+
+  // A request was saved before that interruption, but the provider never started. A failed recheck
+  // must still prevent dispatch at this boundary, even if the request is ready to resume.
+  const round = path.join(directory, 'proof-1');
+  await fs.access(path.join(round, 'proof-dispatch.json'));
+  const cache = path.join(directory, 'module-statement.json');
+  const { typeRepresentationSha256: _table, ...key } = JSON.parse(await fs.readFile(cache, 'utf8'));
+  await fs.writeFile(cache, JSON.stringify({ ...key, outcome: 'failed', cause: 'Synthetic recheck failed' }));
+  f.options.signal = t.signal;
+  f.options.executor = (...args) => ({
+    ...create(...args),
+    async dispatchLaunch() {
+      assert.fail('A failed recheck must block the saved request.');
+    },
+  });
+  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+  const stopped = f.state.selected.verified?.[0];
+  assert.equal(stopped?.status, 'incomplete');
+  assert.match(stopped.cause!, /Synthetic recheck failed/);
+  assert.equal(stopped.fidelity?.label, 'disputed');
+  assert.deepEqual(stopped.proofExecutions, []);
+  await assert.rejects(fs.access(path.join(round, 'proof-provider-start.json')), { code: 'ENOENT' });
+
+  // An older approval remains bound to the original file. Its changed definition is named and never approved.
+  await fs.writeFile(path.join(legacy, 'statement.lean'), draft, { mode: 0o600 });
+  const oldProject = path.join(legacy, 'statement-project');
+  await fs.mkdir(oldProject, { mode: 0o700 });
+  await fs.writeFile(path.join(oldProject, 'Main.lean'), draft, { mode: 0o600 });
+  const { draftPreparation: _prepared, projectDirectory: _dir, ...prior } = approval;
+  const old = {
+    ...prior,
+    frozen: before.frozen,
+    sources: verificationInventory(await captureVerificationSources(oldProject)),
+    statement: {
+      ...approval.statement,
+      source: { ...approval.statement.source, sha256: verificationSha256(draft), byteLength: Buffer.byteLength(draft) },
+    },
+  };
+  await fs.writeFile(
+    path.join(legacy, 'phase-' + old.review.executionId + '-test.json'),
+    JSON.stringify({
+      user:
+        'Current date: 2026-12-18\n\nTask input (JSON):\n' +
+        JSON.stringify({ phase: 'review', typeRepresentation: before.typeRepresentation }),
+    }),
+    { mode: 0o600 }
+  );
+  await assert.rejects(
+    deriveModuleStatement(legacy, old, toolchain, t.signal),
+    (error: unknown) =>
+      error instanceof ModuleStatementFailure && error.permanent && /simple \(value\)/u.test(error.message)
+  );
+  assert.equal(await fs.readFile(path.join(legacy, 'statement.lean'), 'utf8'), draft);
+});
+
+test('CH-125565: block impossible generated drafts before review and reconcile paid work without redispatch', {
+  skip: !toolchainRoot,
+  timeout: 5 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const draft = [
+    'module',
+    '@[expose] public section',
+    'structure Law (n : Nat) : Prop where',
+    '  zero : n = 0',
+    'def Hidden (n : Nat) : Prop := Law n',
+    'theorem exactClaim (n : Nat) (h : Hidden n) : ∃ m : Nat, Law m := by sorry',
+    '',
+  ].join('\n');
+  const cause = /restatement and joint witness.*Law.*transparent predicates/;
+  const fresh = await fixture(t, { toolchain });
+  fresh.state.statementSpend = 125_000;
+  fresh.state.draftedSource = draft;
+  assert.equal(await fresh.run('CH-40', true), EXIT.setup, fresh.shown.join('\n'));
+  assert.deepEqual(fresh.phases(), ['verify_statement']);
+  assert.match(fresh.requests[0]!.system, /transparent defs/);
+  const failed = fresh.state.selected.verified![0]!;
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.cause!, cause);
+  assert.equal(failed.spendMicrousd, 125_000);
+  assert.deepEqual(failed.proofExecutions, []);
+  await assert.rejects(fresh.saved('approval.json'), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(fresh.state.lastDirectory, 'statement.lean'), 'utf8'), draft);
+
+  // Recreate a preflight-free client's checkpoint and paid phases in isolated state.
+  for (const history of ['review', 'translation', 'judge', 'approval', 'interrupted'] as const) {
+    await t.test(history, async (subtest) => {
+      const f = await fixture(subtest, { toolchain });
+      f.state.draftedSource = draft;
+      f.state.statementSpend = 125_000;
+      f.state.reviewSpend = 200_000;
+      f.options.onFrozenStatement = () => assert.fail('A blocked draft must not appear ready for review.');
+      assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+      delete f.options.onFrozenStatement;
+      delete f.options.onStatementCheckpoint;
+      assert.match(f.shown.join('\n'), cause);
+      const directory = f.state.lastDirectory;
+      const write = async (name: string, value: unknown) => {
+        const text = canonicalTransportJson(value) + '\n';
+        await fs.writeFile(path.join(directory, name), text, { mode: 0o600 });
+        return text;
+      };
+      const projectDirectory = (await fs.readdir(directory)).find((p) => p.startsWith('statement-project-'))!;
+      const leanPath = path.join(directory, projectDirectory);
+      const { frozen, typeRepresentation } = await freezeVerificationType(
+        { leanPath, scratchRoot: directory, toolchain, signal: subtest.signal },
+        'exactClaim',
+        'Main.lean'
+      );
+      const { draft: scope, informalProof } = await f.saved('scope.json');
+      const { capMicrousd } = await f.saved('consent.json');
+      const { declaration, relativePath, typeSha256, elaboratedType } = frozen;
+      const statement = {
+        declaration,
+        relativePath,
+        typeSha256,
+        elaboratedType,
+        origin: { kind: 'written' as const },
+        source: { id: scope.id, sha256: verificationSha256(draft), byteLength: Buffer.byteLength(draft) },
+      };
+      const checkpoint = {
+        projectDirectory,
+        frozen,
+        statement,
+        estimate: null,
+        capMicrousd,
+        toolchain: toolchain.evidence,
+        sources: verificationInventory(await captureVerificationSources(leanPath)),
+        statementExecution: (await f.saved('statement-receipt.json')).receipt,
+      };
+      const old = await write('statement.json', checkpoint);
+      const phase = {
+        directory,
+        evidenceDirectory: directory,
+        checkId: scope.id,
+        contextRef: scope.context,
+        signal: subtest.signal,
+        executor: f.options.executor,
+        remainingMicrousd: capMicrousd,
+      };
+      const reviewed = await runVerificationPhase(
+        { phase: 'review', context: f.context, statement },
+        f.lanes.review,
+        { typeRepresentation, typeRepresentationFormat: frozen.typeRepresentationFormat },
+        phase
+      );
+      const prior = await fs.readFile(path.join(directory, 'review-receipt.json'));
+      const lanes = backTranslationLanes(f.lanes.review);
+      const translationOptions = { ...phase, targetVersionId: f.context.attempt.problem.targetVersionId };
+      const translated =
+        history === 'review'
+          ? null
+          : await runVerificationPhase(
+              {
+                phase: 'backtranslate',
+                typeSha256,
+                elaboratedType,
+                definitions: [
+                  { name: 'Law', source: 'structure Law (n : Nat) : Prop where\n  zero : n = 0' },
+                  { name: 'Hidden', source: 'def Hidden (n : Nat) : Prop := Law n' },
+                ],
+              },
+              lanes.translate,
+              {},
+              translationOptions
+            );
+      const judged =
+        history === 'review' || history === 'translation'
+          ? null
+          : await runVerificationPhase(
+              {
+                phase: 'backjudge',
+                statement,
+                context: f.context,
+                translation: 'Synthetic back-translation of the Lean type.',
+              },
+              lanes.judge,
+              {},
+              translationOptions
+            );
+      if (history === 'review' || history === 'translation' || history === 'judge') {
+        const previous = f.phases();
+        await f.run('CH-40', true);
+        assert.deepEqual(f.phases(), previous);
+        const check = f.state.selected.verified![0]!;
+        assert.ok(check, f.shown.join('\n'));
+        assert.equal(check.status, 'incomplete');
+        assert.match(check.cause!, cause);
+        assert.equal(check.review?.executionId, reviewed.receipt.executionId);
+        assert.equal(check.spendMicrousd, judged ? 725_000 : translated ? 525_000 : 325_000);
+        assert.equal(check.backTranslation?.translation.executionId, translated?.receipt.executionId);
+        assert.equal(check.backTranslation?.judge?.executionId, judged?.receipt.executionId);
+        assert.deepEqual(check.proofExecutions, []);
+        await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
+      } else {
+        const { kind: _kind, catalogClaim: _absent, ...verdict } = (await f.saved('review-receipt.json')).output;
+        const approval = verificationApproval.parse({
+          ...checkpoint,
+          sameProvider: false,
+          review: { ...reviewed.receipt, typeSha256, ...verdict },
+          backTranslation: backTranslationRecord(typeSha256, translated!, judged),
+          fidelity: { label: 'matches', unread: [], redraft: null },
+        });
+        const approved = await write('approval.json', approval);
+        const cached = await write('module-statement.json', {
+          converter: 'module-v1',
+          outcome: 'equal',
+          toolchain: toolchain.evidence,
+          approvedSourceSha256: statement.source.sha256,
+          convertedSourceSha256: statement.source.sha256,
+          typeRepresentationSha256: frozen.typeRepresentationSha256,
+        });
+        // This old approval is already in module form. Its equal table predates the preflight.
+        let interrupted: string | undefined;
+        if (history === 'interrupted') {
+          // Round one was cancelled after provider start. Round two saved a request before starting.
+          for (const n of [1, 2]) {
+            const round = path.join(directory, 'proof-' + n);
+            await fs.mkdir(round, { mode: 0o700 });
+            await write('proof-' + n + '/admission.json', { capMicrousd });
+            await assert.rejects(
+              runVerificationPhase(
+                { phase: 'proof', context: f.context, capMicrousd, approved: { statement, review: approval.review } },
+                f.lanes.proof,
+                { projectFiles: checkpoint.sources, informalProof: informalProof.files },
+                {
+                  ...phase,
+                  directory: round,
+                  beforeDispatch: async () => {
+                    throw new Error('Saved request');
+                  },
+                }
+              ),
+              /Saved request/
+            );
+          }
+          const { executionId } = JSON.parse(
+            await fs.readFile(path.join(directory, 'proof-1/proof-dispatch.json'), 'utf8')
+          );
+          await write('proof-1/proof-provider-start.json', { executionId });
+          interrupted = await write('proof-1/proof-receipt.json', {
+            receipt: { executionId, route: verifyExecutionRoute(f.lanes.proof), spendMicrousd: 75_000 },
+            interrupted: true,
+            unsent: false,
+            output: null,
+            failure: 'cancelled',
+          });
+        }
+        const before = f.phases();
+        const create = f.options.executor;
+        f.options.executor = (...args) => ({
+          ...create(...args),
+          async dispatchLaunch() {
+            return assert.fail('The stale approval must not send a proof.');
+          },
+        });
+        await f.run('CH-40', true);
+        const check = f.state.selected.verified![0]!;
+        assert.ok(check, f.shown.join('\n'));
+        assert.equal(check.status, 'incomplete');
+        assert.match(check.cause!, cause);
+        if (interrupted) {
+          assert.deepEqual(check.proofExecutions, [JSON.parse(interrupted).receipt]);
+          assert.equal(check.spendMicrousd, 800_000);
+          assert.equal(await fs.readFile(path.join(directory, 'proof-1/proof-receipt.json'), 'utf8'), interrupted);
+          await assert.rejects(fs.access(path.join(directory, 'proof-2/proof-provider-start.json')), {
+            code: 'ENOENT',
+          });
+          // A new interactive verification should offer a fresh draft. Decline it here.
+          await f.run('CH-40');
+          assert.ok(!f.prompts.some((text) => text.startsWith('Use the statement approved in check ')));
+        } else {
+          assert.equal(check.spendMicrousd, 725_000);
+          assert.deepEqual(f.phases(), before);
+          assert.deepEqual(check.proofExecutions, []);
+          await assert.rejects(fs.access(path.join(directory, 'proof-1/proof-dispatch.json')), { code: 'ENOENT' });
+        }
+        assert.equal(await fs.readFile(path.join(directory, 'approval.json'), 'utf8'), approved);
+        assert.equal(await fs.readFile(path.join(directory, 'module-statement.json'), 'utf8'), cached);
+      }
+      assert.equal(await fs.readFile(path.join(directory, 'statement.json'), 'utf8'), old);
+      assert.deepEqual(await fs.readFile(path.join(directory, 'review-receipt.json')), prior);
+    });
+  }
+});
+
+test('CH-124192: an ambiguous definition stops before any review, even after a freeze-only checkpoint', {
+  skip: !toolchainRoot,
+  timeout: 240_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  for (const resume of [false, true]) {
+    const f = await fixture(t, { toolchain });
+    f.state.statementSpend = 125_000;
+    f.state.draftedSource = [
+      'import Mathlib.Data.Nat.Basic',
+      'variable {A : Type} [Inhabited A] [BEq A]',
+      'def chosen : A := default',
+      'theorem exactClaim : (chosen : Nat) = 0 := by sorry',
+    ].join('\n');
+    if (resume) {
+      f.options.onFrozenStatement = () => {};
+      assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+      delete f.options.onFrozenStatement;
+    }
+    assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+    const failed = f.state.selected.verified?.[0];
+    assert.equal(failed?.status, 'failed');
+    assert.match(failed.cause!, /blind translator.*chosen/);
+    assert.equal(failed.spendMicrousd, 125_000);
+    assert.equal(failed.proofExecutions.length, 0);
+    assert.deepEqual(f.phases(), ['verify_statement']);
+    await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
+    const evidence = path.join(f.resultsPath, 'lean', 'evidence', failed.id, 'evidence', 'statement.lean');
+    assert.equal(await fs.readFile(evidence, 'utf8'), proofMainSource(f.state.draftedSource));
+  }
+});
+
 test('verification reviews a frozen compiler type and saves only matching approvals', {
   skip: toolchainRoot ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to a verified disposable installer root.',
   timeout: 5 * 60_000,
@@ -6420,6 +6930,7 @@ test('verification reviews a frozen compiler type and saves only matching approv
       assert.deepEqual(f.phases(), []);
       const statement = await f.saved('statement.json');
       assert.equal(statement.statement.origin.kind, 'existing');
+      assert.equal(statement.draftPreparation, undefined);
       const scope = await f.saved('scope.json');
       const record = recordCandidate().standingRecord;
       f.index.problem.standingRecord = record;
@@ -7600,7 +8111,7 @@ test('one native display repair keeps one paid statement receipt and approves on
       const replacement = {
         ...first,
         source: fits
-          ? 'module\npublic def iterate (n : Nat) := n\npublic theorem exactClaim (n : Nat) : iterate n = iterate n := by sorry\n'
+          ? 'import Mathlib.Data.Nat.Basic\ndef iterate (n : Nat) := n\ntheorem exactClaim (n : Nat) : iterate n = iterate n := by sorry\n'
           : huge + '\n-- still too large\n',
       };
       const baseExecutor = f.options.executor;
@@ -7713,6 +8224,11 @@ test('one native display repair keeps one paid statement receipt and approves on
       if (fits) {
         assert.match((await f.saved('approval.json')).statement.elaboratedType, /iterate/u);
         assert.equal((await f.saved('approval.json')).statementExecution.executionId, receipt.receipt.executionId);
+        assert.equal(receipt.output.source, replacement.source);
+        assert.equal(
+          (await f.saved('approval.json')).statement.source.sha256,
+          verificationSha256(proofMainSource(replacement.source))
+        );
       } else if (kind === 'disconnect') {
         assert.match(f.shown.join('\n'), /spend is unavailable.*reconcile/);
         assert.equal(receipt.partialStatementDraft.draft.source, huge);
@@ -7966,7 +8482,7 @@ test('the verbatim terminal check matches what the exact display changes', () =>
     assert.equal(terminalShowsVerbatim(changed), false, JSON.stringify(changed));
 });
 
-test('an unreviewed older draft with an unchanged display keeps its own representation', {
+test('an unreviewed older draft keeps its own representation and stops before review if extraction is impossible', {
   skip: !toolchainRoot,
   timeout: 4 * 60_000,
 }, async (t) => {
@@ -8033,16 +8549,14 @@ test('an unreviewed older draft with an unchanged display keeps its own represen
       sources: verificationInventory(await captureVerificationSources(project)),
     }) + '\n';
   await fs.writeFile(path.join(directory, 'statement.json'), checkpoint, { mode: 0o600 });
-  assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
-  assert.deepEqual(f.phases(), ['verify_estimate', 'verify_statement', 'verify_review']);
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_estimate', 'verify_statement']);
   assert.equal(await fs.readFile(path.join(directory, 'statement.json'), 'utf8'), checkpoint);
   await assert.rejects(f.saved('statement-qualified.json'), { code: 'ENOENT' });
-  // The review binds the older representation's exact type. VF2: that representation has no expression table, so the
-  // definitions the type uses cannot be sent to the blind back-translation and the statement is not approved.
-  const { review } = await f.saved('review.json');
-  assert.equal(review.typeSha256, frozen.typeSha256);
-  assert.ok(f.shown.includes('Verification stopped before proof.'), f.shown.join('\n'));
-  assert.ok(!f.phases().includes('verify_backtranslate'));
+  // This representation lacks the table the translator needs. The saved statement stays byte-exact.
+  assert.equal(await fs.readFile(path.join(directory, 'statement.lean'), 'utf8'), f.state.draftedSource);
+  assert.match(f.state.selected.verified?.[0]?.cause ?? '', /blind translator/);
+  await assert.rejects(f.saved('review.json'), { code: 'ENOENT' });
   await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
   // As a new draft the same statement elaborates but has no admissible table. It is not a failed draft.
   const fresh = await legacyFixture(t, { toolchain });
@@ -8067,6 +8581,7 @@ test('a temporary Lean unavailability keeps the draft resumable from fresh stagi
   assert.ok(toolchain);
   const runtime = { ...toolchain };
   const f = await fixture(t, { toolchain: runtime });
+  f.state.draftedSource = 'import Mathlib.Data.Nat.Basic\ntheorem exactClaim (n : Nat) : n = n := by sorry\n';
   runtime.bin = path.join(f.root, 'unavailable-lean', 'bin');
   const lean = path.join(f.resultsPath, 'lean');
   await fs.mkdir(lean);
@@ -8079,10 +8594,53 @@ test('a temporary Lean unavailability keeps the draft resumable from fresh stagi
   assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
   assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', 'verify_backtranslate', 'verify_backjudge']);
   assert.equal(f.startBodies.length, 1);
+  assert.equal(
+    (await f.saved('approval.json')).statement.source.sha256,
+    verificationSha256(proofMainSource(f.state.draftedSource))
+  );
   assert.deepEqual(
     (await f.saved('approval.json')).sources.map((entry: { relativePath: string }) => entry.relativePath),
     ['Main.lean']
   );
+});
+
+test('CH-186214: a publication interrupted before the checkpoint keeps the published statement bytes', {
+  skip: !toolchainRoot,
+  timeout: 180_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const submitted = 'import Mathlib.Data.Nat.Basic\ntheorem exactClaim (n : Nat) : n = n := by sorry\n';
+  for (const kept of [submitted, proofMainSource(submitted), 'different']) {
+    const runtime = { ...toolchain };
+    const f = await fixture(t, { toolchain: runtime });
+    f.state.draftedSource = submitted;
+    f.options.onFrozenStatement = () => {};
+    runtime.bin = path.join(f.root, 'unavailable-lean', 'bin');
+    assert.equal(await f.run('CH-40', true), EXIT.setup);
+    const file = path.join(f.state.lastDirectory, 'statement.lean');
+    await fs.writeFile(file, kept, { flag: 'wx', mode: 0o600 });
+    runtime.bin = toolchain.bin;
+    if (kept === 'different') {
+      assert.equal(await f.run('CH-40', true), EXIT.setup);
+      assert.match(f.shown.join('\n'), /retained Lean statement differs/);
+      await assert.rejects(f.saved('statement.json'), { code: 'ENOENT' });
+    } else {
+      assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+      const saved = await f.saved('statement.json');
+      assert.equal(saved.statement.source.sha256, verificationSha256(kept));
+      assert.equal(
+        saved.draftPreparation?.submittedSourceSha256,
+        kept === submitted ? undefined : verificationSha256(submitted)
+      );
+    }
+    assert.equal(await fs.readFile(file, 'utf8'), kept);
+    assert.deepEqual(f.phases(), ['verify_statement']);
+  }
 });
 
 test('a server lane outside the configured providers fails before any estimate', async (t) => {
@@ -8199,7 +8757,9 @@ test('matched Sol and Opus statement and proof adapters replay the same small pr
     confirm: async () => assert.fail('Use the pinned local installation.'),
   });
   assert.ok(toolchain);
-  const draft = 'module\npublic theorem exactClaim (n : Nat) : n = n ∧ "/api" = "/api" := by sorry\n';
+  const submitted =
+    'import Mathlib.Data.Nat.Basic\ntheorem exactClaim (n : Nat) : n = n ∧ "/api" = "/api" := by sorry\n';
+  const draft = proofMainSource(submitted);
   const proof = draft.replace('by sorry', '⟨rfl, rfl⟩');
   const restatement =
     'module\nimport Main\ntheorem restatement (n : Nat) : n = n ∧ "/api" = "/api" := exactClaim n\ntheorem nonvacuity : ∃ _n : Nat, True := ⟨0, trivial⟩\n';
@@ -8235,7 +8795,8 @@ test('matched Sol and Opus statement and proof adapters replay the same small pr
             kind: 'verify_statement',
             declaration: 'exactClaim',
             relativePath: 'Main.lean',
-            source: draft,
+            // CH-186214: one submits the legacy header, the other the prepared form. Both prove the same bytes.
+            source: provider === 'openai' ? submitted : draft,
           }),
         },
         // VF (go-v2.43): the review also judges the type against the catalog problem; an approval is then
@@ -8265,6 +8826,12 @@ test('matched Sol and Opus statement and proof adapters replay the same small pr
     assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
     const approval = verificationApproval.parse(await f.saved('approval.json'));
     assert.equal(approval.capMicrousd, 50_000_000);
+    assert.equal(approval.statement.source.sha256, verificationSha256(draft));
+    assert.equal(
+      approval.draftPreparation?.submittedSourceSha256,
+      verificationSha256(provider === 'openai' ? submitted : draft)
+    );
+    assert.equal((await f.saved('module-statement.json')).outcome, 'equal');
     assert.equal(approval.statementExecution?.route.modelId, model);
     assert.equal(approval.statementExecution?.route.effort, 'high');
     assert.equal(approval.review.route.modelId, lanes.review.profile.model.modelId);
@@ -8561,6 +9128,16 @@ test('resume rechecks the paid round and a new round repairs the Mathlib header 
     });
   };
   const unavailableTools = { ...toolchain, bin: path.join(directory, 'unavailable-lean', 'bin') };
+  // The prepared statement must now pass its recheck before even preparing the first proof request.
+  // A temporarily unavailable compiler leaves that check retryable and no dispatch to reconcile.
+  assert.deepEqual(await runProof(unavailableTools), { code: EXIT.setup });
+  assert.match(f.shown.join('\n'), /could not be checked in the module form.*No further proof round was sent.*retry/);
+  assert.equal((await native.audit()).filter(({ kind }) => kind === 'dispatch').length, 0);
+  for (const name of ['module-statement.json', 'proof-1/proof-dispatch.json', 'proof-1/proof-provider-start.json'])
+    await assert.rejects(fs.stat(path.join(directory, name)), { code: 'ENOENT' });
+  // Recover that check, then separately exercise the original unavailable proof-preparation path.
+  assert.equal(await deriveModuleStatement(directory, approval, toolchain, t.signal), null);
+  assert.equal((await f.saved('module-statement.json')).outcome, 'equal');
   assert.deepEqual(await runProof(unavailableTools), { code: EXIT.setup });
   assert.match(f.shown.join('\n'), /paused before provider dispatch/);
   assert.equal((await native.audit()).filter(({ kind }) => kind === 'dispatch').length, 0);
@@ -10183,6 +10760,8 @@ test('#192 W8b: a supplied proof is checked locally first, then only its stateme
   assert.equal(checkpoint.statementExecution, null);
   const finish = JSON.parse(f.state.finishBodies.at(-1)!);
   const sourceSha256 = verificationSha256(Buffer.from(suppliedMain));
+  assert.equal((await f.saved('statement.json')).draftPreparation, undefined);
+  assert.equal(await fs.readFile(path.join(f.state.lastDirectory, 'statement.lean'), 'utf8'), suppliedMain);
   assert.equal(finish.status, 'passed', finish.cause);
   assert.equal(finish.formalizer, null);
   assert.deepEqual(finish.statement.origin, { kind: 'supplied', sourceSha256, declaration: 'exactClaim' });

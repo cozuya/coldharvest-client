@@ -4,8 +4,8 @@
 // them, and could not see that the module header makes Lean build other auxiliary proof lemmas from those
 // definitions, so another exact table: the request named the approved source only by its hash.
 //
-// The client now does the module conversion itself, the same way every time (`proofMainSource`), derives the exact
-// table of the converted statement, and gives the formalizer that text. The rule, checked on the text before any
+// The client prepares generated statements with `proofMainSource` before review (CH-186214). It rechecks the
+// exact table before proof, deriving a separate table only for older conversions. The rule, checked before any
 // build: the main file is that text with its one `sorry` replaced by the proof. Import lines may be added to its
 // header, helper declarations may be written just before the main theorem (after every approved definition, so they
 // cannot change one), and the tactic proofs (`by` blocks) inside definitions may change to fix a warning. The final
@@ -77,35 +77,77 @@ function headerEnd(code: string): { end: number; commands: HeaderCommand[] } {
  * public, and the rest of the file goes in `@[expose] public section`, which keeps every definition public and
  * unfoldable for Verification.lean. Comments and line endings are kept. Any other approved file is used as it is.
  */
-export function proofMainSource(statement: string, anyImports = false): string {
+/** The text the module-form conversion adds, each at an offset of the original, in order. */
+function moduleInsertions(statement: string, anyImports: boolean): { at: number; text: string }[] {
   const code = codeOf(statement);
-  if (code === null) return statement;
+  if (code === null) return [];
   const { end, commands } = headerEnd(code);
-  if (commands.some(({ text }) => text === 'module')) return statement;
+  if (commands.some(({ text }) => text === 'module')) return [];
   // #192 W8b: a supplied legacy file with no imports (the prelude alone) gains its module header too.
-  if (!commands.length) return anyImports ? 'module\n\n@[expose] public section\n\n' + statement : statement;
+  if (!commands.length) return anyImports ? [{ at: 0, text: 'module\n\n@[expose] public section\n\n' }] : [];
   const imports = commands.map(({ text }) => /^(?:public )?(?:meta )?import (\S+)$/u.exec(text)?.[1] ?? '');
   // #192 W8b: a supplied file in legacy form is converted whatever it imports (its Verification.lean imports the
   // main module), and only into a copy for the person to review.
-  if (!anyImports && !imports.some((name) => modulePackages.test(name))) return statement;
+  if (!anyImports && !imports.some((name) => modulePackages.test(name))) return [];
   const newline = statement.slice(0, end).endsWith('\r\n') ? '\r\n' : '\n';
+  const insertions = commands.flatMap(({ text, start }, index) => {
+    const added = (index === 0 ? 'module' + newline : '') + (text.startsWith('public ') ? '' : 'public ');
+    return added ? [{ at: start, text: added }] : [];
+  });
+  const header = statement.slice(commands.at(-1)!.start, end);
+  insertions.push({
+    at: end,
+    text: (header.endsWith('\n') ? '' : newline) + newline + '@[expose] public section' + newline,
+  });
+  return insertions;
+}
+
+export function proofMainSource(statement: string, anyImports = false): string {
   let converted = '';
   let at = 0;
-  commands.forEach(({ text, start }, index) => {
-    converted += statement.slice(at, start) + (index === 0 ? 'module' + newline : '');
-    converted += text.startsWith('public ') ? '' : 'public ';
-    at = start;
-  });
-  const header = statement.slice(at, end);
-  return (
-    converted +
-    header +
-    (header.endsWith('\n') ? '' : newline) +
-    newline +
-    '@[expose] public section' +
-    newline +
-    statement.slice(end)
-  );
+  for (const insertion of moduleInsertions(statement, anyImports)) {
+    converted += statement.slice(at, insertion.at) + insertion.text;
+    at = insertion.at;
+  }
+  return converted + statement.slice(at);
+}
+
+/**
+ * #179 (B2 panel): where a position Lean reports in `proofMainSource(statement)` is in `statement`, the file the
+ * drafter wrote. Lines count from 1; a column counts code points, as Lean's do, and keeps Lean's base. A position in
+ * added text is the original position after it; a column-less one maps its line.
+ */
+export function moduleSourcePosition(
+  statement: string,
+  line: number,
+  column: number | null,
+  anyImports = false
+): { line: number; column: number | null } {
+  const insertions = moduleInsertions(statement, anyImports);
+  if (!insertions.length) return { line, column };
+  const converted = proofMainSource(statement, anyImports);
+  let offset = 0;
+  for (let at = 1; at < line; at++) {
+    const next = converted.indexOf('\n', offset);
+    if (next < 0) return { line, column };
+    offset = next + 1;
+  }
+  for (let left = column ?? 0; left > 0 && offset < converted.length && converted[offset] !== '\n'; left--)
+    offset += converted.codePointAt(offset)! > 0xffff ? 2 : 1;
+  let shift = 0;
+  for (const { at, text } of insertions) {
+    const start = at + shift;
+    if (offset < start) break;
+    shift += text.length;
+    if (offset < start + text.length) offset = start + text.length;
+  }
+  const original = offset - shift;
+  const before = statement.slice(0, original);
+  const lineStart = before.lastIndexOf('\n') + 1;
+  return {
+    line: before.split('\n').length,
+    column: column === null ? null : [...statement.slice(lineStart, original)].length,
+  };
 }
 
 function layout(source: string, declaration: string): Layout | null {

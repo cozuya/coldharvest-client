@@ -11,7 +11,9 @@ import { auxiliaryProofDifference, definitionDrift, driftCause, driftHead } from
 import { publicationReplayScript } from '../src/launch/publish/reproduction.ts';
 import { executionMayHaveStarted } from '../src/providers/storage.ts';
 import { acceptedFirstProofInventories } from '../src/launch/publish/evidence.ts';
-import { approvedMainFindings, proofMainSource } from '../src/launch/verification-main-file.ts';
+import { approvedMainFindings, moduleSourcePosition, proofMainSource } from '../src/launch/verification-main-file.ts';
+import { generatedStatementProposal } from '../src/launch/verification-inputs.ts';
+import { canonicalTransportJson } from '@coldharvest/contracts/go-v2';
 import {
   bindsApprovedTable,
   refusedOnlyForModuleForm,
@@ -45,7 +47,7 @@ import {
 } from '../src/launch/verification-submit-audit.ts';
 import { verificationModuleName, verificationSha256 } from '../src/launch/verification-snapshot.ts';
 import { VerificationProofSetupError } from '../src/launch/verification-scratch.ts';
-import { VerificationDraftError } from '../src/launch/verification-checker.ts';
+import { VerificationDraftError, uncheckedRestatement } from '../src/launch/verification-checker.ts';
 import { stagingPrefix } from '../src/persistence/atomic-file.ts';
 
 const table = (nodes: unknown[][], definitions: unknown[][], theorem = 3) =>
@@ -274,6 +276,28 @@ test('V3: the client converts a legacy header to the module form the final build
   // A legacy file importing only Lean itself builds without the warning, and is used as it is.
   const core = statement.replace('import Mathlib', 'import Lean.Data.Json');
   assert.equal(proofMainSource(core), core);
+});
+
+test('CH-186214: generated proposals keep the submitted output, path, declaration and scope intact', () => {
+  const scope = { checked: 'The synthetic claim.', omissions: [], hypotheses: [] };
+  const draft = { kind: 'verify_statement' as const, relativePath: 'CH/Main.lean', declaration: 'CH.main', scope };
+  for (const source of [
+    statement,
+    approved,
+    statement.replaceAll('\n', '\r\n'),
+    statement.replace('import Mathlib', 'import Lean'),
+  ]) {
+    const submitted = Object.freeze({ ...draft, source });
+    const proposal = generatedStatementProposal(submitted);
+    assert.deepEqual(proposal, {
+      relativePath: draft.relativePath,
+      declaration: draft.declaration,
+      scope,
+      bytes: Buffer.from(proofMainSource(source)),
+    });
+    assert.equal(submitted.source, source);
+    assert.deepEqual(generatedStatementProposal({ ...submitted, source: proposal.bytes.toString() }), proposal);
+  }
 });
 
 test('V3: the main file keeps the approved text; imports, helpers, tactic proofs in definitions and the proof are its own', () => {
@@ -674,6 +698,60 @@ test('V3: a saved failed derivation stops the check before any proof round; a sa
   assert.doesNotMatch(JSON.stringify(definitionDrift(approvedTable, odd, 'CH.main')), /\\u001b/u);
 });
 
+test('CH-186214: a prepared statement requires an exact recheck tied to the same approval and project', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-exact-recheck-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const write = (file: string, text: string) => fs.writeFile(path.join(root, file), text, { mode: 0o600 });
+  await write('statement.lean', approved);
+  const sha256 = verificationSha256(approved);
+  const approval = {
+    draftPreparation: { converter: 'module-v1', submittedSourceSha256: verificationSha256(statement) },
+    statement: { source: { sha256, byteLength: Buffer.byteLength(approved) } },
+    sources: [{ relativePath: 'CH/Main.lean', sha256 }],
+    frozen: { typeSha256: 'c'.repeat(64), typeRepresentationSha256: verificationSha256(approvedTable) },
+  };
+  const bound = {
+    ...approval,
+    toolchain: { lean: 'v4' },
+    review: { executionId: '049317e5-ee55-46fd-9993-11458c526744' },
+  };
+  const key = {
+    converter: 'module-v1',
+    approvedSourceSha256: sha256,
+    convertedSourceSha256: sha256,
+    toolchain: bound.toolchain,
+    approvalSha256: verificationSha256(canonicalTransportJson(approval)),
+  };
+  const save = (fields: object) => write('module-statement.json', JSON.stringify({ ...key, ...fields }));
+  const derive = (overrides: object = {}) =>
+    deriveModuleStatement(root, { ...bound, ...overrides } as never, null as never, t.signal);
+  await write('phase-' + bound.review.executionId + '-a.json', reviewInput(approvedTable));
+  await save({
+    outcome: 'derived',
+    approvedTypeRepresentationSha256: approval.frozen.typeRepresentationSha256,
+    auxiliaryProofs: auxiliaryProofDifference(approvedTable, renamedProof),
+    typeSha256: approval.frozen.typeSha256,
+    typeRepresentationSha256: verificationSha256(renamedProof),
+    typeRepresentation: renamedProof,
+  });
+  // Even a previously allowed auxiliary-proof-only change cannot stand in for exact re-elaboration.
+  assert.equal(await readModuleStatement(root, bound as never), null);
+  const equal = { outcome: 'equal', typeRepresentationSha256: approval.frozen.typeRepresentationSha256 };
+  await save(equal);
+  assert.equal(await derive(), null);
+  for (const mismatch of [
+    { draftPreparation: { ...approval.draftPreparation, submittedSourceSha256: '0'.repeat(64) } },
+    { frozen: { ...approval.frozen, typeSha256: '0'.repeat(64) } },
+    { statement: { ...approval.statement, scope: { hypotheses: [] } } },
+    { sources: [] },
+    { toolchain: { lean: 'v5' } },
+  ]) {
+    await save(equal);
+    // A cache miss needs the approved project, deliberately absent here.
+    await assert.rejects(derive(mismatch), /retained approved project differs/);
+  }
+});
+
 test('CH-55532: a derivation that may pass next time says so and keeps why its commands stopped', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-v3-diagnostics-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -771,6 +849,20 @@ test('V3: only a failure Lean decided is saved; any other is tried again, and a 
   assert.equal(leanDecided(new VerificationDraftError('stopped', [exited], true)), false);
   assert.equal(leanDecided(new VerificationDraftError('no command')), false);
   assert.equal(leanDecided(new Error('sandbox')), false);
+  // #179 (B2): a generated restatement check Lean stopped ends the check with Lean's reason, once: never retryable.
+  const stopped = uncheckedRestatement('maximum recursion depth has been reached\nuse `set_option maxRecDepth`', [
+    { ...(exited as object), stderr: '' } as never,
+  ]);
+  assert.equal(stopped.retryable, false);
+  assert.equal(leanDecided(stopped), true);
+  assert.equal(
+    stopped.message,
+    'Lean could not finish checking the generated restatement type (maximum recursion depth has been reached use `set_option maxRecDepth`). Draft the statement with simpler definitions.'
+  );
+  assert.equal(
+    uncheckedRestatement(undefined, []).message,
+    'Lean could not finish checking the generated restatement type. Draft the statement with simpler definitions.'
+  );
   // A saved outcome under another converter is removed and derived again. Here the approved project is missing, a
   // failure that is not Lean's, so nothing is saved and the next run tries again.
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-v3-rederive-'));
@@ -1141,4 +1233,29 @@ test('CH-55532: a saved round is rechecked only while the next round has no prep
   assert.equal(await nextRoundPrepared(root, 6), false);
   await fs.writeFile(path.join(root, 'proof-7', 'proof-dispatch.json'), '{}', { mode: 0o600 });
   assert.equal(await nextRoundPrepared(root, 6), true);
+});
+
+test('#179 (B2 panel): a position in the converted draft is given in the file the drafter wrote', () => {
+  const draft = 'import Mathlib\n\ntheorem t : (1 : ℕ) = x := by sorry\n';
+  const converted = proofMainSource(draft);
+  assert.equal(
+    converted,
+    'module\npublic import Mathlib\n\n@[expose] public section\n\ntheorem t : (1 : ℕ) = x := by sorry\n'
+  );
+  // Lean's error on `x`, line 6 of the converted file, is on line 3 of the draft, in the same column.
+  const column = [...'theorem t : (1 : ℕ) = '].length;
+  assert.deepEqual(moduleSourcePosition(draft, 6, column), { line: 3, column });
+  // An import is 7 columns further right after `public `.
+  assert.deepEqual(moduleSourcePosition(draft, 2, 7 + 7), { line: 1, column: 7 });
+  // A column-less audit line maps its line; a position in added text is the draft position after it.
+  assert.deepEqual(moduleSourcePosition(draft, 6, null), { line: 3, column: null });
+  assert.deepEqual(moduleSourcePosition(draft, 4, 3), { line: 2, column: 0 });
+  // A draft already in module form, or one the conversion leaves alone, is reported as it is.
+  assert.deepEqual(moduleSourcePosition(converted, 6, 4), { line: 6, column: 4 });
+  assert.deepEqual(moduleSourcePosition('theorem t : True := trivial\n', 1, 2), { line: 1, column: 2 });
+  // Two imports and a CRLF header.
+  const crlf = 'import Mathlib.Data.Nat.Basic\r\nimport Mathlib.Order.Basic\r\ntheorem u : True := trivial\r\n';
+  assert.equal(proofMainSource(crlf).split('\r\n')[5], 'theorem u : True := trivial');
+  assert.deepEqual(moduleSourcePosition(crlf, 6, 8), { line: 3, column: 8 });
+  assert.deepEqual(moduleSourcePosition(crlf, 3, 14), { line: 2, column: 7 });
 });

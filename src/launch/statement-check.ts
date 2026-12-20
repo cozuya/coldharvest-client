@@ -18,7 +18,9 @@ import {
   VerificationDraftError,
   withVerificationDraft,
 } from './verification-checker.ts';
-import { stageVerificationStatement } from './verification-inputs.ts';
+import { generatedStatementProposal, stageVerificationStatement } from './verification-inputs.ts';
+import { moduleConversion, moduleSourcePosition } from './verification-main-file.ts';
+import { stagedBackTranslationDefinitions, backTranslationFailure } from './verification-backtranslation.ts';
 import { type VerificationSource, verificationModuleName, verificationSha256 } from './verification-snapshot.ts';
 import { verificationBuildTimeoutMs } from './verification-runner.ts';
 import { terminalShowsVerbatim } from '../text.ts';
@@ -109,7 +111,12 @@ async function reserveCall(directory: string) {
   return false;
 }
 
-function diagnostics(error: VerificationDraftError, files: Set<string>): Diagnostic[] {
+function diagnostics(
+  error: VerificationDraftError,
+  files: Set<string>,
+  // #179 (B2 panel): the drafter's file is checked in module form; its positions are given in the file it wrote.
+  position: (file: string, line: number, column: number | null) => { line: number; column: number | null }
+): Diagnostic[] {
   const found: Diagnostic[] = [];
   for (const run of error.commands) {
     // Lake interleaves compiler diagnostics and build progress. Lean type errors include
@@ -123,8 +130,7 @@ function diagnostics(error: VerificationDraftError, files: Set<string>): Diagnos
       if (!files.has(match[1]!)) continue;
       found.push({
         file: match[1]!,
-        line: Number(match[2]),
-        column: Number(match[3]),
+        ...position(match[1]!, Number(match[2]), Number(match[3])),
         message: match[4]!.slice(0, 512).replace(/\p{Cc}/gu, ' '),
       });
       if (found.length === 6) return found;
@@ -133,7 +139,7 @@ function diagnostics(error: VerificationDraftError, files: Set<string>): Diagnos
   if (found.length) return found;
   const hit = /^(.+):(\d+): (Forbidden Lean source mechanism: [\s\S]*)$/u.exec(error.message);
   if (hit && files.has(hit[1]!))
-    return [{ file: hit[1]!, line: Number(hit[2]), column: null, message: hit[3]!.slice(0, 512) }];
+    return [{ file: hit[1]!, ...position(hit[1]!, Number(hit[2]), null), message: hit[3]!.slice(0, 512) }];
   return [notice(error.message.slice(0, 512))];
 }
 
@@ -154,7 +160,8 @@ async function displayVerdictFile(context: string, draft: Draft) {
   const driver = await fs.readFile(new URL('./verification-audit.lean', import.meta.url));
   const key = verificationSha256(
     canonicalTransportJson({
-      version: 1,
+      version: 2,
+      converter: moduleConversion,
       context: verificationSha256(context),
       driver: verificationSha256(driver),
       draft,
@@ -295,11 +302,7 @@ async function buildStatement(
       const bytes = Buffer.from(base64, 'base64');
       return { relativePath, bytes, module: verificationModuleName(relativePath), sha256: verificationSha256(bytes) };
     });
-    const staged = await stageVerificationStatement(root, sources, {
-      relativePath: draft.relativePath,
-      declaration: draft.declaration,
-      bytes: Buffer.from(draft.source),
-    });
+    const staged = await stageVerificationStatement(root, sources, generatedStatementProposal(draft));
     try {
       await withVerificationDraft(
         {
@@ -310,6 +313,7 @@ async function buildStatement(
           statementCheckDeadline: { deadline, closed },
           macBinding,
           macRecoveryRoot: directory,
+          checkDraftRestatement: advisory && inspectDisplay,
           ...(inspectDisplay && { citedBinders: draft.scope?.hypotheses.map((item) => item.binders) }),
         },
         draft.declaration,
@@ -317,8 +321,15 @@ async function buildStatement(
         undefined,
         async (freeze) => {
           if (!inspectDisplay) return;
-          const { frozen } = await freeze('preferred');
+          const { frozen, typeRepresentation, restatementIssue } = await freeze('preferred');
           if (!terminalShowsVerbatim(frozen.elaboratedType)) throw new VerificationDisplayLimitError(unshownCharacters);
+          // Let the drafter repair ambiguous section binders within the existing four advisory checks. No
+          // additional dispatch or post-freeze rewrite. The controller checks extraction independently.
+          if (advisory) {
+            if (restatementIssue) throw new VerificationDraftError(restatementIssue);
+            const resolved = stagedBackTranslationDefinitions(staged.sources, typeRepresentation, frozen);
+            if (!resolved.complete) throw new VerificationDraftError(backTranslationFailure(resolved));
+          }
         }
       );
       if (advisory && verdictFile && !signal.aborted && !macBinding.unconfirmed)
@@ -345,7 +356,9 @@ async function buildStatement(
       }
       if (signal.aborted) return [notice('The statement check was interrupted or timed out.')];
       if (error instanceof VerificationDraftError)
-        return diagnostics(error, new Set(staged.sources.map((s) => s.relativePath)));
+        return diagnostics(error, new Set(staged.sources.map((s) => s.relativePath)), (file, line, column) =>
+          file === draft.relativePath ? moduleSourcePosition(draft.source, line, column) : { line, column }
+        );
       throw error;
     }
   } finally {

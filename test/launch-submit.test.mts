@@ -729,6 +729,87 @@ test('#65: a grouped-binder draft restated with distinct named defs passes the a
   );
 });
 
+test('CH-124192: the drafter can repair ambiguous section parameters within the same four checks', {
+  skip: !process.env.COLDHARVEST_TEST_LEAN_ROOT,
+  timeout: 240_000,
+}, async (t) => {
+  const { checkStatement, prepareStatementCheck, readStatementDisplayRepair } = await import(
+    '../src/launch/statement-check.ts'
+  );
+  const { ensureVerificationToolchain } = await import('../src/launch/verification-toolchain.ts');
+  const toolchain = await ensureVerificationToolchain({
+    root: process.env.COLDHARVEST_TEST_LEAN_ROOT!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const { directory } = await prepared('solve_preparation');
+  await fs.writeFile(path.join(directory, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }), {
+    mode: 0o600,
+  });
+  await prepareStatementCheck(directory, toolchain, [], 240_000);
+  const check = (body: string) =>
+    checkStatement(
+      directory,
+      {
+        kind: 'verify_statement',
+        declaration: 'main',
+        relativePath: 'Main.lean',
+        source: 'import Mathlib.Data.Nat.Basic\n' + body + '\ntheorem main : (chosen : Nat) = 0 := by sorry\n',
+      },
+      t.signal
+    );
+  const ambiguous = 'variable {A : Type} [Inhabited A] [BEq A]\ndef chosen : A := default';
+  const [notice] = await check(ambiguous);
+  assert.match(notice!.message, /section binders directly on chosen/);
+  assert.equal(await readStatementDisplayRepair(directory), null);
+  const explicit = 'def chosen {A : Type} [Inhabited A] : A := default';
+  assert.deepEqual(await check(explicit), []);
+  // Cached successes still use calls. No display repair, extra execution or extra allowance.
+  assert.deepEqual(await check(explicit), []);
+  assert.deepEqual(await check(explicit), []);
+  assert.match((await check(explicit))[0]!.message, /four statement checks/);
+});
+
+test('CH-125565: check_statement explains the project inductive and accepts a transparent redraft', {
+  skip: !process.env.COLDHARVEST_TEST_LEAN_ROOT,
+  timeout: 240_000,
+}, async (t) => {
+  const { checkStatement, prepareStatementCheck, readStatementDisplayRepair } = await import(
+    '../src/launch/statement-check.ts'
+  );
+  const { ensureVerificationToolchain } = await import('../src/launch/verification-toolchain.ts');
+  const toolchain = await ensureVerificationToolchain({
+    root: process.env.COLDHARVEST_TEST_LEAN_ROOT!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  const { directory } = await prepared('solve_preparation');
+  await fs.writeFile(path.join(directory, 'dispatch.json'), JSON.stringify({ startedAt: new Date().toISOString() }), {
+    mode: 0o600,
+  });
+  await prepareStatementCheck(directory, toolchain, [], 240_000);
+  const check = (definition: string) =>
+    checkStatement(
+      directory,
+      {
+        kind: 'verify_statement',
+        declaration: 'main',
+        relativePath: 'Main.lean',
+        source:
+          'module\n@[expose] public section\n' +
+          definition +
+          '\ndef Hidden (n : Nat) : Prop := Law n\ntheorem main (n : Nat) (h : Hidden n) : Law n := by sorry\n',
+      },
+      t.signal
+    );
+  const [notice] = await check('structure Law (n : Nat) : Prop where\n  zero : n = 0\n  refl : n = n');
+  assert.match(notice!.message, /restatement and joint witness.*Law.*transparent predicates.*definitional equality/);
+  assert.equal(await readStatementDisplayRepair(directory), null);
+  assert.deepEqual(await check('def Law (n : Nat) : Prop := n = 0 ∧ n = n'), []);
+});
+
 test('a disconnect during statement inspection preserves the draft without accepting it', async () => {
   const { directory, request } = await prepared('solve_preparation');
   request.task.launch.outputRole = 'verify_statement';

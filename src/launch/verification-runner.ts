@@ -222,6 +222,7 @@ export type LeanAction =
       format: VerificationAuditFormat;
       historicalLayout?: boolean;
       displayOnly?: boolean;
+      generatedDraft?: boolean;
       citedBinders?: number[][];
       module: string;
       declaration: string;
@@ -314,7 +315,7 @@ function commandFor(action: LeanAction, forPublication: boolean): string[] {
           (action.displayOnly ? 'display-' : '') +
           (action.historicalLayout ? 'historical-layout-' : '') +
           (action.format === 'legacy' ? '' : action.format + '-') +
-          (action.draft ? 'draft' : 'check') +
+          (action.draft ? (action.generatedDraft ? 'generated-draft' : 'draft') : 'check') +
           (action.libraryModule ? '-import' : ''),
         action.module,
         action.declaration,

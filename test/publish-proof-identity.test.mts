@@ -112,6 +112,7 @@ test('publication reuses only the exact passing evidence, taking the compiled ro
     );
   assert.deepEqual(await decide(evidence), { kind: 'export', fingerprint });
   for (const auditDriver of [
+    'a75fffcd1eca78a38d81f60b011460288b59c34959da58538e3921ceac0f91ea',
     '0d1ee19ef1a342cc8d6640736bddcf4cbfad7cac3b601e1be0c0fd9d91d05f4d',
     'a083af1e2cf10cce8b9fbdcd83be2dad1d547e4c85fc762cc3e37066cbdc9ec1',
     '66892adefa0d018f5c9709efffaa5f763a5eb527ed911e3c78beb74731dc3b19',
@@ -202,6 +203,11 @@ test('publication reuses only the exact passing evidence, taking the compiled ro
   recent.checkerSourceSha256 = 'f1ce0a09fea2098e5b0d74f7cdc995d1406484e9f8bd5b27411a6228034cdb0a';
   recent.round.files[0]!.sha256 = recent.checkerSourceSha256;
   assert.equal((await decide(recent)).kind, 'full');
+  // The driver CH-125565 retired bound its elided receipts to the context too.
+  const retired = structuredClone(displayed);
+  retired.checkerSourceSha256 = 'a75fffcd1eca78a38d81f60b011460288b59c34959da58538e3921ceac0f91ea';
+  retired.round.files[0]!.sha256 = retired.checkerSourceSha256;
+  assert.equal((await decide(retired)).kind, 'full');
 
   const context = Buffer.from(canonicalTransportJson(instanceElision.imports));
   await writeFile(path.join(root, 'INSTANCE-CONTEXT.json'), context, { mode: 0o600 });

@@ -352,6 +352,8 @@ export async function suppliedPreflight(
   frozen: FrozenVerificationType;
   source: Buffer;
   typeRepresentation: string;
+  /** #179 (CH-55329): the pinned library's predicates the type uses, for the blind back-translation. */
+  libraryDefinitions: readonly { name: string; source: string }[];
   checked: VerificationLocalResult;
 }> {
   const { root, toolchain, signal } = options;
@@ -376,7 +378,12 @@ export async function suppliedPreflight(
       throw new SuppliedProofStop([
         `${sources.main.relativePath} is a name the Lean project reserves. Rename the main file, and its import in Verification.lean. ${nothing}`,
       ]);
-    let read: { frozen: FrozenVerificationType; source: Buffer; typeRepresentation: string };
+    let read: {
+      frozen: FrozenVerificationType;
+      source: Buffer;
+      typeRepresentation: string;
+      libraryDefinitions: readonly { name: string; source: string }[];
+    };
     try {
       read = await withVerificationDraft(
         { ...lean, leanPath: staged.staging, suppliedSource: true },

@@ -426,20 +426,37 @@ fails, and its cause says so. A passed stronger check is "Proves more than asked
 and in `verify.md`, which also records the assessment.
 
 Go-v2.43 (VF2) adds a blind back-translation after an approving review, on the review lane's route (retrieval off).
-A translator (`verify_backtranslate`) is shown only the elaborated type and the comment-free source of the project
-definitions it uses (`verification-backtranslation.ts`): exactly those the compiler lists in the frozen expr-table-v1
-representation, each found by its qualified name in the statement's file and the project modules it imports (a
-definition under section `variable`s is sent after one `variable` command holding exactly the variables the compiler
-included in it: the leading binders of its elaborated type in the frozen table, matched to the variables in scope by
-name, binder info and order, before its own header's binders; CH-220218 and CH-86748, 2026-12-13); never
-the declaration name, scope, origin, context, claim or the drafter's words. A statement whose definitions cannot all
-be sent (a table that is not whole; a constant with no exact source, such as an anonymous instance; a name declared
-twice; a declaration whose end is not clear from its indentation, or with another command inside it; a definition under
-`include`, `omit`, a command-local or unreadable `variable` command, a variable name bound twice, or binders the
-compiler's table and the source do not match unambiguously, as under a type Lean infers; a project notation
-beside sent definitions; the contract's bounds) can never be approved: a fresh check finishes `failed` before its review is paid for, and a re-review is not
-offered. A separate judge (`verify_backjudge`), shown the context with
-the catalog problem, compares the translation with it. The check records `backTranslation` (each call's receipt,
+The translator (`verify_backtranslate`) receives only the elaborated type and the comment-free source of the
+project definitions it uses. The client withholds the theorem name, scope, origin, problem, proof, reviews
+and drafter commentary. In `verification-backtranslation.ts`, the client looks up the qualified names in the
+frozen `expr-table-v1` table in the statement file and the project modules it imports.
+
+For definitions under section variables (CH-220218 and CH-86748), one `variable` command lists exactly the
+parameters Lean included. The client matches the leading binders before the definition's own header against
+the variables in scope by name, binder info and order. For multiple anonymous instances (CH-124192 and
+CH-125752), the earliest and latest ordered matches must agree for every included binder. A named parameter
+can distinguish two instances. If either of two adjacent instances could supply a single binder, extraction
+stops. A class name, its printed arguments or a compiler-generated number cannot settle the choice.
+
+Approval requires a complete extraction. Missing or ambiguous source, an incomplete table, duplicate names,
+unclear declaration boundaries and project notation affecting sent definitions all stop extraction. So do
+`include`, `omit`, command-local or unreadable variable declarations, ambiguous inferred binders and content
+beyond the contract limits. The client checks before the first paid review, including on resume. On failure
+it sends no partial list, retains the draft and its costs, reconciles any review already started and offers
+no re-review.
+
+#179 (CH-55329): after them come the pinned library's predicates the type uses, directly or through those
+definitions: the Mathlib Prop-valued definitions, classes and structures, at most 16, the theorem type's own first and
+each group in name order, each as its declaration's source lines read by the freeze's audit from the exact pinned
+package sources (a class with its fields and their premises), sent without comments. A translator that saw only a
+library predicate's name read `IsMulTorsionFree` (which assumes the two elements commute) as injectivity on every
+pair, the meaning of `HasUniqueRoots`. They are aids to reading: one that cannot be sent whole, or that does not itself
+declare the name (a `to_additive` copy shares its original's source), is left out, and none is needed for a statement
+to be sendable. They are kept beside the frozen type, not in it, and read again by every run's freeze, so a resumed
+check sends what the first run sent; a re-review, which freezes nothing, sends the project definitions alone.
+
+A separate judge (`verify_backjudge`) compares the translation with the catalog problem.
+The check records `backTranslation` (each call's receipt,
 billed with the review; a failed call keeps its receipt with null fields) in the checkpoint and the finish, and
 approves only under `verificationBackTranslationApproves`: the fidelity approval and a judge verdict equal to the
 reviewer's target verdict. A disagreement finishes `failed` with both reasons on record; an unusable translation or
@@ -854,7 +871,31 @@ when spend is unavailable.
 A newly dispatched statement drafter can call `check_statement` with its completed draft before final submission.
 Each execution has four calls, including rejected inputs and calls made before a tool-server reconnect.
 Each build uses the pinned, network-denied Lean sandbox and source audit within the remaining execution deadline.
-The tool returns bounded diagnostics. A draft that elaborates but cannot be displayed for approval gets the specific cause (#65). For grouped binder types it also gets the hint a refused submission gives: distinct named project defs, since Lean groups similar elaborated domains even when written separately. The general repair guidance comes only with a refused submission. The submitted source then goes through the independent client elaboration and approval checks.
+The tool returns bounded diagnostics. A draft that elaborates but cannot be displayed for approval gets the
+specific cause (#65). For grouped binder types, the tool suggests distinct named project definitions because
+Lean groups similar elaborated domains even when written separately. General repair guidance comes only
+with a refused submission.
+The advisory tool also checks whether the blind translator can receive the definitions. For ambiguous section
+parameters it names up to three affected definitions and suggests writing their binders directly on them. The
+drafter can make this repair within the same execution and call limit. It grants no extra submission or paid
+retry. The client independently elaborates the submitted draft and checks extraction before review.
+
+For generated drafts (CH-125565), the same Lean inspection checks the main theorem type and the required
+joint witness, including cited premises. A project-defined structure, class or inductive type that survives
+reduction prevents a definitionally equal restatement in trusted terms. Lean reduces applications before
+checking their arguments and skips proof terms. A discarded argument or a projection that computes away
+can therefore refer to a project structure. The drafter can express the same laws as a transparent predicate
+and check the revised draft within the original allowance. When Lean itself stops the check (a runtime limit,
+such as the recursion depth) and the inspection still exits, the same draft would stop the same way on every
+run: the check ends as Lean decided it, with Lean's reason ("Lean could not finish checking the generated
+restatement type (…)"), and is not tried again (#179). An interrupt, timeout or memory stop is the command's
+outcome and is retried as before.
+
+The controller repeats this check independently before review. It retains the submitted source and measured
+work on failure. For an older draft it reconciles any started review, translation or judge without sending
+another request. A fresh statement requires a new freeze and review. Supplied proofs and existing declarations
+keep their own intake checks. The proof audit still requires trusted signatures, definitional equality and
+kernel replay.
 
 The installer supports Linux x86_64 (including WSL) and Apple silicon macOS. It asks before installing Lean 4.35.0
 and Mathlib at `56a005855ea17e0b0958f73ec801ae140b0a1679`. Allow about 11 GiB for the
@@ -932,18 +973,42 @@ carries its full text as `approvedMain`. A statement approved with a legacy head
 cannot pass the final `--wfail` build: Lake warns that Mathlib is built for the module system. The client
 therefore converts that header itself, the same way every time (converter `module-v1`). It becomes `module`,
 the imports become `public import`, and the rest of the file goes in `@[expose] public section`. Comments
-and line endings are kept. The main file must keep that text, apart from:
+and line endings are kept.
 
-- import lines added after the header;
-- helper declarations just before the main theorem;
-- a warning fix inside a tactic proof (`by` block) in a definition, which a linter can require;
-- the proof in place of the `sorry`.
+For newly generated drafts (CH-186214), the client prepares this exact main file before the advisory check,
+submission inspection and independent freeze, including on replacement or retry. The phase receipt keeps the
+submitted output. The local checkpoint records its source hash and converter in `draftPreparation`.
+`statement.lean`, the frozen project, the statement evidence and the proof workspace use the prepared bytes.
+The review receives the resulting frozen type and expression table. The blind translation uses that type and
+the definitions extracted from that same project and table. Fidelity remains a separate assessment.
+
+Before dispatching a proof the client re-elaborates the approved project in a fresh workspace. Both the
+display and the expression table must match exactly, even for auxiliary proofs. The saved outcome also
+binds the frozen record, statement, project inventory and draft preparation, so resume can reuse a matching
+check. An older saved draft or approval keeps the bytes it froze. Existing declarations and the separate
+reviewed-copy procedure for supplied proofs retain their original handling.
+
+Before dispatching a new proof of a generated statement, the client also checks for a surviving project
+inductive in the approved module. A cached success can cover this check only when its
+`restatementCheckSha256` binds the same check version, frozen type, statement with any citation groups
+and project inventory. An older conversion receipt remains valid for judging work already returned.
+The client preserves it and checks the exact module again before any new dispatch, including a prepared
+request whose provider never started. A confirmed obstruction ends the check as incomplete with the
+earlier receipts intact.
+
+The formalizer may make only the following changes to the approved main file.
+
+- Add import lines after the header.
+- Add helper declarations just before the main theorem.
+- Fix a warning inside a tactic proof (`by` block) in a definition.
+- Replace `sorry` with the proof.
 
 The submit tool refuses a main file that departs from it, naming the approved declarations that differ. A
 round whose main file drifted starts again from the approved text, and the request says why.
 
-The module system makes other auxiliary proof lemmas from proofs inside definitions, so the converted
-statement can have its own expression table. Before the first proof round, the client derives that table by
+For an earlier approval or existing declaration that still needs conversion, the module system can make
+other auxiliary proof lemmas from proofs inside definitions, so the converted statement can have its own
+expression table. Before the first proof round, the client derives that table by
 freezing the converted statement as the statement check froze the approved one: a draft build of the
 approved project with only its main file converted. The derived table is used only if:
 
@@ -964,8 +1029,8 @@ the run stops. Before the next proof round is sent, a failure Lean decided ends 
 delivered and publishable with what it has; any other failure stops the run without sending it, to try
 again. On macOS the derivation's job is recovered from the stable `module-statement/` directory.
 
-The final check then accepts exactly the frozen table or exactly the derived table; there is no partial
-comparison. A warning fix that changes an elaborated definition is refused. The refusal names each
+The final check accepts exactly the frozen table, or exactly the derived table where the earlier conversion
+rule applies. A warning fix that changes an elaborated definition is refused. The refusal names each
 declaration whose type or value differs from the reference, with the first 12 hex digits of the expected
 and actual digests.
 

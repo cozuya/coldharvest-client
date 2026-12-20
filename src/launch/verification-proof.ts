@@ -42,6 +42,7 @@ import {
   rejectedVerificationSourceInventory,
   freezeVerificationType,
   VerificationDraftError,
+  VerificationRestatementUnchecked,
   refusedOnlyForModuleForm,
   refusedByEarlierTypeMatch,
   stoppedOnCheckerLimits,
@@ -65,7 +66,7 @@ import { writeVerificationSource } from './verification-inputs.ts';
 import { backTranslationReceipts } from './verification-backtranslation.ts';
 import { verificationStatementStands } from './verification-fidelity.ts';
 import { approvedMainFindings, moduleConversion, proofMainSource } from './verification-main-file.ts';
-import { auxiliaryProofDifference } from './verification-drift.ts';
+import { auxiliaryProofDifference, definitionDrift } from './verification-drift.ts';
 import {
   readVerificationJson,
   retainVerificationJson,
@@ -84,6 +85,7 @@ import {
   assertVerificationSourceInventory,
   auditVerificationSource,
   captureVerificationSources,
+  diagnosticDeclaration,
   forbiddenSourceCause,
   isVerificationSourcePath,
   maxVerificationSourceBytes,
@@ -157,6 +159,8 @@ export const verificationLeadSources = z.array(
   })
 );
 export const verificationStatementCheckpoint = z.strictObject({
+  // Local only. A generated draft with this marker was already frozen in the proof workspace's form.
+  draftPreparation: z.strictObject({ converter: z.literal(moduleConversion), submittedSourceSha256: hash }).optional(),
   projectDirectory: z
     .string()
     .regex(/^statement-project-[a-zA-Z0-9]+$/u)
@@ -430,6 +434,10 @@ const moduleKey = {
   approvedSourceSha256: z.string(),
   convertedSourceSha256: z.string(),
   toolchain: z.record(z.string(), z.string()),
+  // An exact recheck also binds the complete frozen display and the rest of the approved project.
+  approvalSha256: hash.optional(),
+  // A preflight over the same generated project, including its cited binder groups.
+  restatementCheckSha256: hash.optional(),
 };
 const moduleStatementSchema = z.discriminatedUnion('outcome', [
   // The converted statement elaborates to the frozen table itself: the frozen digest is the only reference.
@@ -500,6 +508,8 @@ export const moduleStatementStop = (cause: string, retry = false) =>
   ' No further proof round was sent.' +
   (retry ? ' Run verify again to retry this step; the approved statement and the work already paid for are kept.' : '');
 
+export const approvalNeedsRedraft = 'Start a new statement instead of reusing this approval.';
+
 /** CH-55532: a check stopped by its module-form statement shows where the reason its commands stopped was kept. */
 async function reportModuleStatementStop(options: ProofOptions, failure: ModuleStatementFailure) {
   if (failure.diagnostics) await options.ui.path(failure.diagnostics, 'Lean diagnostics:');
@@ -531,10 +541,20 @@ export async function retainModuleStatementDiagnostics(
   return path.join(directory, name);
 }
 
-async function readModuleOutcome(
-  directory: string,
-  approval: Pick<Approval, 'frozen' | 'statement' | 'toolchain'>
-): Promise<SavedModuleStatement | null> {
+type ModuleApproval = Pick<Approval, 'frozen' | 'statement' | 'toolchain' | 'draftPreparation' | 'sources'>;
+
+function recheckHash(approval: ModuleApproval) {
+  const { frozen, statement, sources, draftPreparation } = approval;
+  return draftPreparation
+    ? verificationSha256(canonicalTransportJson({ frozen, statement, sources, draftPreparation }))
+    : undefined;
+}
+
+function restatementCheckHash({ frozen, statement, sources }: ModuleApproval) {
+  return verificationSha256(canonicalTransportJson({ check: 'project-inductive-v1', frozen, statement, sources }));
+}
+
+async function readModuleOutcome(directory: string, approval: ModuleApproval): Promise<SavedModuleStatement | null> {
   const saved = await readVerificationJson(directory, moduleStatementFile, moduleStatementSchema).catch(() => null);
   if (!saved) return null;
   const source = Buffer.from(
@@ -546,11 +566,17 @@ async function readModuleOutcome(
     verificationSha256(source) === approval.statement.source.sha256 &&
     saved.approvedSourceSha256 === approval.statement.source.sha256 &&
     saved.convertedSourceSha256 === verificationSha256(converted) &&
+    saved.approvalSha256 === recheckHash(approval) &&
     canonicalTransportJson(saved.toolchain) === canonicalTransportJson(approval.toolchain);
   if (!keyed) return null;
   if (saved.outcome === 'equal')
     return saved.typeRepresentationSha256 === approval.frozen.typeRepresentationSha256 ? saved : null;
-  if (saved.outcome === 'failed') return saved;
+  if (saved.outcome === 'failed')
+    return !saved.restatementCheckSha256 || saved.restatementCheckSha256 === restatementCheckHash(approval)
+      ? saved
+      : null;
+  // A derived table is only for a historical conversion, never a second elaboration of unchanged bytes.
+  if (approval.draftPreparation || converted.equals(source)) return null;
   if (
     saved.approvedTypeRepresentationSha256 !== approval.frozen.typeRepresentationSha256 ||
     saved.typeSha256 !== approval.frozen.typeSha256 ||
@@ -569,11 +595,11 @@ async function readModuleOutcome(
  */
 export async function readModuleStatement(
   directory: string,
-  approval: Pick<Approval, 'frozen' | 'statement' | 'toolchain' | 'review' | 'reusedApprovalFrom'>
+  approval: ModuleApproval & Pick<Approval, 'review' | 'reusedApprovalFrom'>
 ): Promise<ModuleStatement | null> {
   const saved = await readModuleOutcome(directory, approval);
   if (saved?.outcome !== 'derived') return null;
-  const approved = await approvedTypeRepresentation(directory, approval as Approval);
+  const approved = await approvedTypeRepresentation(directory, approval);
   if (approved === undefined) return null;
   const difference = auxiliaryProofDifference(approved, saved.typeRepresentation);
   return difference && canonicalTransportJson(difference) === canonicalTransportJson(saved.auxiliaryProofs)
@@ -588,6 +614,8 @@ export async function readModuleStatement(
  */
 const leanDiagnostic = /\.lean:\d+:\d+: error\b/u;
 export function leanDecided(error: Error): boolean {
+  // #179 (B2): a restatement check Lean stopped is decided too: it would stop the same way again.
+  if (error instanceof VerificationRestatementUnchecked) return true;
   return (
     error instanceof VerificationDraftError &&
     !error.retryable &&
@@ -609,30 +637,41 @@ export function leanDecided(error: Error): boolean {
  * failure that cannot pass on this toolchain. Null when nothing is converted or the tables are equal. Throws a
  * `VerificationProofSetupError` when the derivation fails, so no proof round is sent with a main file nothing can
  * accept; a failure that may pass on retry (the sandbox, a timeout, memory) is not saved.
+ *
+ * New generated drafts were prepared before review. Re-elaborate those exact bytes once before dispatch, requiring
+ * the frozen table itself. The historical exception for auxiliary proofs never applies to this recheck.
  */
 export async function deriveModuleStatement(
   directory: string,
   approval: Approval,
   installation: VerificationToolchain,
-  signal: AbortSignal
+  signal: AbortSignal,
+  beforeDispatch = true
 ): Promise<ModuleStatement | null> {
   const source = Buffer.from(await readPrivate(directory, 'statement.lean', approval.statement.source.byteLength));
   const converted = proofMainSource(source.toString('utf8'));
-  if (converted === source.toString('utf8')) return null;
+  const unchanged = converted === source.toString('utf8');
+  const checkRestatement = beforeDispatch && approval.statement.origin?.kind === 'written';
+  if (unchanged && !approval.draftPreparation && !checkRestatement) return null;
+  if (!unchanged && approval.draftPreparation)
+    throw new ModuleStatementFailure('the prepared statement is no longer in its approved form', false, null, false);
   if (verificationSha256(source) !== approval.statement.source.sha256)
     throw new ModuleStatementFailure('the retained approved statement differs', false, null, false);
   const saved = await readModuleOutcome(directory, approval);
-  if (saved?.outcome === 'equal') return null;
   if (saved?.outcome === 'failed') throw new ModuleStatementFailure(saved.cause, true);
-  if (saved?.outcome === 'derived') {
-    const valid = await readModuleStatement(directory, approval);
-    if (valid) return valid;
-  }
+  const priorTable = saved?.outcome === 'derived' ? await readModuleStatement(directory, approval) : null;
+  const confirmed = saved?.outcome === 'equal' || !!priorTable;
+  const restatementCheckSha256 = checkRestatement ? restatementCheckHash(approval) : undefined;
+  // A historical equality receipt is valid evidence for its paid rounds. It says nothing
+  // about a project inductive. Inspect that exact project before sending any new work.
+  if (confirmed && (!checkRestatement || saved?.restatementCheckSha256 === restatementCheckSha256)) return priorTable;
   // A saved outcome that no longer holds (another key, an unconfirmed table) is a cache entry: derived again.
-  await fs.rm(path.join(directory, moduleStatementFile), { force: true });
+  if (!confirmed) await fs.rm(path.join(directory, moduleStatementFile), { force: true });
   const bytes = Buffer.from(converted);
   const key = {
     converter: moduleConversion,
+    ...(restatementCheckSha256 && { restatementCheckSha256 }),
+    ...(approval.draftPreparation && { approvalSha256: recheckHash(approval) }),
     approvedSourceSha256: approval.statement.source.sha256,
     convertedSourceSha256: verificationSha256(bytes),
     toolchain: approval.toolchain,
@@ -646,7 +685,8 @@ export async function deriveModuleStatement(
     diagnostics: string | null = null,
     retry = !permanent
   ): Promise<never> => {
-    if (permanent) await retainVerificationJson(directory, moduleStatementFile, { ...key, outcome: 'failed', cause });
+    if (permanent && !confirmed)
+      await retainVerificationJson(directory, moduleStatementFile, { ...key, outcome: 'failed', cause });
     throw new ModuleStatementFailure(cause, permanent, diagnostics, retry);
   };
   const approved = await captureVerificationSources(
@@ -673,6 +713,7 @@ export async function deriveModuleStatement(
         toolchain: installation,
         signal,
         citedBinders: approval.statement.scope?.hypotheses.map((item) => item.binders),
+        checkDraftRestatement: checkRestatement,
       },
       approval.frozen.declaration,
       approval.statement.relativePath,
@@ -693,9 +734,12 @@ export async function deriveModuleStatement(
     );
   }
   const { frozen } = observed;
+  if (!observed.source.equals(bytes)) return fail('the statement source changed during elaboration', false);
   const differs = (
     [
       'declaration',
+      'relativePath',
+      'libraryModule',
       'elaboratedType',
       'typeSha256',
       'instanceElision',
@@ -705,8 +749,14 @@ export async function deriveModuleStatement(
   ).filter(
     (key) => canonicalTransportJson(frozen[key] ?? null) !== canonicalTransportJson(approval.frozen[key] ?? null)
   );
-  if (differs.length) return fail('its ' + differs.join(', ') + ' differ from the approved statement’s', true);
-  if (frozen.typeRepresentationSha256 === approval.frozen.typeRepresentationSha256) {
+  if (differs.length) {
+    const name = diagnosticDeclaration(approval.frozen.declaration) ? approval.frozen.declaration : 'the main theorem';
+    return fail('Lean reported a change in ' + name + ' (' + differs.join(', ') + ')', true);
+  }
+  const obstruction = observed.restatementIssue && observed.restatementIssue + ' ' + approvalNeedsRedraft;
+  if (frozen.typeRepresentationSha256 === (priorTable ?? approval.frozen).typeRepresentationSha256) {
+    if (obstruction) return fail(obstruction, true);
+    if (confirmed) return priorTable;
     await retainVerificationJson(directory, moduleStatementFile, {
       ...key,
       outcome: 'equal',
@@ -714,15 +764,27 @@ export async function deriveModuleStatement(
     });
     return null;
   }
+  if (confirmed) return fail('the saved module-form expression table could not be reproduced', false);
   // The approved table is needed only now, to compare; a lookup that misses is not saved.
   const approvedTable = await approvedTypeRepresentation(directory, approval);
   if (approvedTable === undefined) return fail('the approved expression table is unavailable', false);
-  const auxiliaryProofs = auxiliaryProofDifference(approvedTable, observed.typeRepresentation);
-  if (!auxiliaryProofs)
+  const auxiliaryProofs = unchanged ? null : auxiliaryProofDifference(approvedTable, observed.typeRepresentation);
+  if (!auxiliaryProofs) {
+    const first = definitionDrift(approvedTable, observed.typeRepresentation, frozen.declaration)?.[0];
+    // No Lean terms, raw nodes, escaped names or compiler messages in the public stop reason.
+    const detail =
+      first && diagnosticDeclaration(first.declaration)
+        ? ' The first difference is ' + first.declaration + ' (' + first.change + ').'
+        : '';
     return fail(
-      'its expression table differs from the approved one beyond the auxiliary proofs Lean makes inside definitions',
+      (unchanged
+        ? 'its expression table differs on re-elaboration.'
+        : 'its expression table differs from the approved one beyond the auxiliary proofs Lean makes inside definitions.') +
+        detail,
       true
     );
+  }
+  if (obstruction) return fail(obstruction, true);
   const record: ModuleStatement = {
     ...key,
     outcome: 'derived',
@@ -1016,21 +1078,25 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
   // V3: the exact table of the module-form statement every round starts from (one statement build, then saved). It
   // is derived when a retained round needs it, or before a new round is sent. Retained rounds are reconciled whatever
   // its outcome; a failed derivation stops only the next round, since nothing could accept its converted main file.
-  const converts = proofMainSource(source.toString('utf8')) !== source.toString('utf8');
-  let derivation: Promise<ModuleStatement | null | ModuleStatementFailure> | undefined;
-  const derived = () =>
-    (derivation ??= converts
+  const needsModuleCheck = !!approval.draftPreparation || approvedMain.source !== source.toString('utf8');
+  const checkBeforeSending = needsModuleCheck || approval.statement.origin.kind === 'written';
+  const derive = (beforeDispatch: boolean) =>
+    (beforeDispatch ? checkBeforeSending : needsModuleCheck)
       ? runStage(ui, 'Elaborating the approved statement in module form…', () =>
-          deriveModuleStatement(directory, approval, installation, signal)
+          deriveModuleStatement(directory, approval, installation, signal, beforeDispatch)
         ).catch((error: unknown) => {
           if (error instanceof ModuleStatementFailure) return error;
           if (signal.aborted) return new ModuleStatementFailure('interrupted', false);
           throw error;
         })
-      : Promise.resolve(null));
+      : Promise.resolve(null);
+  let dispatchCheck: ReturnType<typeof derive> | undefined;
+  let retainedCheck: ReturnType<typeof derive> | undefined;
+  const derived = () => (dispatchCheck ??= derive(true));
   // A failure that may pass next time leaves a retained round's verdict pending (the run stops), rather than judging
   // it against the frozen table alone.
-  const referenceTables = async () => referenceTablesFor(await derived(), approvedTable);
+  const referenceTables = async () =>
+    referenceTablesFor(await (dispatchCheck ?? (retainedCheck ??= derive(false))), approvedTable);
   let cap = approval.capMicrousd;
   const rounds: LedgerReceipt[] = [];
   const checkedRounds = new Map<string, VerificationFileIdentity>();
@@ -1055,7 +1121,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
     const round = path.join(directory, 'proof-' + number);
     await fs.mkdir(round, { recursive: true, mode: 0o700 });
     // V3: no round is sent with a converted main file that nothing could accept.
-    if (converts && (await roundUnsent(round))) {
+    if (checkBeforeSending && (await roundUnsent(round))) {
       const statement = await derived();
       const next = afterModuleStatement(statement);
       if (next === 'end') {
@@ -1185,6 +1251,12 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
             proofToolchain: installation,
             ...(options.resultFiles ? { stagedResultFiles: options.resultFiles.staged } : {}),
             beforeDispatch: async (preparedDirectory) => {
+              // A saved request may predate its provider start. Reconcile paid work first, but require
+              // the same exact check if this is actually going to dispatch a prepared draft's proof.
+              if (approval.draftPreparation || approval.statement.origin.kind === 'written') {
+                const recheck = await derived();
+                if (recheck instanceof ModuleStatementFailure) throw recheck;
+              }
               await options.sessionBudget?.admit(reserve, preparedDirectory);
               if (!showRetainedBudget) return;
               await ui.line(resumedBudgetMessage(cap, basis));
@@ -1216,6 +1288,11 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       if (signal.aborted) return null;
       throw error;
     });
+    if (phase instanceof ModuleStatementFailure) {
+      if (!phase.permanent) return reportModuleStatementStop(options, phase);
+      finalCause = phase.message;
+      break;
+    }
     if (phase instanceof VerificationProofSetupError) return reportSaved(options, phase.message);
     if (!phase) return reportSaved(options, 'Interrupted. Run verify again to continue.');
     rounds.push(phase.receipt);

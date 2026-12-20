@@ -31,6 +31,15 @@ const checkedDirectories = new Set(['.lake', '.git', 'evidence']);
 /** A source tree the checker refuses by its shape, as opposed to one it could not read. */
 export class VerificationSourceTreeError extends Error {}
 
+/** Only short ordinary Lean names in a public diagnostic. An escaped component can contain arbitrary text. */
+export function diagnosticDeclaration(name: string) {
+  return (
+    name.length <= 90 &&
+    !name.startsWith('_private.') &&
+    /^[\p{L}_][\p{L}\p{M}\p{N}_'!?]*(?:\.[\p{L}_][\p{L}\p{M}\p{N}_'!?]*)*$/u.test(name)
+  );
+}
+
 export type VerificationSource = {
   relativePath: string;
   module: string;

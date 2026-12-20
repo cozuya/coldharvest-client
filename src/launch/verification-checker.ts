@@ -42,6 +42,7 @@ import {
 import {
   auditVerificationSource,
   captureVerificationSources,
+  diagnosticDeclaration,
   forbiddenSourceCause,
   sameVerificationSources,
   verificationModuleName,
@@ -92,6 +93,23 @@ export class VerificationDraftError extends Error {
     this.commands = commands;
     this.retryable = retryable;
   }
+}
+
+/**
+ * #179 (B2): Lean could not finish the generated restatement check. The audit exited (an interrupt, a timeout or a
+ * memory stop is a command outcome, retried as such), so the same draft stops the same way on every run: the check
+ * ends with Lean's reason instead of being tried again without limit.
+ */
+export class VerificationRestatementUnchecked extends VerificationDraftError {}
+
+export function uncheckedRestatement(stop: string | undefined, commands: VerificationCommandRun[]) {
+  const reason = stop?.replace(/\p{Cc}+/gu, ' ').trim();
+  return new VerificationRestatementUnchecked(
+    'Lean could not finish checking the generated restatement type' +
+      (reason ? ' (' + reason + ')' : '') +
+      '. Draft the statement with simpler definitions.',
+    commands
+  );
 }
 
 // Raised only when a draft that elaborated cannot be presented for approval: the trusted audit driver's
@@ -173,7 +191,28 @@ type CheckOptions = {
    * allowed, `sorry` refused), not the drafted statement's.
    */
   suppliedSource?: boolean;
+  /** Before paying for a review or a proof of a generated statement. */
+  checkDraftRestatement?: boolean;
 };
+
+const draftRestatement = z.strictObject({
+  main: z.string().min(1).nullable(),
+  witness: z.string().min(1).nullable(),
+});
+
+function restatementObstruction({ main, witness }: z.infer<typeof draftRestatement>) {
+  const blocked = main ?? witness;
+  if (!blocked) return undefined;
+  const name = diagnosticDeclaration(blocked) ? ' ' + blocked : '';
+  const target = main ? (witness ? 'restatement and joint witness' : 'restatement') : 'joint witness';
+  return (
+    'The Mathlib-level ' +
+    target +
+    ' would require a project inductive' +
+    name +
+    ' that cannot unfold. Redraft with Lean or Mathlib types and transparent predicates (def … : Prop := …) stating the same laws. Logical equivalence alone does not give definitional equality.'
+  );
+}
 
 export const auditReport = z.strictObject({
   separateRestatementSignature: z.boolean().optional(),
@@ -195,8 +234,23 @@ export const auditReport = z.strictObject({
             .max(8 * 1024 * 1024),
           typeRepresentation: z.string().min(1).max(typeRepresentationLimit).nullable(),
           instanceElision: instanceElisionSchema.optional(),
+          draftRestatement: draftRestatement.optional(),
+          draftRestatementStop: z.string().min(1).max(2000).optional(),
           axioms: z.array(verifyDeclarationSchema).max(128),
           role: z.enum(['main', 'restatement', 'witness', 'helper']),
+          // #179 (CH-55329): a freeze's library predicates, for the blind back-translation.
+          libraryDefinitions: z
+            .array(
+              z.strictObject({
+                name: z.string().min(1).max(500),
+                source: z
+                  .string()
+                  .min(1)
+                  .max(32 * 1024),
+              })
+            )
+            .max(16)
+            .optional(),
         })
         .refine(({ role, elaboratedType }) => role !== 'main' || elaboratedType.length <= 64 * 1024)
     )
@@ -523,6 +577,9 @@ export const priorInstanceContextAuditDrivers = [
   'f1ce0a09fea2098e5b0d74f7cdc995d1406484e9f8bd5b27411a6228034cdb0a',
   '6e61860496d5f166a0546fc321aab3f1f0ce0300d794eac09167b500cdd9e5d8',
   restatementSmartUnfoldingAuditDriver,
+  // CH-125565 adds a generated-draft preflight and #179 (CH-55329) a draft's library predicates. The passing proof
+  // audit is unchanged, and its predecessor bound the instance display context as the current driver does.
+  'a75fffcd1eca78a38d81f60b011460288b59c34959da58538e3921ceac0f91ea',
 ];
 export const previousSignatureAuditDrivers = [
   ...priorInstanceContextAuditDrivers,
@@ -607,6 +664,7 @@ async function inspect(
       ...(options.citedBinders?.length && { citedBinders: options.citedBinders }),
       historicalLayout,
       displayOnly,
+      generatedDraft: draft && !displayOnly && !!options.checkDraftRestatement,
       module,
       declaration,
       draft,
@@ -642,7 +700,17 @@ async function inspect(
   }
 }
 
-type FrozenObservation = { frozen: FrozenVerificationType; source: Buffer; typeRepresentation: string };
+type FrozenObservation = {
+  frozen: FrozenVerificationType;
+  source: Buffer;
+  typeRepresentation: string;
+  restatementIssue?: string | undefined;
+  /**
+   * #179 (CH-55329): the pinned library's predicates the type uses, as the audit read them. Beside the frozen type, not
+   * in it: a saved checkpoint's frozen type is compared whole, and every run that uses them freezes again.
+   */
+  libraryDefinitions: readonly { name: string; source: string }[];
+};
 type ReadFrozenType = (format: VerificationDisplayFormat, historicalLayout?: boolean) => Promise<FrozenObservation>;
 // The complete qualified display alone. Comparing displays must not depend on the expression-table limit.
 type ReadCompleteDisplay = (historicalLayout?: boolean) => Promise<string>;
@@ -733,6 +801,8 @@ export async function withVerificationDraft<T>(
         throw new VerificationDraftError('The exact Lean theorem could not be read.', commands);
       if (!(await exact()))
         throw new VerificationDraftError('The Lean source changed while freezing its statement.', [], true);
+      if (!displayOnly && options.checkDraftRestatement && !main.draftRestatement)
+        throw uncheckedRestatement(main.draftRestatementStop, commands);
       return main;
     };
     const read: ReadFrozenType = async (format, historicalLayout = false) => {
@@ -756,6 +826,8 @@ export async function withVerificationDraft<T>(
         },
         source: source.bytes,
         typeRepresentation,
+        ...(main.draftRestatement && { restatementIssue: restatementObstruction(main.draftRestatement) }),
+        libraryDefinitions: main.libraryDefinitions ?? [],
       };
     };
     return readSnapshot(

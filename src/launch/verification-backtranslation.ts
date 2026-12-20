@@ -15,6 +15,7 @@ import {
   type verifyExecutionReceiptSchema,
 } from '@coldharvest/contracts/go-v2';
 import type { VerificationPhaseLane } from './verification-phase.ts';
+import { diagnosticDeclaration, type VerificationSource } from './verification-snapshot.ts';
 
 type Receipt = z.infer<typeof verifyExecutionReceiptSchema>;
 export type BackTranslationDefinition = { name: string; source: string };
@@ -300,13 +301,18 @@ function representedBinders(typeRepresentation: string): Map<string, Leading[]> 
         }
         if (node[0] !== 'forall') break;
         // A binder whose domain is not in the table is not a whole type.
-        if (!Number.isInteger(node[2]) || (node[2] as number) < 0 || (node[2] as number) >= table.nodes.length) return;
-        const info = /\.(default|implicit|strictImplicit|instImplicit)$/u.exec(String(node[4]))?.[1] as
+        if (!Number.isInteger(node[2]) || (node[2] as number) < 0 || (node[2] as number) >= index) return;
+        const domain = table.nodes[node[2] as number];
+        if (!Array.isArray(domain) || typeof domain[0] !== 'string') return;
+        if (typeof node[1] !== 'string' || typeof node[4] !== 'string') return;
+        const info = /^Lean\.BinderInfo\.(default|implicit|strictImplicit|instImplicit)$/u.exec(node[4])?.[1] as
           | BinderInfo
           | undefined;
         if (!info) return;
         // `reprStr` of a plain name is a backtick and the name; a generated (hygienic) one is a constructor expression.
-        const plain = /^`([^`.\s]+)$/u.exec(String(node[1]))?.[1]?.replace(/^«(.*)»$/u, '$1') ?? null;
+        const plain = /^`([^`.\s]+)$/u.exec(node[1])?.[1]?.replace(/^«(.*)»$/u, '$1') ?? null;
+        if (plain === null && info === 'instImplicit' && !/^Lean\.Name\.mkNum (?:`inst|\(.+\)) [0-9]+$/u.test(node[1]))
+          return;
         leading.push({ name: plain, info });
         index = node[3] as number;
       }
@@ -419,43 +425,42 @@ function includedVariables(
   );
   const named = variables.flatMap(({ name }) => (name ? [name] : []));
   if (new Set(named).size !== named.length) return false;
-  // An unnamed instance variable is matched by its position only, which several of them make ambiguous.
-  const unnamed = variables.filter(({ name }) => name === null).length;
   // A generated name is matched only to an unnamed binder, a plain one only to its own name.
   const same = (a: Leading, b: Leading) => a.info === b.info && a.name === b.name;
-  const splits: { k: number; included: typeof variables }[] = [];
+  // Lean can omit section variables, but never reorders the ones it includes. Find the earliest possible
+  // match for each successive binder and the splits at which the declaration's own header could start.
+  const earliest: number[] = [];
+  const splits: number[] = [];
+  let from = 0;
   for (let k = 0; k <= leading.length; k++) {
-    const included: typeof variables = [];
-    let from = 0;
-    let ok = true;
-    for (const binder of leading.slice(0, k)) {
-      const at = variables.findIndex((variable, index) => index >= from && same(variable, binder));
-      // An unnamed instance among several could be any of them: nothing is sent rather than a guess.
-      if (at >= 0 && variables[at]!.name === null && unnamed > 1) return false;
-      if (at < 0) {
-        ok = false;
-        break;
-      }
-      included.push(variables[at]!);
-      from = at + 1;
-    }
-    if (!ok) break;
-    if (header.every((binder, i) => leading[k + i] !== undefined && same(binder, leading[k + i]!)))
-      splits.push({ k, included });
+    if (header.every((binder, i) => leading[k + i] !== undefined && same(binder, leading[k + i]!))) splits.push(k);
+    if (k === leading.length) break;
+    while (from < variables.length && !same(variables[from]!, leading[k]!)) from++;
+    if (from === variables.length) break;
+    earliest.push(from++);
   }
   // The longest split is Lean's unless the declared type could give a shorter one's extra binders itself: a binder of
   // that name written in it, or a type Lean infers (which may be another definition's, binders and all). Then which
   // binders are the variables is not known here.
   const longest = splits.at(-1);
-  if (!longest) return false;
+  if (longest === undefined) return false;
   if (splits.length > 1) {
     const type = declaredType(own.declared);
     if (type === null || elaboratedType.test(type)) return false;
-    for (const binder of leading.slice(splits[0]!.k, longest.k))
+    for (const binder of leading.slice(splits[0]! + header.length, longest + header.length))
       if (binder.name === null ? /\[/u.test(type) : bindsName(type, binder.name)) return false;
   }
-  const included = longest.included;
-  if (!included.length) return null;
+  if (!longest) return null;
+  // The latest possible match bounds every other choice from the right. Only equal bounds give a unique
+  // subsequence. This handles several anonymous instances without guessing which class an identifier denotes
+  // (namespaces, open commands and notation can all change that), or trusting Lean's generated name numbers.
+  let last = variables.length - 1;
+  for (let i = longest - 1; i >= 0; i--) {
+    while (last >= 0 && !same(variables[last]!, leading[i]!)) last--;
+    if (last !== earliest[i]) return false;
+    last--;
+  }
+  const included = earliest.slice(0, longest).map((index) => variables[index]!);
   const groups = context.flatMap((binder) => {
     const used = included.filter((variable) => variable.binder === binder);
     if (!used.length) return [];
@@ -483,7 +488,7 @@ export function backTranslationDefinitions(
   declarationName: string,
   /** The statement's file among `sources`: only it and the project modules it imports, transitively, are read. */
   statementPath: string
-): { definitions: BackTranslationDefinition[]; complete: boolean } {
+): { definitions: BackTranslationDefinition[]; complete: boolean; unclearVariables?: string[] } {
   const used = representedDefinitions(typeRepresentation);
   const elaborated = representedBinders(typeRepresentation);
   if (!used || !elaborated) return { definitions: [], complete: false };
@@ -669,6 +674,7 @@ export function backTranslationDefinitions(
   }
   // The variables are attached only now, to what is sent, so an unused declaration never copies them.
   const definitions: BackTranslationDefinition[] = [];
+  const unclearVariables: string[] = [];
   for (const [at, definition] of found.entries()) {
     if (!selected.has(at)) continue;
     if (definition.contextual || definition.ambiguous) {
@@ -684,6 +690,7 @@ export function backTranslationDefinitions(
       : null;
     if (variables === false) {
       complete = false;
+      if (diagnosticDeclaration(definition.name) && unclearVariables.length < 3) unclearVariables.push(definition.name);
       continue;
     }
     const length = definition.source.length + (variables ? variables.length + 2 : 0);
@@ -701,10 +708,77 @@ export function backTranslationDefinitions(
     (!notations || definitions.length === 0) &&
     definitions.length <= maxDefinitions &&
     definitions.every(({ name, source }) => name.length <= maxDefinitionName && !/--|\/-/.test(source));
-  return { definitions: complete ? definitions : [], complete };
+  return { definitions: complete ? definitions : [], complete, ...(unclearVariables.length && { unclearVariables }) };
+}
+
+/** Apply the same extraction to a staged advisory check and to the independently frozen statement. */
+export function stagedBackTranslationDefinitions(
+  sources: readonly VerificationSource[],
+  typeRepresentation: string,
+  frozen: { declaration: string; relativePath: string }
+) {
+  return backTranslationDefinitions(
+    sources
+      .filter(({ relativePath }) => relativePath.endsWith('.lean'))
+      .map(({ relativePath, bytes }) => ({ relativePath, text: bytes.toString('utf8') })),
+    typeRepresentation,
+    frozen.declaration,
+    frozen.relativePath
+  );
+}
+
+/** A bounded diagnostic for the drafter or the user. Never included in a translation request. */
+export function backTranslationFailure({ unclearVariables }: ReturnType<typeof backTranslationDefinitions>) {
+  return (
+    'The definitions the Lean type uses cannot all be sent to the blind translator, so this statement cannot be back-translated.' +
+    (unclearVariables?.length
+      ? ' Write the section binders directly on ' +
+        unclearVariables.join(', ') +
+        ', keeping their order, types and visibility.'
+      : '')
+  );
 }
 
 /** The review lane's route, under each new phase and output role. */
+/**
+ * #179 (CH-55329): the project definitions a frozen type uses, then the pinned library's predicates it uses (read by the
+ * audit from the exact pinned sources: a class with its fields and their premises, a Prop-valued definition), without
+ * comments and within the contract's bounds. A translator shown only a library predicate's name can read more into it
+ * than it says (`IsMulTorsionFree` assumes the two elements commute). A library declaration that cannot be sent whole,
+ * or that does not itself declare the name (one `to_additive` generates shares its original's source), is left out:
+ * they are aids to reading, never needed for `complete`.
+ */
+/** A library declaration's name, after its attributes and modifiers: what its kind and header declare. */
+const libraryHeader =
+  /^(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe|nonrec)\s+)*(?:def|abbrev|class(?:\s+inductive)?|structure|inductive)\s+([^\s(){}[\]⦃⦄:]+)/u;
+
+export function withLibraryDefinitions<T extends { definitions: BackTranslationDefinition[]; complete: boolean }>(
+  resolved: T,
+  library: readonly BackTranslationDefinition[]
+): T {
+  if (!resolved.complete) return resolved;
+  const names = new Set(resolved.definitions.map(({ name }) => name));
+  const definitions = [...resolved.definitions];
+  for (const { name, source } of library) {
+    if (definitions.length >= maxDefinitions) break;
+    if (names.has(name) || name.length > maxDefinitionName) continue;
+    const text = stripLeanComments(source)
+      .split('\n')
+      .map((line) => line.trimEnd())
+      // A removed comment leaves its line blank.
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+    // #179 (B2 panel): the header, not any mention: a `to_additive` attribute names the copy its original generates.
+    const header = libraryHeader.exec(text)?.[1]?.replace(/^_root_\./u, '');
+    const declares = !!header && (name === header || name.endsWith('.' + header));
+    if (!text || text.length > maxDefinitionSource || /--|\/-/u.test(text) || !declares) continue;
+    names.add(name);
+    definitions.push({ name, source: text });
+  }
+  return { ...resolved, definitions };
+}
+
 export function backTranslationLanes(review: VerificationLane): {
   translate: VerificationPhaseLane;
   judge: VerificationPhaseLane;
