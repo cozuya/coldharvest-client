@@ -378,7 +378,16 @@ test('go-v2.66 (Batch D1): only a go-v2.66 session records a DOI metadata row, k
     guidance,
     /A DOI metadata row is what a DOI registry says of a work: a metadata claim, not a checked proof\./
   );
-  assert.doesNotMatch(guidance, /zenodo/i);
+  assert.ok(!guidance.includes(doi));
+  // go-v2.68 (Batch F): what an earlier check of the attempt could not read is looked up too, as the supplied DOI is.
+  const carried = await noveltyLookups(current, async () => earlier, new AbortController().signal, read, undefined, [
+    'https://api.semanticscholar.org/',
+    'https://zenodo.org/records/42',
+  ]);
+  assert.deepEqual(
+    carried.lookups.filter((row) => row.service === 'DOI metadata').map(({ query }) => query),
+    ['DOI ' + doi]
+  );
 });
 
 test('preserves a throttle, blocked source and unreadable archive and skips an irrelevant sequence service', async () => {
@@ -1071,7 +1080,18 @@ test('a numbered problem keeps topical queries, follows its references and freez
   const directions = noveltySearchGuidance({ problem, lookups: input.lookups }).join(' ');
   assert.match(directions, /cross-references.*participant-supplied DOI.*bare DOI in quotes.*partial answers/);
   assert.ok(!directions.includes(doi) && !directions.includes(problem.title));
-  assert.deepEqual(noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: [] }), []);
+  // go-v2.68 (Batch F): every check is told how a source that will not open can still be read, and what is no source.
+  const [always, ...rest] = noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: [] });
+  assert.deepEqual(rest, []);
+  assert.match(always!, /^Before recording a source as unread, try its public records\./);
+  assert.match(always!, /https:\/\/api\.datacite\.org\/dois\/10\.5281\/zenodo\.N/);
+  assert.match(
+    always!,
+    /https:\/\/zenodo\.org\/api\/records\/N\/files\/FILE\/content; do not read the rest of Zenodo's API/
+  );
+  assert.match(always!, /https:\/\/export\.arxiv\.org\/api\/query\?id_list=ID/);
+  assert.match(always!, /410 Gone was deleted or withdrawn: cite it with access unavailable/);
+  assert.match(always!, /A search page or a service address is not a source/);
   assert.deepEqual(numberedProblemQueries({ ...problem, title: 'Problem 42' }), []);
   assert.deepEqual(numberedProblemQueries({ ...problem, title: 'Erdős Problem #113' }), ['Erdős 113']);
   assert.deepEqual(numberedProblemQueries({ ...problem, statement: 'See 1.1. See 2.2. See 3.3.' }), [

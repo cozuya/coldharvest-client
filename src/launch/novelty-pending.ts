@@ -30,6 +30,8 @@ import { archivedApiSpend, executionSpend } from './route-check.ts';
 import { readArtifactJson, type ContentRef } from './artifacts.ts';
 import { launchMutation, LaunchServiceError, type LaunchService } from './service.ts';
 import { annotatedNovelty, classifyOriginalNoveltySources } from './novelty-source.ts';
+import { politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
+import { checkUnreadSources, type UnreadReading } from './novelty-unread.ts';
 
 const receiptSchema = z.strictObject({ key: idSchema, delivery: noveltyDeliverySchema });
 const pendingSchema = z.strictObject({
@@ -60,7 +62,13 @@ type SettlementOutcome = { state: 'stored'; check: NoveltyCheck } | { state: 'ca
 export type NoveltySettlement =
   | { state: 'stored'; check: NoveltyCheck; reportPath: string | null }
   | { state: 'cancelled' | 'expired'; pending: PendingNovelty };
-type LocalOptions = { root: string; service: LaunchService; receipt: string };
+type LocalOptions = {
+  root: string;
+  service: LaunchService;
+  receipt: string;
+  /** go-v2.68 (Batch F): how unread sources are read again (the public reader unless a test replays it). */
+  lookupReader?: LookupReader;
+};
 export const sameNoveltyValue = (left: unknown, right: unknown) =>
   canonicalTransportJson(left) === canonicalTransportJson(right);
 export const uncertainNoveltyMutation = (error: unknown) =>
@@ -108,6 +116,10 @@ function hasNoveltyReport(result: LaunchExecutionOutcome | null) {
 }
 
 export const localNoveltyArtifact = '/v2/artifacts/';
+// A local adjustment record holds at most 12,000 characters (`localNoveltyNoteSchema`); the provider's capture keeps
+// the complete report.
+const adjustmentNote = (text: string) =>
+  text.length <= 12_000 ? text : text.slice(0, 11_999).toWellFormed().trimEnd() + '…';
 export async function noveltyDelivery(
   provider: string,
   mode: PendingNovelty['lanes'][number]['profile']['model']['mode'],
@@ -118,7 +130,8 @@ export async function noveltyDelivery(
   fallback: NoveltyDelivery['output'] = null,
   findingIds: readonly string[] = [],
   originalSourceKeys: readonly string[] = [],
-  retainSourceAdjustment?: (note: LocalNoveltyNote) => void
+  retainSourceAdjustment?: (note: LocalNoveltyNote) => void,
+  unread?: UnreadReading
 ): Promise<NoveltyDelivery> {
   const parsed = postSolveNoveltyOutputSchema.safeParse(fallback ?? result?.research?.output);
   const report =
@@ -152,6 +165,17 @@ export async function noveltyDelivery(
     const local = [...annotated.local.filter((text) => text !== omitted?.notice), ...(omitted ? [omitted.detail] : [])];
     if (local.length) retainSourceAdjustment?.({ kind: 'source_adjustment', note: local.join('\n\n') });
   }
+  // go-v2.68 (Batch F): before the report is kept, its unread addresses are looked at again. What the client found goes
+  // in the public summary when it fits, and in the local adjustment record when it does not.
+  if (output && unread) {
+    const checked = await checkUnreadSources(output, unread, originalSourceKeys);
+    if (checked.notes.length) {
+      const annotated = annotatedNovelty(checked.output, checked.notes);
+      output = annotated.output;
+      if (annotated.local.length)
+        retainSourceAdjustment?.({ kind: 'source_adjustment', note: adjustmentNote(annotated.local.join('\n\n')) });
+    }
+  }
   const reason = output
     ? null
     : (failure ??
@@ -180,7 +204,8 @@ export async function noveltyTurnDelivery(
   failure: string | null,
   artifactIds: readonly string[],
   findingIds: readonly string[] = [],
-  originalSourceKeys: readonly string[] = []
+  originalSourceKeys: readonly string[] = [],
+  unread?: UnreadReading
 ): Promise<NoveltyDelivery> {
   const last = turns.at(-1);
   // Client #48 (go-v2.29): a report whose verdict, coverage and evidence labels disagree is a valid report, so the
@@ -204,9 +229,10 @@ export async function noveltyTurnDelivery(
       const earlier: LocalNoveltyNote | null = note;
       note =
         earlier && earlier.kind !== 'proof' && adjustment.kind !== 'proof'
-          ? { kind: 'source_adjustment', note: earlier.note + '\n\n' + adjustment.note }
+          ? { kind: 'source_adjustment', note: adjustmentNote(earlier.note + '\n\n' + adjustment.note) }
           : (earlier ?? adjustment);
-    }
+    },
+    unread
   );
   if (note && last) {
     const directory = path.dirname(path.dirname(last.prepared.directory));
@@ -434,8 +460,11 @@ class NoveltyJournal {
   }
 
   /** Both adapters use the same verified terminal-receipt reader. No preparation or dispatch is repeated. */
-  private async recoverDeliveries(check: PendingNovelty, signal: AbortSignal) {
+  private async recoverDeliveries(check: PendingNovelty, signal: AbortSignal, recheck = true) {
     const root = path.join(this.options.root, check.id, 'executions');
+    // go-v2.68 (Batch F): the lanes' unread sources are read again at one pace. A cancelled check's accounting reads
+    // nothing (its deliveries are never sent).
+    const read = recheck ? politeReader(this.options.lookupReader ?? readPublicLookup) : null;
     const restored = await Promise.allSettled(
       check.executions.map(async ({ provider, id }) => {
         if (check.deliveries.some(({ delivery }) => delivery.provider === provider)) return;
@@ -462,7 +491,8 @@ class NoveltyJournal {
             null,
             task.launch.context.artifactIds,
             task.launch.context.findingIds,
-            check.originalSourceKeys
+            check.originalSourceKeys,
+            read ? { read, signal } : undefined
           )
         );
       })
@@ -472,8 +502,10 @@ class NoveltyJournal {
 
   // A service read or cancellation can fail while the native usage receipts are already local.
   // Keep the original service outcome and recover only the independently measured deliveries.
-  private async recoverLocalSpend(check: PendingNovelty) {
-    await this.recoverDeliveries(check, AbortSignal.timeout(15_000)).catch(() => {});
+  // A cancelled check's deliveries are never sent, so they are kept as they are; any other is kept only once its
+  // unread sources were read again (a recovery that runs out of time keeps nothing, and the next one tries again).
+  private async recoverLocalSpend(check: PendingNovelty, cancelled: boolean) {
+    await this.recoverDeliveries(check, AbortSignal.timeout(15_000), !cancelled).catch(() => {});
   }
 
   async settle(expected: PendingNovelty, signal: AbortSignal, recovering: boolean): Promise<NoveltySettlement> {
@@ -492,7 +524,7 @@ class NoveltyJournal {
       } finally {
         // Send cancellation first. Even an offline service can leave priced native
         // receipts on disk. Local accounting gets its own time and never sends a delivery.
-        if (!complete) await this.recoverLocalSpend(check);
+        if (!complete) await this.recoverLocalSpend(check, true);
       }
       if (complete) return this.close(check, { state: 'stored', check: complete });
       const current = await this.read();
@@ -502,7 +534,7 @@ class NoveltyJournal {
     if (recovering) {
       const pending = check;
       const complete = await this.finished(pending, signal).catch(async (error: unknown) => {
-        await this.recoverLocalSpend(pending);
+        await this.recoverLocalSpend(pending, false);
         throw error;
       });
       if (complete) return this.close(check, { state: 'stored', check: complete });

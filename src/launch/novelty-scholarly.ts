@@ -1,7 +1,12 @@
 import { exactSourceLookup, noveltyLookupIdentity } from './novelty-source.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DOMParser, type Element } from '@xmldom/xmldom';
-import { sourceIdentity, type noveltyContextSchema, type noveltyLookupSchema } from '@coldharvest/contracts/go-v2';
+import {
+  sourceIdentity,
+  sourceKey,
+  type noveltyContextSchema,
+  type noveltyLookupSchema,
+} from '@coldharvest/contracts/go-v2';
 import { parseFragment } from 'parse5';
 import type { z } from 'zod';
 import { LookupUnavailable, publicReference, type LookupReader } from './novelty-http.ts';
@@ -399,6 +404,55 @@ function atomEntries(xml: string) {
     throw new LookupUnavailable('arXiv returned an API error instead of search results.');
   const count = feed.getElementsByTagNameNS('http://a9.com/-/spec/opensearch/1.1/', 'totalResults').item(0);
   return { entries, hits: total(Number(count?.textContent), entries.length) };
+}
+
+/** An arXiv address's identifier (`2301.00001`, `math/0501234`), from arxiv.org, export.arxiv.org or an arXiv DOI. */
+export function arxivAddressId(value: string): string | null {
+  const url = URL.parse(value);
+  if (!url) return null;
+  if (/^(?:export|www)\.arxiv\.org\.?$/iu.test(url.hostname)) url.hostname = 'arxiv.org';
+  try {
+    const key = sourceKey(url.href);
+    return key.startsWith('arxiv:') ? key.slice('arxiv:'.length) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface ArxivRecord {
+  readonly title: string | null;
+  readonly authors: readonly string[];
+  readonly published: string | null;
+}
+
+/**
+ * go-v2.68 (Batch F, the owner's novelty pilot): arXiv's own records for these identifiers, read in one request to its
+ * API. An identifier arXiv returns no entry for is absent from the result.
+ */
+export async function arxivRecords(ids: readonly string[], read: LookupReader, signal: AbortSignal) {
+  const reply = await read(
+    apiUrl('https://export.arxiv.org/api/query', { id_list: ids.join(','), max_results: ids.length }),
+    {
+      accept: 'application/atom+xml, application/xml',
+      maxBytes: metadataLimit,
+      signal,
+    }
+  );
+  const { entries } = atomEntries(reply.body.toString('utf8'));
+  const records = new Map<string, ArxivRecord>();
+  for (const entry of entries) {
+    const id = arxivAddressId(atomText(entry, 'id') ?? '');
+    if (!id || !ids.includes(id) || records.has(id)) continue;
+    records.set(id, {
+      title: lookupText(atomText(entry, 'title'), 500),
+      authors: Array.from(entry.getElementsByTagNameNS(atom, 'author')).flatMap((author) => {
+        const name = lookupText(atomText(author, 'name'), 200);
+        return name ? [name] : [];
+      }),
+      published: /^\d{4}-\d{2}-\d{2}/u.exec(atomText(entry, 'published') ?? '')?.[0] ?? null,
+    });
+  }
+  return records;
 }
 
 async function arxiv(terms: string[], sourceIds: string[], read: LookupReader, timing: LookupTiming, now: Date) {

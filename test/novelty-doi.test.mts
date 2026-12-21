@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { noveltyLookupSchema } from '@coldharvest/contracts/go-v2';
-import { addressDoi, doiMetadataCandidates, doiMetadataClaim, doiMetadataLookups } from '../src/launch/novelty-doi.ts';
-import { LookupUnavailable, type LookupReader } from '../src/launch/novelty-http.ts';
+import {
+  addressDoi,
+  doiMetadataCandidates,
+  doiMetadataClaim,
+  doiMetadataLookups,
+  zenodoWithdrawn,
+} from '../src/launch/novelty-doi.ts';
+import { LookupUnavailable, pacedReader, type LookupReader } from '../src/launch/novelty-http.ts';
 import type { LookupContext, LookupRecord } from '../src/launch/novelty-scholarly.ts';
 
-// go-v2.66 (Batch D1): a high-relevance DOI's registry metadata, read from synthetic DataCite and Zenodo replies.
+// go-v2.66 (Batch D1): a high-relevance DOI's registry metadata, read from synthetic DataCite replies and Zenodo record
+// pages (go-v2.68, Batch F: Zenodo's robots.txt disallows its `/api` but for a record's files).
 
 const source = (url: string, sourceId: string | null = null) => ({
   url,
@@ -75,38 +82,62 @@ test('go-v2.66 (Batch D1): the supplied paper, then the leads, then relevant sea
   );
 });
 
-type Reply = { status?: number; body?: unknown };
+test('go-v2.68 (Batch F): an address an earlier check could not read comes after the supplied paper, before the leads', () => {
+  assert.deepEqual(
+    doiMetadataCandidates(
+      context([{ url: 'https://zenodo.org/records/9', kind: 'material_lead' }]),
+      [],
+      '10.7777/Supplied',
+      ['https://zenodo.org/records/5', 'https://example.org/search?q=x', 'https://doi.org/10.5281/zenodo.6']
+    ),
+    ['10.7777/supplied', '10.5281/zenodo.5', '10.5281/zenodo.6']
+  );
+  // The target's own source is never earlier work, whoever could not read it.
+  assert.deepEqual(doiMetadataCandidates(context(), [], undefined, ['https://doi.org/10.1000/catalog-source']), []);
+});
+
+type Reply = { status?: number; body?: unknown; html?: string; at?: string };
 const reader = (replies: Record<string, Reply>) => {
   const calls: string[] = [];
-  const read: LookupReader = async (url) => {
+  const read: LookupReader = async (url, options) => {
     calls.push(url.href);
     const reply = replies[url.href];
     if (!reply) throw new LookupUnavailable('HTTP 404.', 404, null, url.hostname);
-    if (reply.status) throw new LookupUnavailable(`HTTP ${reply.status}.`, reply.status, null, url.hostname);
-    return { status: 200, url, headers: {}, body: Buffer.from(JSON.stringify(reply.body)) };
+    if (reply.status && !options.acceptStatus?.includes(reply.status))
+      throw new LookupUnavailable(`HTTP ${reply.status}.`, reply.status, null, url.hostname);
+    return {
+      status: reply.status ?? 200,
+      url: new URL(reply.at ?? url.href),
+      headers: {},
+      body: Buffer.from(reply.html ?? JSON.stringify(reply.body)),
+    };
   };
   return { read, calls };
 };
 const datacite = (doi: string, attributes: Record<string, unknown>) => ({
   ['https://api.datacite.org/dois/' + doi]: { body: { data: { id: doi, attributes } } },
 });
-const conceptRecord = {
-  'https://zenodo.org/api/records/7000001': {
-    body: {
-      id: 7000002,
-      conceptrecid: '7000001',
-      doi: '10.5281/zenodo.7000002',
-      metadata: {
-        title: 'A counterexample in dimension four',
-        publication_date: '2026-12-15',
-        creators: [{ name: 'Author, A.' }],
-        description: '<p>We give a <b>negative</b> answer in dimension four.</p>',
-        version: 'v3',
-      },
-      files: [{ key: 'notes.txt' }, { key: 'Counterexample_v3.pdf' }],
-    },
+// A concept's page is its latest version's (Zenodo redirects), linking that version's files.
+const conceptPage = {
+  'https://zenodo.org/records/7000001': {
+    at: 'https://zenodo.org/records/7000002',
+    html:
+      '<!doctype html><html><body><h1>A counterexample in dimension four</h1>' +
+      '<a href="/records/7000002/files/notes.txt?download=1">notes.txt</a>' +
+      '<a href="https://zenodo.org/records/7000002/files/Counterexample%20v3.pdf?download=1">Counterexample v3.pdf</a>' +
+      '<a href="/records/7000099/files/other.pdf">another record</a></body></html>',
   },
 };
+const conceptRegistry = datacite('10.5281/zenodo.7000001', {
+  titles: [{ title: 'A counterexample in dimension four' }],
+  creators: [{ givenName: 'A.', familyName: 'Author' }],
+  dates: [{ date: '2026-12-15', dateType: 'Issued' }],
+  descriptions: [{ description: 'We give a negative answer in dimension four.', descriptionType: 'Abstract' }],
+  version: 'v3',
+  relatedIdentifiers: [
+    { relatedIdentifier: '10.5281/zenodo.7000002', relatedIdentifierType: 'DOI', relationType: 'HasVersion' },
+  ],
+});
 const lookup = async (doi: string, replies: Record<string, Reply>) => {
   const { read, calls } = reader(replies);
   const signal = new AbortController().signal;
@@ -115,64 +146,114 @@ const lookup = async (doi: string, replies: Record<string, Reply>) => {
   return { rows, calls };
 };
 
-test('go-v2.66 (Batch D1): a Zenodo concept DOI resolves to its version, with its full text and abstract', async () => {
-  const { rows, calls } = await lookup('10.5281/zenodo.7000001', {
-    ...datacite('10.5281/zenodo.7000001', {
-      titles: [{ title: 'A counterexample in dimension four' }],
-      creators: [{ givenName: 'A.', familyName: 'Author' }],
-      dates: [{ date: '2026-12-15', dateType: 'Issued' }],
-      relatedIdentifiers: [{ relatedIdentifier: '10.5281/zenodo.7000002', relationType: 'HasVersion' }],
-    }),
-    ...conceptRecord,
-  });
+test('go-v2.68 (Batch F): a Zenodo concept DOI is read from DataCite and the record page, never Zenodo’s record API', async () => {
+  const { rows, calls } = await lookup('10.5281/zenodo.7000001', { ...conceptRegistry, ...conceptPage });
   assert.deepEqual(calls, [
     'https://api.datacite.org/dois/10.5281/zenodo.7000001',
-    'https://zenodo.org/api/records/7000001',
+    'https://zenodo.org/records/7000001',
   ]);
   assert.equal(rows.length, 1);
   const [row] = rows;
   assert.equal(row!.service, 'DOI metadata');
   assert.equal(row!.query, 'DOI 10.5281/zenodo.7000001');
   assert.equal(row!.limitation, null);
-  assert.equal(row!.results[0]!.url, 'https://zenodo.org/records/7000002/files/Counterexample_v3.pdf');
+  assert.equal(row!.results[0]!.title, 'A counterexample in dimension four');
+  // The PDF the page links, read through the files API that Zenodo's robots.txt allows.
+  assert.equal(row!.results[0]!.url, 'https://zenodo.org/api/records/7000002/files/Counterexample%20v3.pdf/content');
   const detail = row!.results[0]!.detail!;
-  assert.ok(detail.startsWith(doiMetadataClaim + ' From DataCite and Zenodo.'), detail);
-  assert.match(detail, /The concept DOI resolves to version DOI 10\.5281\/zenodo\.7000002 \(version v3\)\./);
-  assert.match(detail, /Authors: Author, A\.\./);
+  assert.ok(detail.startsWith(doiMetadataClaim + ' From DataCite and the Zenodo record page.'), detail);
+  assert.match(detail, /The concept DOI resolves to version DOI 10\.5281\/zenodo\.7000002\./);
+  assert.match(detail, /Authors: A\. Author\./);
   assert.match(detail, /Dated 2026-12-15\./);
+  assert.match(detail, /DOI address: https:\/\/doi\.org\/10\.5281\/zenodo\.7000002\./);
   assert.match(detail, /Abstract: We give a negative answer in dimension four\.$/);
 });
 
-test('go-v2.66 (Batch D1): conflicting dates are both named; a failed fetch leaves a visible gap', async () => {
-  const conflicting = await lookup('10.5281/zenodo.7000001', {
-    ...datacite('10.5281/zenodo.7000001', { dates: [{ date: '2026-12-01', dateType: 'Issued' }] }),
-    ...conceptRecord,
+test('go-v2.68 (Batch F): a Zenodo record whose page answers 410 Gone is named withdrawn, with DataCite’s metadata', async () => {
+  const { rows } = await lookup('10.5281/zenodo.7000001', {
+    ...conceptRegistry,
+    // DataCite still answers for a deleted record; only Zenodo's page says it is gone.
+    'https://zenodo.org/records/7000001': { status: 410, html: '<p>Gone</p>' },
   });
-  assert.match(
-    conflicting.rows[0]!.results[0]!.detail!,
-    /The dates differ: DataCite gives 2026-12-01, Zenodo gives 2026-12-15\./
-  );
-  // The registry is down: Zenodo's record still answers, and the row says what could not be read.
+  const [hit] = rows[0]!.results;
+  assert.equal(hit!.title, 'A counterexample in dimension four');
+  assert.equal(hit!.url, 'https://doi.org/10.5281/zenodo.7000001');
+  assert.ok(hit!.detail!.includes(zenodoWithdrawn), hit!.detail!);
+  assert.doesNotMatch(hit!.detail!, /Full text|resolves to/);
+  assert.equal(rows[0]!.limitation, null);
+});
+
+test('go-v2.68 (Batch F): a page that links no file has its file list read; only a PDF is called the full text', async () => {
+  const page = (files: string[]) => ({
+    'https://zenodo.org/records/7': { html: '<html><body><p>Files are listed below.</p></body></html>' },
+    'https://zenodo.org/api/records/7/files': { body: { entries: files.map((key) => ({ key })) } },
+  });
+  const pdf = await lookup('10.5281/zenodo.7', page(['data.csv', 'paper.pdf']));
+  assert.deepEqual(pdf.calls.slice(1), ['https://zenodo.org/records/7', 'https://zenodo.org/api/records/7/files']);
+  assert.equal(pdf.rows[0]!.results[0]!.url, 'https://zenodo.org/api/records/7/files/paper.pdf/content');
+  assert.ok(pdf.rows[0]!.results[0]!.detail!.startsWith(doiMetadataClaim + ' From the Zenodo record page.'));
+  const data = await lookup('10.5281/zenodo.7', page(['data.csv']));
+  assert.equal(data.rows[0]!.results[0]!.url, 'https://zenodo.org/records/7');
+  assert.doesNotMatch(data.rows[0]!.results[0]!.detail!, /Full text/);
+  // The file list failed: the record page stands, naming no file, and the row says why.
+  const failed = await lookup('10.5281/zenodo.7', {
+    'https://zenodo.org/records/7': page([])['https://zenodo.org/records/7'],
+    'https://zenodo.org/api/records/7/files': { status: 503 },
+  });
+  assert.equal(failed.rows[0]!.results[0]!.url, 'https://zenodo.org/records/7');
+  assert.equal(failed.rows[0]!.limitation, 'The Zenodo file list could not be read: HTTP 503.');
+  const malformed = await lookup('10.5281/zenodo.7', {
+    'https://zenodo.org/records/7': page([])['https://zenodo.org/records/7'],
+    'https://zenodo.org/api/records/7/files': { body: { entries: 'unexpected' } },
+  });
+  assert.equal(malformed.rows[0]!.limitation, 'The Zenodo file list could not be read: Unrecognized response format.');
+  // The record has no file list (404): nothing is missing.
+  const unlisted = await lookup('10.5281/zenodo.7', {
+    'https://zenodo.org/records/7': page([])['https://zenodo.org/records/7'],
+  });
+  assert.equal(unlisted.rows[0]!.results[0]!.url, 'https://zenodo.org/records/7');
+  assert.equal(unlisted.rows[0]!.limitation, null);
+});
+
+test('go-v2.66 (Batch D1): a failed fetch leaves a visible gap; neither answering leaves an empty row', async () => {
+  // The registry is down: Zenodo's page still answers, and the row says what could not be read.
   const registryDown = await lookup('10.5281/zenodo.7000001', {
     'https://api.datacite.org/dois/10.5281/zenodo.7000001': { status: 503 },
-    ...conceptRecord,
+    'https://zenodo.org/records/7000001': { html: '<a href="/records/7000001/files/a.pdf">a.pdf</a>' },
   });
   assert.equal(registryDown.rows[0]!.limitation, 'DataCite metadata could not be read: HTTP 503.');
-  assert.ok(registryDown.rows[0]!.results[0]!.detail!.startsWith(doiMetadataClaim + ' From Zenodo.'));
+  assert.ok(registryDown.rows[0]!.results[0]!.detail!.startsWith(doiMetadataClaim + ' From the Zenodo record page.'));
+  assert.equal(registryDown.rows[0]!.results[0]!.title, 'DOI 10.5281/zenodo.7000001');
+  // Without DataCite's list of versions, a page that shows another record is no evidence of this one.
+  const unverified = await lookup('10.5281/zenodo.7000001', {
+    'https://api.datacite.org/dois/10.5281/zenodo.7000001': { status: 503 },
+    ...conceptPage,
+  });
+  assert.deepEqual(unverified.rows[0]!.results, []);
+  assert.equal(
+    unverified.rows[0]!.limitation,
+    'DataCite metadata could not be read: HTTP 503. The Zenodo record page could not be read: The Zenodo record page showed another record, which DataCite does not list as its version.'
+  );
+  const unlisted = await lookup('10.5281/zenodo.7000001', {
+    ...datacite('10.5281/zenodo.7000001', { titles: [{ title: 'A counterexample in dimension four' }] }),
+    'https://zenodo.org/records/7000001': { status: 410, at: 'https://zenodo.org/records/7000099', html: 'Gone' },
+  });
+  assert.doesNotMatch(unlisted.rows[0]!.results[0]!.detail!, /410/);
+  assert.match(unlisted.rows[0]!.limitation!, /showed another record/);
   // Neither answers: an empty row with both gaps, never a guessed result.
   const none = await lookup('10.5281/zenodo.7000001', {
     'https://api.datacite.org/dois/10.5281/zenodo.7000001': { status: 503 },
-    'https://zenodo.org/api/records/7000001': { status: 429 },
+    'https://zenodo.org/records/7000001': { status: 429 },
   });
   assert.deepEqual(none.rows[0]!.results, []);
   assert.equal(
     none.rows[0]!.limitation,
-    'DataCite metadata could not be read: HTTP 503. The Zenodo record could not be read: HTTP 429.'
+    'DataCite metadata could not be read: HTTP 503. The Zenodo record page could not be read: HTTP 429.'
   );
 });
 
 test('go-v2.66 (Batch D1): another registry DOI reads DataCite alone; a DOI DataCite does not hold has no row', async () => {
-  const { rows } = await lookup('10.6084/m9.figshare.1', {
+  const { rows, calls } = await lookup('10.6084/m9.figshare.1', {
     ...datacite('10.6084/m9.figshare.1', {
       titles: [{ title: 'Data for a bound' }],
       creators: [{ name: 'Synthetic, B.' }],
@@ -182,6 +263,7 @@ test('go-v2.66 (Batch D1): another registry DOI reads DataCite alone; a DOI Data
       url: 'https://figshare.com/articles/1',
     }),
   });
+  assert.deepEqual(calls, ['https://api.datacite.org/dois/10.6084/m9.figshare.1']);
   assert.equal(rows[0]!.results[0]!.url, 'https://figshare.com/articles/1');
   const detail = rows[0]!.results[0]!.detail!;
   assert.match(detail, /From DataCite\. Version 2\. Authors: Synthetic, B\.\. Dated 2025\./);
@@ -191,7 +273,7 @@ test('go-v2.66 (Batch D1): another registry DOI reads DataCite alone; a DOI Data
   assert.deepEqual((await lookup('10.1000/crossref-only', {})).rows, []);
 });
 
-test('go-v2.66 (Batch D1): a lead\u2019s recorded DOI comes before a Zenodo address; the target\u2019s recorded DOI is excluded', () => {
+test('go-v2.66 (Batch D1): a lead’s recorded DOI comes before a Zenodo address; the target’s recorded DOI is excluded', () => {
   const leads = context();
   (leads as { screeningLeads: unknown[] }).screeningLeads = [
     { source: source('https://zenodo.org/records/5', '10.1000/Journal'), locator: null, kind: 'material_lead' },
@@ -200,17 +282,18 @@ test('go-v2.66 (Batch D1): a lead\u2019s recorded DOI comes before a Zenodo addr
   assert.deepEqual(doiMetadataCandidates(leads, []), ['10.1000/journal']);
 });
 
-test('go-v2.66 (Batch D1): a record that is not the DOI\u2019s, an unrecognized reply and a missing record are no evidence', async () => {
-  // Zenodo answers with another concept's record: it is left out, and DataCite's record stands alone.
-  const other = await lookup('10.5281/zenodo.7000001', {
+test('go-v2.66 (Batch D1): a page that moved elsewhere, an unrecognized reply and a missing record are no evidence', async () => {
+  // Zenodo's page moved to an address that is no record: DataCite's record stands alone, and the row says so.
+  const moved = await lookup('10.5281/zenodo.7000001', {
     ...datacite('10.5281/zenodo.7000001', { titles: [{ title: 'The requested work' }] }),
-    'https://zenodo.org/api/records/7000001': {
-      body: { id: 99, conceptrecid: '98', metadata: { title: 'Another work' }, files: [{ key: 'x.pdf' }] },
-    },
+    'https://zenodo.org/records/7000001': { at: 'https://zenodo.org/communities/elsewhere', html: '<p>Elsewhere</p>' },
   });
-  assert.equal(other.rows[0]!.results[0]!.title, 'The requested work');
-  assert.ok(other.rows[0]!.results[0]!.detail!.startsWith(doiMetadataClaim + ' From DataCite.'));
-  assert.equal(other.rows[0]!.limitation, 'The Zenodo record API returned another work, which is left out.');
+  assert.equal(moved.rows[0]!.results[0]!.title, 'The requested work');
+  assert.ok(moved.rows[0]!.results[0]!.detail!.startsWith(doiMetadataClaim + ' From DataCite.'));
+  assert.equal(
+    moved.rows[0]!.limitation,
+    'The Zenodo record page could not be read: The Zenodo record page moved to an unrecognized address.'
+  );
   // DataCite answers without a record, or with another DOI's: a limitation, never a hit.
   for (const body of [{}, { data: { id: '10.1000/other', attributes: { titles: [{ title: 'Other' }] } } }]) {
     const { rows } = await lookup('10.6084/m9.figshare.1', {
@@ -219,16 +302,36 @@ test('go-v2.66 (Batch D1): a record that is not the DOI\u2019s, an unrecognized 
     assert.deepEqual(rows[0]!.results, []);
     assert.equal(rows[0]!.limitation, 'DataCite metadata could not be read: Unrecognized response format.');
   }
-  // Neither registry holds a Zenodo-shaped DOI: no row, as for any DOI DataCite does not hold.
+  // Neither DataCite nor Zenodo holds a Zenodo-shaped DOI: no row, as for any DOI DataCite does not hold.
   assert.deepEqual((await lookup('10.5281/zenodo.404', {})).rows, []);
 });
 
-test('go-v2.66 (Batch D1): only a PDF is called the full text; another attachment leaves the record page', async () => {
-  const { rows } = await lookup('10.5281/zenodo.7', {
-    'https://zenodo.org/api/records/7': {
-      body: { id: 7, conceptrecid: '6', metadata: { title: 'Measurements' }, files: [{ key: 'data.csv' }] },
-    },
-  });
-  assert.equal(rows[0]!.results[0]!.url, 'https://zenodo.org/records/7');
-  assert.doesNotMatch(rows[0]!.results[0]!.detail!, /Full text/);
+test('go-v2.68 (Batch F): Zenodo is asked one request at a time, at its crawl delay; other hosts at once', async () => {
+  const log: { host: string; start: number; end: number }[] = [];
+  const slow: LookupReader = async (url) => {
+    const start = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    log.push({ host: url.hostname, start, end: performance.now() });
+    return { status: 200, url, headers: {}, body: Buffer.from('') };
+  };
+  const read = pacedReader(slow, new Map([['zenodo.org', 80]]));
+  const signal = new AbortController().signal;
+  const options = { accept: 'text/html', maxBytes: 1024, signal };
+  await Promise.all([
+    read(new URL('https://zenodo.org/records/1'), options),
+    read(new URL('https://www.zenodo.org/records/2'), options),
+    read(new URL('https://api.datacite.org/dois/x'), options),
+  ]);
+  const zenodo = log.filter(({ host }) => host.endsWith('zenodo.org'));
+  assert.equal(zenodo.length, 2);
+  assert.ok(zenodo[1]!.start - zenodo[0]!.end >= 75, JSON.stringify(log));
+  // DataCite was read while Zenodo's first request was still open.
+  assert.ok(log.find(({ host }) => host === 'api.datacite.org')!.start < zenodo[0]!.end);
+  // A wait ends when the lookup is abandoned.
+  const abandoned = new AbortController();
+  const first = read(new URL('https://zenodo.org/records/3'), { ...options, signal: abandoned.signal });
+  const second = read(new URL('https://zenodo.org/records/4'), { ...options, signal: abandoned.signal });
+  await first;
+  abandoned.abort();
+  await assert.rejects(second, { name: 'AbortError' });
 });

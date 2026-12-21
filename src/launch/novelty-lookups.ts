@@ -5,7 +5,7 @@ import {
   screeningLeadQuery,
 } from '@coldharvest/contracts/go-v2';
 import { doiAddress, doiMetadataLookups } from './novelty-doi.ts';
-import { LookupUnavailable, readPublicLookup, type LookupReader } from './novelty-http.ts';
+import { LookupUnavailable, politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
 import { participantPaper } from './novelty-source.ts';
 import {
@@ -45,6 +45,10 @@ export function noveltySearchGuidance(input: {
     guidance.push(
       'Look for partial answers as well as complete solutions. Compare the exact hypotheses, parameter ranges and conclusions with this result. Cite substantive partial results and specify what remains uncovered. Distinguish claims seen in an abstract or review from the full text.'
     );
+  // go-v2.68 (Batch F, the owner's novelty pilot): the shapes an unread source took, and how each can still be read.
+  guidance.push(
+    "Before recording a source as unread, try its public records. For a Zenodo record that will not open (zenodo.org/records/N or doi.org/10.5281/zenodo.N), read its registry record at https://api.datacite.org/dois/10.5281/zenodo.N and its files at https://zenodo.org/api/records/N/files/FILE/content; do not read the rest of Zenodo's API. For an arXiv paper that will not open, read https://export.arxiv.org/api/query?id_list=ID. A page that answers 410 Gone was deleted or withdrawn: cite it with access unavailable, evidence kind context and relation related, say that it no longer exists, and do not record it as a coverage gap. A search page or a service address is not a source: never cite one, and never give one as a coverage gap's address."
+  );
   return guidance;
 }
 
@@ -54,7 +58,8 @@ export async function noveltyLookups(
   earlier: LeanReader,
   signal: AbortSignal,
   reader: LookupReader = readPublicLookup,
-  doi?: string
+  doi?: string,
+  earlierUnread: readonly string[] = []
 ) {
   const clock = AbortSignal.timeout(totalLookupTime);
   const within = (current: AbortSignal) => AbortSignal.any([current, clock]);
@@ -65,11 +70,13 @@ export async function noveltyLookups(
     if (throttled.has(hostKey(url.hostname)))
       throw new LookupUnavailable('Rate limited by this host. Remaining same-host requests were omitted.');
   };
+  // go-v2.68 (Batch F): a host whose robots.txt asks for a crawl delay (Zenodo's) is read at that pace.
+  const paced = politeReader(reader);
   const read: LookupReader = async (url, options) => {
     options.signal.throwIfAborted();
     if (clock.aborted) throw expired();
     checkHost(url);
-    const response = await reader(url, {
+    const response = await paced(url, {
       ...options,
       signal: within(options.signal),
       beforeRequest: checkHost,
@@ -103,7 +110,9 @@ export async function noveltyLookups(
     searched,
     leanLookups(context, read, readEarlier, signal, clock),
     searched.then((records) =>
-      context.screeningLeads === undefined ? [] : doiMetadataLookups(context, records, read, signal, clock, doi)
+      context.screeningLeads === undefined
+        ? []
+        : doiMetadataLookups(context, records, read, signal, clock, doi, earlierUnread)
     ),
   ]);
   signal.throwIfAborted();

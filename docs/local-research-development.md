@@ -1199,15 +1199,42 @@ From go-v2.66 a session's novelty context carries the accepted screen's leads fo
 (`screeningLeads`). The start freezes them as the one `Source links` row `screeningLeadLookup` makes (query
 `Accepted screening lead`), or no row without leads, kept apart from the rows trimming shortens; each reviewer is told
 to assess each lead explicitly. A go-v2.66 session also gives at most three high-relevance DOIs a `DOI metadata` row:
-the supplied paper, then the leads (material first; a recorded DOI before one read from a Zenodo address), then
-OpenAlex search results whose titles share at least two words with the problem and claim (a Semantic Scholar result
-keeps its page address, not its DOI). The target's own sources and arXiv DOIs are left out. Each row
-reads DataCite's record and, for a Zenodo DOI, Zenodo's record API, which resolves a concept DOI to its version and
-names the work's files; a record that is neither the DOI's nor a version of it is left out. It keeps the title,
-authors, date (both, when DataCite and Zenodo differ), version, abstract, the record's PDF as its full text (another
-attachment leaves the record's page) and DOI address, and starts by saying it is a metadata claim, not a checked proof.
-A failed or unrecognized read is the row's limitation; a DOI neither DataCite nor Zenodo holds has no row. These rows are kept apart from trimming too, and
-the reviewers are told to open the full text and never treat the claim as a proof.
+the supplied paper, then (go-v2.68) the addresses an earlier check of the attempt could not read (latest check
+first), then the leads (material first; a recorded DOI before one read from a Zenodo address), then OpenAlex search
+results whose titles share at least two words with the problem and claim (a Semantic Scholar result keeps its page
+address, not its DOI). The target's own sources and arXiv DOIs are left out. Each row reads DataCite's record and, for
+a Zenodo DOI, Zenodo's page for the record (`zenodo.org/records/N`). Zenodo's robots.txt disallows its `/api` except a
+record's files, and asks for ten seconds between requests, so a check reads zenodo.org one request at a time, each
+ten seconds after the previous one ended (its lookups and every lane share that pace). A record page that answers 410
+Gone is a record Zenodo deleted or withdrew (DataCite still answers for its DOI), and the row says no one can read
+it; a 410 from anywhere else a redirect led is no withdrawal, and a page that shows another record counts only as a version DataCite lists for this one. A listed page is the version a concept DOI resolves to,
+and it links the work's files; when it links none, the record's file list (`/api/records/N/files`) names them, and a list that could not be read or recognized is the row's limitation. The row keeps the title, authors, date, version, abstract, the
+record's PDF as its full text (read through `zenodo.org/api/records/N/files/<name>/content`; another attachment leaves
+the record's page) and DOI address, and starts by saying it is a metadata claim, not a checked proof. A failed or
+unrecognized read is the row's limitation; a DOI neither DataCite nor Zenodo holds has no row. These rows are kept
+apart from trimming too, and the reviewers are told to open the full text and never treat the claim as a proof. An
+earlier check's unread addresses are read from its reports, also where another source was found.
+
+Every go-v2.68 check also tells its reviewers how to read a source that will not open (the owner's novelty pilot): a
+Zenodo record through DataCite and the files API, an arXiv paper through `export.arxiv.org/api/query?id_list=`. A page
+that answers 410 Gone is cited as unavailable related context and said to no longer exist, and a search page or
+service address is never a source or a coverage gap's address. Before a report is kept, the client looks again at each
+address it gives as unread (a same-or-stronger proof it could not read, or a material coverage gap's address), saying
+`Checking the sources the <provider> report could not read…` when there is a record to read. It takes at most 45
+seconds, reads at most three Zenodo records and one arXiv request, asks nothing more of a host that answers 429 or asks to retry later (in any lane, or in the lookups), and never reads the target's own source.
+
+- A search page or a service address is not a source: an endpoint (`search`, `issues`, `pulls`, `discussions`, `scholar`, `results`, `query`, `works`) asked a search query (`q`, `query`, `search`, `search_query` and the like), a site root, or a one-segment `api.` address. A query alone, or a `search` segment alone, is not a search (a document's address may carry either). A
+  proof cited there becomes related context, and a gap keeps its words without the address.
+- A Zenodo record (`zenodo.org/records/N`, `doi.org/10.5281/zenodo.N`, `zenodo.org/doi/...`) whose page answers 410
+  Gone no longer exists: the source becomes unavailable related context titled `(withdrawn: no longer exists)`, and a
+  gap becomes an immaterial one that says so. Neither is unread, so neither makes the check "Search incomplete". In a
+  report at its size limit only the relation (or the gap's address) changes, and the note says the rest.
+- A listed Zenodo record, or an arXiv paper arXiv's API returns, is named with its DataCite metadata or its latest
+  arXiv version's (title, authors, date, files). It stays unread: the client never compares a work with the result, so
+  the next check of the attempt reads the Zenodo record before its reviewers start (above).
+
+Each change or name is a note in the public summary, or in the local adjustment record (at most 12,000 characters)
+when the summary is full. A record that could not be read again stays as the report gave it. A check recovered by `sync` is looked at the same way (one that runs out of time keeps nothing, and the next `sync` tries again); recovering only a cancelled check's spend reads nothing, since its reports are never sent.
 
 When nothing was found but a source that may settle the claim could not be read, the headline's next line names it
 ("Couldn't read a source that may settle this: <title> (<url>).", go-v2.66), in the report and on the card, where it

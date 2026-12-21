@@ -2,6 +2,7 @@ import { lookup } from 'node:dns';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 import { BlockList, isIP } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { brotliDecompressSync, unzipSync } from 'node:zlib';
 import { packageVersion } from '../context.ts';
 import { httpUrlSchema } from '@coldharvest/contracts/go-v2';
@@ -93,6 +94,79 @@ export interface LookupReply {
   readonly body: Buffer;
 }
 export type LookupReader = (url: URL, options: LookupOptions) => Promise<LookupReply>;
+
+/**
+ * go-v2.68 (Batch F): the hosts whose robots.txt asks for a delay between requests, and that delay. Zenodo's asks for
+ * ten seconds (and disallows its `/api` but for a record's files, so a record is read from its page).
+ */
+export const crawlDelays: ReadonlyMap<string, number> = new Map([['zenodo.org', 10_000]]);
+
+const pacedReaders = new WeakSet<LookupReader>();
+/**
+ * A reader that asks such a host one request at a time, each starting at least its delay after the previous one
+ * ended (a redirect it follows is part of the same request). Other hosts are read at once. Everything that shares the
+ * returned reader shares its pace; a reader that is already paced is returned as it is.
+ */
+export function pacedReader(read: LookupReader, delays: ReadonlyMap<string, number> = crawlDelays): LookupReader {
+  if (pacedReaders.has(read)) return read;
+  const ended = new Map<string, number>();
+  const queues = new Map<string, Promise<unknown>>();
+  const paced: LookupReader = (url, options) => {
+    const host = url.hostname
+      .toLowerCase()
+      .replace(/\.$/u, '')
+      .replace(/^www\./u, '');
+    const spacing = delays.get(host);
+    if (spacing === undefined) return read(url, options);
+    const turn = (queues.get(host) ?? Promise.resolve()).then(async () => {
+      const wait = (ended.get(host) ?? -Infinity) + spacing - performance.now();
+      if (wait > 0) await delay(wait, undefined, { signal: options.signal });
+      try {
+        return await read(url, options);
+      } finally {
+        ended.set(host, performance.now());
+      }
+    });
+    queues.set(
+      host,
+      turn.catch(() => undefined)
+    );
+    return turn;
+  };
+  pacedReaders.add(paced);
+  return paced;
+}
+
+/**
+ * What a check's lookups and lanes share: one pace for the hosts that ask for a crawl delay, and no further request to
+ * a host that answered 429 or asked to be retried later (checked when a queued request's turn comes). A reader made
+ * by `pacedReader` is returned as it is.
+ */
+export function politeReader(read: LookupReader, delays: ReadonlyMap<string, number> = crawlDelays): LookupReader {
+  return pacedReaders.has(read) ? read : pacedReader(throttledReader(read), delays);
+}
+
+/** A reader that asks no more of a host that answered 429 or asked to be retried later. */
+export function throttledReader(read: LookupReader): LookupReader {
+  const throttled = new Set<string>();
+  const key = (host: string) => host.toLowerCase().replace(/\.$/u, '');
+  return async (url, options) => {
+    if (throttled.has(key(url.hostname)))
+      throw new LookupUnavailable(
+        'Rate limited by this host. Remaining same-host requests were omitted.',
+        null,
+        null,
+        url.hostname
+      );
+    try {
+      return await read(url, options);
+    } catch (error) {
+      if (error instanceof LookupUnavailable && (error.status === 429 || error.retryAfter !== null))
+        throttled.add(key(error.hostname ?? url.hostname));
+      throw error;
+    }
+  };
+}
 
 function connect(url: URL, accept: string, signal: AbortSignal): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {

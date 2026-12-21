@@ -36,6 +36,8 @@ import { adapterOf, launchRequest } from './engine.ts';
 import { nextNoveltyRepair, type NoveltyTurn } from './novelty-repair.ts';
 import { attemptsForTarget, targetSelectorLine, type NoveltyIndex, type NoveltyIndexEntry } from './novelty-index.ts';
 import { noveltyLookups, noveltySearchGuidance } from './novelty-lookups.ts';
+import { politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
+import { unreadAddresses } from './novelty-unread.ts';
 import {
   localNoveltyArtifact,
   lockPendingNovelty,
@@ -63,6 +65,8 @@ type FrozenInput = z.infer<typeof noveltyTaskInputSchema>;
 type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
 type Route = { provider: string; mode: string };
 type Options = {
+  /** go-v2.68 (Batch F): the reader for public lookups (the public reader unless a test replays it). */
+  lookupReader?: LookupReader;
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
   stageEstimate?: StageEstimateLine;
   ui: StageUi & Pick<LocalUi, 'choose' | 'confirm' | 'path'> & Partial<Pick<LocalUi, 'step' | 'card' | 'outro'>>;
@@ -245,7 +249,8 @@ async function runLane(
   task: LaunchTask,
   executionId: string,
   originalSourceKeys: readonly string[],
-  options: Options
+  options: Options,
+  read: LookupReader
 ): Promise<NoveltyDelivery> {
   const { profile, outputRole, instructions } = lane;
   const provider = adapterOf(profile);
@@ -326,7 +331,12 @@ async function runLane(
     failure,
     artifactIds,
     frozen.claim.findings?.map((f) => f.findingId),
-    originalSourceKeys
+    originalSourceKeys,
+    {
+      read,
+      signal,
+      announce: () => options.ui.line('Checking the sources the ' + providerName(provider) + ' report could not read…'),
+    }
   );
 }
 
@@ -550,13 +560,23 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     );
     if (estimate) await ui.line('Novelty check: ' + estimate);
     const checkStarted = performance.now();
+    // go-v2.68 (Batch F): the lookups and every lane's unread sources share one reader, so Zenodo is asked at its pace.
+    const lookupReader = politeReader(options.lookupReader ?? readPublicLookup);
     const lookupInput = await runStage(ui, 'Searching scholarly sources and Lean projects…', () =>
       noveltyLookups(
         lookupContext,
         (ref, limit, current) => readArtifactBytes(service, receipt, ref, limit, current),
         signal,
-        undefined,
-        selection.doi
+        lookupReader,
+        selection.doi,
+        // go-v2.68 (Batch F): what an earlier check of this attempt could not read is looked up first (latest first).
+        attempt.noveltyCheck
+          .toReversed()
+          .flatMap((check) =>
+            check.providers.flatMap(({ delivery }) =>
+              delivery.output ? unreadAddresses(delivery.output, noveltyDeliverySourceKeys(check.input.problem)) : []
+            )
+          )
       )
     );
     const startBody = {
@@ -639,7 +659,8 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
           task,
           current.executions[index]!.id,
           current.originalSourceKeys ?? [],
-          options
+          options,
+          lookupReader
         );
         await journal.retain(current, delivery);
         if (delivery.failure === 'refusal')

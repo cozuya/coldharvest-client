@@ -41,6 +41,8 @@ import {
 } from '../src/launch/novelty-source.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
 import { fixtureId, fixtureTime, outputFixtures, profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
+import { checkUnreadSources } from '../src/launch/novelty-unread.ts';
+import { LookupUnavailable } from '../src/launch/novelty-http.ts';
 import { TransportError, type HttpClient } from '../src/http.ts';
 import { verificationHintSelector } from '../src/launch/verification-selector.ts';
 import {
@@ -2859,6 +2861,65 @@ test("the owner's CH-1 run: a partial result's novelty check ends with the run t
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',
   });
+});
+
+// go-v2.68 (Batch F): a record that no longer exists, or an address that is no source, settles nothing. Once the
+// client has looked at them again, the check is the plain clear card, and the withdrawn record is named.
+test('go-v2.68 (Batch F): a withdrawn record and a search address leave the check complete', async () => {
+  const check = makeCheck(makeAttempt(1, 40), 70, fixtureTime);
+  const output = check.providers[0]!.delivery.output!;
+  output.verdict = 'no_prior_found';
+  output.sources = [
+    {
+      url: 'https://example.org/survey',
+      title: 'A survey read in full',
+      authors: null,
+      year: null,
+      relation: 'related',
+      evidenceKind: 'context',
+      evidence: 'Background only.',
+      access: 'full_text',
+    },
+    {
+      url: 'https://zenodo.org/records/9100001',
+      title: 'A deleted preprint',
+      authors: null,
+      year: null,
+      relation: 'same_result',
+      evidenceKind: 'proof',
+      evidence: 'The record did not open.',
+      access: 'blocked',
+    },
+  ];
+  output.coverage = [
+    { url: 'https://api.semanticscholar.org/', kind: 'unavailable', material: true, detail: 'The API refused.' },
+  ];
+  const before = noveltyCard(
+    { ...noveltyCheckSchema.parse(check), verdict: 'no_prior_found' as const },
+    { time: null, report: null }
+  );
+  assert.equal(before.title, 'Search incomplete');
+  const checked = await checkUnreadSources(output, {
+    read: async (url) => {
+      // DataCite holds no record here; the page answers 410.
+      if (url.hostname === 'api.datacite.org') throw new LookupUnavailable('HTTP 404.', 404, null, url.hostname);
+      assert.equal(url.href, 'https://zenodo.org/records/9100001');
+      return { status: 410, url, headers: {}, body: Buffer.from('Gone') };
+    },
+    signal: new AbortController().signal,
+    crawlDelays: new Map(),
+  });
+  check.providers[0]!.delivery.output = checked.output;
+  const card = noveltyCard(
+    { ...noveltyCheckSchema.parse(check), verdict: 'no_prior_found' as const },
+    { time: null, report: null }
+  );
+  assert.equal(card.title, 'No earlier record found');
+  assert.ok(!card.rows.some((row) => typeof row === 'string' && row.startsWith("Couldn't read a source")));
+  assert.ok(
+    card.rows.includes('- A deleted preprint (withdrawn: no longer exists). https://zenodo.org/records/9100001')
+  );
+  assert.ok(card.rows.includes("Couldn't check: The API refused."));
 });
 
 // go-v2.66 (Batch D3): nothing was found, but a source that may settle the claim could not be read. The
