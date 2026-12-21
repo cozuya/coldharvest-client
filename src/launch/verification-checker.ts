@@ -16,6 +16,7 @@ import {
   verifyDeclarationSchema,
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
+import { leanWarnings, refusedStatementWarnings, type LeanWarning } from './verification-main-file.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import { definitionDrift, driftCause, driftHead } from './verification-drift.ts';
 import {
@@ -92,6 +93,29 @@ export class VerificationDraftError extends Error {
     super(message);
     this.commands = commands;
     this.retryable = retryable;
+  }
+}
+
+/**
+ * CH-125753: the statement's draft build passed (it allows warnings), but Lean warned in the statement's own file
+ * where the final `--wfail` proof build refuses it. `warnings` are those, positioned in the built file. The message
+ * names no compiler text.
+ */
+export class VerificationWarningsError extends VerificationDraftError {
+  readonly warnings: readonly LeanWarning[];
+  constructor(warnings: readonly LeanWarning[], commands: VerificationCommandRun[]) {
+    const first = warnings[0]!;
+    super(
+      'Lean reported ' +
+        (warnings.length === 1 ? 'a warning' : warnings.length + ' warnings') +
+        ' in the statement file (the first at ' +
+        first.file +
+        ':' +
+        first.line +
+        '), and the final proof build refuses every warning.',
+      commands
+    );
+    this.warnings = warnings;
   }
 }
 
@@ -193,6 +217,12 @@ type CheckOptions = {
   suppliedSource?: boolean;
   /** Before paying for a review or a proof of a generated statement. */
   checkDraftRestatement?: boolean;
+  /**
+   * CH-125753: refuse the warnings in the statement's own file that a final `--wfail` build would refuse (the draft
+   * build allows them): every one but the main theorem's placeholder (`draft`), or, for a statement a formalizer did
+   * not write or one already approved, those outside the tactic proofs a proof round may still change (`approved`).
+   */
+  statementWarnings?: 'draft' | 'approved';
 };
 
 const draftRestatement = z.strictObject({
@@ -763,6 +793,17 @@ export async function withVerificationDraft<T>(
         'The Lean build produced compiled files for modules outside the staged project.',
         [build]
       );
+    // CH-125753: these exact bytes are what is reviewed and frozen, and every proof round starts from them.
+    if (options.statementWarnings) {
+      const refused = refusedStatementWarnings(
+        source.bytes.toString('utf8'),
+        source.relativePath,
+        declaration,
+        leanWarnings(build.stdout + '\n' + build.stderr),
+        options.statementWarnings === 'approved'
+      );
+      if (refused.length) throw new VerificationWarningsError(refused, [build]);
+    }
     const qualifiedRefusals = new Map<boolean, Inspection>();
     const observe = async (format: VerificationDisplayFormat, historicalLayout: boolean, displayOnly: boolean) => {
       const inspection = await inspect(

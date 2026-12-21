@@ -104,6 +104,7 @@ import {
   verificationAuditFormat,
   freezeVerificationType,
   withVerificationDraft,
+  VerificationWarningsError,
   VerificationDisplayLimitError,
   VerificationDraftError,
 } from './verification-checker.ts';
@@ -131,7 +132,7 @@ import {
   earlierProblemChecks,
   writeVerificationSource,
 } from './verification-inputs.ts';
-import { moduleConversion } from './verification-main-file.ts';
+import { moduleConversion, proofMainSource, statementWarningLines } from './verification-main-file.ts';
 import {
   readVerificationJson,
   dispatchedProofs,
@@ -3366,6 +3367,19 @@ async function prepareStatement(
   const unshownCharacters = 'The complete Lean type contains characters a terminal cannot show verbatim.';
   let stopCause: string | undefined;
   let stopCommands: VerificationDraftError['commands'] = [];
+  // CH-125753: a new statement that warns where the final proof build refuses it is not sent for review. A statement
+  // taken from existing Lean leaves its tactic proofs' warnings to the proof rounds; one with a legacy header is
+  // checked in the module form every round uses, before the first. A saved checkpoint is reproduced as it was frozen:
+  // its approval is rechecked before any proof round.
+  const existingText = origin.kind === 'written' ? '' : proposal.bytes.toString('utf8');
+  const statementWarnings =
+    supplied || oldCheckpoint
+      ? undefined
+      : origin.kind === 'written'
+        ? ('draft' as const)
+        : proofMainSource(existingText) === existingText
+          ? ('approved' as const)
+          : undefined;
   try {
     // #192 W8b: a new supplied check keeps the statement its local check froze from these exact bytes; a resumed one
     // freezes it again, under the final check's source audit.
@@ -3387,6 +3401,7 @@ async function prepareStatement(
               ),
               suppliedSource: !!supplied,
               checkDraftRestatement: origin.kind === 'written',
+              ...(statementWarnings && { statementWarnings }),
             },
             proposal.declaration,
             relativePath,
@@ -3458,6 +3473,20 @@ async function prepareStatement(
     observation = observed;
   } catch (error) {
     if (error instanceof VerificationDraftError) {
+      if (error instanceof VerificationWarningsError && !signal.aborted) {
+        await ui.line('Lean warnings in the statement that the final proof build refuses:');
+        for (const line of statementWarningLines(error.warnings)) await ui.line(line);
+        await ui.line('The statement was not sent for review or proof.');
+        // A drafted statement can be drafted again; a statement taken from existing Lean is fixed at its source.
+        if (origin.kind === 'written')
+          await ui.line(
+            'Run ' +
+              commandName +
+              ' verify ' +
+              ((await options.attemptSelector?.()) ?? chosen.attempt.attemptId) +
+              ' to draft a new statement.'
+          );
+      }
       if (error.commands.length) {
         const name = 'statement-diagnostics-' + randomUUID() + '.json';
         await retainVerificationJson(directory, name, error.commands);

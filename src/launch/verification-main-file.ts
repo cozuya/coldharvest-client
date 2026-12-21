@@ -11,6 +11,7 @@
 // cannot change one), and the tactic proofs (`by` blocks) inside definitions may change to fix a warning. The final
 // check compares the elaborated tables exactly, so such a fix must leave them as approved.
 import { auditVerificationSource } from './verification-snapshot.ts';
+import { sanitizeTerminalText } from '../text.ts';
 
 /** The approved main file, cut where the formalizer may write. */
 type Layout = {
@@ -150,26 +151,87 @@ export function moduleSourcePosition(
   };
 }
 
-function layout(source: string, declaration: string): Layout | null {
-  const code = codeOf(source);
-  if (code === null) return null;
+/** The main theorem in the code (comments blanked): its command (from its line's start) and its one `sorry`. */
+function mainTheorem(code: string, declaration: string): { main: RegExpExecArray; sorry: number } | null {
   const sorries = [...code.matchAll(new RegExp(`(?<!${identifierPart}|\\.)sorry(?!${identifierPart})`, 'gu'))];
   if (sorries.length !== 1) return null;
   const sorry = sorries[0]!.index;
-  const { end, commands } = headerEnd(code);
   // The main theorem: the last `theorem` or `lemma` command before the `sorry` whose name ends the declaration's
   // name.
-  const theorems = [
-    ...code
-      .slice(0, sorry)
-      .matchAll(
-        /^[ \t]*(?:@\[[^\]\n]*\][ \t\n]*)?(?:(?:public|private|protected|noncomputable)[ \t]+)*(?:theorem|lemma)[ \t\n]+([^\s:({[]+)/gmu
-      ),
-  ];
-  const main = theorems.at(-1);
-  // A universe suffix (`t.{u}`) is not part of the name.
-  const name = main?.[1]?.replace(/\.$/u, '').replace(/«|»/gu, '');
-  if (!main || !name || !(declaration === name || declaration.endsWith('.' + name)) || main.index < end) return null;
+  const main = [...code.slice(0, sorry).matchAll(theoremCommand)].at(-1);
+  return main && names(main, declaration) ? { main, sorry } : null;
+}
+
+const theoremCommand =
+  /^[ \t]*(?:@\[[^\]\n]*\][ \t\n]*)?(?:(?:public|private|protected|noncomputable)[ \t]+)*(?:theorem|lemma)[ \t\n]+([^\s:({[]+)/gmu;
+/** Whether a `theorem` command's name ends the declaration's name. A universe suffix (`t.{u}`) is not part of it. */
+function names(command: RegExpExecArray, declaration: string) {
+  const name = command[1]?.replace(/\.$/u, '').replace(/«|»/gu, '');
+  return !!name && (declaration === name || declaration.endsWith('.' + name));
+}
+
+/** A line that starts a declaration-level command, at any indentation. */
+const commandLine = new RegExp(
+  '^[ \\t]*(?:@\\[|(?:(?:public|private|protected|noncomputable|partial|unsafe|nonrec)[ \\t]+)*' +
+    '(?:theorem|lemma|def|abbrev|instance|example|structure|class|inductive|opaque|axiom|namespace|section|end|' +
+    'universe|variable|attribute|mutual)(?!' +
+    identifierPart +
+    '|\\.))',
+  'u'
+);
+
+const theoremAtStart = new RegExp(theoremCommand.source, 'u');
+
+/** The namespace a command at `offset` is in, from the `namespace`, `section` and `end` lines before it. */
+function namespaceAt(code: string, offset: number): string {
+  const scopes: { namespace: string | null }[] = [];
+  for (const line of code.slice(0, offset).split('\n')) {
+    const opened = /^[ \t]*(namespace|section)(?:[ \t]+([^\s]+))?[ \t]*$/u.exec(line);
+    if (opened) scopes.push({ namespace: opened[1] === 'namespace' ? (opened[2] ?? '') : null });
+    else if (/^[ \t]*end(?:[ \t]+[^\s]+)?[ \t]*$/u.test(line)) scopes.pop();
+  }
+  return scopes.flatMap(({ namespace }) => (namespace ? [namespace] : [])).join('.');
+}
+
+/**
+ * CH-125753: the commands that may be the main theorem, however many `sorry`s the file has: the `theorem` or `lemma`
+ * commands whose namespace-qualified name is the declaration, or else each whose name ends it. Each runs from its
+ * line's start to the next line indented no deeper (a sibling) or starting another declaration, and at least through
+ * the theorem's `sorry` when it has the file's only one.
+ */
+function theoremSpans(code: string, declaration: string): { start: number; end: number }[] {
+  const only = mainTheorem(code, declaration);
+  const candidates = [...code.matchAll(theoremCommand)].filter((command) => names(command, declaration));
+  const qualified = (command: RegExpExecArray) => {
+    const name = command[1]!.replace(/\.$/u, '').replace(/«|»/gu, '');
+    const namespace = namespaceAt(code, command.index);
+    return namespace ? namespace + '.' + name : name;
+  };
+  const exact = candidates.filter((command) => qualified(command) === declaration);
+  return (exact.length ? exact : candidates).map((command) => {
+    const indent = /^[ \t]*/u.exec(command[0])![0].length;
+    const [first, ...rest] = code.slice(command.index + command[0].length).split('\n');
+    let at = command.index + command[0].length + first!.length + 1;
+    let end = code.length;
+    for (const line of rest) {
+      if (line.trim() && (/^[ \t]*/u.exec(line)![0].length <= indent || commandLine.test(line))) {
+        end = at;
+        break;
+      }
+      at += line.length + 1;
+    }
+    if (only?.main.index === command.index) end = Math.max(end, only.sorry + 'sorry'.length);
+    return { start: command.index, end };
+  });
+}
+
+function layout(source: string, declaration: string): Layout | null {
+  const code = codeOf(source);
+  if (code === null) return null;
+  const found = mainTheorem(code, declaration);
+  const { end, commands } = headerEnd(code);
+  if (!found || found.main.index < end) return null;
+  const { main, sorry } = found;
   // The theorem's block starts on the line after the last code before it, so its doc comment belongs to it.
   const before = code.slice(0, main.index).trimEnd();
   const newline = before.length <= end ? end - 1 : code.indexOf('\n', before.length);
@@ -302,4 +364,142 @@ export function approvedMainFindings(
   if (!submitted.trimEnd().endsWith(expected.tail))
     say('the text after the main theorem’s proof differs from the approved file’s ending. Keep it verbatim.');
   return findings;
+}
+
+/** CH-125753: a warning Lean printed at a position in a project file (a Lake path's leading `./` removed). */
+export type LeanWarning = { file: string; line: number; column: number; message: string };
+
+/**
+ * CH-125753: the positioned warnings in a build's output, once each, the message on one line and at most 512
+ * characters. Lake interleaves them with its progress lines; a linter's note continues its warning.
+ */
+export function leanWarnings(output: string): LeanWarning[] {
+  const found = new Map<string, LeanWarning>();
+  for (const block of output.split(
+    /\r?\n(?=(?:error|warning|trace|info):|[✖✔⚠]|Some required targets|Build completed)/u
+  )) {
+    const match = /^warning: (?:\.\/)*([^:\r\n]+):(\d+):(\d+): ([\s\S]*)$/u.exec(block.trimEnd());
+    if (!match) continue;
+    const warning = {
+      file: match[1]!,
+      line: Number(match[2]),
+      column: Number(match[3]),
+      message: match[4]!
+        .replace(/\p{Cc}+/gu, ' ')
+        .replace(/ {2,}/gu, ' ')
+        .trim()
+        .slice(0, 512),
+    };
+    found.set(canonicalWarning(warning), warning);
+  }
+  return [...found.values()];
+}
+const canonicalWarning = ({ file, line, column, message }: LeanWarning) => [file, line, column, message].join(':');
+
+/** Where Lean's line (from 1) and column (code points, from 0) is in the source; null past a line's end. */
+function sourceOffset(source: string, line: number, column: number): number | null {
+  let at = 0;
+  for (let n = 1; n < line; n++) {
+    const next = source.indexOf('\n', at);
+    if (next < 0) return null;
+    at = next + 1;
+  }
+  for (let left = column; left > 0; left--) {
+    if (at >= source.length || source[at] === '\n') return null;
+    at += source.codePointAt(at)! > 0xffff ? 2 : 1;
+  }
+  return at;
+}
+
+/**
+ * Whether an offset is inside a tactic proof (a `by` and the more deeply indented lines after it) before the main
+ * theorem: what `approvedMainFindings` lets a proof round change to fix a warning there.
+ */
+function inTacticProof(code: string, offset: number, theoremStart: number): boolean {
+  if (offset >= theoremStart) return false;
+  let lineStart = 0;
+  let proofIndent: number | null = null;
+  for (const line of code.slice(0, theoremStart).split('\n')) {
+    const lineEnd = lineStart + line.length;
+    const here = offset >= lineStart && offset <= lineEnd;
+    const indent = /^[ \t]*/u.exec(line)![0].length;
+    if (proofIndent !== null && (!line.trim() || indent > proofIndent)) {
+      if (here) return true;
+    } else {
+      proofIndent = null;
+      const by = byToken.exec(line);
+      if (by) {
+        if (here && offset >= lineStart + by.index) return true;
+        proofIndent = indent;
+      }
+    }
+    lineStart = lineEnd + 1;
+  }
+  return false;
+}
+
+/**
+ * Whether a warning before the main theorem is one a proof round may fix: inside a tactic proof, or anywhere in a
+ * `theorem` or `lemma` with a tactic proof, whose proof may change to use a binder (an unused hypothesis).
+ */
+function leftToProofRounds(code: string, offset: number, theoremStart: number): boolean {
+  if (offset >= theoremStart) return false;
+  if (inTacticProof(code, offset, theoremStart)) return true;
+  let start = 0;
+  let end = theoremStart;
+  let lineStart = 0;
+  for (const line of code.slice(0, theoremStart).split('\n')) {
+    const boundary = commandLine.test(line) || /^\S/u.test(line);
+    if (boundary && lineStart <= offset) start = lineStart;
+    else if (boundary && lineStart > offset) {
+      end = lineStart;
+      break;
+    }
+    lineStart += line.length + 1;
+  }
+  const command = code.slice(start, end);
+  return theoremAtStart.test(command.replace(/^\s*/u, '')) && byToken.test(command);
+}
+
+/**
+ * CH-125753: the warnings in a statement's own file that its final `--wfail` proof build would refuse. The main
+ * theorem's placeholder (``declaration uses `sorry` `` inside its command) is expected; every other warning counts, on
+ * that theorem or elsewhere, another declaration's `sorry` included. Where no theorem of the declaration's name is
+ * found, a placeholder cannot be told from another and none counts. For a statement already approved (`approved`), a
+ * warning before the main theorem that a proof round may fix (`leftToProofRounds`) is left to the rounds; nothing
+ * else can change. An approved file the source guard cannot lay out (`approvedMainFindings` is null)
+ * has no guarded text, so none of its warnings is refused.
+ */
+export function refusedStatementWarnings(
+  source: string,
+  relativePath: string,
+  declaration: string,
+  warnings: readonly LeanWarning[],
+  approved = false
+): LeanWarning[] {
+  const code = codeOf(source);
+  // The guard's own main theorem: a proof round may change text only where the guard lets it.
+  const guarded = approved && code !== null && layout(source, declaration) ? mainTheorem(code, declaration) : null;
+  if (approved && !guarded) return [];
+  const spans = code === null ? [] : theoremSpans(code, declaration);
+  return warnings.filter((warning) => {
+    // Lake names a project file relative to the package; an absolute name is the same file only if it ends there.
+    if (warning.file !== relativePath && !(warning.file.startsWith('/') && warning.file.endsWith('/' + relativePath)))
+      return false;
+    const offset = sourceOffset(source, warning.line, warning.column);
+    // The pinned Lean quotes the sorry it found (`sorry`); older ones quoted it as 'sorry'.
+    if (/^declaration uses [`']sorry/u.test(warning.message))
+      return spans.length > 0 && (offset === null || !spans.some(({ start, end }) => offset >= start && offset < end));
+    return !guarded || offset === null || !leftToProofRounds(code!, offset, guarded.main.index);
+  });
+}
+
+/** CH-125753: the refused warnings as the terminal shows them: position and message, at most six. */
+export function statementWarningLines(warnings: readonly LeanWarning[]): string[] {
+  const shown = warnings
+    .slice(0, 6)
+    .map(({ file, line, column, message }) =>
+      sanitizeTerminalText('  ' + file + ':' + line + ':' + column + ': ' + message, { maxLength: 240 })
+    );
+  return warnings.length > 6 ? [...shown, '  … and ' + (warnings.length - 6) + ' more'] : shown;
 }

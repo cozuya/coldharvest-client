@@ -688,7 +688,12 @@ test('V3: a saved failed derivation stops the check before any proof round; a sa
     assert.equal(error.message, moduleStatementStop('The proposed Lean statement did not elaborate.'));
     return true;
   });
-  await save({ ...key, outcome: 'equal', typeRepresentationSha256: verificationSha256(approvedTable) });
+  await save({
+    ...key,
+    outcome: 'equal',
+    typeRepresentationSha256: verificationSha256(approvedTable),
+    warnings: 'statement-warnings-v1',
+  });
   assert.equal(await derive(), null);
   // Names in a drift cause are shown as plain text.
   const odd = table(JSON.parse(approvedTable).nodes, [
@@ -736,9 +741,19 @@ test('CH-186214: a prepared statement requires an exact recheck tied to the same
   });
   // Even a previously allowed auxiliary-proof-only change cannot stand in for exact re-elaboration.
   assert.equal(await readModuleStatement(root, bound as never), null);
-  const equal = { outcome: 'equal', typeRepresentationSha256: approval.frozen.typeRepresentationSha256 };
+  const equal = {
+    outcome: 'equal',
+    typeRepresentationSha256: approval.frozen.typeRepresentationSha256,
+    warnings: 'statement-warnings-v1',
+  };
   await save(equal);
   assert.equal(await derive(), null);
+  // CH-125753: an equality saved before the build's warnings were checked is rechecked before the next round. Work
+  // already returned is still judged against it as it is.
+  const { warnings: _unchecked, ...before } = equal;
+  await save(before);
+  await assert.rejects(derive(), /retained approved project differs/);
+  assert.equal(await deriveModuleStatement(root, bound as never, null as never, t.signal, false), null);
   for (const mismatch of [
     { draftPreparation: { ...approval.draftPreparation, submittedSourceSha256: '0'.repeat(64) } },
     { frozen: { ...approval.frozen, typeSha256: '0'.repeat(64) } },

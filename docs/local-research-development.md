@@ -1024,6 +1024,29 @@ The client preserves it and checks the exact module again before any new dispatc
 request whose provider never started. A confirmed obstruction ends the check as incomplete with the
 earlier receipts intact.
 
+The statement's draft build allows warnings; every final proof build refuses them (CH-125753). Since no round
+may change a definition, a warning in the statement's own file can only be fixed before approval. The one
+expected warning is the main theorem's ``declaration uses `sorry` ``; any other `sorry`, and any other warning
+on the main theorem, counts. The main theorem is the one whose namespace-qualified name is checked, up to the next
+declaration. Where no theorem of the checked name is found (for example after `set_option … in`
+on the same line), no `sorry` warning counts. Lean's unused-variable linter skips a command that holds `sorry`,
+so a hypothesis only the proof uses is the proof rounds' to fix. `check_statement` reports each counted warning
+as a diagnostic at its position in the file the drafter wrote (at most six, within the same four calls). The
+independent check before review refuses a new draft whose prepared module warns: the terminal lists the warnings
+(at most six), the check fails with only its statement phase paid, nothing is sent for review or proof, and the
+next `verify` drafts a new statement. A statement taken from existing Lean in module form is held to the rule
+the source guard allows: a warning a proof round may fix (inside a tactic proof, or anywhere in an earlier
+theorem with a tactic proof, such as an unused hypothesis) is left to the rounds, and a file the guard cannot lay
+out (one that is already proved) is not refused. One with a legacy header is checked in
+module form before its first proof round instead. The re-elaboration before the next proof round of an approved
+check applies the same rule. An outcome saved before warnings were checked (`module-statement.json` without
+`warnings`) is checked again before new work, and a pass records the check; work already returned is judged
+against the saved table as before. A counted warning ends the check as incomplete with its receipts and spend
+intact; the terminal lists the warnings and the command that starts a new check. Neither the approval nor an
+earlier outcome is changed, and the ended approval is not offered for reuse. Not checked here: warnings in other
+project files, a checkpoint frozen by an earlier client, and an earlier approval from existing Lean already in
+module form, which is not re-elaborated before its rounds.
+
 The formalizer may make only the following changes to the approved main file.
 
 - Add import lines after the header.

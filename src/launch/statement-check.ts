@@ -16,6 +16,7 @@ import { normalizeOutput } from './output.ts';
 import {
   VerificationDisplayLimitError,
   VerificationDraftError,
+  VerificationWarningsError,
   withVerificationDraft,
 } from './verification-checker.ts';
 import { generatedStatementProposal, stageVerificationStatement } from './verification-inputs.ts';
@@ -28,7 +29,7 @@ import { z } from 'zod';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
 export const statementCheckInstructions =
-  'Once your complete statement draft is ready with sorry for its proof, call check_statement before submitting. It runs the pinned local Lean build. Fix any diagnostics and check the corrected draft. You have at most four calls in this execution, including failed calls. Do not use them to explore. Submit the exact final draft through submit. If submit reports that Lean elaborated the draft but its full type cannot be displayed, follow the diagnostic and submit one repaired draft in this execution.';
+  'Once your complete statement draft is ready with sorry for its proof, call check_statement before submitting. It runs the pinned local Lean build. Fix any diagnostics and check the corrected draft. Lean warnings are diagnostics too, except that the main theorem uses sorry: the final proof build refuses every warning, and no definition can change after approval. You have at most four calls in this execution, including failed calls. Do not use them to explore. Submit the exact final draft through submit. If submit reports that Lean elaborated the draft but its full type cannot be displayed, follow the diagnostic and submit one repaired draft in this execution.';
 type Context = {
   toolchain: VerificationToolchain;
   deadlineMs: number;
@@ -111,12 +112,22 @@ async function reserveCall(directory: string) {
   return false;
 }
 
-function diagnostics(
+export function statementCheckDiagnostics(
   error: VerificationDraftError,
   files: Set<string>,
   // #179 (B2 panel): the drafter's file is checked in module form; its positions are given in the file it wrote.
-  position: (file: string, line: number, column: number | null) => { line: number; column: number | null }
+  position: (file: string, line: number, column: number | null) => { line: number; column: number | null },
+  // CH-125753: staging may give the drafter's module another name; diagnostics name the file it wrote.
+  named: (file: string) => string = (file) => file
 ): Diagnostic[] {
+  // CH-125753: each refused warning at its position, at most six, as an error would be.
+  if (error instanceof VerificationWarningsError)
+    return error.warnings.slice(0, 6).map(({ file, line, column, message }) => ({
+      file: named(file),
+      ...(files.has(file) ? position(file, line, column) : { line, column }),
+      message:
+        ('warning: ' + message).slice(0, 440) + ' The final proof build refuses every warning: fix it in the draft.',
+    }));
   const found: Diagnostic[] = [];
   for (const run of error.commands) {
     // Lake interleaves compiler diagnostics and build progress. Lean type errors include
@@ -129,7 +140,7 @@ function diagnostics(
       if (!match) continue;
       if (!files.has(match[1]!)) continue;
       found.push({
-        file: match[1]!,
+        file: named(match[1]!),
         ...position(match[1]!, Number(match[2]), Number(match[3])),
         message: match[4]!.slice(0, 512).replace(/\p{Cc}/gu, ' '),
       });
@@ -160,7 +171,8 @@ async function displayVerdictFile(context: string, draft: Draft) {
   const driver = await fs.readFile(new URL('./verification-audit.lean', import.meta.url));
   const key = verificationSha256(
     canonicalTransportJson({
-      version: 2,
+      // CH-125753: version 3 passes refuse warnings too.
+      version: 3,
       converter: moduleConversion,
       context: verificationSha256(context),
       driver: verificationSha256(driver),
@@ -314,6 +326,9 @@ async function buildStatement(
           macBinding,
           macRecoveryRoot: directory,
           checkDraftRestatement: advisory && inspectDisplay,
+          // CH-125753: the formalizer's own checks report warnings; the submission's acceptance stays as it was, and
+          // the controller's independent check refuses them before anything is paid for.
+          ...(advisory && { statementWarnings: 'draft' as const }),
           ...(inspectDisplay && { citedBinders: draft.scope?.hypotheses.map((item) => item.binders) }),
         },
         draft.declaration,
@@ -356,8 +371,12 @@ async function buildStatement(
       }
       if (signal.aborted) return [notice('The statement check was interrupted or timed out.')];
       if (error instanceof VerificationDraftError)
-        return diagnostics(error, new Set(staged.sources.map((s) => s.relativePath)), (file, line, column) =>
-          file === draft.relativePath ? moduleSourcePosition(draft.source, line, column) : { line, column }
+        return statementCheckDiagnostics(
+          error,
+          new Set(staged.sources.map((s) => s.relativePath)),
+          (file, line, column) =>
+            file === staged.relativePath ? moduleSourcePosition(draft.source, line, column) : { line, column },
+          (file) => (file === staged.relativePath ? draft.relativePath : file)
         );
       throw error;
     }

@@ -42,6 +42,7 @@ import {
   rejectedVerificationSourceInventory,
   freezeVerificationType,
   VerificationDraftError,
+  VerificationWarningsError,
   VerificationRestatementUnchecked,
   refusedOnlyForModuleForm,
   refusedByEarlierTypeMatch,
@@ -65,7 +66,14 @@ import {
 import { writeVerificationSource } from './verification-inputs.ts';
 import { backTranslationReceipts } from './verification-backtranslation.ts';
 import { verificationStatementStands } from './verification-fidelity.ts';
-import { approvedMainFindings, moduleConversion, proofMainSource } from './verification-main-file.ts';
+import {
+  approvedMainFindings,
+  moduleConversion,
+  moduleSourcePosition,
+  proofMainSource,
+  statementWarningLines,
+  type LeanWarning,
+} from './verification-main-file.ts';
 import { auxiliaryProofDifference, definitionDrift } from './verification-drift.ts';
 import {
   readVerificationJson,
@@ -438,7 +446,10 @@ const moduleKey = {
   approvalSha256: hash.optional(),
   // A preflight over the same generated project, including its cited binder groups.
   restatementCheckSha256: hash.optional(),
+  // CH-125753: the build's warnings were checked too. An outcome saved without it is rechecked once before a round.
+  warnings: z.literal('statement-warnings-v1').optional(),
 };
+const statementWarningCheck = 'statement-warnings-v1' as const;
 const moduleStatementSchema = z.discriminatedUnion('outcome', [
   // The converted statement elaborates to the frozen table itself: the frozen digest is the only reference.
   z.strictObject({ ...moduleKey, outcome: z.literal('equal'), typeRepresentationSha256: z.string() }),
@@ -466,11 +477,37 @@ export class ModuleStatementFailure extends VerificationProofSetupError {
   readonly permanent: boolean;
   /** CH-55532: the private fixed-text record of why its Lean commands stopped, when one was kept. */
   readonly diagnostics: string | null;
-  constructor(cause: string, permanent: boolean, diagnostics: string | null = null, retry = !permanent) {
+  /** CH-125753: the approved statement's warnings no proof round may fix, shown in the terminal only. */
+  readonly warnings: readonly LeanWarning[];
+  constructor(
+    cause: string,
+    permanent: boolean,
+    diagnostics: string | null = null,
+    retry = !permanent,
+    warnings: readonly LeanWarning[] = []
+  ) {
     super(moduleStatementStop(cause, retry));
     this.permanent = permanent;
     this.diagnostics = diagnostics;
+    this.warnings = warnings;
   }
+}
+
+/**
+ * CH-125753: an approved statement that warns where no proof round may change it ends its check before another round:
+ * the warnings, and how to start a new check (the ended one's approval is never reused).
+ */
+async function reportApprovalWarnings(options: ProofOptions, failure: ModuleStatementFailure) {
+  if (!failure.warnings.length) return;
+  await options.ui.line('Lean warnings in the approved statement that every final proof build refuses:');
+  for (const line of statementWarningLines(failure.warnings)) await options.ui.line(line);
+  await options.ui.line(
+    'No further proof round is sent. Run ' +
+      (options.commandName ?? 'coldharvest') +
+      ' verify ' +
+      ((await options.attemptSelector?.()) ?? options.context.attempt.attemptId) +
+      ' to start a new check; it does not reuse this approval.'
+  );
 }
 
 /**
@@ -662,14 +699,19 @@ export async function deriveModuleStatement(
   const priorTable = saved?.outcome === 'derived' ? await readModuleStatement(directory, approval) : null;
   const confirmed = saved?.outcome === 'equal' || !!priorTable;
   const restatementCheckSha256 = checkRestatement ? restatementCheckHash(approval) : undefined;
+  // CH-125753: nor about warnings a final build refuses, for an outcome saved before they were checked. Only new work
+  // needs that check; work already returned is judged against the table it was sent with.
+  const warningsChecked = !beforeDispatch || saved?.warnings === statementWarningCheck;
   // A historical equality receipt is valid evidence for its paid rounds. It says nothing
   // about a project inductive. Inspect that exact project before sending any new work.
-  if (confirmed && (!checkRestatement || saved?.restatementCheckSha256 === restatementCheckSha256)) return priorTable;
+  if (confirmed && warningsChecked && (!checkRestatement || saved?.restatementCheckSha256 === restatementCheckSha256))
+    return priorTable;
   // A saved outcome that no longer holds (another key, an unconfirmed table) is a cache entry: derived again.
   if (!confirmed) await fs.rm(path.join(directory, moduleStatementFile), { force: true });
   const bytes = Buffer.from(converted);
   const key = {
     converter: moduleConversion,
+    ...(beforeDispatch && { warnings: statementWarningCheck }),
     ...(restatementCheckSha256 && { restatementCheckSha256 }),
     ...(approval.draftPreparation && { approvalSha256: recheckHash(approval) }),
     approvedSourceSha256: approval.statement.source.sha256,
@@ -683,11 +725,12 @@ export async function deriveModuleStatement(
     cause: string,
     permanent: boolean,
     diagnostics: string | null = null,
-    retry = !permanent
+    retry = !permanent,
+    warnings: readonly LeanWarning[] = []
   ): Promise<never> => {
     if (permanent && !confirmed)
       await retainVerificationJson(directory, moduleStatementFile, { ...key, outcome: 'failed', cause });
-    throw new ModuleStatementFailure(cause, permanent, diagnostics, retry);
+    throw new ModuleStatementFailure(cause, permanent, diagnostics, retry, warnings);
   };
   const approved = await captureVerificationSources(
     path.join(directory, approval.projectDirectory ?? 'statement-project')
@@ -714,6 +757,8 @@ export async function deriveModuleStatement(
         signal,
         citedBinders: approval.statement.scope?.hypotheses.map((item) => item.binders),
         checkDraftRestatement: checkRestatement,
+        // CH-125753: a warning no proof round may change fails every final `--wfail` build.
+        ...(beforeDispatch && { statementWarnings: 'approved' as const }),
       },
       approval.frozen.declaration,
       approval.statement.relativePath,
@@ -723,6 +768,19 @@ export async function deriveModuleStatement(
   })().catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
   if (!macBinding.unconfirmed) await fs.rm(root, { recursive: true, force: true });
   signal.throwIfAborted();
+  // CH-125753: Lean's own verdict on these bytes: no round can pass, so the check ends and a new statement is needed.
+  if (observed instanceof VerificationWarningsError && !macBinding.unconfirmed) {
+    const approvedText = source.toString('utf8');
+    const shown = new VerificationWarningsError(
+      observed.warnings.map((warning) => {
+        if (unchanged || warning.file !== approval.statement.relativePath) return warning;
+        const { line, column } = moduleSourcePosition(approvedText, warning.line, warning.column);
+        return { ...warning, line, column: column ?? 0 };
+      }),
+      observed.commands
+    );
+    return fail(shown.message + ' ' + approvalNeedsRedraft, true, null, false, shown.warnings);
+  }
   if (observed instanceof Error) {
     const permanent = leanDecided(observed) && !macBinding.unconfirmed;
     return fail(
@@ -756,7 +814,15 @@ export async function deriveModuleStatement(
   const obstruction = observed.restatementIssue && observed.restatementIssue + ' ' + approvalNeedsRedraft;
   if (frozen.typeRepresentationSha256 === (priorTable ?? approval.frozen).typeRepresentationSha256) {
     if (obstruction) return fail(obstruction, true);
-    if (confirmed) return priorTable;
+    if (confirmed) {
+      // CH-125753: the saved outcome records the passed warning check (and any restatement check it was built with),
+      // so the next round builds nothing. Its key and table are unchanged.
+      if (!warningsChecked) {
+        await fs.rm(path.join(directory, moduleStatementFile), { force: true });
+        await retainVerificationJson(directory, moduleStatementFile, { ...saved!, ...key });
+      }
+      return priorTable;
+    }
     await retainVerificationJson(directory, moduleStatementFile, {
       ...key,
       outcome: 'equal',
@@ -1125,6 +1191,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       const statement = await derived();
       const next = afterModuleStatement(statement);
       if (next === 'end') {
+        await reportApprovalWarnings(options, statement as ModuleStatementFailure);
         finalCause = (statement as ModuleStatementFailure).message;
         break;
       }
@@ -1253,7 +1320,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
             beforeDispatch: async (preparedDirectory) => {
               // A saved request may predate its provider start. Reconcile paid work first, but require
               // the same exact check if this is actually going to dispatch a prepared draft's proof.
-              if (approval.draftPreparation || approval.statement.origin.kind === 'written') {
+              if (checkBeforeSending) {
                 const recheck = await derived();
                 if (recheck instanceof ModuleStatementFailure) throw recheck;
               }
@@ -1290,6 +1357,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
     });
     if (phase instanceof ModuleStatementFailure) {
       if (!phase.permanent) return reportModuleStatementStop(options, phase);
+      await reportApprovalWarnings(options, phase);
       finalCause = phase.message;
       break;
     }

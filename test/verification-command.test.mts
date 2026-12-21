@@ -7041,6 +7041,215 @@ test('CH-125565: block impossible generated drafts before review and reconcile p
   }
 });
 
+test('CH-125753: a statement whose warnings fail every final build stops before review, or before its next round', {
+  skip: !toolchainRoot,
+  timeout: 5 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => false,
+  });
+  assert.ok(toolchain);
+  // The handoff's synthetic definitions: an unused binder and universes that only occur together, each a warning the
+  // draft build allows and the final `--wfail` proof build refuses. The clean control differs only there.
+  const clean = [
+    'module',
+    '@[expose] public section',
+    'abbrev Arrows (X : Type) := ∀ (_l : X) (r : X), r = r',
+    'abbrev Pair.{v,w} : (let _ := Type v; Type (max (v+1) (w+1))) := Type v × Type w',
+    // Lean's unused-variable linter skips a command with `sorry`: a hypothesis only a proof uses is not refused.
+    'theorem exactClaim (n : Nat) : True := by',
+    '  sorry',
+    '',
+  ].join('\n');
+  const draft = clean.replace('(_l : X)', '(l : X)').replace(' : (let _ := Type v; Type (max (v+1) (w+1)))', '');
+  const control = await fixture(t, { toolchain });
+  control.state.draftedSource = clean;
+  control.options.onFrozenStatement = () => {};
+  assert.equal(await control.run('CH-40', true), EXIT.ok, control.shown.join('\n'));
+  assert.equal(await fs.readFile(path.join(control.state.lastDirectory, 'statement.lean'), 'utf8'), clean);
+  assert.doesNotMatch(control.shown.join('\n'), /Lean warnings/);
+
+  // A new draft that warns: nothing is sent for review, and only its statement phase is paid.
+  const f = await fixture(t, { toolchain });
+  f.state.statementSpend = 125_000;
+  f.state.reviewSpend = 200_000;
+  f.state.draftedSource = draft;
+  f.options.onFrozenStatement = () => assert.fail('A draft that warns must not appear ready for review.');
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  delete f.options.onFrozenStatement;
+  delete f.options.onStatementCheckpoint;
+  assert.deepEqual(f.phases(), ['verify_statement']);
+  const shown = f.shown.join('\n');
+  assert.match(shown, /Lean warnings in the statement that the final proof build refuses:/);
+  assert.match(shown, /Main\.lean:3:\d+: Variable name `l` is not explicitly referenced\./);
+  assert.match(shown, /Main\.lean:4:\d+: `Pair`: universes `v`, `w` only occur together\./);
+  assert.match(
+    shown,
+    /The statement was not sent for review or proof\.\nRun \S+ verify \S+ to draft a new statement\./
+  );
+  const cause = /Lean reported 2 warnings in the statement file \(the first at Main\.lean:3\)/;
+  const failed = f.state.selected.verified![0]!;
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.cause!, cause);
+  assert.doesNotMatch(failed.cause!, /Variable|Pair|`/);
+  assert.equal(failed.spendMicrousd, 125_000);
+  assert.deepEqual(failed.proofExecutions, []);
+  await assert.rejects(f.saved('approval.json'), { code: 'ENOENT' });
+
+  // The same statement approved by a client that did not check warnings (0.1.23): its paid review stands, and the
+  // check ends before another proof round instead of sending one every final build refuses. That client never
+  // refused the draft, so its journal stays unfinished: interrupt this one as its Lean check starts.
+  const h = await fixture(t, { toolchain });
+  h.state.statementSpend = 125_000;
+  h.state.reviewSpend = 200_000;
+  h.state.draftedSource = draft;
+  const interrupt = new AbortController();
+  const ui = h.options.ui;
+  h.options.signal = interrupt.signal;
+  h.options.ui = {
+    ...ui,
+    async line(value) {
+      await ui.line(value);
+      if (value === 'Checking the drafted statement with Lean…') interrupt.abort();
+    },
+  };
+  await h.run('CH-40', true).catch((error) => {
+    if (error.name !== 'AbortError') throw error;
+  });
+  h.options.signal = t.signal;
+  h.options.ui = ui;
+  delete h.options.onFrozenStatement;
+  delete h.options.onStatementCheckpoint;
+  assert.deepEqual(h.phases(), ['verify_statement']);
+  const directory = h.state.lastDirectory;
+  await assert.rejects(fs.access(path.join(directory, 'published.json')), { code: 'ENOENT' });
+  await assert.rejects(fs.access(path.join(directory, 'closed.json')), { code: 'ENOENT' });
+  await fs.writeFile(path.join(directory, 'statement.lean'), draft, { mode: 0o600 });
+  const write = async (name: string, value: unknown) => {
+    const text = canonicalTransportJson(value) + '\n';
+    await fs.writeFile(path.join(directory, name), text, { mode: 0o600 });
+    return text;
+  };
+  const projectDirectory = (await fs.readdir(directory)).find((p) => p.startsWith('statement-project-'))!;
+  const leanPath = path.join(directory, projectDirectory);
+  const { frozen, typeRepresentation } = await freezeVerificationType(
+    { leanPath, scratchRoot: directory, toolchain, signal: t.signal },
+    'exactClaim',
+    'Main.lean'
+  );
+  const { draft: scope } = await h.saved('scope.json');
+  const { capMicrousd } = await h.saved('consent.json');
+  const { declaration, relativePath, typeSha256, elaboratedType } = frozen;
+  const statement = {
+    declaration,
+    relativePath,
+    typeSha256,
+    elaboratedType,
+    origin: { kind: 'written' as const },
+    source: { id: scope.id, sha256: verificationSha256(draft), byteLength: Buffer.byteLength(draft) },
+  };
+  const checkpoint = {
+    projectDirectory,
+    frozen,
+    statement,
+    estimate: null,
+    capMicrousd,
+    toolchain: toolchain.evidence,
+    sources: verificationInventory(await captureVerificationSources(leanPath)),
+    statementExecution: (await h.saved('statement-receipt.json')).receipt,
+  };
+  const old = await write('statement.json', checkpoint);
+  const phase = {
+    directory,
+    evidenceDirectory: directory,
+    checkId: scope.id,
+    contextRef: scope.context,
+    signal: t.signal,
+    executor: h.options.executor,
+    remainingMicrousd: capMicrousd,
+  };
+  const reviewed = await runVerificationPhase(
+    { phase: 'review', context: h.context, statement },
+    h.lanes.review,
+    { typeRepresentation, typeRepresentationFormat: frozen.typeRepresentationFormat },
+    phase
+  );
+  const lanes = backTranslationLanes(h.lanes.review);
+  const translationOptions = { ...phase, targetVersionId: h.context.attempt.problem.targetVersionId };
+  const translated = await runVerificationPhase(
+    {
+      phase: 'backtranslate',
+      typeSha256,
+      elaboratedType,
+      definitions: [
+        { name: 'Arrows', source: 'abbrev Arrows (X : Type) := ∀ (l : X) (r : X), r = r' },
+        { name: 'Pair', source: 'abbrev Pair.{v,w} := Type v × Type w' },
+      ],
+    },
+    lanes.translate,
+    {},
+    translationOptions
+  );
+  const judged = await runVerificationPhase(
+    { phase: 'backjudge', statement, context: h.context, translation: 'Synthetic back-translation of the Lean type.' },
+    lanes.judge,
+    {},
+    translationOptions
+  );
+  const { kind: _kind, catalogClaim: _absent, ...verdict } = (await h.saved('review-receipt.json')).output;
+  const approval = verificationApproval.parse({
+    ...checkpoint,
+    sameProvider: false,
+    review: { ...reviewed.receipt, typeSha256, ...verdict },
+    backTranslation: backTranslationRecord(typeSha256, translated, judged),
+    fidelity: { label: 'matches', unread: [], redraft: null },
+  });
+  const approved = await write('approval.json', approval);
+  // Its recheck before round one passed then, without looking at warnings.
+  const cached = await write('module-statement.json', {
+    converter: 'module-v1',
+    outcome: 'equal',
+    toolchain: toolchain.evidence,
+    approvedSourceSha256: statement.source.sha256,
+    convertedSourceSha256: statement.source.sha256,
+    typeRepresentationSha256: frozen.typeRepresentationSha256,
+  });
+  const before = h.phases();
+  const create = h.options.executor;
+  h.options.executor = (...args) => ({
+    ...create(...args),
+    async dispatchLaunch() {
+      return assert.fail('An approval whose warnings fail every final build must not send a proof.');
+    },
+  });
+  h.shown.length = 0;
+  await h.run('CH-40', true);
+  const ended = h.state.selected.verified![0]!;
+  assert.ok(ended, h.shown.join('\n'));
+  assert.equal(ended.status, 'incomplete');
+  assert.match(ended.cause!, cause);
+  assert.match(ended.cause!, /Start a new statement instead of reusing this approval\./);
+  assert.equal(ended.review?.executionId, reviewed.receipt.executionId);
+  assert.equal(ended.spendMicrousd, 725_000);
+  assert.deepEqual(ended.proofExecutions, []);
+  assert.deepEqual(h.phases(), before);
+  await assert.rejects(fs.access(path.join(directory, 'proof-1/proof-dispatch.json')), { code: 'ENOENT' });
+  const report = h.shown.join('\n');
+  assert.match(report, /Lean warnings in the approved statement that every final proof build refuses:/);
+  assert.match(report, /Main\.lean:3:\d+: Variable name `l` is not explicitly referenced\./);
+  assert.match(report, /No further proof round is sent\. Run \S+ verify \S+ to start a new check; it does not reuse/);
+  // Evidence and receipts are kept as they were, the earlier recheck's receipt included.
+  assert.equal(await fs.readFile(path.join(directory, 'approval.json'), 'utf8'), approved);
+  assert.equal(await fs.readFile(path.join(directory, 'statement.json'), 'utf8'), old);
+  assert.equal(await fs.readFile(path.join(directory, 'module-statement.json'), 'utf8'), cached);
+  // The ended approval is not offered again: the next check drafts a new statement. Decline it here.
+  h.options.executor = create;
+  await h.run('CH-40');
+  assert.ok(!h.prompts.some((text) => text.startsWith('Use the statement approved in check ')));
+});
+
 test('CH-124192: an ambiguous definition stops before any review, even after a freeze-only checkpoint', {
   skip: !toolchainRoot,
   timeout: 240_000,
