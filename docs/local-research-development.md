@@ -2293,6 +2293,14 @@ remain intact for repair. These conservative stops do not authorize repeating re
 
 ## Journal recovery during development
 
+Users are sent to [this machine's ColdHarvest records](local-records.md); this section is the full procedure behind it.
+Since 0.1.25 the client stamps each account journal's last writer (its client version and contract revision) in
+`<account>.writer.json` beside it, before it stages a write. The journal format itself stays version 2, so an older
+client still reads what it can, and never opens the stamp. When a client cannot parse a journal (or a dead writer's
+staged one), and the stamp or an entry's recorded start client is newer than it, it stops with `newer` and asks for an
+update instead of calling the records damaged. A confirmed dead writer's interrupted save is finished or set aside
+with one line (below). Clients up to 0.1.24 report a newer journal as `corrupt`.
+
 The CLI prints the affected account journal, its `.lock` path and the pattern for staged `.tmp`
 files. A busy journal can mean another command is writing, or that a process died before removing
 its lock. Storage errors can also mean an interrupted rename, disk-full condition or failed flush.
@@ -2473,11 +2481,13 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is the deploy target, server `ee24186da413fd23287b1eddd3d5bbc81fe66f98`, tree
-`2611ffe92c8664d09ddced03145aeeaf3335001f` (go-v2.68: the server marks the inherited findings and results of runs
-that had human input `assisted: true`, and the client's header above inherited research says it is leads, not facts,
-and what the mark means; an older plan keeps the earlier header; it still accepts go-v2.65 sessions). The immutable go-v2.68 artifact comes from the same
-commit (`vendor/contracts-source.json`). The pin before was the deploy target
+The current launch coupled pin is the hosted server, `fa7109982241bfbdd84b54d1b68d0043a50d0551`, tree
+`66f3e531690eab45b4b2404fe6a847fa2732b7b9` (go-v2.68, with policy v34 and website changes; its contracts are
+unchanged). The immutable go-v2.68 artifact comes from the previous pin, the deploy target
+`ee24186da413fd23287b1eddd3d5bbc81fe66f98`, tree `2611ffe92c8664d09ddced03145aeeaf3335001f` (go-v2.68: the server
+marks the inherited findings and results of runs that had human input `assisted: true`, and the client's header above
+inherited research says it is leads, not facts, and what the mark means; an older plan keeps the earlier header; it
+still accepts go-v2.65 sessions; `vendor/contracts-source.json`). The pin before that was the deploy target
 `fdf6b519425cae5f8785fa06880ac21e49603f5b`, tree `08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67: the verify
 hint, the blind check's stop cause and the helper A/B test's lesson report), with the go-v2.67 artifact from
 `d33845f32b8e5484b8d0baca2844fef3ced79b25`. Before that the pin was `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree

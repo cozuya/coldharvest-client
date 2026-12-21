@@ -187,8 +187,8 @@ npm install -g --prefix "$scratch/prefix" ./release-pack/coldharvest-0.1.0.tgz
 "$scratch/prefix/bin/coldharvest" alias status     # ready; with another ch on PATH (your own install) it names that one
 ```
 
-Do this in a new shell, or unset the variables afterwards. npm 11 warns that the package's `postinstall` (the
-optional `ch` shortcut) is not covered by `allowScripts`; it still runs. In a terminal, `"$scratch/prefix/bin/coldharvest"
+Do this in a new shell, or unset the variables afterwards. The package runs no install script (since 0.1.25), so npm
+has none to warn about; the first command adds `ch`. In a terminal, `"$scratch/prefix/bin/coldharvest"
 go` should show the notice and the `Continue?` prompt. Choose **Cancel** there: continuing starts real research
 on the hosted service, which is a separate decision, not part of this check.
 

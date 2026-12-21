@@ -34,7 +34,8 @@ test('the release manifest is the public coldharvest 0.1.24 without development 
   assert.equal(manifest.private, undefined);
   assert.equal(manifest.devDependencies, undefined);
   assert.equal(manifest.packageManager, undefined);
-  assert.deepEqual(manifest.scripts, { postinstall: 'node scripts/postinstall.mjs' });
+  // 0.1.25: no install script, so npm has nothing to warn about; the first command adds `ch`.
+  assert.equal(manifest.scripts, undefined);
   assert.deepEqual(manifest.bin, { coldharvest: 'dist/cli.js' });
   // The owner's choice (2026-12-13), for the checkout and the public package alike.
   assert.equal(RELEASE_LICENSE, 'Apache-2.0');

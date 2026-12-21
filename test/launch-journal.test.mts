@@ -13,12 +13,17 @@ import {
   LaunchJournal,
   restoreReceipt,
   LaunchJournalError,
+  journalWriter,
   launchJournalRoot,
   launchMutationNames,
   localLaunchHistory,
   newLaunchInvocation,
+  onJournalRecovery,
+  writtenByNewer,
+  type JournalRecovery,
   type LaunchInvocation,
 } from '../src/launch/journal.ts';
+import { researchContractRevision } from '@coldharvest/contracts/go-v2';
 import { transportLimits } from '@coldharvest/contracts/go-v2';
 import { transportLimits as legacyLimits } from '@coldharvest/contracts/go-v1';
 import { JournalError, journalRoot } from '../src/persistence/journal.ts';
@@ -33,6 +38,8 @@ async function journal(t: test.TestContext) {
   return new LaunchJournal(path.join(root, 'launch-journals'));
 }
 const conflict = (error: unknown) => error instanceof LaunchJournalError && error.reason === 'conflict';
+const newer = (error: unknown) => error instanceof LaunchJournalError && error.reason === 'newer';
+const damaged = (error: unknown) => error instanceof LaunchJournalError && error.reason === 'corrupt';
 const receipt = (clientExecutionId: string) => ({
   executionId: randomUUID(),
   dispatchId: randomUUID(),
@@ -94,6 +101,88 @@ test('a damaged or foreign journal is refused, and its bytes are kept', async (t
   await fs.chmod(file, 0o644);
   await assert.rejects(j.load(account), (e) => e instanceof LaunchJournalError && e.reason === 'unsafe');
   await assert.rejects(j.load('not-an-id'), (e) => e instanceof LaunchJournalError && e.reason === 'unsafe');
+  // 0.1.25: no stop calls the records corrupt.
+  for (const reason of ['corrupt', 'unsafe', 'conflict', 'storage', 'newer'] as const)
+    assert.doesNotMatch(new LaunchJournalError(reason).message, /corrupt|reconcile/i);
+  assert.equal(
+    new LaunchJournalError('corrupt').message,
+    "This account's ColdHarvest records on this machine can't be read: the file is damaged. Nothing was changed."
+  );
+});
+
+test('0.1.25: each write stamps its writer, and records a newer client wrote are newer, never damaged', async (t) => {
+  const j = await journal(t);
+  await j.create(account, newLaunchInvocation({ kind: 'go', path: null }, '/synthetic/cwd'));
+  const file = path.join(j.root, `${account}.json`);
+  const stamp = path.join(j.root, `${account}.writer.json`);
+  assert.deepEqual(JSON.parse(await fs.readFile(stamp, 'utf8')), journalWriter());
+  assert.equal((await fs.stat(stamp)).mode & 0o077, 0);
+  // The journal format itself is unchanged, so an older client still reads what it can.
+  const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.deepEqual(Object.keys(saved), ['version', 'accountId', 'latest', 'invocations']);
+  // A field this client does not know, from its own (or an older) writer, is damage.
+  saved.invocations[0].laterField = true;
+  await fs.writeFile(file, JSON.stringify(saved));
+  await assert.rejects(j.load(account), damaged);
+  // The same bytes after a newer client's write ask for an update, and nothing is changed or written.
+  await fs.writeFile(stamp, JSON.stringify({ client: '99.0.0', contractRevision: researchContractRevision }));
+  await assert.rejects(j.load(account), newer);
+  await assert.rejects(
+    j.update(account, saved.invocations[0].invocationId, () => {}),
+    newer
+  );
+  assert.equal(JSON.parse(await fs.readFile(stamp, 'utf8')).client, '99.0.0');
+  // Without a stamp, an entry a newer client started says so.
+  await fs.rm(stamp);
+  saved.invocations[0].startRequest = {
+    client: { name: 'coldharvest', version: '0.0.0', contractRevision: 'go-v2.999' },
+  };
+  await fs.writeFile(file, JSON.stringify(saved));
+  await assert.rejects(j.load(account), newer);
+  await assert.rejects(j.readOnly(account), newer);
+  // An unreadable stamp explains nothing.
+  delete saved.invocations[0].startRequest;
+  await fs.writeFile(file, JSON.stringify(saved));
+  await fs.writeFile(stamp, '{"client":');
+  await assert.rejects(j.load(account), damaged);
+});
+
+test('0.1.25: a newer writer is a later release or contract revision, never an equal, older or development one', () => {
+  const own = { client: '0.1.25', contractRevision: 'go-v2.68' };
+  const by = (client: string, contractRevision = 'go-v2.68') => writtenByNewer({}, { client, contractRevision }, own);
+  assert.equal(by('0.1.26'), true);
+  assert.equal(by('0.2.0'), true);
+  assert.equal(by('1.0.0'), true);
+  assert.equal(by('0.1.25', 'go-v2.69'), true);
+  assert.equal(by('0.1.25'), false);
+  assert.equal(by('0.1.24'), false);
+  assert.equal(by('0.0.9', 'go-v2.67'), false);
+  assert.equal(by('0.0.0-dev.0'), false);
+  // Prereleases of one version by SemVer precedence; its release comes after them all.
+  const rc = { client: '0.1.25-rc.1', contractRevision: 'go-v2.68' };
+  const byRc = (client: string) => writtenByNewer({}, { client, contractRevision: 'go-v2.68' }, rc);
+  assert.equal(byRc('0.1.25-rc.2'), true);
+  assert.equal(byRc('0.1.25-rc.10'), true);
+  assert.equal(byRc('0.1.25'), true);
+  assert.equal(byRc('0.1.25-rc.1'), false);
+  assert.equal(byRc('0.1.25-beta.3'), false);
+  assert.equal(byRc('0.1.25-rc'), false);
+  assert.equal(byRc('0.1.25-rc.1.1'), true);
+  assert.equal(by('0.1.25-rc.9'), false);
+  assert.equal(by('0.1.25+build.7'), false);
+  assert.equal(by('not a version', 'not a revision'), false);
+  assert.equal(writtenByNewer({}, null, own), false);
+  const started = (version: unknown, contractRevision: unknown) => ({
+    invocations: [
+      { startRequest: null },
+      { startRequest: { client: { name: 'coldharvest', version, contractRevision } } },
+    ],
+  });
+  assert.equal(writtenByNewer(started('0.1.30', 'go-v2.68'), null, own), true);
+  assert.equal(writtenByNewer(started('0.1.20', 'go-v2.70'), null, own), true);
+  assert.equal(writtenByNewer(started('0.1.20', 'go-v2.60'), null, own), false);
+  assert.equal(writtenByNewer({ invocations: 'not a list' }, null, own), false);
+  assert.equal(writtenByNewer('{not json', null, own), false);
 });
 
 test('records only move forward: identities, the workflow, executions, uploads and operations', async (t) => {
@@ -645,8 +734,13 @@ test('a dead journal writer finishes one complete transaction, and partial bytes
     await fs.access(stage);
   }
   await fs.writeFile(lock, saved);
+  // 0.1.25: each save this process finishes or sets aside is heard once.
+  const heard: JournalRecovery[] = [];
+  const stop = onJournalRecovery((recovery) => heard.push(recovery));
+  t.after(stop);
   const snapshots = await Promise.all(Array.from({ length: 4 }, () => j.load(account)));
   for (const snapshot of snapshots) assert.deepEqual(snapshot, next);
+  assert.deepEqual(heard, ['finished']);
   await assert.rejects(fs.stat(lock), { code: 'ENOENT' });
   await assert.rejects(fs.stat(stage), { code: 'ENOENT' });
   await fs.writeFile(lock, saved, { mode: 0o600 });
@@ -657,6 +751,18 @@ test('a dead journal writer finishes one complete transaction, and partial bytes
   assert.ok((await fs.readdir(j.root)).some((name) => name.endsWith('.partial')));
   await assert.rejects(fs.stat(lock), { code: 'ENOENT' });
   await assert.rejects(fs.stat(stage), { code: 'ENOENT' });
+  assert.deepEqual(heard, ['finished', 'set_aside']);
+  // A complete staged save a newer client left is newer, never damaged, and is kept as it is.
+  await fs.writeFile(lock, saved, { mode: 0o600 });
+  const later = { name: 'coldharvest', version: '99.0.0', contractRevision: 'go-v2.999' };
+  await fs.writeFile(
+    stage,
+    JSON.stringify({ ...next, invocations: [...next.invocations, { startRequest: { client: later } }] }),
+    { mode: 0o600 }
+  );
+  await assert.rejects(j.load(account), newer);
+  await fs.access(stage);
+  assert.deepEqual(heard, ['finished', 'set_aside']);
 });
 
 test('two interrupts during a staged write wait for the rename and lock cleanup', async (t) => {
@@ -678,7 +784,8 @@ test('two interrupts during a staged write wait for the rename and lock cleanup'
     },
   });
   assert.deepEqual(exited, [130]);
-  assert.deepEqual(await fs.readdir(root), [account + '.json']);
+  // 0.1.25: the writer stamp sits beside the journal.
+  assert.deepEqual((await fs.readdir(root)).sort(), [account + '.json', account + '.writer.json']);
   assert.equal((await j.latest(account))?.invocationId, entry.invocationId);
 });
 

@@ -15,7 +15,6 @@ export const RUNTIME_FILES: readonly string[] = [
   'README.md',
   'LICENSE',
   'NOTICE',
-  'scripts/postinstall.mjs',
   'scripts/shortcut.mjs',
   CONTRACT_SOURCE.artifact,
 ];
@@ -34,7 +33,6 @@ const REQUIRED_FILES = [
   'dist/providers/macos-job.py',
   'dist/launch/verification-audit.lean',
   'dist/launch/verification-scratch-check.lean',
-  'scripts/postinstall.mjs',
   'scripts/shortcut.mjs',
   CONTRACT_SOURCE.artifact,
   'node_modules/@coldharvest/contracts/package.json',

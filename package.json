@@ -14,7 +14,6 @@
   },
   "files": [
     "dist/",
-    "scripts/postinstall.mjs",
     "scripts/shortcut.mjs",
     "README.md",
     "LICENSE",
@@ -37,7 +36,6 @@
     "hooks:smoke": "node scripts/format-hook-smoke.mts",
     "dev": "pnpm build && node dist/cli.js",
     "demo": "node scripts/demo.mjs",
-    "postinstall": "node scripts/postinstall.mjs",
     "prepack": "node scripts/build.mts",
     "pack:local": "node scripts/pack-local.mts",
     "pack:release": "node scripts/pack-release.mts",

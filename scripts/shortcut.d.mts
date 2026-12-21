@@ -24,3 +24,9 @@ export function inferredGlobalPaths(
   platform?: NodeJS.Platform
 ): { readonly binDir: string; readonly target: string } | null;
 export function shortcutCommand(action: string | undefined): Promise<number>;
+export function shortcutRecordFile(env?: Readonly<NodeJS.ProcessEnv>): string;
+export function rememberShortcut(binDir: string, file?: string): Promise<void>;
+export function firstRunShortcut(options?: {
+  readonly paths?: { readonly binDir: string; readonly target: string } | null;
+  readonly env?: Readonly<NodeJS.ProcessEnv>;
+}): Promise<string | null>;

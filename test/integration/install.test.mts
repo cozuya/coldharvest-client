@@ -262,6 +262,31 @@ test('another ch earlier on PATH is never executed or shadowed', () => {
   assert.equal(fs.existsSync(marker), false, 'the other ch must never be executed');
 });
 
+test('an npm install runs no script; its first command adds ch once, and alias remove keeps it away', () => {
+  const layout = prefix();
+  const pathValue = searchPath(layout.binDir);
+  npmInstall(layout, pathValue);
+  const shortcut = path.join(layout.binDir, 'ch');
+  assert.equal(fs.existsSync(shortcut), false, 'npm installs no ch and runs no install script');
+  assert.equal(cli('coldharvest', ['--version'], pathValue).stdout.trim(), packed.version);
+  assert.equal(fs.existsSync(shortcut), false, 'a version query changes nothing');
+  const first = cli('coldharvest', ['--help'], pathValue);
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(
+    first.stderr,
+    /^Added the short name `ch` for `coldharvest`\. `coldharvest alias remove` takes it away\.$/m
+  );
+  assert.equal(cli('ch', ['--version'], pathValue).stdout.trim(), packed.version);
+  assert.doesNotMatch(cli('ch', ['--help'], pathValue).stderr, /Added the short name/, 'said once');
+  assert.match(cli('coldharvest', ['alias', 'remove'], pathValue).stdout, /Removed ColdHarvest’s ch shortcut/);
+  assert.equal(cli('coldharvest', ['--help'], pathValue).status, 0);
+  assert.equal(fs.existsSync(shortcut), false, 'a removed shortcut is not added again');
+  // An update (a reinstall) keeps that choice.
+  npmInstall(layout, pathValue);
+  assert.equal(cli('coldharvest', ['--help'], pathValue).status, 0);
+  assert.equal(fs.existsSync(shortcut), false);
+});
+
 test('with install scripts disabled the canonical command works and alias install adds ch', () => {
   const layout = prefix();
   const pathValue = searchPath(layout.binDir);
@@ -278,6 +303,10 @@ test('a shortcut outside PATH is reported, not claimed usable', () => {
   const layout = prefix();
   const pathValue = searchPath(); // The npm bin directory is deliberately absent.
   npmInstall(layout, pathValue);
+  // 0.1.25: no install script; the first command adds the link, and claims nothing it cannot find by name.
+  const first = cli(layout.canonical, ['--help'], pathValue);
+  assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stderr, /Added the short name/);
   const status = cli(layout.canonical, ['alias', 'status'], pathValue);
   const guidance = `is not on PATH, so neither \`ch\` nor \`coldharvest\` can be found by name. Add that directory to PATH, or run ${JSON.stringify(layout.canonical)} directly.`;
   assert(status.stdout.includes(guidance), status.stdout);
@@ -287,18 +316,6 @@ test('a shortcut outside PATH is reported, not claimed usable', () => {
     'coldharvest is in the same directory and not on PATH either'
   );
   assert(cli(layout.canonical, ['alias', 'install'], pathValue).stdout.includes(guidance));
-  // The install-time welcome gives the full canonical path instead of a name that cannot be found.
-  const welcome = spawnSync(process.execPath, [path.join(layout.packageDir, 'scripts', 'postinstall.mjs')], {
-    cwd: elsewhere,
-    env: { ...env(pathValue), npm_config_global: 'true' },
-    encoding: 'utf8',
-  });
-  assert.equal(welcome.status, 0, welcome.stderr);
-  assert.match(welcome.stdout, /LOCAL DEVELOPMENT build for development login and local research/);
-  assert.doesNotMatch(welcome.stdout, /research are not implemented/);
-  assert.match(welcome.stdout, /is not on PATH, so `ch` and `coldharvest` cannot be found by name yet/);
-  assert(welcome.stdout.includes(`Run \`${JSON.stringify(layout.canonical)} login\` to begin.`), welcome.stdout);
-  assert.doesNotMatch(welcome.stdout, /Run `coldharvest login`/);
 });
 
 test('cleanup removes only owned files and never research or settings', () => {
@@ -453,10 +470,12 @@ const tools = fixtureToolchain(${JSON.stringify(tmp)}, {pnpm:${JSON.stringify(to
 assert.equal(process.execPath, ${JSON.stringify(node)});
 const layout = installLayout(tools.prefix());
 const npmEnv = tools.environment({}, layout.binDir);
-const env = tools.environment({HOME:${JSON.stringify(tmp)}}, layout.binDir);
+const env = tools.environment({HOME:${JSON.stringify(tmp)},XDG_CONFIG_HOME:${JSON.stringify(path.join(tmp, 'config'))}}, layout.binDir);
 const packed = ${JSON.stringify(packed)};
 runNpm(['install','--global','--prefix',layout.prefix,'--no-audit','--no-fund','--offline',packed.tarball], {cwd:${JSON.stringify(elsewhere)},env:npmEnv});
 tools.withPath(() => verifyInstall(layout, packed));
+// 0.1.25: the first command adds ch (npm runs no install script of ours).
+assert.match(spawnSync('coldharvest',['--help'],{env,encoding:'utf8'}).stderr, /Added the short name \`ch\`/);
 for(const name of ['ch','coldharvest']) {
  const result=spawnSync(name,['--version'],{env,encoding:'utf8'});
  assert.equal(result.status,0,result.stderr);assert.equal(result.stdout.trim(),packed.version);

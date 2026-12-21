@@ -83,7 +83,6 @@ test('the runtime allowlist admits built JavaScript, the audit source and runtim
     'missing file: dist/providers/macos-job.py',
     'missing file: dist/launch/verification-audit.lean',
     'missing file: dist/launch/verification-scratch-check.lean',
-    'missing file: scripts/postinstall.mjs',
     'missing file: scripts/shortcut.mjs',
     'missing file: vendor/coldharvest-contracts-go-v2.68.tgz',
     'missing file: node_modules/@coldharvest/contracts/package.json',

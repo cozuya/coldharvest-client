@@ -30,7 +30,7 @@ type Manifest = Record<string, unknown> & { scripts?: Record<string, string> };
 
 /**
  * The published manifest: the development one without its publication guard, development tooling and scripts
- * (only the best-effort `ch` shortcut postinstall remains), at the release version, under the owner's chosen license,
+ * (none remains: 0.1.25 runs no install script; the first command adds `ch`), at the release version, under the owner's chosen license,
  * Apache-2.0: the checkout's LICENSE, with its NOTICE for the bundled contract artifact and Zod.
  */
 /**
@@ -50,7 +50,7 @@ export function releaseManifest(
   version: string = RELEASE_VERSION,
   origin: string = RELEASE_ORIGIN
 ): Manifest {
-  const { private: _private, devDependencies: _dev, packageManager: _pm, scripts, ...kept } = development;
+  const { private: _private, devDependencies: _dev, packageManager: _pm, scripts: _scripts, ...kept } = development;
   return {
     ...kept,
     version,
@@ -61,7 +61,6 @@ export function releaseManifest(
     repository: { type: 'git', url: 'git+' + RELEASE_REPOSITORY_URL + '.git' },
     bugs: { url: RELEASE_REPOSITORY_URL + '/issues' },
     keywords: ['mathematics', 'open problems', 'research', 'cli', 'claude', 'codex'],
-    scripts: { postinstall: String(scripts?.postinstall) },
   };
 }
 
@@ -98,7 +97,7 @@ export function releaseProblems(stage: string, files: readonly string[], origin:
   if (manifest.version !== RELEASE_VERSION) problems.push(`manifest: version ${String(manifest.version)}`);
   if (manifest.devDependencies !== undefined) problems.push('manifest: devDependencies');
   const scripts = Object.keys(manifest.scripts ?? {});
-  if (scripts.some((name) => name !== 'postinstall')) problems.push(`manifest: scripts ${scripts.join(', ')}`);
+  if (scripts.length) problems.push(`manifest: scripts ${scripts.join(', ')}`);
   const profile = fs.readFileSync(path.join(stage, 'dist', 'profile.js'), 'utf8');
   if (!profile.includes(`export const BUILD_PROFILE = releaseProfile(${JSON.stringify(origin)});`))
     problems.push('dist/profile.js: not bound to the release origin');

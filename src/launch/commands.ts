@@ -162,7 +162,9 @@ import {
   localLaunchHistory,
   type LocalLaunchInvocation,
   newLaunchInvocation,
+  onJournalRecovery,
   ownInvocations,
+  type JournalRecovery,
   type LaunchInvocation,
 } from './journal.ts';
 import { adoptBeforeCommand, developmentStateRoot } from './adoption.ts';
@@ -399,6 +401,36 @@ export const waitWords = (seconds: number) =>
 /** #150: what a command says, once, when the service first asks it to slow down. */
 /** #167: where the standalone archives are; one installed from there is updated from there, not by npm. */
 export const STANDALONE_RELEASES = 'https://github.com/cozuya/coldharvest-client/releases/latest';
+/** 0.1.25: what to do about this machine's ColdHarvest records when a command cannot use them. */
+export const LOCAL_RECORDS_HELP = 'https://github.com/cozuya/coldharvest-client/blob/main/docs/local-records.md';
+/**
+ * 0.1.25: records a newer ColdHarvest wrote are not damaged; this one is out of date for them. The release build's
+ * wording is the owner's.
+ */
+export const newerRecordsLine = (
+  profile: Pick<BuildProfile, 'kind'>,
+  name: string,
+  standalone = false,
+  /**
+   * The command to run instead of this one: `resume` when this command's start may already have reached the service,
+   * or the run a `go --choose` handed off to, so that no new search is spent.
+   */
+  next?: { readonly command: string; readonly resume: boolean }
+) => {
+  const then = next
+    ? `then run \`${next.command}\` ${next.resume ? 'to continue this attempt' : 'to start the problem you chose'}.`
+    : 'then run this again.';
+  return profile.kind !== 'release'
+    ? `This machine's ColdHarvest records were written by a newer ColdHarvest build. Rebuild this checkout from the latest main, ${then}`
+    : standalone
+      ? `This machine's ColdHarvest records were written by a newer version of ${name}. Install the latest standalone archive from ${STANDALONE_RELEASES}, ${then}`
+      : `This machine's ColdHarvest records were written by a newer version of ${name}. Update with \`npm i -g coldharvest@latest\`, ${then}`;
+};
+/** 0.1.25: the one line a command prints when it finished or set aside a save an interrupted command left. */
+export const journalRecoveryLine = (recovery: JournalRecovery) =>
+  recovery === 'finished'
+    ? 'An earlier ColdHarvest command was interrupted while saving its records; that save has now been finished.'
+    : 'An earlier ColdHarvest command was interrupted while saving its records; its unfinished save was set aside and the last complete records are used.';
 /** How to update this ColdHarvest, for a client too old for the service (PROTOCOL_UNSUPPORTED). */
 export const updateAdvice = (profile: Pick<BuildProfile, 'kind'>, standalone = false) =>
   profile.kind !== 'release'
@@ -807,7 +839,7 @@ export interface SignInHandOff {
  * after `go` handed off a picked candidate, that run, so no new search is spent.
  */
 export function busyJournalStep(name: string, attempted: boolean, handoffRun?: number, slotOption = ''): string {
-  return `If no other ${name} command is running, follow the journal recovery procedure in docs/local-research-development.md; never remove a live writer’s lock. Otherwise let it finish, then ${
+  return `If no other ${name} command is running, see ${LOCAL_RECORDS_HELP} about the lock it left; never remove a running command’s lock. Otherwise let it finish, then ${
     attempted
       ? `run ${name} resume${slotOption} to reconcile retained work`
       : handoffRun !== undefined
@@ -823,7 +855,7 @@ export function indexStopLine(error: NoveltyIndexError, name: string, again: str
     return 'The run index cannot be read. Restore a readable local index before retrying this slot.';
   if (error.reason === 'corrupt')
     return `The run index cannot be read. Run ${name} ${/^sync --path[ =]/.test(again) ? again : 'sync'} to rebuild it from the service.`;
-  return `${error.message} Check that the run index files and their lock directory belong to this user and are private to it (docs/local-research-development.md, run index), then run ${name} ${again} again.`;
+  return `${error.message} Check that the run index files and their lock directory belong to this user and are private to it (${LOCAL_RECORDS_HELP}), then run ${name} ${again} again.`;
 }
 
 /** #157 D: the information line naming the candidate a GO starts on: `Next: CH-N title`. */
@@ -6655,6 +6687,8 @@ async function launchOnce(
   let attempted = false;
   // #164: the attempt lock this command holds, given back however it ends.
   let releaseAttempt = null as (() => Promise<void>) | null;
+  // 0.1.25: an interrupted save another command left is finished or set aside on the next read, with one line.
+  const stopRecoveryLines = onJournalRecovery((recovery) => void say(journalRecoveryLine(recovery)));
   try {
     return options.signal ? await work(options.signal) : await withInterrupt(work);
   } catch (error) {
@@ -6782,6 +6816,23 @@ async function launchOnce(
       await ui.line(indexStopLine(error, name, retry(), slotOption));
       return EXIT.setup;
     }
+    // 0.1.25: records a newer ColdHarvest wrote ask for an update, not a repair, and name no files.
+    // A start that may already have reached the service is continued with `resume`, never started again.
+    if (error instanceof LaunchJournalError && error.reason === 'newer') {
+      await ui.line(
+        newerRecordsLine(
+          context.profile,
+          name,
+          context.standalone,
+          attempted
+            ? { command: `${name} resume${slotOption}`, resume: true }
+            : handoff?.run !== undefined
+              ? { command: `${name} run CH-${handoff.run}${ownProviders()}`, resume: false }
+              : undefined
+        )
+      );
+      return EXIT.setup;
+    }
     if (error instanceof LaunchJournalError || error instanceof PrivateStoreError) {
       // #164: a busy journal is usually another command at work; a lock it cannot attribute is recovered.
       const busyJournal = error instanceof LaunchJournalError && error.reason === 'busy';
@@ -6801,7 +6852,11 @@ async function launchOnce(
         await ui.line(
           busyJournal
             ? busyJournalStep(name, attempted, handoff?.run, slotOption)
-            : 'Follow the journal recovery procedure in docs/local-research-development.md. Preserve the journal, staged files and private evidence; never remove a live writer’s lock or repeat an uncertain provider call.'
+            : `Keep these files as they are; don't delete them. What to do: ${LOCAL_RECORDS_HELP}${
+                attempted
+                  ? `. Once they can be used, run ${name} resume${slotOption} to continue this attempt; don't start it again.`
+                  : ''
+              }`
         );
       }
       return EXIT.setup;
@@ -6815,6 +6870,7 @@ async function launchOnce(
     if (attempted) await ui.line(`Retained work is kept. Run ${name} resume${slotOption} to reconcile it.`);
     return EXIT.internal;
   } finally {
+    stopRecoveryLines();
     await releaseAttempt?.().catch(() => {});
     // Whatever ended the command, queued progress is written before the terminal is released.
     await settled;

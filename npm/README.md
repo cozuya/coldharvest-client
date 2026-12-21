@@ -47,10 +47,12 @@ coldharvest login     # sign in with your coldharvest.io account in the browser
 coldharvest go
 ```
 
-A global install also adds the short name `ch` (`ch go`, `ch login`) when no other program already uses it.
-npm 11 may warn that the package's install script is not covered by `allowScripts`; the shortcut is still made.
-`coldharvest alias status` says whether it was, and `coldharvest alias install` adds it later. `coldharvest`
-always works.
+The package runs no install script. Its first command adds the short name `ch` (`ch go`, `ch login`) when no other
+program already uses it, and says so. `coldharvest alias status` says whether it was, `coldharvest alias install`
+adds it later and `coldharvest alias remove` takes it away for good. `coldharvest` always works.
+
+If ColdHarvest says it can't use this machine's records, see
+[this machine's ColdHarvest records](https://github.com/cozuya/coldharvest-client/blob/main/docs/local-records.md).
 
 ### Without Node.js
 

@@ -78,10 +78,11 @@ export const coupledServer = () => (loaded ??= loadServer());
 // own session claims this install's guest. Client-go Q4/E/S move it to bc871cd, which serves go-v2.25; K3 moves it
 // to b966230, which serves go-v2.28; N2b moves it to e505de5, which serves go-v2.29; E2 to b94f074, which serves go-v2.35; N3/R2 to 81daee9, which serves go-v2.37; HW-C to 8c960c5, which serves go-v2.39; HW-C2 to 02c85ca, which serves go-v2.40; VF to ec41c42, which serves go-v2.43; U3 to ddb4c40, which serves go-v2.44; helpers to 339c908, which serves go-v2.48; RC1 to 024705c, which serves go-v2.50; the MVP gate to ff70e5f, which recommends go-v2.50; catalog-claim to c10fe00, which serves go-v2.52; stage estimates to b602652, which serves go-v2.53; maintenance and model access to dd46a41, which serves go-v2.55; Lean discipline to abb8fab, which serves go-v2.56; fidelity labels to 41378bb, which serves go-v2.57; novelty on GPT-6.1 Terra to b1c9e3e, which serves go-v2.57; #189 subfield selection to 0ca0e92, which serves go-v2.58. The suites use separate pins; 0.1.15 to 36645eb, which serves go-v2.59 (shared run history); #192 to 56ee708, which serves go-v2.60 (a solve run without computation where the sandbox cannot start); #192 to e2d0353, which serves go-v2.61 (the non-interactive switch); #192 W8 to 6eb33a1, which serves go-v2.62 (session revoke); #192 to 113fc24, which serves go-v2.63 (a subset of the saved providers); W8k to c9b9b1e, which serves go-v2.64 (known results); and 0.1.23 to 2e9d94c, the interim deploy, which serves the same go-v2.64 contract.
 // The slot tests pinned the reconciled server 106b648 (go-v2.65), then the deploy target fdf6b51 (go-v2.67: the verify
-// hint, the blind check's stop cause and the helper A/B test). It moves to the next deploy target ee24186, which serves
-// go-v2.68 (assisted runs marked by the server) and still accepts go-v2.65 sessions.
-export const LAUNCH_SERVER_COMMIT = 'ee24186da413fd23287b1eddd3d5bbc81fe66f98';
-export const LAUNCH_SERVER_TREE = '2611ffe92c8664d09ddced03145aeeaf3335001f';
+// hint, the blind check's stop cause and the helper A/B test), then the deploy target ee24186, which serves go-v2.68
+// (assisted runs marked by the server) and still accepts go-v2.65 sessions. 0.1.25 moves it to fa71099, the hosted
+// server: ee24186 with policy v34 and website changes, its contracts unchanged.
+export const LAUNCH_SERVER_COMMIT = 'fa7109982241bfbdd84b54d1b68d0043a50d0551';
+export const LAUNCH_SERVER_TREE = '66f3e531690eab45b4b2404fe6a847fa2732b7b9';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

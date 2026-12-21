@@ -64,7 +64,6 @@ test('package does not include private design, source, or development tooling', 
   }
   assert.deepEqual(pkg.files, [
     'dist/',
-    'scripts/postinstall.mjs',
     'scripts/shortcut.mjs',
     'README.md',
     'LICENSE',

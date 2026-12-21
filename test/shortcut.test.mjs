@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, symlink, lstat, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, symlink, lstat, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, delimiter } from 'node:path';
+import { join, delimiter, dirname } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   describeShortcut,
   ensureShortcut,
   firstCommand,
+  firstRunShortcut,
+  rememberShortcut,
+  shortcutRecordFile,
   inferredGlobalPaths,
   ownsShortcut,
   removeShortcut,
@@ -116,4 +120,45 @@ test('PATH lookup skips relative entries when the current directory no longer ex
   } finally {
     process.chdir(original);
   }
+});
+
+test('0.1.25: the first command adds ch once per bin directory, never over another, and remembers a removal', async (t) => {
+  const f = await fixture(t);
+  const env = { PATH: f.binDir, XDG_CONFIG_HOME: join(f.root, 'config') };
+  const paths = { binDir: f.binDir, target: f.target };
+  assert.equal(
+    await firstRunShortcut({ paths, env }),
+    'Added the short name `ch` for `coldharvest`. `coldharvest alias remove` takes it away.'
+  );
+  assert.equal(await ownsShortcut(join(f.binDir, 'ch'), f.target), true);
+  assert.equal((await stat(shortcutRecordFile(env))).mode & 0o077, 0);
+  assert.equal(await firstRunShortcut({ paths, env }), null, 'said once');
+  // `alias remove` remembers the bin directory: a later first command does not add it again.
+  assert.equal(await removeShortcut(f), true);
+  await rememberShortcut(f.binDir, shortcutRecordFile(env));
+  assert.equal(await firstRunShortcut({ paths, env }), null);
+  assert.equal(await lstat(join(f.binDir, 'ch')).catch(() => null), null);
+  // Another program's ch is never touched, and nothing is said.
+  const g = await fixture(t);
+  await writeFile(join(g.binDir, 'ch'), '#!/bin/sh\necho foreign\n', { mode: 0o755 });
+  const other = { PATH: g.binDir, XDG_CONFIG_HOME: join(g.root, 'config') };
+  assert.equal(await firstRunShortcut({ paths: { binDir: g.binDir, target: g.target }, env: other }), null);
+  assert.equal(await readFile(join(g.binDir, 'ch'), 'utf8'), '#!/bin/sh\necho foreign\n');
+  // A checkout or project-local install is not a global one: nothing is done.
+  const checkout = await fixture(t);
+  const env3 = { PATH: checkout.binDir, XDG_CONFIG_HOME: join(checkout.root, 'config') };
+  assert.equal(await firstRunShortcut({ env: env3 }), null);
+  assert.equal(await lstat(shortcutRecordFile(env3)).catch(() => null), null);
+});
+
+test('0.1.25: an unreadable shortcut record (a pipe) never holds a command up', { timeout: 10000 }, async (t) => {
+  const f = await fixture(t);
+  const env = { PATH: f.binDir, XDG_CONFIG_HOME: join(f.root, 'config') };
+  await mkdir(dirname(shortcutRecordFile(env)), { recursive: true });
+  const made = spawnSync('mkfifo', [shortcutRecordFile(env)]);
+  if (made.status !== 0) return t.skip('mkfifo is unavailable');
+  assert.equal(
+    await firstRunShortcut({ paths: { binDir: f.binDir, target: f.target }, env }),
+    'Added the short name `ch` for `coldharvest`. `coldharvest alias remove` takes it away.'
+  );
 });

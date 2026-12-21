@@ -3518,8 +3518,10 @@ for (const cause of ['corrupt', 'busy', 'storage'] as const)
       assert.match(
         result.output,
         cause === 'busy'
-          ? /using this account's journal, or one that stopped left its lock[\s\S]*recovery procedure[\s\S]*run the same command again\.\n*$/
-          : new RegExp(`Local journal ${cause}`)
+          ? /using this account's journal, or one that stopped left its lock[\s\S]*docs\/local-records\.md about the lock it left[\s\S]*run the same command again\.\n*$/
+          : cause === 'corrupt'
+            ? /records on this machine can't be read: the file is damaged/
+            : /could not be read or saved: a storage error/
       );
       for (const expected of [
         'Account journal:',
@@ -3528,9 +3530,10 @@ for (const cause of ['corrupt', 'busy', 'storage'] as const)
         file,
         `${file}.lock`,
         `${file}.<UUID>.tmp`,
-        'docs/local-research-development.md',
+        'docs/local-records.md',
       ])
         assert(result.output.includes(expected), expected);
+      assert.doesNotMatch(result.output, /corrupt|local-research-development/);
       assert.deepEqual(await fs.readFile(retained), bytes);
       assert.equal((await c.native.audits()).filter((row) => row.kind === 'dispatch').length, 0);
       assert.doesNotMatch(result.output, /synthetic retained transaction|123456789/);

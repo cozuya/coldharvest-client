@@ -2,7 +2,13 @@
 // unusable phases.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { busyJournalStep, indexStopLine } from '../src/launch/commands.ts';
+import {
+  busyJournalStep,
+  indexStopLine,
+  journalRecoveryLine,
+  LOCAL_RECORDS_HELP,
+  newerRecordsLine,
+} from '../src/launch/commands.ts';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -89,5 +95,40 @@ test('a busy journal ends with resume once a start may have reached the service,
   );
   assert.match(busyJournalStep('ch', true, 7), /then run ch resume to reconcile retained work\.$/);
   for (const attempted of [true, false])
-    assert.match(busyJournalStep('ch', attempted), /^If no other ch command is running, follow the journal recovery/);
+    assert.ok(
+      busyJournalStep('ch', attempted).startsWith(`If no other ch command is running, see ${LOCAL_RECORDS_HELP} `)
+    );
+});
+
+test('0.1.25: records a newer ColdHarvest wrote ask for an update; an interrupted save is one plain line', () => {
+  // The owner's wording, for an npm install of the release build.
+  assert.equal(
+    newerRecordsLine({ kind: 'release' }, 'ch'),
+    "This machine's ColdHarvest records were written by a newer version of ch. Update with `npm i -g coldharvest@latest`, then run this again."
+  );
+  assert.match(
+    newerRecordsLine({ kind: 'release' }, 'coldharvest', true),
+    /newer version of coldharvest\. Install the latest standalone archive from https:\/\/github\.com\/cozuya\/coldharvest-client\/releases\/latest, then run this again\.$/
+  );
+  assert.match(newerRecordsLine({ kind: 'development' }, 'ch'), /newer ColdHarvest build\. Rebuild this checkout/);
+  // A start that may already have reached the service is continued, never started again.
+  assert.match(
+    newerRecordsLine({ kind: 'release' }, 'ch', false, { command: 'ch resume --slot 2', resume: true }),
+    /Update with `npm i -g coldharvest@latest`, then run `ch resume --slot 2` to continue this attempt\.$/
+  );
+  // After `go --choose` handed off its pick, that run, not a new search.
+  assert.match(
+    newerRecordsLine({ kind: 'release' }, 'ch', false, { command: 'ch run CH-7', resume: false }),
+    /, then run `ch run CH-7` to start the problem you chose\.$/
+  );
+  for (const line of [
+    newerRecordsLine({ kind: 'release' }, 'ch'),
+    journalRecoveryLine('finished'),
+    journalRecoveryLine('set_aside'),
+  ])
+    assert.doesNotMatch(line, /corrupt|journal|docs\//i);
+  assert.match(journalRecoveryLine('finished'), /that save has now been finished\.$/);
+  assert.match(journalRecoveryLine('set_aside'), /set aside and the last complete records are used\.$/);
+  // The user-facing page ships in the public repository, where every recovery line points.
+  assert.equal(LOCAL_RECORDS_HELP, 'https://github.com/cozuya/coldharvest-client/blob/main/docs/local-records.md');
 });

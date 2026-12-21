@@ -36,6 +36,7 @@ import {
 import { protectJournalWrite } from '../interrupt.ts';
 import { acquirePathLock, PathLockBusy, processIdentity } from '../persistence/path-lock.ts';
 import { resolveResultsPath } from '../paths.ts';
+import { packageVersion } from '../context.ts';
 
 const MAX_JOURNAL_BYTES = 64 * 1024 * 1024;
 const absolutePath = z
@@ -371,14 +372,105 @@ export function preparationIntent(
 
 export type LaunchUpload = z.infer<typeof launchUploadSchema>;
 export type LaunchAccountJournal = z.infer<typeof accountSchema>;
+/**
+ * 0.1.25: what each stop says. Records a newer ColdHarvest wrote are `newer`, never damaged; an interrupted save a
+ * dead writer left is finished or set aside on the next read (`onJournalRecovery`), so only what is left is refused.
+ */
+const journalStops = {
+  corrupt:
+    "This account's ColdHarvest records on this machine can't be read: the file is damaged. Nothing was changed.",
+  unsafe:
+    "This account's ColdHarvest records on this machine aren't a private file of yours, so they weren't used. Nothing was changed.",
+  busy: 'Local journal busy. Existing records were preserved; reconcile this account before starting work.',
+  conflict:
+    "This account's ColdHarvest records on this machine don't match what this command expected, so it stopped. Existing records were preserved.",
+  storage:
+    "This account's ColdHarvest records on this machine could not be read or saved: a storage error, such as a full disk, a permission problem or an interrupted save. Existing records were preserved.",
+  newer: "This machine's ColdHarvest records were written by a newer version of ColdHarvest. Nothing was changed.",
+} as const;
 export class LaunchJournalError extends Error {
-  readonly reason: 'corrupt' | 'unsafe' | 'busy' | 'conflict' | 'storage';
+  readonly reason: keyof typeof journalStops;
   /** The journal that failed, when it is not the active account's own (a claimed guest's retained journal). */
   accountId?: string;
   constructor(reason: LaunchJournalError['reason']) {
-    super(`Local journal ${reason}. Existing records were preserved; reconcile this account before starting work.`);
+    super(journalStops[reason]);
     this.reason = reason;
   }
+}
+/**
+ * 0.1.25: who last wrote an account's journal, kept beside it as `<account>.writer.json`. The journal's own format
+ * stays version 2 so that older clients keep reading what they can; they never open this file (it matches neither the
+ * journal, its lock nor a staged write). A client that cannot parse a journal reads it, and each entry's recorded
+ * start client, to tell records a newer ColdHarvest wrote from damaged ones.
+ */
+const writerStampSchema = z.object({ client: z.string().max(100), contractRevision: z.string().max(100) });
+export type JournalWriter = z.infer<typeof writerStampSchema>;
+let ownVersion: string | undefined;
+export const journalWriter = (): JournalWriter => ({
+  client: (ownVersion ??= packageVersion()),
+  contractRevision: researchContractRevision,
+});
+const releaseParts = (version: string) => {
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]*)?$/.exec(version);
+  return parts ? { core: parts.slice(1, 4).map(Number), pre: parts[4]?.split('.') ?? null } : null;
+};
+/** SemVer precedence of two prereleases of the same version: whether `theirs` comes after `ours`. */
+function laterPrerelease(theirs: readonly string[], ours: readonly string[]): boolean {
+  for (let at = 0; at < Math.max(theirs.length, ours.length); at++) {
+    const a = theirs[at],
+      b = ours[at];
+    if (a === undefined) return false;
+    if (b === undefined) return true;
+    if (a === b) continue;
+    const numeric = /^\d+$/.test(a),
+      oursNumeric = /^\d+$/.test(b);
+    if (numeric && oursNumeric) return Number(a) > Number(b);
+    // A numeric identifier comes before an alphanumeric one.
+    if (numeric !== oursNumeric) return oursNumeric;
+    return a > b;
+  }
+  return false;
+}
+const revisionNumber = (revision: unknown) =>
+  typeof revision === 'string' ? Number(/^go-v2\.(\d+)$/.exec(revision)?.[1] ?? Number.NaN) : Number.NaN;
+function newerClient(version: unknown, own: JournalWriter): boolean {
+  const theirs = typeof version === 'string' ? releaseParts(version) : null;
+  const ours = releaseParts(own.client);
+  if (!theirs || !ours) return false;
+  const index = theirs.core.findIndex((part, at) => part !== ours.core[at]);
+  if (index >= 0) return theirs.core[index]! > ours.core[index]!;
+  // The same version: its release comes after each of its prereleases.
+  if (!theirs.pre) return !!ours.pre;
+  return !!ours.pre && laterPrerelease(theirs.pre, ours.pre);
+}
+function newerRevision(revision: unknown, own: JournalWriter): boolean {
+  const theirs = revisionNumber(revision);
+  const ours = revisionNumber(own.contractRevision);
+  return Number.isInteger(theirs) && Number.isInteger(ours) && theirs > ours;
+}
+/** Whether journal bytes this client cannot parse came from a newer client: its writer stamp, or an entry it started. */
+export function writtenByNewer(value: unknown, stamp: JournalWriter | null, own: JournalWriter = journalWriter()) {
+  const newer = (client: { version?: unknown; client?: unknown; contractRevision?: unknown } | null | undefined) =>
+    !!client && (newerClient(client.version ?? client.client, own) || newerRevision(client.contractRevision, own));
+  if (newer(stamp)) return true;
+  const invocations = value && typeof value === 'object' ? (value as { invocations?: unknown }).invocations : null;
+  return (
+    Array.isArray(invocations) &&
+    invocations.some((entry) =>
+      newer(
+        (entry as { startRequest?: { client?: { version?: unknown; contractRevision?: unknown } } } | null)
+          ?.startRequest?.client
+      )
+    )
+  );
+}
+/** 0.1.25: an interrupted save a dead writer left, finished (`finished`) or set aside for the last complete one. */
+export type JournalRecovery = 'finished' | 'set_aside';
+const recoveryListeners = new Set<(recovery: JournalRecovery) => void>();
+/** Hear each interrupted save this process finishes or sets aside; the returned function stops listening. */
+export function onJournalRecovery(listener: (recovery: JournalRecovery) => void): () => void {
+  recoveryListeners.add(listener);
+  return () => void recoveryListeners.delete(listener);
 }
 /**
  * go-v2 journals are a separate directory: go-v1 journals stay readable and are never rewritten. A release build keeps
@@ -614,8 +706,9 @@ let ownIdentity: Promise<string | null> | undefined;
 const writerIdentity = (pid: number) =>
   pid === process.pid ? (ownIdentity ??= processIdentity(pid)) : processIdentity(pid);
 
-function validateRecoveredAccount(current: LaunchAccountJournal, value: unknown) {
+function validateRecoveredAccount(current: LaunchAccountJournal, value: unknown, stamp: JournalWriter | null) {
   const parsed = accountSchema.safeParse(value);
+  if (!parsed.success && writtenByNewer(value, stamp)) throw new LaunchJournalError('newer');
   if (!parsed.success || parsed.data.accountId !== current.accountId) throw new LaunchJournalError('corrupt');
   const next = parsed.data;
   const added = next.invocations.length === current.invocations.length + 1;
@@ -674,7 +767,10 @@ export class LaunchJournal {
         if (info.size > MAX_JOURNAL_BYTES) throw new LaunchJournalError('corrupt');
         const bytes = await handle.readFile();
         if (bytes.length > MAX_JOURNAL_BYTES) throw new LaunchJournalError('corrupt');
-        const parsed = accountSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
+        const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        const parsed = accountSchema.safeParse(value);
+        if (!parsed.success && writtenByNewer(value, await this.writer(accountId)))
+          throw new LaunchJournalError('newer');
         if (!parsed.success || parsed.data.accountId !== accountId) throw new LaunchJournalError('corrupt');
         return parsed.data;
       } finally {
@@ -728,6 +824,7 @@ export class LaunchJournal {
     const file = this.file(accountId);
     const lock = file + '.lock';
     if (!(await this.deadWriter(lock))) return;
+    let recovered: JournalRecovery | null = null;
     await protectJournalWrite(async () => {
       // Serialize reclaimers across processes. The dead writer's original sentinel stays in place
       // throughout recovery, so even an older client cannot start a new transaction here.
@@ -775,7 +872,7 @@ export class LaunchJournal {
               if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
             }
             if (complete) {
-              validateRecoveredAccount(current, value);
+              validateRecoveredAccount(current, value, await this.writer(accountId));
               await handle.sync();
             }
           } finally {
@@ -783,6 +880,7 @@ export class LaunchJournal {
           }
           // Keep interrupted bytes privately for diagnosis. Only a complete account can be installed.
           await this.io.rename(temporary, complete ? file : temporary + '.' + randomUUID() + '.partial');
+          recovered = complete ? 'finished' : 'set_aside';
         }
         await this.syncDirectory();
         await this.io.unlink(lock);
@@ -790,6 +888,45 @@ export class LaunchJournal {
         await release();
       }
     });
+    if (recovered) for (const listener of recoveryListeners) listener(recovered);
+  }
+
+  private writerFile(accountId: string) {
+    return path.join(this.root, `${accountId}.writer.json`);
+  }
+  /** The last writer's stamp, or null when there is none or it cannot be read: it only ever explains a refusal. */
+  private async writer(accountId: string): Promise<JournalWriter | null> {
+    try {
+      const handle = await fs.open(
+        this.writerFile(accountId),
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+      );
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size > 4096) return null;
+        const parsed = writerStampSchema.safeParse(JSON.parse(await handle.readFile('utf8')));
+        return parsed.success ? parsed.data : null;
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return null;
+    }
+  }
+  /** Stamp this client as the account journal's writer, under the journal lock, before it stages a write. */
+  private async stampWriter(accountId: string) {
+    const own = journalWriter();
+    const current = await this.writer(accountId);
+    if (current?.client === own.client && current.contractRevision === own.contractRevision) return;
+    const target = this.writerFile(accountId);
+    const temporary = `${target}.${randomUUID()}.part`;
+    try {
+      await fs.writeFile(temporary, JSON.stringify(own), { flag: 'wx', mode: 0o600 });
+      await fs.rename(temporary, target);
+    } catch {
+      // Best effort: the stamp only words a later refusal, and each entry also names the client that started it.
+      await fs.unlink(temporary).catch(() => {});
+    }
   }
 
   private async syncDirectory() {
@@ -857,6 +994,7 @@ export class LaunchJournal {
         throw new LaunchJournalError('storage'); // A failed commit is retained for explicit reconciliation.
       const account = await this.readAccount(file, accountId);
       change(account);
+      await this.stampWriter(accountId);
       const validated = accountSchema.safeParse(account);
       if (!validated.success) throw new LaunchJournalError('conflict');
       const bytes = Buffer.from(JSON.stringify(validated.data));

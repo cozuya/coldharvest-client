@@ -38,6 +38,13 @@ before(() => {
       env: { ...npmEnvironment(), PATH: searchPath },
     }
   );
+  // 0.1.25: npm runs no install script of ours; the first command adds ch.
+  const first = spawnSync(path.join(layout.binDir, 'coldharvest'), ['--help'], {
+    cwd: elsewhere,
+    env: { PATH: searchPath, HOME: path.join(tmp, 'first-home') },
+    encoding: 'utf8',
+  });
+  assert.equal(first.status, 0, first.stderr);
   assert(fs.existsSync(path.join(layout.binDir, 'ch')), 'the installed shortcut is available');
 });
 

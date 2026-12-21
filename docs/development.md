@@ -331,15 +331,16 @@ Then, from any directory: `ch` (or `coldharvest` when the shortcut is not usable
 ## Packaging and the `ch` shortcut
 
 npm owns only the canonical `coldharvest` executable. Declaring an unconditional second
-`ch` bin can cause npm to fail on an existing global command before postinstall can warn.
+`ch` bin can cause npm to fail on an existing global command.
 
-The dependency-free postinstall helper optionally creates `ch` for a standard POSIX/WSL
-global install, only without overwriting another command. Failure is nonfatal. Native
-Windows installs expose `coldharvest.cmd` for WSL setup guidance.
-
-Install scripts/output may be disabled or suppressed by npm. The canonical command never
-depends on this hook; help/startup remains the fallback. No browser, login, dependency-tool
-installation, telemetry, or network operation is performed by our hook.
+The package runs no install script (0.1.25: npm 11 warned about the old `postinstall`). Instead the first command of
+a standard POSIX/WSL global install (any command but `alias` and `--version`) runs the dependency-free helper
+`scripts/shortcut.mjs`, which creates `ch` only when no other `ch` exists, and prints one line to standard error when
+it did. It does this once per npm bin directory for each user: the bin directories it has handled, and those
+`alias remove` was run for, are kept in `$XDG_CONFIG_HOME/coldharvest/shortcut.json` (default `~/.config`), so a
+removed shortcut stays removed across updates. Failure is nonfatal and silent. Native Windows installs expose
+`coldharvest.cmd` for WSL setup guidance. No browser, login, dependency-tool installation, telemetry, or network
+operation is performed.
 
 | Command | Effect |
 | --- | --- |
@@ -400,8 +401,8 @@ unchanged.
 **Release package (not published).** `pnpm pack:release [https-origin]` packs the release build as the public
 `coldharvest` npm package, version 0.1.24, into `release-pack/`: the same runtime files as the development package
 except the legacy loopback login `dist/development/`, which no installed command loads, with only the staged copy of `dist/profile.js` bound to the origin (the checkout's `dist/` stays the development
-build), a manifest without `private`, development dependencies or scripts (only the best-effort `ch` shortcut
-postinstall), [npm/README.md](../npm/README.md) as its README and the owner's chosen license, Apache-2.0, with the
+build), a manifest without `private`, development dependencies or scripts (no install script: the first command adds
+`ch`), [npm/README.md](../npm/README.md) as its README and the owner's chosen license, Apache-2.0, with the
 checkout's [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Before packing it audits the file list
 (runtime allowlist, the release `BUILD_PROFILE` binding, the npm README, the Apache-2.0 manifest, LICENSE and NOTICE, no
 test or fixture files of ours, no credentials) and the release Terms version, and it keeps a tarball only if npm

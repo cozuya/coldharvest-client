@@ -14,12 +14,27 @@ import { LocalUi, PromptCancelled } from './ui/local.ts';
 export type RunOptions = LaunchOptions;
 
 async function aliasCommand(action: string): Promise<number> {
-  // The JS helper is intentionally dependency-free and also used by postinstall.
+  // The JS helper is intentionally dependency-free.
   const moduleUrl = new URL('../scripts/shortcut.mjs', import.meta.url).href;
   const { shortcutCommand } = (await import(moduleUrl)) as {
     shortcutCommand: (action: string | undefined) => Promise<number>;
   };
   return shortcutCommand(action);
+}
+
+/**
+ * 0.1.25: a standard global install adds `ch` on its first command (npm runs no install script of ours). Optional: a
+ * helper that cannot be loaded or fails changes nothing, and the command goes on. Whether `ch` was added.
+ */
+async function firstRunShortcut(context: CliContext): Promise<boolean> {
+  const line = await import(new URL('../scripts/shortcut.mjs', import.meta.url).href)
+    .then((helper: { firstRunShortcut: (options: { env: Readonly<NodeJS.ProcessEnv> }) => Promise<string | null> }) =>
+      helper.firstRunShortcut({ env: context.env })
+    )
+    .catch(() => null);
+  // Standard error, so a command's machine-readable output (`go --json`) stays exactly that.
+  if (line) context.stderr.write(line + '\n');
+  return line !== null;
 }
 
 async function dispatch(command: Command, context: CliContext, options: RunOptions): Promise<number> {
@@ -82,7 +97,9 @@ export async function run(argv: readonly string[], context: CliContext, options:
       ? null
       : resolveResultsPath(cwd ?? path.parse(supplied).root, supplied);
   // #114: an explicit results folder is also refused when a Windows drive is mounted below it.
+  let onWindowsDrive = false;
   if ((await isWslWindowsPath(cwd, context.env)) || (await isWslWindowsPath(result, context.env, { within: true }))) {
+    onWindowsDrive = true;
     context.stderr.write(wslWindowsDriveMessage + '\n');
     const readOnly =
       command.kind === 'welcome' ||
@@ -121,5 +138,9 @@ export async function run(argv: readonly string[], context: CliContext, options:
       }
     }
   }
+  // A read-only command allowed on a Windows drive changes nothing, the shortcut included.
+  // The `ch` just added (first on PATH, running this CLI) is the name this command's own lines then say.
+  if (command.kind !== 'alias' && command.kind !== 'version' && !onWindowsDrive && (await firstRunShortcut(context)))
+    if (context.commandName === 'coldharvest') context = { ...context, commandName: 'ch' };
   return dispatch(command, context, options);
 }
