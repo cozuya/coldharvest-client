@@ -416,7 +416,7 @@ test('go-v2.46: a hinted run sends its hint, asks no repeat question, gives the 
       assert.equal(user.includes('say whether the hint did the hard part'), kind === 'critique', kind);
     }
     assert.ok(roles.includes('solve') && roles.includes('critique'), roles.join(', '));
-    assert.match(hinted.output, /Hinted: yes · file idea\.md \(a human hint, published with the run\)/);
+    assert.match(hinted.output, /Hinted: yes · file idea\.md \(a provided hint, published with the run\)/);
     // A 5-star target is still confirmed, hint or not; declining starts nothing.
     const version = (await f.collection('targets').findOne({ _id: targetId })).currentVersionId;
     await f.collection('ratings').updateMany({ targetVersionId: version, phase: 'selection' }, { $set: { stars: 5 } });

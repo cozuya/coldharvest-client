@@ -6374,7 +6374,7 @@ async function launchOnce(
           hinted = true;
           rows.push({
             label: 'Hinted',
-            value: `yes · ${exactLine(runHintLabel(hint))} (a human hint, published with the run)`,
+            value: `yes · ${exactLine(runHintLabel(hint))} (a provided hint, published with the run)`,
             exact: true,
           });
         }

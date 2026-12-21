@@ -2378,8 +2378,10 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is server `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree
-`72831daecdbdd0298607a3710463b75ea1661bc6` (go-v2.65, owner-only numbered run slots).
+The current launch coupled pin is the deploy target, server `fdf6b519425cae5f8785fa06880ac21e49603f5b`, tree
+`08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67; it still accepts go-v2.65 sessions). The previous pin was
+`106b64872eed1b0e7502727f35f7bcc3e735a156`, tree `72831daecdbdd0298607a3710463b75ea1661bc6` (go-v2.65, owner-only
+numbered run slots).
 The immutable go-v2.65 artifact comes from `62d64795d2222d13cb71b5cfa5d160365b1adf11`
 (`vendor/contracts-source.json`). Release 0.1.23 used the interim server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`,
 tree `33447c713d8edf74221ce4068a566e44e4d5b0d0`, with the same go-v2.64 artifact as its predecessor. The previous pins were
