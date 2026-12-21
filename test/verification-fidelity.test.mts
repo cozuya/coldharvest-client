@@ -16,6 +16,7 @@ import {
   verificationStatementReusable,
 } from '../src/launch/verification-fidelity.ts';
 import { missingBackTranslationEvidence } from '../src/launch/verification-delivery.ts';
+import { judgeDisagreed } from '../src/launch/novelty-index.ts';
 import { scopeConfirmed, verificationOutcome, verificationScopeDetails } from '../src/launch/verify-output.ts';
 
 const typeSha256 = 'a'.repeat(64);
@@ -469,4 +470,39 @@ test('panel b1-r3: scope prose reads as checked only for a pass the reviews conf
   // A pass from before labels keeps its approved scope; a failed check never confirms one.
   assert.equal(scopeConfirmed({ status: 'passed' } as never), true);
   assert.equal(scopeConfirmed({ status: 'failed', fidelity: { label: 'matches' } } as never), false);
+});
+
+test('disproof judge: a pass its judge alone made disputed or different is the one eligible; an agreeing judge, a re-review or an unpublished pass is not', () => {
+  const published = [{ verifyCheckId: 'c' }] as never;
+  const check = (scoped: boolean, judge: string, extra: object = {}) => {
+    const approved = scoped
+      ? review({ verdict: 'matches_scoped', target: 'weaker', scoped: 'faithful' })
+      : review({ verdict: 'matches', target: 'faithful' });
+    const backTranslation = judged(judge);
+    const label = verificationFidelityLabel(statement(scoped), approved, backTranslation, []);
+    return {
+      label,
+      check: {
+        id: 'c',
+        status: 'passed',
+        manifest: {},
+        statement: statement(scoped),
+        review: approved,
+        backTranslation,
+        proofExecutions: [{}],
+        checker: null,
+        fidelity: { label, unread: [], redraft: null },
+        ...extra,
+      } as never,
+    };
+  };
+  // A scoped approval's judge that said `different` makes the label `different`, not `disputed`.
+  assert.equal(check(true, 'different').label, 'different');
+  assert.equal(judgeDisagreed(check(true, 'different').check, published), true);
+  assert.equal(check(false, 'different').label, 'disputed');
+  assert.equal(judgeDisagreed(check(false, 'different').check, published), true);
+  assert.equal(check(true, 'weaker').label, 'matches');
+  assert.equal(judgeDisagreed(check(true, 'weaker').check, published), false);
+  assert.equal(judgeDisagreed(check(false, 'different', { rereviewedFrom: 'b' }).check, published), false);
+  assert.equal(judgeDisagreed(check(false, 'different').check, [] as never), false);
 });

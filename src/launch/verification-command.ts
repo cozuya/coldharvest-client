@@ -27,7 +27,7 @@ import {
   verificationFidelityLabel,
   type Fidelity,
 } from './verification-fidelity.ts';
-import { rereviewInputs } from './verification-rereview.ts';
+import { judgedWithoutDirection, rereviewInputs } from './verification-rereview.ts';
 import {
   backTranslationDefinitions,
   backTranslationFailure,
@@ -86,9 +86,11 @@ import { readArtifactJson } from './artifacts.ts';
 import {
   attemptsForTarget,
   targetSelectorLine,
+  judgeDisagreed,
   needsFidelityRereview,
   needsJudgeRereview,
   needsNativeVerificationInventory,
+  noDirectionDisputes,
   statementRereviewable,
   verificationCandidates,
   type NoveltyIndex,
@@ -338,7 +340,7 @@ type ForeignVerification = {
   deliveryOnly?: true;
 };
 
-function candidateDetail({ attempt, lastCheck }: Candidate) {
+function candidateDetail({ attempt, lastCheck, directionRereview }: Candidate) {
   const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
   return (
     outcomeWords(supported.outcome, !!attempt.problem.refutation) +
@@ -351,7 +353,9 @@ function candidateDetail({ attempt, lastCheck }: Candidate) {
           ? (disputedByUnavailable(lastCheck) === 'translation'
               ? ' · Back-translation unavailable'
               : ' · Judge unavailable') + ': re-review offered'
-          : '')
+          : directionRereview
+            ? ' · Judged without the claim’s direction: re-review offered'
+            : '')
   );
 }
 
@@ -363,14 +367,63 @@ function candidateLabel({ attempt }: Candidate, maxLength = 120) {
   ].join(' · ');
 }
 
+/**
+ * The disproof-judge fix: `check` alone when its judge disagreed with the approving review before it was told the
+ * claim's direction (`needsDirectionRereview`), read from the judge's published phase file; otherwise none.
+ */
+async function directionDisputes(
+  check: NonNullable<NoveltyIndexEntry['verified']>[number] | undefined,
+  published: NoveltyIndexEntry['published'],
+  { service, receipt, signal }: Pick<Options, 'service' | 'receipt' | 'signal'>
+): Promise<ReadonlySet<string>> {
+  return check && judgeDisagreed(check, published) && (await judgedWithoutDirection(service, receipt, check, signal))
+    ? new Set([check.id])
+    : noDirectionDisputes;
+}
+
+/** `directionDisputes` of each attempt's latest check of its eligible result. */
+async function attemptsDirectionDisputes(entries: readonly NoveltyIndexEntry[], options: Options) {
+  const found = await Promise.all(
+    entries.map((entry) => {
+      const check = entry.verified?.at(-1);
+      return directionDisputes(
+        check?.resultRevisionId === entry.eligibleResultId ? check : undefined,
+        entry.published,
+        options
+      );
+    })
+  );
+  return new Set(found.flatMap((ids) => [...ids]));
+}
+
+/**
+ * Whether a pass whose judge ran without the claim's direction can be offered its re-review: only when a person
+ * chooses it (never under `--yes` or unattended, since only they can tell a disproof from a proof), and never for a
+ * hinted, supplied or another participant's check, which is never a re-review.
+ */
+function directionOfferable(selection: Selection, options: Options) {
+  return (
+    !selection.yes &&
+    !selection.unattended &&
+    !selection.hint &&
+    !selection.supplied &&
+    !options.foreign &&
+    !options.verificationStatementSpike
+  );
+}
+
 async function candidatesForVerification(
   entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
   selector: string | null,
-  options: Options
+  options: Options,
+  directionOffer: boolean
 ) {
-  if (!selector) return verificationCandidates(entries);
+  const disputes = async (from: readonly NoveltyIndexEntry[]) =>
+    directionOffer ? await attemptsDirectionDisputes(from, options) : noDirectionDisputes;
+  if (!selector) return verificationCandidates(entries, undefined, await disputes(entries));
   const byId = entries.filter((entry) => entry.attemptId === selector);
   const selected = byId.length ? byId : attemptsForTarget(entries, selector).entries;
+  const withoutDirection = await disputes(selected);
   const checks = selected.flatMap((entry) => {
     const check = entry.verified?.at(-1);
     return check?.status === 'passed' ? [check] : [];
@@ -379,7 +432,7 @@ async function candidatesForVerification(
   return (
     await Promise.all(
       selected.map(async (entry) => {
-        const current = verificationCandidates([entry]);
+        const current = verificationCandidates([entry], undefined, withoutDirection);
         const check = entry.verified?.at(-1);
         if (
           current.length ||
@@ -406,7 +459,7 @@ async function candidatesForVerification(
           // publishable lineage. Offer the same explicit recheck; nothing is deleted.
           !(await publicationLineageAvailable(options.root, check, manifest, options))
         )
-          return verificationCandidates([entry], check.id);
+          return verificationCandidates([entry], check.id, withoutDirection);
         return current;
       })
     )
@@ -1906,6 +1959,14 @@ async function prepareStatement(
     last?.status === 'incomplete' && last.rereviewedFrom
       ? latest.verified?.find((check) => check.id === last.rereviewedFrom)
       : last;
+  // The disproof-judge fix: a pass whose judge disagreed before it was told the claim's direction.
+  const withoutDirection =
+    !retained &&
+    !supplied &&
+    directionOfferable(selection, options) &&
+    rereviewBase?.resultRevisionId === chosen.resultRevisionId
+      ? await directionDisputes(rereviewBase, latest.published, options)
+      : noDirectionDisputes;
   // go-v2.66: nor a hinted one: a re-review's proof stands unchanged, so the hint would be published unread.
   let rereviewCandidate =
     !retained &&
@@ -1915,12 +1976,13 @@ async function prepareStatement(
     !options.verificationStatementSpike &&
     rereviewBase &&
     rereviewBase.resultRevisionId === chosen.resultRevisionId &&
-    statementRereviewable(rereviewBase, latest.published)
+    statementRereviewable(rereviewBase, latest.published, withoutDirection)
       ? rereviewBase.id
       : undefined;
   if (rereviewCandidate && rereviewBase && !selection.yes) {
     // #179 (CH-5741): a pass whose judge gave no verdict is labelled disputed for that alone; a fresh review keeps it.
     const unavailable = needsJudgeRereview(rereviewBase, latest.published) ? disputedByUnavailable(rereviewBase) : null;
+    const direction = withoutDirection.has(rereviewBase.id);
     const choice = await ui.choose(
       'Check ' +
         rereviewCandidate +
@@ -1928,15 +1990,18 @@ async function prepareStatement(
           ? ' passed Lean, but its independent ' +
             (unavailable === 'judge' ? 'judge' : 'back-translation') +
             ' gave no verdict, so its statement match is unconfirmed. Review the same statement afresh?'
-          : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?'),
+          : direction
+            ? ' passed Lean, but its independent judge disputed it before judges were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that judge compared it with the assertion it refutes. Review the same statement afresh?'
+            : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?'),
       [
         {
           value: 'rereview',
-          label: unavailable
-            ? 'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
-              rereviewCandidate +
-              ' keeps its record and label'
-            : 'Re-review the same statement; its proof stands if the review approves',
+          label:
+            unavailable || direction
+              ? 'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+                rereviewCandidate +
+                ' keeps its record and label'
+              : 'Re-review the same statement; its proof stands if the review approves',
         },
         { value: 'fresh', label: 'Draft, review and prove a new statement' },
         { value: 'cancel', label: 'Cancel' },
@@ -2131,7 +2196,9 @@ async function prepareStatement(
     await options.foreign.lease.hold(savedScope.draft.id, 'saved');
     signal.throwIfAborted();
   }
-  const [current] = options.foreign ? [chosen] : await candidatesForVerification([latest], selection.selector, options);
+  const [current] = options.foreign
+    ? [chosen]
+    : await candidatesForVerification([latest], selection.selector, options, directionOfferable(selection, options));
   if (!current || current.resultRevisionId !== request.resultRevisionId) {
     await ui.line(
       'The selected result changed or has a passing check. Run ' + commandName + ' verify to select again.'
@@ -2428,7 +2495,10 @@ async function prepareStatement(
     const decided = await readVerificationJson(directory, 'rereview.json', z.object({ use: z.boolean() }));
     const prior = latest.verified?.find((check) => check.id === rereviewId);
     if (decided?.use !== false) {
-      if (!prior || !statementRereviewable(prior, latest.published))
+      if (
+        !prior ||
+        !statementRereviewable(prior, latest.published, await directionDisputes(prior, latest.published, options))
+      )
         throw new VerificationDraftError(
           'The earlier passing check is unavailable. Sync the attempt before continuing.'
         );
@@ -4157,7 +4227,11 @@ async function findOthersResult(
           : 'No public result, and none of your attempts on this machine or on the service, has this ID.'
       );
       // #156: a bare number is a run number; the participant's own attempt on that catalog number is `CH-N`.
-      if (run && verificationCandidates(attemptsForTarget(entries, 'CH-' + selector).entries).length)
+      const targeted = run ? attemptsForTarget(entries, 'CH-' + selector).entries : [];
+      const withoutDirection = directionOfferable(selection, options)
+        ? await attemptsDirectionDisputes(targeted, options)
+        : noDirectionDisputes;
+      if (run && verificationCandidates(targeted, undefined, withoutDirection).length)
         await ui.line('To verify your attempt on CH-' + selector + ', run ' + commandName + ' verify CH-' + selector);
       return EXIT.usage;
     }
@@ -4447,7 +4521,12 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     return EXIT.ok;
   }
   const pending = await pendingVerification(options.root);
-  const candidates = await candidatesForVerification(entries, selection.selector, options);
+  const candidates = await candidatesForVerification(
+    entries,
+    selection.selector,
+    options,
+    directionOfferable(selection, options)
+  );
   let deliveryKey: string | undefined;
   for (const attempt of entries) {
     const saved = pending.get(attempt.attemptId);

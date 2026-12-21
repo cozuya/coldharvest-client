@@ -91,6 +91,9 @@ import {
   confirmAfterMinimum,
   spendMinimumFile,
   savedVerificationProgress,
+  judgeInstructionBeforeDirection,
+  phaseInstructions,
+  refutationInstruction,
 } from '../src/launch/verification-phase.ts';
 import {
   deriveModuleStatement,
@@ -1801,9 +1804,15 @@ test('explicit recheck can replace a pass with missing provenance, files or appr
 });
 
 /** go-v2.42 (VF): a pass approved before the fidelity review, with its manifest and phase files on the service. */
+type FixtureArtifact = { id: string; sha256: string; byteLength: number };
+
 async function passBeforeFidelity(
   f: Awaited<ReturnType<typeof fixture>>,
-  typeRepresentation = '{"format":"expr-table-v1","theorem":[[],0],"definitions":[],"nodes":[["sort","0"]]}'
+  typeRepresentation = '{"format":"expr-table-v1","theorem":[[],0],"definitions":[],"nodes":[["sort","0"]]}',
+  /** Further published files, such as a judge's phase file. */
+  extraFiles: (
+    artifact: (id: number, content: Buffer) => FixtureArtifact
+  ) => { relativePath: string; artifact: FixtureArtifact }[] = () => []
 ) {
   const artifacts = new Map<string, Buffer>();
   const artifact = (id: number, content: Buffer) => {
@@ -1873,6 +1882,7 @@ async function passBeforeFidelity(
       relativePath: 'evidence/phase-' + estimate.executionId + '.json',
       artifact: artifact(81, phase(estimate, { phase: 'estimate', context: f.context })),
     },
+    ...extraFiles(artifact),
   ];
   const manifest = artifact(82, Buffer.from(JSON.stringify({ files })));
   const checker = {
@@ -2487,6 +2497,179 @@ test('#179 (CH-5741): a fresh review whose judge the provider stops again says s
     assert.equal(finish.backTranslation.translation.stopped, undefined);
     // The earlier pass keeps its record: it is still the one a later run re-reviews.
     assert.equal(f.state.checkpointBodies.length, 0);
+  }
+});
+
+/**
+ * The disproof-judge fix: a labelled pass whose review approved it and whose judge disagreed. Its judge's published phase
+ * file holds `system` (none is published when null), and names `phaseExecutionId`.
+ */
+async function judgeDisputedPass(
+  f: Awaited<ReturnType<typeof fixture>>,
+  system: string | null,
+  phaseExecutionId = fixtureId(87)
+) {
+  const judgeId = fixtureId(87);
+  const passed = await passBeforeFidelity(f, undefined, (artifact) =>
+    system === null
+      ? []
+      : [
+          {
+            relativePath: 'evidence/phase-' + judgeId + '.json',
+            artifact: artifact(
+              88,
+              Buffer.from(
+                JSON.stringify({
+                  format: 'coldharvest-verification-phase-v1',
+                  phase: 'backjudge',
+                  executionId: phaseExecutionId,
+                  system,
+                  user: 'Synthetic judge input.',
+                })
+              )
+            ),
+          },
+        ]
+  );
+  const route = passed.prior.review!.route;
+  const blind = (id: number) => ({ executionId: fixtureId(id), route, elapsedMs: 5, spendMicrousd: 3 });
+  const prior = {
+    ...passed.prior,
+    review: { ...passed.prior.review!, ...storedFidelity('faithful') },
+    backTranslation: {
+      typeSha256: passed.prior.statement!.typeSha256,
+      translation: { ...blind(86), statement: 'Synthetic back-translation: a witness violates the conclusion.' },
+      judge: { ...blind(87), verdict: 'different', reason: 'It contradicts the catalog assertion.' },
+    },
+    fidelity: { label: 'disputed', unread: [], redraft: null },
+  } as unknown as typeof passed.prior;
+  f.index.verified = [prior];
+  return { ...passed, prior };
+}
+
+test('disproof judge: the judge reads the claim’s direction, and the label rule keeps the strict cases', async () => {
+  const judge = phaseInstructions.backjudge;
+  assert.match(judge, /in the direction of the claim in the context\./u);
+  assert.match(judge, /When the claim disproves it or gives a counterexample, the expected statement is its negation/u);
+  assert.match(
+    judge,
+    /witness that meets every hypothesis of the assertion and violates its conclusion, is faithful\./u
+  );
+  assert.match(judge, /witness falls outside the assertion’s domain or misses one of its hypotheses, is weaker\./u);
+  assert.match(judge, /of its negation when the claim proves it, is different\./u);
+  assert.match(judge, /read the catalog problem in the output rules as that expected statement/u);
+  assert.ok(!judge.includes(judgeInstructionBeforeDirection));
+  // The label rule is unchanged: with an approving review, only a judge that agrees gives `matches`. A witness outside
+  // the domain (weaker) or a proof judged against a negation (different) stays disputed.
+  const typeSha256 = await verificationTypeDigest('True');
+  const statement = {
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    elaboratedType: 'True',
+    typeSha256,
+    source: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+    origin: { kind: 'written' as const },
+  };
+  const review = { typeSha256, verdict: 'matches', note: 'Matches the claim.', ...storedFidelity('faithful') };
+  const labels = Object.fromEntries(
+    (['faithful', 'stronger', 'weaker', 'different'] as const).map((verdict) => [
+      verdict,
+      verificationFidelityLabel(
+        statement as never,
+        review as never,
+        { typeSha256, translation: { statement: 'Synthetic.' }, judge: { verdict, reason: 'Synthetic.' } } as never,
+        []
+      ),
+    ])
+  );
+  assert.deepEqual(labels, { faithful: 'matches', stronger: 'stronger', weaker: 'disputed', different: 'disputed' });
+});
+
+test('disproof judge: a pass its judge disputed without the claim’s direction is offered one fresh review, and keeps its proof when both approve', async (t) => {
+  const f = await fixture(t);
+  const { prior } = await judgeDisputedPass(f, 'Lane text.\n' + judgeInstructionBeforeDirection + '\nOutput rules.');
+  f.budgetReplies.push('');
+  assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  assert.ok(
+    f.picks.some(
+      (choices) =>
+        choices[0]?.value === 'rereview' &&
+        choices[0].label ===
+          'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+            prior.id +
+            ' keeps its record and label'
+    ),
+    JSON.stringify(f.picks)
+  );
+  // The fresh judge is told the claim's direction and is given the claim.
+  const judge = f.requests.find(({ task }) => task.launch.outputRole === 'verify_backjudge')!;
+  assert.ok(judge.system.includes(phaseInstructions.backjudge));
+  assert.ok(!judge.system.includes(judgeInstructionBeforeDirection));
+  assert.equal(JSON.parse(judge.user.split('\n').at(-1)!).context.claim.statement, f.context.claim.statement);
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  assert.equal(finish.rereviewedFrom, prior.id);
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.equal(finish.inheritedProof, true);
+  assert.deepEqual(finish.proofExecutions, prior.proofExecutions);
+  assert.equal(finish.backTranslation.judge.verdict, 'faithful');
+  assert.notEqual(finish.review.executionId, prior.review!.executionId);
+  assert.notEqual(finish.backTranslation.judge.executionId, fixtureId(87));
+});
+
+test('disproof judge: the picker says the judge ran without the claim’s direction', async (t) => {
+  const f = await fixture(t);
+  await judgeDisputedPass(f, judgeInstructionBeforeDirection);
+  await f.run();
+  assert.match(
+    (f.picks[0]![0] as { hint?: string }).hint ?? '',
+    / · Judged without the claim’s direction: re-review offered$/u,
+    JSON.stringify(f.picks)
+  );
+});
+
+test('disproof judge: no re-review without the earlier instruction bound to its judge, for a refutation target, under --yes, or for a re-review', async (t) => {
+  // Each scenario publishes its own phase file, so no answer is read from an earlier one.
+  const scenarios = {
+    'judge knew the direction': 'Lane text.\n' + phaseInstructions.backjudge,
+    'no phase file': null,
+    'another judge’s phase file': 'Other lane.\n' + judgeInstructionBeforeDirection,
+    'refutation target': 'Lane text.\n' + judgeInstructionBeforeDirection + '\n' + refutationInstruction,
+    'unreadable phase file': 'Unreadable lane.\n' + judgeInstructionBeforeDirection,
+    'under --yes': 'Unattended lane.\n' + judgeInstructionBeforeDirection,
+    'itself a re-review': judgeInstructionBeforeDirection,
+  };
+  for (const [scenario, system] of Object.entries(scenarios)) {
+    const f = await fixture(t);
+    const { prior } = await judgeDisputedPass(
+      f,
+      system,
+      scenario === 'another judge’s phase file' ? fixtureId(86) : undefined
+    );
+    if (scenario === 'itself a re-review')
+      f.index.verified = [{ ...prior, rereviewedFrom: fixtureId(89), inheritedProof: true } as typeof prior];
+    if (scenario === 'unreadable phase file') {
+      // An unreadable judge file only withholds the optional offer: the command goes on.
+      const getContent = f.options.service.getContent.bind(f.options.service);
+      f.options.service.getContent = async (query, receipt, signal) => {
+        if (query.params.artifactId === fixtureId(88)) throw new LaunchServiceError('NOT_FOUND');
+        return getContent(query, receipt, signal);
+      };
+    }
+    assert.equal(
+      // Under --yes, a bare verify: a named pass without local approval would be taken as an explicit new check.
+      await (scenario === 'under --yes' ? f.run(null, true) : f.run(f.index.attemptId)),
+      EXIT.ok,
+      scenario + '\n' + f.shown.join('\n')
+    );
+    // Never a re-review. (The fixture's pass has no local approval, so it may be offered as a new check, here declined.)
+    assert.ok(!f.picks.flat().some((choice) => choice.value === 'rereview'), scenario + ' ' + JSON.stringify(f.picks));
+    assert.ok(
+      !f.picks.flat().some((choice) => /re-review offered/u.test((choice as { hint?: string }).hint ?? '')),
+      scenario
+    );
+    assert.deepEqual(f.phases(), [], scenario);
+    assert.deepEqual(f.state.finishBodies, [], scenario);
   }
 });
 

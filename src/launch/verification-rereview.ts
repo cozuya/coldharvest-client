@@ -11,7 +11,11 @@ import {
 import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
 import type { LaunchService } from './service.ts';
 import { citationEditionMatches, citationSources as citationSourcesSchema } from './verification-citations.ts';
-import { savedVerificationInput } from './verification-phase.ts';
+import {
+  judgeInstructionBeforeDirection,
+  refutationInstruction,
+  savedVerificationInput,
+} from './verification-phase.ts';
 import { verificationSha256 } from './verification-snapshot.ts';
 
 const provenancePath = 'evidence/provenance.json';
@@ -125,4 +129,59 @@ export async function rereviewInputs(
     leanStatementPath: inProject ? prior.statement.relativePath : statementPath,
     sourcesAvailable: sourcesAvailable === true,
   };
+}
+
+const judgePhase = z.object({
+  format: z.literal('coldharvest-verification-phase-v1'),
+  phase: z.literal('backjudge'),
+  executionId: z.string(),
+  system: z.string(),
+});
+
+/** Answers already read in this process, by the manifest's digest and the judge's execution: both are immutable. */
+const directionRead = new Map<string, boolean>();
+
+/**
+ * Whether the back-translation judge of a check ran before it was told the claim's direction. Its published phase file,
+ * bound to that judge's execution, holds `judgeInstructionBeforeDirection` and not `refutationInstruction` (a
+ * refutation target's judge was given the direction by it). False when the check names no judge, or the file is
+ * missing, bound to another execution or cannot be read: it only decides an optional re-review, so nothing else waits
+ * on it. An abort is thrown.
+ */
+export async function judgedWithoutDirection(
+  service: Pick<LaunchService, 'getContent'>,
+  receipt: string,
+  check: Pick<VerificationCheck, 'manifest' | 'backTranslation'>,
+  signal: AbortSignal
+) {
+  const judge = check.backTranslation?.judge;
+  if (!check.manifest || !judge) return false;
+  const key = check.manifest.sha256 + ':' + judge.executionId;
+  const known = directionRead.get(key);
+  if (known !== undefined) return known;
+  try {
+    const manifest = await readArtifactJson(service, receipt, check.manifest, verifyManifestSchema, signal);
+    const file = manifest.files.find(
+      ({ relativePath }) => relativePath === 'evidence/phase-' + judge.executionId + '.json'
+    );
+    const phase = file
+      ? judgePhase.safeParse(
+          JSON.parse(
+            (await readArtifactBytes(service, receipt, file.artifact, transportLimits.artifactBytes, signal)).toString(
+              'utf8'
+            )
+          )
+        )
+      : null;
+    const found =
+      !!phase?.success &&
+      phase.data.executionId === judge.executionId &&
+      phase.data.system.includes(judgeInstructionBeforeDirection) &&
+      !phase.data.system.includes(refutationInstruction);
+    directionRead.set(key, found);
+    return found;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return false;
+  }
 }

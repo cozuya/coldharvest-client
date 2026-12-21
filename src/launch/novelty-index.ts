@@ -250,15 +250,87 @@ export function needsJudgeRereview(
   );
 }
 
-/** A pass whose statement can be re-reviewed with its proof kept: approved before the fidelity review, or its judge was unavailable. */
-export function statementRereviewable(
-  check: Parameters<typeof needsFidelityRereview>[0] & Parameters<typeof needsJudgeRereview>[0],
+/**
+ * A published pass labelled disputed because its blind judge disagreed with the statement review that approved it, or
+ * `different` when that judge's verdict alone made it so (a scoped review approves with `weaker`). It is re-reviewable only when that judge ran before it was told the claim's direction (`needsDirectionRereview`): a
+ * dispute from a judge that knew the direction is a finding. A check that is itself a re-review is never offered
+ * again, so the two reviews get one more try, not repeated ones.
+ */
+export function judgeDisagreed(
+  check: Pick<
+    VerificationCheck,
+    | 'id'
+    | 'status'
+    | 'statement'
+    | 'review'
+    | 'manifest'
+    | 'checker'
+    | 'proofExecutions'
+    | 'backTranslation'
+    | 'fidelity'
+    | 'rereviewedFrom'
+  >,
   published: NoveltyIndexEntry['published']
-) {
-  return needsFidelityRereview(check, published) || needsJudgeRereview(check, published);
+): boolean {
+  const { statement, review, backTranslation } = check;
+  const verdict = backTranslation?.judge?.verdict;
+  return (
+    check.status === 'passed' &&
+    !check.rereviewedFrom &&
+    !!published?.some((record) => record.verifyCheckId === check.id) &&
+    !!check.manifest &&
+    !!statement &&
+    !!review &&
+    check.proofExecutions.length > 0 &&
+    (check.fidelity?.label === 'disputed' || check.fidelity?.label === 'different') &&
+    backTranslation?.typeSha256 === statement.typeSha256 &&
+    backTranslation.translation.statement !== null &&
+    !!verdict &&
+    verdict !== review.targetVerdict &&
+    verificationFidelityApproves(statement, review) &&
+    !needsNativeVerificationInventory(check.checker)
+  );
 }
 
-export function verificationCandidates(entries: readonly NoveltyIndexEntry[], exactRecheckId?: string) {
+/** No check whose judge is known to have run without the claim's direction. */
+export const noDirectionDisputes: ReadonlySet<string> = new Set();
+
+/**
+ * The disproof-judge fix: a `judgeDisagreed` pass whose judge ran before it was told the claim's direction, as
+ * `withoutDirection` lists them (read from each judge's published phase file). Its frozen statement is reviewed afresh
+ * as for `needsJudgeRereview`.
+ */
+export function needsDirectionRereview(
+  check: Parameters<typeof judgeDisagreed>[0],
+  published: NoveltyIndexEntry['published'],
+  withoutDirection: ReadonlySet<string>
+) {
+  return withoutDirection.has(check.id) && judgeDisagreed(check, published);
+}
+
+/**
+ * A pass whose statement can be re-reviewed with its proof kept: approved before the fidelity review, its judge was
+ * unavailable, or its judge disagreed without the claim's direction.
+ */
+export function statementRereviewable(
+  check: Parameters<typeof needsFidelityRereview>[0] &
+    Parameters<typeof needsJudgeRereview>[0] &
+    Parameters<typeof judgeDisagreed>[0],
+  published: NoveltyIndexEntry['published'],
+  withoutDirection: ReadonlySet<string> = noDirectionDisputes
+) {
+  return (
+    needsFidelityRereview(check, published) ||
+    needsJudgeRereview(check, published) ||
+    needsDirectionRereview(check, published, withoutDirection)
+  );
+}
+
+export function verificationCandidates(
+  entries: readonly NoveltyIndexEntry[],
+  exactRecheckId?: string,
+  withoutDirection: ReadonlySet<string> = noDirectionDisputes
+) {
   return entries.flatMap((attempt) => {
     const resultRevisionId = attempt.eligibleResultId;
     if (
@@ -273,10 +345,11 @@ export function verificationCandidates(entries: readonly NoveltyIndexEntry[], ex
       attempt.verified.at(-1)?.id === lastCheck.id &&
       lastCheck.id !== exactRecheckId &&
       !needsNativeVerificationInventory(lastCheck.checker) &&
-      !statementRereviewable(lastCheck, attempt.published)
+      !statementRereviewable(lastCheck, attempt.published, withoutDirection)
     )
       return [];
-    return [{ attempt, resultRevisionId, lastCheck }];
+    const directionRereview = !!lastCheck && needsDirectionRereview(lastCheck, attempt.published, withoutDirection);
+    return [{ attempt, resultRevisionId, lastCheck, ...(directionRereview && { directionRereview }) }];
   });
 }
 

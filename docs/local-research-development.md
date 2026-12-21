@@ -481,7 +481,14 @@ declare the name (a `to_additive` copy shares its original's source), is left ou
 to be sendable. They are kept beside the frozen type, not in it, and read again by every run's freeze, so a resumed
 check sends what the first run sent; a re-review, which freezes nothing, sends the project definitions alone.
 
-A separate judge (`verify_backjudge`) compares the translation with the catalog problem.
+A separate judge (`verify_backjudge`) compares the translation with the catalog problem, in the direction of the
+claim in its context: for a claim that disproves the catalog assertion or gives a counterexample, the expected statement
+is the assertion's negation under the same hypotheses and scope. Exactly that negation, or a witness that meets every
+hypothesis and violates the conclusion, is `faithful`; a refutation of only a stronger variant, or a witness outside
+the domain or missing a hypothesis, is `weaker`; the assertion for a disproof, or its negation for a proof, is
+`different`. The contract's output rules still say "the catalog problem as stated"; the instruction tells the judge to
+read that as the expected statement. Released clients up to 0.1.24 did not give the direction, so their judge compared a
+disproof with the assertion it refutes (`judgeInstructionBeforeDirection`, the exact earlier instruction).
 The check records `backTranslation` (each call's receipt,
 billed with the review; a failed call keeps its receipt with null fields) in the checkpoint and the finish, and
 approves only under `verificationBackTranslationApproves`: the fidelity approval and a judge verdict equal to the
@@ -494,7 +501,16 @@ service neither checkpoints nor accepts a proof of it); the next check drafts af
 
 An approval without the fidelity review and the back-translation is never reused. A published pass approved before
 go-v2.43 is offered again ("Fidelity review needed") as a re-review (an unpublished one is published first, since a
-re-reviewed check has no local approval to publish from). #179: so is a published pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a stopped response is never taken as the judge's verdict. The re-review: the check starts with no estimate and no re-draft, reads the earlier
+re-reviewed check has no local approval to publish from). #179: so is a published pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a stopped response is never taken as the judge's verdict. So is a published pass the statement review approved
+whose label is disputed because its judge disagreed (or `different` when that judge's verdict alone made it so, as for
+a scoped review approved with `weaker`), when that judge ran before it was told the claim's direction ("Judged without
+the claim’s direction: re-review offered"). The check records no client version, so the client reads the judge's
+published phase file: it must name that judge's execution and hold `judgeInstructionBeforeDirection`, and not
+`refutationInstruction` (a refutation target's judge was told the direction). A missing or unreadable file gives no
+offer and holds up nothing else. Only a person can tell a disproof from a proof, so the offer asks and says which claims
+it concerns: it is never taken under `--yes` or unattended, nor for a hinted, supplied or another participant's check.
+A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
+dispute gets one fresh review rather than repeated ones. The re-review: the check starts with no estimate and no re-draft, reads the earlier
 check's review input (type representation, cited sources, informal proof) and files back from the service, and
 reviews the same frozen statement with `rereviewedFrom`, then back-translates it. The archived review input must
 be bound to that exact statement (its surface, a compiler representation, one source per cited hypothesis in order,
