@@ -679,7 +679,7 @@ when there is one eligible attempt for that catalog label. An attempt ID or a un
 prefix of at least eight hexadecimal characters selects one exact attempt. Leave out
 hyphens in prefixes. `--yes` accepts the default cap and needed toolchain installation.
 Before any provider work, the terminal says what verification checks, and one card (#92 B5) names the
-target, the formalizer and reviewer routes, the estimate (a time) and any past checks. One question then starts
+target, the formalizer and reviewer routes, the estimate (a time) and any earlier checks of that problem. One question then starts
 the run or declines it; a decline is recorded, so the next run does not offer it as unfinished work.
 
 The terminal shows money only where an API key pays (#179 W8l). On a subscription the run keeps its
@@ -705,7 +705,10 @@ that sample. A check's module list can change the project digest without changin
 Three priced passes give a cost range for the planned phases, excluding historical
 forecast charges. Three checks with timing on every provider phase give a range for
 provider dispatch time. This is the recorded adapter duration or the original dispatch call’s elapsed time. It can include harness work inside dispatch. It excludes pre-dispatch preparation, separate Lean checks, participant prompts and pauses.
-The CLI reports sparse samples, failures and unknown accounting. The overall elapsed
+The CLI reports sparse samples, as the comparable checks known on this machine (its run index, which includes other
+machines' checks once synced). Its earlier-checks line is the verified
+problem's own: every Lean check of that target in the local run index, by any model or of a supplied proof, counted
+by outcome (owner, 2026-12-20). The overall elapsed
 time on a published check remains the wall time since its start. In proof-round
 evidence, prior checker attempts retain their status, cause and available timing
 separately from the final verdict.

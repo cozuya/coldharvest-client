@@ -143,7 +143,9 @@ Verification uses measured history for its estimate. After three comparable,
 fully priced passes, the CLI reads up to 12 checks with the same claim
 outcome, statement source, model routes and toolchain pins. With at least three
 fully timed samples it also shows provider dispatch time, excluding pre-dispatch preparation, separate Lean checks and pauses.
-With fewer observations it shows the sample count. New runs begin provider work
+With fewer observations it shows the sample count. Both say they are the comparable checks known on this machine:
+its run index, which holds the account's checks it has read, other machines' included once synced. Earlier checks of the problem being verified, by any model or of a
+supplied proof, are listed by outcome before a new check starts; with none there is no line. New runs begin provider work
 after the start question (on an API key, under the stop it states). A run started by go-v2.6 keeps its original forecast workflow.
 Continuing it may request the low-effort forecast if it stopped before that step.
 A saved forecast keeps its original spend.

@@ -2288,7 +2288,6 @@ test('estimate calibration uses observed comparable passes from the same formali
       .length,
     0
   );
-  assert.deepEqual([history.failed, history.incomplete, history.unknownSpend, history.unknownToolchain], [1, 2, 2, 1]);
   assert.equal(
     (
       await verificationObservations([row], context, check.formalizer!, {

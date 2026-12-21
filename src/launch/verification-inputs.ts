@@ -372,15 +372,23 @@ export async function verificationObservations(
       : null;
     samples.push({ sameTarget, elapsedMs, spendMicrousd: check.spendMicrousd! - (check.estimate?.spendMicrousd ?? 0) });
   }
-  return {
-    samples,
-    examined: candidates.length,
-    unavailablePins,
-    failed: history.filter((check) => check.status === 'failed').length,
-    incomplete: history.filter((check) => check.status === 'incomplete').length,
-    unknownSpend: history.filter((check) => check.spendMicrousd === null).length,
-    unknownToolchain: history.filter((check) => !check.toolchain).length,
-  };
+  return { samples, examined: candidates.length, unavailablePins };
+}
+
+/**
+ * Owner, 2026-12-20: the earlier checks `ch verify` names are the verified problem's own: every Lean check of that target
+ * in the local run index, by any model or of a supplied proof, counted by outcome. Only the counts that are not zero.
+ */
+export function earlierProblemChecks(entries: readonly NoveltyIndexEntry[], targetId: string) {
+  const checks = new Map(
+    entries.flatMap((entry) =>
+      entry.problem.targetId === targetId ? (entry.verified ?? []).map((check) => [check.id, check] as const) : []
+    )
+  );
+  return (['passed', 'failed', 'incomplete'] as const).flatMap((status) => {
+    const count = [...checks.values()].filter((check) => check.status === status).length;
+    return count ? [count + ' ' + status] : [];
+  });
 }
 
 export async function writeVerificationSource(leanPath: string, relativePath: string, bytes: Buffer) {

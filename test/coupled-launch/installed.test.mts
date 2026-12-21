@@ -1179,7 +1179,7 @@ test('installed verify backfills candidates and asks for a cap before any provid
           ['Start Lean verification?', '\x1b[B\r'],
         ],
       });
-      assert.match(result, /none yet: 0 comparable completed checks, 3 needed/);
+      assert.match(result, /none yet: 0 comparable checks known on this machine, 3 needed/);
       assert.match(result, /Lean checks the formal proof/);
       assert.match(result, /Verification skipped/);
       const dispatches = (await client.audits()).slice(earlier).filter(({ kind }) => kind === 'dispatch');

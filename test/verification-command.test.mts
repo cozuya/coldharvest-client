@@ -81,7 +81,7 @@ import {
 import { selectExistingVerificationOrigin, type VerificationContext } from '../src/launch/verification-inputs.ts';
 import { proofMainSource } from '../src/launch/verification-main-file.ts';
 import { auxiliaryProofDifference, definitionDrift } from '../src/launch/verification-drift.ts';
-import { verificationMathlibPin } from '../src/launch/verification-pins.ts';
+import { verificationLeanPin, verificationMathlibPin, verificationPinFiles } from '../src/launch/verification-pins.ts';
 import {
   readVerificationPhaseReceipt,
   readVerificationPhaseResearch,
@@ -2966,7 +2966,7 @@ test('pausing below the first reserve keeps consent without offering empty work 
   assert.ok(!f.prompts.some((prompt) => prompt.includes('Publish the saved work')));
   f.shown.length = 0;
   await f.run('CH-40', true);
-  assert.ok(!f.shown.some((line) => /comparable completed checks|Observed spend/.test(line)));
+  assert.ok(!f.shown.some((line) => /comparable check|Observed spend/.test(line)));
   assert.deepEqual(f.phases(), []);
 });
 
@@ -3652,6 +3652,81 @@ test('an unresolved proof offers a separate verification under the current provi
   assert.match(f.prompts.at(-1)!, /Start Lean verification\?/);
 });
 
+test('owner 2026-12-20: earlier checks are the verified problem’s own, by any model; the estimate is what this machine knows', async (t) => {
+  const f = await fixture(t, { formalizer: 'anthropic' });
+  f.budgetReplies.push(null);
+  const model = f.lanes.proof.profile.model;
+  const check = (id: number, status: string, formalizer: unknown) =>
+    ({
+      id: fixtureId(id),
+      status,
+      targetId: f.index.problem.targetId,
+      resultRevisionId: f.index.eligibleResultId,
+      formalizer,
+      checkedAt: fixtureTime,
+      spendMicrousd: null,
+      toolchain: null,
+      cause: null,
+      proofExecutions: [],
+    }) as unknown as NonNullable<NoveltyIndexEntry['verified']>[number];
+  const other = { ...model, modelId: 'another-formalizer' };
+  // This problem: checks by another model, one by this model (unknown spend, no toolchain pins, which are no longer
+  // said), and a supplied proof's.
+  f.state.selected = {
+    ...f.state.selected,
+    verified: [
+      check(61, 'passed', other),
+      check(62, 'failed', model),
+      check(63, 'failed', null),
+      check(64, 'incomplete', other),
+    ],
+  };
+  // A comparable pass on another problem whose published manifest cannot be read: it is read once and left out of the
+  // estimate's sample, and nothing is said about it.
+  const unread = { id: fixtureId(70), sha256: 'd'.repeat(64), byteLength: 2 };
+  let manifestReads = 0;
+  const getContent = f.options.service.getContent.bind(f.options.service);
+  f.options.service.getContent = async (query, receipt, signal) => {
+    if (query.params.artifactId !== unread.id) return getContent(query, receipt, signal);
+    manifestReads++;
+    throw new Error('SYNTHETIC unreadable manifest');
+  };
+  const candidate = {
+    ...check(69, 'passed', model),
+    targetId: fixtureId(66),
+    spendMicrousd: 1,
+    toolchain: {
+      lean: 'v' + verificationLeanPin.version,
+      mathlib: verificationMathlibPin.revision,
+      manifestSha256: verificationSha256(verificationPinFiles['lake-manifest.json']),
+      toolchainSha256: 'c'.repeat(64),
+    },
+    statement: { origin: { kind: 'written' } },
+    review: { route: f.lanes.review.profile.model },
+    manifest: unread,
+  } as unknown as NonNullable<NoveltyIndexEntry['verified']>[number];
+  // Another problem's checks by the same model on this machine are not this problem's.
+  f.entries.push({
+    ...f.index,
+    attemptId: fixtureId(65),
+    problem: { ...f.index.problem, targetId: fixtureId(66), target: 'CH-41' },
+    verified: [
+      ...[check(67, 'failed', model), check(68, 'incomplete', model)].map((row) => ({
+        ...row,
+        targetId: fixtureId(66),
+      })),
+      candidate,
+    ],
+  });
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  const shown = f.shown.join('\n');
+  assert.match(shown, /Earlier checks of CH-40: 1 passed · 2 failed · 1 incomplete/);
+  assert.doesNotMatch(shown, /Past checks|unknown spend|toolchain pins|Could not verify|candidate checks|CH-41/);
+  assert.equal(manifestReads, 1);
+  assert.match(shown, /Estimate: none yet: 0 comparable checks known on this machine, 3 needed\./);
+  assert.match(shown, /Verification skipped/);
+});
+
 test('declining a new verification shows sparse history, and no cap, before any provider work', async (t) => {
   const f = await fixture(t, { formalizer: 'anthropic' });
   f.budgetReplies.push(null);
@@ -3665,7 +3740,9 @@ test('declining a new verification shows sparse history, and no cap, before any 
   assert.match(f.picks[0]![0]!.label, /CH-40 · A synthetic equality · 2026-01-01/);
   assert.equal(verificationWarning, warning);
   assert.ok(f.shown.includes(warning));
-  assert.match(f.shown.join('\n'), /Estimate: none yet: 0 comparable completed checks, 3 needed/);
+  assert.match(f.shown.join('\n'), /Estimate: none yet: 0 comparable checks known on this machine, 3 needed/);
+  // Owner, 2026-12-20: a problem with no earlier Lean checks has no line for them.
+  assert.doesNotMatch(f.shown.join('\n'), /Earlier checks|Past checks/);
   // #179 W8l: a subscription's cap is its own bound, not shown.
   assert.doesNotMatch(f.shown.join('\n'), /\$|cap/);
   assert.match(f.shown.join('\n'), /Verification skipped/);
@@ -7217,7 +7294,7 @@ test('verification reviews a frozen compiler type and saves only matching approv
     assert.ok(f.uploads.size > 0);
     // The picker still has its old row. The cap history uses the selected attempt freshly read from the service.
     assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
-    assert.match(f.shown.join('\n'), /Past checks: 1 failed/);
+    assert.match(f.shown.join('\n'), /Earlier checks of CH-40: 1 failed/);
   });
 
   await t.test(

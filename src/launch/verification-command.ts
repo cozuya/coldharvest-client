@@ -123,6 +123,7 @@ import {
   type StatementProposal,
   type StatementOrigin,
   verificationObservations,
+  earlierProblemChecks,
   writeVerificationSource,
 } from './verification-inputs.ts';
 import { moduleConversion } from './verification-main-file.ts';
@@ -2790,6 +2791,7 @@ async function prepareStatement(
       showRetainedBudget = false;
     }
   };
+  const known = [...entries.filter((entry) => entry.attemptId !== attemptId), latest];
   if (!planning) {
     const history = await verificationObservations(entries, context, proof.profile.model);
     const planned = await runStage(
@@ -2860,32 +2862,26 @@ async function prepareStatement(
       }
     }
   } else if (!retainedConsent && !supplied) {
-    const { samples, unavailablePins, failed, incomplete, unknownSpend, unknownToolchain } =
-      await verificationObservations(
-        [...entries.filter((entry) => entry.attemptId !== attemptId), latest],
-        context,
-        proof.profile.model,
-        {
-          reviewer: reviewerModel,
-          origin: origin.kind,
-          pin: hostPin,
-          readManifest: async (ref) => {
-            try {
-              return await readArtifactJson(service, receipt, ref, verifyManifestSchema, signal);
-            } catch {
-              signal.throwIfAborted();
-              return null;
-            }
-          },
+    const { samples } = await verificationObservations(known, context, proof.profile.model, {
+      reviewer: reviewerModel,
+      origin: origin.kind,
+      pin: hostPin,
+      readManifest: async (ref) => {
+        try {
+          return await readArtifactJson(service, receipt, ref, verifyManifestSchema, signal);
+        } catch {
+          signal.throwIfAborted();
+          return null;
         }
-      );
+      },
+    });
+    // Owner, 2026-12-20: the time is drawn from comparable checks of any problem, and says so. They are what this
+    // machine's run index knows: the account's checks it has read (other machines' included once synced), not
+    // necessarily all of them.
+    const knownChecks = (count: number) =>
+      count + ' comparable check' + (count === 1 ? '' : 's') + ' known on this machine';
     if (samples.length < 3) {
-      historyEstimate =
-        'none yet: ' +
-        samples.length +
-        ' comparable completed check' +
-        (samples.length === 1 ? '' : 's') +
-        ', 3 needed';
+      historyEstimate = 'none yet: ' + knownChecks(samples.length) + ', 3 needed';
     } else {
       const times = samples.flatMap((sample) => (sample.elapsedMs === null ? [] : [sample.elapsedMs / 60_000]));
       // #179 W8l: the estimate is their provider time; with too few timed, the note below says so and there is none.
@@ -2894,27 +2890,26 @@ async function prepareStatement(
       await preNote(
         times.length >= 3
           ? 'Provider dispatch time in ' +
-              times.length +
-              ' of these checks: ' +
+              knownChecks(times.length) +
+              ': ' +
               Math.floor(Math.min(...times)) +
               '–' +
               Math.ceil(Math.max(...times)) +
               ' min, excluding pre-dispatch preparation, separate Lean checks and pauses.'
-          : 'Too few comparable checks with complete provider timing (' + times.length + ' of 3 needed).'
+          : 'Too few comparable checks known on this machine with complete provider timing (' +
+              times.length +
+              ' of 3 needed).'
       );
     }
-    if (unavailablePins)
-      await preNote('Could not verify the published toolchain pins for ' + unavailablePins + ' candidate checks.');
-    // Only the counts that are not zero.
-    const past = [
-      [failed, 'failed'],
-      [incomplete, 'incomplete'],
-      [unknownSpend, 'with unknown spend'],
-      [unknownToolchain, 'without toolchain pins'],
-    ]
-      .filter(([count]) => count)
-      .map(([count, what]) => count + ' ' + what);
-    if (past.length) await preNote({ label: 'Past checks', value: past.join(' · ') });
+    // Owner, 2026-12-20: a candidate whose published pins cannot be read is left out of the sample, unsaid: like the
+    // spend and toolchain counts, it describes the sample, not the check about to start.
+  }
+  // Owner, 2026-12-20: before a new check is agreed to, this problem's own earlier checks (any model, or a supplied
+  // proof), never the account's or the model's. A supplied proof has no estimate, but this line is not one.
+  if (!retainedConsent) {
+    const earlier = earlierProblemChecks(known, context.attempt.problem.targetId);
+    if (earlier.length)
+      await preNote({ label: 'Earlier checks of ' + context.attempt.problem.target, value: earlier.join(' · ') });
   }
   if (reviewerModel.mode === 'api_key' && !options.onFrozenStatement)
     await preNote(
