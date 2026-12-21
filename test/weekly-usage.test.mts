@@ -5,7 +5,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { findInCaptureFromEnd } from '../src/providers/storage.ts';
-import { lastWeeklyReading, weeklyReading, weeklyUsageShares, yourWeekText } from '../src/launch/weekly-usage.ts';
+import {
+  lastWeeklyReading,
+  weeklyReading,
+  weeklyUsageShares,
+  weeklyUsageSharesAcross,
+  yourWeekText,
+} from '../src/launch/weekly-usage.ts';
 
 const factor = (provider: 'anthropic' | 'openai', microusdPerPercent: number) => ({
   provider,
@@ -210,4 +216,37 @@ test('U3: a capture is searched from its end, a bounded chunk at a time, with it
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
+});
+
+test('0.1.25: a command of several attempts converts each with its own pinned conversion', () => {
+  const recalibrated = usageConversionSchema.parse({
+    format: 'coldharvest.usage-conversion.v1',
+    providers: [factor('anthropic', 30_000_000)],
+  });
+  // 30M at 15M per percent, then 30M at 30M per percent: 2% + 1%.
+  assert.deepEqual(
+    weeklyUsageSharesAcross([
+      { executions: [run('anthropic', 30_000_000)], conversion },
+      { executions: [run('anthropic', 30_000_000)], conversion: recalibrated },
+    ]),
+    [weeklyUsageText.share(3, 'anthropic')]
+  );
+  // Usage an attempt's own conversion cannot convert makes the share a lower bound; none at all shows nothing.
+  assert.deepEqual(
+    weeklyUsageSharesAcross([
+      { executions: [run('openai', 18_000_000)], conversion },
+      { executions: [run('openai', 18_000_000)], conversion: recalibrated },
+    ]),
+    [weeklyUsageText.atLeastShare(2, 'openai')]
+  );
+  assert.deepEqual(weeklyUsageSharesAcross([{ executions: [run('openai', 18_000_000)], conversion: null }]), []);
+  // An attempt whose usage could not be read makes every share a lower bound.
+  assert.deepEqual(weeklyUsageSharesAcross([{ executions: [run('anthropic', 30_000_000)], conversion }], true), [
+    weeklyUsageText.atLeastShare(2, 'anthropic'),
+  ]);
+  // One attempt reads as before.
+  assert.deepEqual(
+    weeklyUsageSharesAcross([{ executions: [run('anthropic', 45_000_000)], conversion }]),
+    weeklyUsageShares([run('anthropic', 45_000_000)], conversion)
+  );
 });

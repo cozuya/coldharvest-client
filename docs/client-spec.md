@@ -125,7 +125,15 @@ still owes its prompt (`requirePreparedPrompt`). The service confirms a screen's
 screen on the plan's pinned `knownResultConfirmation` profile, dispatched like any screen, and a route check covers
 that profile's route too. When a GO's preparation reports one, the run closes without a solve (`known_result`) and its
 end card says `CH-N is already settled: <source title, else its address>, <locator>. Nothing was solved; run `ch go`
-again for another pick.`, naming the GO with its own options (or its one-off selection) as any other end line does. An
+again for another pick.`, naming the GO with its own options (or its one-off selection) as any other end line does.
+0.1.25: the same `go` command then starts a new GO on its own, with the same options and a new scout (the settled target
+is no longer offered), at most twice per command. Such a card ends `Nothing was solved.` and is followed by one line,
+`CH-N is already settled (known result). Looking for another problem…`; only a GO the command does not follow (its third,
+one interrupted, one whose results folder could not be written, or one given a results path, which the settled run's folder now holds) names the `go` to type. A GO it starts on its own is never started as another account: if one signed in on this machine meanwhile, the command stops and says so.
+`--choose` shows the picker for each GO. A `go`'s Usage and Time rows cover the whole command: every GO it started and
+the run it handed off to. `go --json` reports the last GO, with `restarts` and `skipped` (`{number, reason}` for each
+earlier GO, `reason` being `known_result`). Screen refusals are not restarts: they move on inside the GO, and the
+question after its search cycles is never answered for the participant. An
 explicit `run` is told on one line, with the same citation, and goes on without a question; its end card has a Known
 result row saying what its preparation reported (the service may keep it only as evidence, as when the target already
 records a resolution). A screen's known result is cited on the Prior resolution row only where the service confirmed

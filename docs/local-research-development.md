@@ -2481,9 +2481,11 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is the hosted server, `fa7109982241bfbdd84b54d1b68d0043a50d0551`, tree
-`66f3e531690eab45b4b2404fe6a847fa2732b7b9` (go-v2.68, with policy v34 and website changes; its contracts are
-unchanged). The immutable go-v2.68 artifact comes from the previous pin, the deploy target
+The current launch coupled pin is the hosted server, `0d047a63e49f39981b89e6c35a66b8e3aa91ef75`, tree
+`f6cb319e2a990e6c9ac706e101de2861dd4b0116` (go-v2.68: the seed's list of recorded known results and a standing admin
+correction; its contracts are unchanged). Before it was the hosted server then, `fa7109982241bfbdd84b54d1b68d0043a50d0551`,
+tree `66f3e531690eab45b4b2404fe6a847fa2732b7b9` (policy v34 and website changes; contracts unchanged). The immutable
+go-v2.68 artifact comes from the pin before those, the deploy target
 `ee24186da413fd23287b1eddd3d5bbc81fe66f98`, tree `2611ffe92c8664d09ddced03145aeeaf3335001f` (go-v2.68: the server
 marks the inherited findings and results of runs that had human input `assisted: true`, and the client's header above
 inherited research says it is leads, not facts, and what the mark means; an older plan keeps the earlier header; it

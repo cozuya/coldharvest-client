@@ -1082,13 +1082,14 @@ async function startedBy(
   const known = new Set((await gateJournal(gate)).invocations.map((value) => value.invocationId));
   const result = await run();
   const made = (await gateJournal(gate)).invocations.filter((value) => !known.has(value.invocationId));
+  // 0.1.25: a `go` can start another GO on its own after a known result; its newest start is the one reported.
+  const last = made.findLast((value) => !value.startRejected && (value.workflow || value.startRequest !== null));
   return {
     run: result,
-    entry: made.find((value) => !value.startRejected && value.workflow) ?? null,
+    entry: last?.workflow ? last : null,
     // A start that was sent and neither granted nor refused (its reply was lost, or the service failed):
     // the service may hold an attempt this client has no workflow for.
-    unacknowledged:
-      made.find((value) => !value.startRejected && !value.workflow && value.startRequest !== null) ?? null,
+    unacknowledged: last && !last.workflow ? last : null,
   };
 }
 /**

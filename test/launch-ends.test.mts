@@ -9,8 +9,11 @@ import {
   preparationKnownResult,
   publicPageRows,
   settledLine,
+  goRestartLine,
+  maxGoRestarts,
 } from '../src/launch/ends.ts';
 import { LOCAL_DEVELOPMENT, releaseProfile } from '../src/profile.ts';
+import { accountChangedLine } from '../src/launch/commands.ts';
 import { instantLine, launchProposalLines } from '../src/launch/proposal.ts';
 import { catalogResolution, launchOutput } from './helpers/launch-native.mts';
 
@@ -316,6 +319,24 @@ test('go-v2.64: a known result that ended the run is said with its source, and n
   );
   // Terminal control text in a source never reaches the screen.
   assert.doesNotMatch(settledLine(50, { ...known, title: 'Title\u001b[31m red' }), /\u001b/);
+  // 0.1.25: a GO the same command follows with another names no command to type, and one line says it moves on.
+  assert.equal(
+    settledLine(50, known, 'ch', false, 'ch go --provider claude', true),
+    'CH-50 is already settled: A synthetic known theorem, Theorem 2. Nothing was solved.'
+  );
+  assert.equal(goRestartLine(50), 'CH-50 is already settled (known result). Looking for another problem…');
+  assert.equal(goRestartLine(null), 'This problem is already settled (known result). Looking for another problem…');
+  assert.equal(maxGoRestarts, 2);
+  // A GO the command would start on its own is started only as the account the settled one ran as.
+  assert.equal(accountChangedLine({ accountId: 'a' }, 'a', '`ch go`', 'ch'), null);
+  assert.equal(
+    accountChangedLine({ accountId: 'b' }, 'a', '`ch go --provider claude`', 'ch'),
+    'Another account is now signed in on this machine, so no other problem was looked for. Run `ch go --provider claude` to look for one as that account.'
+  );
+  assert.equal(
+    accountChangedLine(null, 'a', '`ch go`', 'ch'),
+    'This machine was signed out while the command ran, so no other problem was looked for. Run ch login, then `ch go` to look for one.'
+  );
   assert.match(
     endLine(end('completed', 'known_result', 'go')),
     /found a known result that already settles it, so nothing was solved/

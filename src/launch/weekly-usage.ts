@@ -33,25 +33,49 @@ export function weeklyUsageShares(
   executions: readonly WeeklyUsageExecution[],
   conversion: UsageConversion | null | undefined
 ): string[] {
-  if (!conversion) return [];
-  const used = new Map<WeeklyUsageProvider, { microusd: number; complete: boolean }>();
-  for (const execution of executions) {
-    if (execution.mode !== 'subscription' || execution.state === 'rejected_before_execution') continue;
-    if (!isProvider(execution.provider)) continue;
-    const sum = used.get(execution.provider) ?? { microusd: 0, complete: true };
-    const amount = execution.estimate?.amountMicrousd ?? null;
-    if (amount !== null) sum.microusd += amount;
-    if (amount === null || execution.estimate?.completeness !== 'complete') sum.complete = false;
-    used.set(execution.provider, sum);
+  return conversion ? weeklyUsageSharesAcross([{ executions, conversion }]) : [];
+}
+/**
+ * 0.1.25: the shares of several attempts of one command, each converted with the conversion pinned in its own plan.
+ * Usage an attempt's conversion cannot convert makes its provider's share a lower bound; a provider none can convert
+ * is not shown. `unread`: an attempt's usage could not be read at all, so every share is a lower bound.
+ */
+export function weeklyUsageSharesAcross(
+  attempts: readonly {
+    readonly executions: readonly WeeklyUsageExecution[];
+    readonly conversion: UsageConversion | null | undefined;
+  }[],
+  unread = false
+): string[] {
+  const percent = new Map<WeeklyUsageProvider, { exact: number; complete: boolean; converted: boolean }>();
+  for (const { executions, conversion } of attempts) {
+    const used = new Map<WeeklyUsageProvider, { microusd: number; complete: boolean }>();
+    for (const execution of executions) {
+      if (execution.mode !== 'subscription' || execution.state === 'rejected_before_execution') continue;
+      if (!isProvider(execution.provider)) continue;
+      const sum = used.get(execution.provider) ?? { microusd: 0, complete: true };
+      const amount = execution.estimate?.amountMicrousd ?? null;
+      if (amount !== null) sum.microusd += amount;
+      if (amount === null || execution.estimate?.completeness !== 'complete') sum.complete = false;
+      used.set(execution.provider, sum);
+    }
+    for (const [provider, sum] of used) {
+      const total = percent.get(provider) ?? { exact: 0, complete: true, converted: false };
+      const factor = conversion?.providers.find((entry) => entry.provider === provider);
+      if (factor) {
+        total.exact += sum.microusd / factor.microusdPerPercent;
+        total.converted = true;
+      }
+      if (!factor || !sum.complete) total.complete = false;
+      percent.set(provider, total);
+    }
   }
   const shares: string[] = [];
   for (const provider of weeklyUsageProviders) {
-    const sum = used.get(provider);
-    const factor = conversion.providers.find((entry) => entry.provider === provider);
-    if (!sum || !factor) continue;
-    const exact = sum.microusd / factor.microusdPerPercent;
-    if (sum.complete) shares.push(weeklyUsageText.share(exact, provider));
-    else if (exact >= smallestLowerBound) shares.push(weeklyUsageText.atLeastShare(exact, provider));
+    const total = percent.get(provider);
+    if (!total?.converted) continue;
+    if (total.complete && !unread) shares.push(weeklyUsageText.share(total.exact, provider));
+    else if (total.exact >= smallestLowerBound) shares.push(weeklyUsageText.atLeastShare(total.exact, provider));
   }
   return shares;
 }

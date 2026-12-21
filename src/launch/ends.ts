@@ -111,7 +111,7 @@ export function endLine(workflow: Ended, name = 'coldharvest', oneOff = false, a
   const what =
     workflow.command === 'seed' ? 'Collection' : workflow.command === 'recritique' ? 'Re-critique' : 'Attempt';
   const reason = workflow.closeReason;
-  const goAgain = again ? `\`${again}\`` : oneOff ? `\`${name} go\` with the same selection` : `\`${name} go\``;
+  const goAgain = goAgainText(name, oneOff, again);
   if (scoutFailed(workflow))
     return `${what} ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run ${goAgain} again to start a new attempt.`;
   // #189: a one-off selection is never broadened, and its own options, not the settings, are what to change.
@@ -166,19 +166,32 @@ export function preparationKnownResult(output: unknown): KnownResultCitation | u
   };
 }
 /**
+ * The `go` to type again, quoted: with the options it was given when they can be spelled out (`again`), else with its
+ * one-off selection kept, since a bare `go` would scout the saved fields instead.
+ */
+export const goAgainText = (name: string, oneOff: boolean, again?: string) =>
+  again ? `\`${again}\`` : oneOff ? `\`${name} go\` with the same selection` : `\`${name} go\``;
+/**
  * go-v2.64 (run 50): a GO's run that its preparation found already settled: the target, what settles it (the source's
- * title, else its address, and where in it), and that nothing was solved. `name` is the command to type.
+ * title, else its address, and where in it), and that nothing was solved. `name` is the command to type. 0.1.25: a GO
+ * this command restarts on its own (`restarting`) names no command to type.
  */
 export function settledLine(
   targetNo: number | null,
   known: KnownResultCitation,
   name = 'coldharvest',
   oneOff = false,
-  again?: string
+  again?: string,
+  restarting = false
 ): string {
   const what = sanitizeTerminalText(known.title ?? known.url, { maxLength: 300 });
   const where = sanitizeTerminalText(known.locator, { maxLength: 200 });
+  const settled = `${targetNo ? `CH-${targetNo}` : 'This target'} is already settled: ${what}, ${where}. Nothing was solved`;
   // The GO is named again as `endLine` names it: with its own options, or its one-off selection kept.
-  const goAgain = again ? `\`${again}\`` : oneOff ? `\`${name} go\` with the same selection` : `\`${name} go\``;
-  return `${targetNo ? `CH-${targetNo}` : 'This target'} is already settled: ${what}, ${where}. Nothing was solved; run ${goAgain} again for another pick.`;
+  return restarting ? `${settled}.` : `${settled}; run ${goAgainText(name, oneOff, again)} again for another pick.`;
 }
+/** 0.1.25: how many times one `go` command starts a new GO on its own after one ended on a known result. */
+export const maxGoRestarts = 2;
+/** 0.1.25: the one line said, below a known result's card, when the same `go` command starts a new GO on its own. */
+export const goRestartLine = (targetNo: number | null) =>
+  `${targetNo ? `CH-${targetNo}` : 'This problem'} is already settled (known result). Looking for another problem…`;

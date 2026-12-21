@@ -55,6 +55,7 @@ import {
   researchContractRevision,
   guestLoginRequestSchema,
   invocationPlanSchema,
+  type UsageConversion,
   supportsSubfieldHelpers,
   supportsInterruptResume,
   refuteClaimWorkType,
@@ -138,7 +139,15 @@ import { ImmutableFileError } from '../persistence/atomic-file.ts';
 import { PublicationHandoffError } from './publish/record.ts';
 import { displayPath, sanitizeTerminalText } from '../text.ts';
 import { anonymousNotice, LAUNCH_CONTRIBUTION_NOTICE } from './anonymous.ts';
-import { finalSummary, startedParts, workflowOutcome, type RunLane, type RunSummaryPart } from './run-summary.ts';
+import {
+  finalSummary,
+  restartedParts,
+  startedParts,
+  workflowOutcome,
+  type GoSkipped,
+  type RunLane,
+  type RunSummaryPart,
+} from './run-summary.ts';
 import { LocalUi, PromptCancelled } from '../ui/local.ts';
 import { exactLine, submittedLines } from '../ui/target.ts';
 import { providerKeySchema } from '../persistence/accounts.ts';
@@ -171,6 +180,9 @@ import { adoptBeforeCommand, developmentStateRoot } from './adoption.ts';
 import {
   endLine,
   endedWithoutResearch,
+  goAgainText,
+  goRestartLine,
+  maxGoRestarts,
   nothingLeftToRank,
   preparationKnownResult,
   publicPageRows,
@@ -250,7 +262,7 @@ import {
 } from '../providers/storage.ts';
 import {
   weeklyReading,
-  weeklyUsageShares,
+  weeklyUsageSharesAcross,
   yourWeekText,
   type WeeklyReading,
   type WeeklyUsageExecution,
@@ -770,7 +782,7 @@ export async function launchCommand(
   // #192 (W5): `go --json` writes its human progress to stderr and ends with one summary line on stdout, whatever the
   // outcome. A failure that escapes the command is summarized as failed before it is reported as usual.
   if (command.kind === 'go' && command.json && !options.summary) {
-    const parts: RunSummaryPart = {};
+    let parts: RunSummaryPart = {};
     const write = (code: number) =>
       context.stdout.write(`${JSON.stringify(finalSummary(parts, code, `${context.commandName} login`))}\n`);
     // The progress renders for a terminal only when stdout is one too: with it redirected (`| jq`, `> summary.json`)
@@ -788,7 +800,13 @@ export async function launchCommand(
       code = await launchCommand(
         command,
         { ...context, stdout: progress },
-        { ...options, summary: (part) => Object.assign(parts, part) }
+        {
+          ...options,
+          // 0.1.25: a restarted `go` names the GOs it moved on from, and the next GO reports the rest anew.
+          summary: (part) => {
+            parts = part.skipped ? restartedParts(parts, part.skipped) : Object.assign(parts, part);
+          },
+        }
       );
     } catch (error) {
       write(EXIT.internal);
@@ -797,10 +815,56 @@ export async function launchCommand(
     write(code);
     return code;
   }
+  // 0.1.25: a GO that ended on a known result is followed, in the same command, by a new GO with the same options
+  // (a new scout; the settled target is no longer offered), at most twice. An interrupt starts none.
+  const span: GoSpan | undefined =
+    command.kind === 'go'
+      ? { startedAt: performance.now(), left: maxGoRestarts, skipped: [], spent: new Map() }
+      : undefined;
+  let next: Handoff = span ? { span } : {};
+  let code = await launchOnce(command, context, options, next);
+  while (span?.settled && code === EXIT.ok) {
+    const { settled } = span;
+    delete span.settled;
+    if (options.signal.aborted) {
+      if (settled.command) options.summary?.({ next: settled.command });
+      await new LocalUi(context)
+        .continued()
+        .line(`Interrupted: no other problem was looked for. Run ${settled.again} again for another pick.`);
+      return EXIT.interrupted;
+    }
+    // A GO this command starts on its own runs as the account the settled one ran as, or not at all: nothing is
+    // counted or said of a restart that does not start, and `--json` keeps the settled GO's report.
+    const changed = accountChangedLine(
+      await (options.accounts ?? new LaunchAccounts(launchAccountFile(context.env, context.profile)))
+        .active()
+        .catch(() => null),
+      settled.accountId,
+      settled.again,
+      context.commandName
+    );
+    if (changed) {
+      options.summary?.({ message: changed, ...(settled.command && { next: settled.command }) });
+      await new LocalUi(context).continued().line(changed);
+      return EXIT.setup;
+    }
+    span.left--;
+    span.skipped.push({ number: settled.number, reason: 'known_result' });
+    // The next GO checks the account again where it reads it, and says the line first, under the same title.
+    span.accountId = settled.accountId;
+    span.again = settled.again;
+    span.announce = goRestartLine(settled.number);
+    options.summary?.({ skipped: span.skipped });
+    // What this terminal command has said is said once across its GOs, as across a handoff.
+    next = {
+      span,
+      ...(next.outdatedTold && { outdatedTold: true }),
+      ...(next.maintenanceTold && { maintenanceTold: true }),
+    };
+    code = await launchOnce(command, context, options, next);
+  }
   // #157: a GO whose participant chose another ranked candidate is closed, and an attempt starts on that one, for
   // the same account and into the results folder the GO was given.
-  const next: Handoff = {};
-  const code = await launchOnce(command, context, options, next);
   if (next.run === undefined || code !== EXIT.ok) return code;
   // #192 (W5): the GO is closed; until the run reports its own end, the next step is that run.
   // go-v2.63: the providers named for the GO are named for its run too.
@@ -896,6 +960,66 @@ interface Handoff {
   destination?: string | null;
   /** go-v2.61 (#192): how the GO was started; the run it hands off to was started the same way. */
   interaction?: 'terminal' | 'non_interactive';
+  /** 0.1.25: the `go` command this GO, or the run it hands off to, is part of. */
+  span?: GoSpan;
+}
+
+/**
+ * 0.1.25: why a GO the command would start on its own after a known result is not started: the account it ran as is
+ * no longer the one signed in on this machine. Null when it still is. `again` is the `go` to type, quoted.
+ */
+export function accountChangedLine(
+  active: { readonly accountId: string } | null,
+  accountId: string,
+  again: string,
+  name: string
+): string | null {
+  if (active?.accountId === accountId) return null;
+  return active
+    ? `Another account is now signed in on this machine, so no other problem was looked for. Run ${again} to look for one as that account.`
+    : `This machine was signed out while the command ran, so no other problem was looked for. Run ${name} login, then ${again} to look for one.`;
+}
+
+/**
+ * 0.1.25: one `go` command across the GOs it starts and the run it may hand off to. Its end card's Time and Usage
+ * rows cover all of it.
+ */
+interface GoSpan {
+  readonly startedAt: number;
+  /** How many more GOs the command may start on its own after a known result. */
+  left: number;
+  /** Each GO it moved on from, in order. */
+  readonly skipped: GoSkipped[];
+  /**
+   * What each attempt of the command used, by invocation, as its card read it, with the usage conversion pinned in
+   * its own plan.
+   */
+  readonly spent: Map<
+    string,
+    {
+      readonly usage: WeeklyUsageExecution[];
+      readonly readings: WeeklyReading[];
+      readonly conversion: UsageConversion | null;
+      /** Its usage could not be read. */
+      readonly unread?: true;
+    }
+  >;
+  /**
+   * Set by a GO that ended on a known result and is followed by a new one: its target, the `go` to type again (quoted
+   * for a line, and as a command when it can be spelled out) and its account.
+   */
+  settled?: {
+    readonly number: number | null;
+    readonly again: string;
+    readonly command: string | null;
+    readonly accountId: string;
+  };
+  /** The account the command's first GO ran as: a GO it starts on its own is never started as another. */
+  accountId?: string;
+  /** The `go` to type again, quoted, for a GO it then does not start. */
+  again?: string;
+  /** The line the next GO says first, under the same title. */
+  announce?: string;
 }
 
 async function launchOnce(
@@ -912,6 +1036,13 @@ async function launchOnce(
   const slotLabel = slot === undefined ? 'the default slot' : `slot ${slot}`;
   // What this terminal command has said, shared with the attempt it hands off to.
   const notices = handoff ?? next;
+  const span = notices.span;
+  // 0.1.25: a GO this command starts after one a known result settled goes on under the same title, with one line.
+  if (span?.announce) {
+    ui.continued();
+    await ui.line(span.announce);
+    delete span.announce;
+  }
   // A release build names its service and origin where a development build names the local backend.
   const releaseBuild = context.profile.kind === 'release';
   const backend = releaseBuild ? 'ColdHarvest' : 'the local backend';
@@ -1274,7 +1405,8 @@ async function launchOnce(
           },
         }
       : null;
-  const commandStarted = performance.now();
+  // 0.1.25: a `go`'s time is the whole command's, across the GOs it started and the run it handed off to.
+  const commandStarted = span?.startedAt ?? performance.now();
   const platform = options.platform ?? os.platform();
   const release = options.release ?? os.release();
   // #57/#58: a host that cannot run the solve starts no new provider work; saved receipts are still delivered.
@@ -1986,6 +2118,16 @@ async function launchOnce(
       return setup(accounts, service, carried ?? account, signal, 'login', carried !== null);
     }
     let account = await accounts.active();
+    // 0.1.25: nor is a GO the command starts on its own, after a known result: not as another account, a guest or
+    // nobody.
+    const changed =
+      !handoff && span?.accountId !== undefined
+        ? accountChangedLine(account, span.accountId, span.again ?? `\`${name} go${slotOption}\``, name)
+        : null;
+    if (changed) {
+      await ui.line(changed);
+      return EXIT.setup;
+    }
     if (handoff && account?.accountId !== handoff.accountId) {
       await ui.line(
         `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${ownProviders()} to start it.`
@@ -5206,7 +5348,7 @@ async function launchOnce(
         return ended ? EXIT.ok : EXIT.setup;
       }
       case 'finished': {
-        const next = await results(stop.workflow, { session: decide.session, transfer, signal }, wrapUp);
+        const next = await results(stop.workflow, { session: decide.session, transfer, signal }, wrapUp, 'finished');
         // #156 (B4): a GO closed for another candidate whose run was never started (its close reply was lost, or the
         // command was interrupted) says how to start it.
         // Only a close the service acknowledged for that choice says so; a GO closed otherwise reports as itself.
@@ -6296,7 +6438,9 @@ async function launchOnce(
      * #179: the run's wrap-up. `true` once every row is gathered and the results folder and attempt record are
      * written; `false` (after that, or instead of it) collapses its step before the card. It never throws.
      */
-    wrapUp?: (write: boolean) => Promise<void>
+    wrapUp?: (write: boolean) => Promise<void>,
+    /** 0.1.25: the card ends a finished attempt (a `go` may then start another on its own). */
+    ending?: 'finished'
   ): Promise<NextAction | null> => {
     const rows: CardRow[] = [];
     const locations: CardRow[] = [];
@@ -6545,19 +6689,34 @@ async function launchOnce(
           if (at.signal.aborted) throw error;
           return null;
         });
-        if (spent && spent.executions) {
-          // U3 (go-v2.44): the share of each plan week, with the conversion pinned in this invocation's plan. #179 W8l:
-          // the API-equivalent and billed dollars stay in the usage reports and on the run page, not on the card.
-          const conversion = await at.transfer
-            .json(workflow.plan, invocationPlanSchema, at.signal)
-            .then((plan) => plan.usageConversion ?? null)
-            .catch((error) => {
-              if (at.signal.aborted) throw error;
-              return null;
-            });
-          const shares = weeklyUsageShares(spent.usage, conversion);
+        // U3 (go-v2.44): the share of each plan week, with the conversion pinned in this invocation's plan. #179 W8l:
+        // the API-equivalent and billed dollars stay in the usage reports and on the run page, not on the card.
+        const conversion = spent?.executions
+          ? await at.transfer
+              .json(workflow.plan, invocationPlanSchema, at.signal)
+              .then((plan) => plan.usageConversion ?? null)
+              .catch((error) => {
+                if (at.signal.aborted) throw error;
+                return null;
+              })
+          : null;
+        const own = spent
+          ? { usage: spent.usage, readings: spent.readings, conversion }
+          : { usage: [], readings: [], conversion: null, unread: true as const };
+        // 0.1.25: a `go`'s usage is the whole command's, each attempt counted once, with its own conversion. An
+        // attempt whose usage could not be read makes the rest a lower bound.
+        if (span) span.spent.set(at.session.invocationId, own);
+        const all = span ? [...span.spent.values()] : [own];
+        if (all.some((one) => one.usage.length)) {
+          const shares = weeklyUsageSharesAcross(
+            all.map((one) => ({ executions: one.usage, conversion: one.conversion })),
+            all.some((one) => 'unread' in one && one.unread)
+          );
           if (shares.length) rows.push({ label: 'Usage', value: shares.join(' · ') });
-          const week = yourWeekText(spent.readings, Date.now());
+          const week = yourWeekText(
+            all.flatMap((one) => one.readings),
+            Date.now()
+          );
           // The providers' own account-wide reading: everything run on the subscription, on this machine only.
           if (week) rows.push({ label: 'Your week', value: 'now ' + week });
         }
@@ -6581,8 +6740,31 @@ async function launchOnce(
       // A target shown only as a short card has its statement in target.md; with no results folder it is shown here.
       await showStatement();
       // go-v2.64 (run 50): a GO whose preparation found the target already settled says so, with what settles it.
+      // 0.1.25: the same `go` then starts a new GO on its own, at most twice, unless it was interrupted or given a
+      // results path (which the settled run's folder now holds).
+      // Only a GO that finished, whose card was gathered and whose results folder was written: otherwise the steps
+      // its card and lines name (a sync of the latest attempt among them) stay this attempt's.
+      const restarting =
+        ending === 'finished' &&
+        gathered &&
+        (!workflow.runId || folderWritten) &&
+        command.kind === 'go' &&
+        command.path === null &&
+        workflow.command === 'go' &&
+        workflow.closeReason === 'known_result' &&
+        !!span &&
+        span.left > 0 &&
+        !!at &&
+        !at.signal.aborted;
+      if (restarting)
+        span!.settled = {
+          number: resultTarget?.targetNo ?? null,
+          again: goAgainText(name, oneOff, again),
+          command: again ?? (oneOff ? null : `${name} go`),
+          accountId: at!.session.accountId,
+        };
       if (known && workflow.command === 'go' && workflow.closeReason === 'known_result')
-        title = settledLine(resultTarget?.targetNo ?? null, known, name, oneOff, again);
+        title = settledLine(resultTarget?.targetNo ?? null, known, name, oneOff, again, restarting);
       const subject = resultTarget ? targetSubject(resultTarget) : '';
       const pages = resultTarget ? publicPageRows(context.profile, resultTarget.targetNo) : [];
       locations.push(...pages);
@@ -6609,7 +6791,8 @@ async function launchOnce(
         });
       await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }
-    if (runless(workflow.command)) return null;
+    // 0.1.25: a GO followed by a new one names no next step; the new GO is it.
+    if (runless(workflow.command) || span?.settled) return null;
     const next = action ? action.read : await nextAction();
     summary({ next: next?.command ?? null });
     return next;

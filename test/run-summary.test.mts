@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EXIT } from '../src/exit-codes.ts';
-import { finalSummary, runSummaryFormat, startedParts, workflowOutcome } from '../src/launch/run-summary.ts';
+import {
+  finalSummary,
+  restartedParts,
+  runSummaryFormat,
+  startedParts,
+  workflowOutcome,
+} from '../src/launch/run-summary.ts';
 
 test('#192: a summary with nothing reported says only how the command exited', () => {
   assert.deepEqual(finalSummary({}, EXIT.setup, 'ch login'), {
@@ -144,4 +150,36 @@ test('#179: a stop that cannot read the service takes the target card this machi
   assert.deepEqual(await transfer.heldJson(ref, schema), { targetNo: 40, title: 'A synthetic target' });
   // Held bytes the schema refuses are no card.
   assert.equal(await transfer.heldJson(ref, z.object({ other: z.string() })), null);
+});
+
+test('0.1.25: a restarted go keeps what holds for the command, names the GOs it moved on from, and reports the last', () => {
+  const first = {
+    identity: 'account' as const,
+    setupDefaults: ['Providers: Claude'],
+    outcome: 'completed' as const,
+    closeReason: 'known_result',
+    headline: 'CH-7 is already settled: A source, Theorem 1. Nothing was solved.',
+    target: { id: 'CH-7', title: 'Settled' },
+    next: 'ch novelty CH-7',
+    message: 'Earlier.',
+  };
+  const kept = restartedParts(first, [{ number: 7, reason: 'known_result' }]);
+  assert.deepEqual(kept, {
+    identity: 'account',
+    setupDefaults: ['Providers: Claude'],
+    restarts: 1,
+    skipped: [{ number: 7, reason: 'known_result' }],
+  });
+  const last = finalSummary(
+    { ...kept, outcome: 'completed', closeReason: 'research_complete', target: { id: 'CH-8', title: 'Solved' } },
+    EXIT.ok,
+    'ch login'
+  );
+  assert.equal(last.closeReason, 'research_complete');
+  assert.equal(last.next, null, 'the settled GO named no next step for the command');
+  assert.equal(last.message, undefined);
+  assert.equal(last.restarts, 1);
+  assert.deepEqual(last.skipped, [{ number: 7, reason: 'known_result' }]);
+  // A go that moved on from nothing says nothing of restarts.
+  assert.equal('restarts' in finalSummary({}, EXIT.ok, 'ch login'), false);
 });

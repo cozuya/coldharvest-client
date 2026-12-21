@@ -92,9 +92,35 @@ export interface RunSummary {
    * saved choice is unchanged.
    */
   readonly providerSubset?: { readonly used: readonly string[]; readonly savedNotUsed: readonly string[] };
+  /**
+   * 0.1.25: how many times this `go` started a new GO on its own after one ended on a known result (at most two). The
+   * rest of the summary is the last GO's; `skipped` lists each earlier one, in order. Absent when it restarted none.
+   */
+  readonly restarts?: number;
+  readonly skipped?: readonly GoSkipped[];
+}
+
+/** 0.1.25: a GO the command moved on from: its target's catalog number (null without one), and why. */
+export interface GoSkipped {
+  readonly number: number | null;
+  readonly reason: 'known_result';
 }
 
 export type RunSummaryPart = Partial<Omit<RunSummary, 'format' | 'exitCode'>>;
+
+/**
+ * 0.1.25: the summary parts a restarted `go` keeps: what holds for the whole command (who it ran as, the setup answers
+ * filled in, the providers it was narrowed to), and the GOs it moved on from. The rest is the next GO's to report.
+ */
+export function restartedParts(parts: RunSummaryPart, skipped: readonly GoSkipped[]): RunSummaryPart {
+  return {
+    ...(parts.identity !== undefined ? { identity: parts.identity } : {}),
+    ...(parts.setupDefaults ? { setupDefaults: parts.setupDefaults } : {}),
+    ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
+    restarts: skipped.length,
+    skipped: [...skipped],
+  };
+}
 
 /** The summary from what the command reported along the way, and its exit code. */
 export function finalSummary(parts: RunSummaryPart, exitCode: number, loginCommand: string): RunSummary {
@@ -138,6 +164,7 @@ export function finalSummary(parts: RunSummaryPart, exitCode: number, loginComma
     ...(parts.refusal ? { refusal: parts.refusal } : {}),
     ...(parts.setupDefaults?.length ? { setupDefaults: parts.setupDefaults } : {}),
     ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
+    ...(parts.restarts ? { restarts: parts.restarts, skipped: parts.skipped ?? [] } : {}),
   };
 }
 

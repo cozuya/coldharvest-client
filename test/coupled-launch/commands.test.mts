@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CliContext } from '../../src/context.ts';
@@ -3724,6 +3725,101 @@ function knownScreen(task: LaunchTask) {
   return { research, submissions: [research] };
 }
 
+test('0.1.25: a GO settled by a known result is followed by another in the same command, and --json names it', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    await c.run({ kind: 'setup' });
+    // The first pick's preparation reports a known result; the next GO's pick is solved.
+    let prepared = 0;
+    c.native.state.scenario = (task) =>
+      task.profile.role === 'solve_preparation' && prepared++ === 0 ? knownPreparation(task, null) : roleScenario(task);
+    const invocations = (await c.journal()).invocations.length;
+    const go = await c.run({ kind: 'go', path: null, yes: true, json: true }, {}, { terminal: false });
+    assert.equal(go.code, EXIT.ok, go.output);
+    const [first, second] = (await c.journal()).invocations.slice(invocations);
+    assert.ok(first && second && (await c.journal()).invocations.length === invocations + 2, go.output);
+    const settledNo = Number(/CH-(\d+) is already settled:/.exec(go.output)?.[1]);
+    assert.ok(Number.isInteger(settledNo), go.output);
+    // The settled card, then one line, then the next GO; the card names no command to type.
+    const line = `CH-${settledNo} is already settled (known result). Looking for another problem…\n`;
+    const at = go.output.indexOf(line);
+    assert.ok(at > go.output.indexOf(`CH-${settledNo} is already settled: A synthetic known theorem`), go.output);
+    assert.doesNotMatch(go.output, /run `ch go` again for another pick/);
+    const done = (await c.latest()).workflow!;
+    assert.deepEqual([done.status, done.closeReason], ['completed', 'research_complete'], go.output);
+    assert.notEqual(done.selection!.targetId, first.workflow!.selection!.targetId);
+    // The summary is the last GO's, with the GO it moved on from.
+    const summary = JSON.parse(go.output.trimEnd().split('\n').at(-1)!);
+    assert.equal(summary.closeReason, 'research_complete', go.output);
+    assert.equal(summary.restarts, 1);
+    assert.deepEqual(summary.skipped, [{ number: settledNo, reason: 'known_result' }]);
+    assert.notEqual(summary.target?.id, `CH-${settledNo}`);
+
+    // Another account signed in on this machine while the GO ran: the command starts no GO as that account.
+    const original = (await c.accounts.active())!.accountId;
+    const ownJournal = () => new LaunchJournal(launchJournalRoot(c.env)).load(original);
+    const before = (await ownJournal()).invocations.length;
+    let switched = false;
+    c.native.state.scenario = (task) => {
+      if (task.profile.role !== 'solve_preparation') return roleScenario(task);
+      if (!switched) {
+        switched = true;
+        const state = JSON.parse(readFileSync(c.accountFile, 'utf8'));
+        const other = { ...state.accounts.find((value: { accountId: string }) => value.accountId === state.active) };
+        other.accountId = randomUUID();
+        writeFileSync(
+          c.accountFile,
+          JSON.stringify({ ...state, accounts: [...state.accounts, other], active: other.accountId })
+        );
+      }
+      return knownPreparation(task, null);
+    };
+    const crossed = await c.run({ kind: 'go', path: null });
+    assert.ok(switched, crossed.output);
+    assert.equal(crossed.code, EXIT.setup, crossed.output);
+    assert.match(
+      crossed.output,
+      /Another account is now signed in on this machine, so no other problem was looked for\. Run `ch go` to look for one as that account\./
+    );
+    assert.equal((await ownJournal()).invocations.length, before + 1, crossed.output);
+    assert.equal((await c.journal()).invocations.length, 0, 'nothing was started as the other account');
+
+    // Signed out while the GO ran: no guest is made and nothing more is started, whatever go was told to accept.
+    const signedIn = JSON.parse(readFileSync(c.accountFile, 'utf8'));
+    writeFileSync(c.accountFile, JSON.stringify({ ...signedIn, active: original }));
+    const kept = (await ownJournal()).invocations.length;
+    const guestBefore = await c.accounts.guestState();
+    let signedOut = false;
+    c.native.state.scenario = (task) => {
+      if (task.profile.role !== 'solve_preparation') return roleScenario(task);
+      if (!signedOut) {
+        signedOut = true;
+        const state = JSON.parse(readFileSync(c.accountFile, 'utf8'));
+        writeFileSync(c.accountFile, JSON.stringify({ ...state, active: null }));
+      }
+      return knownPreparation(task, null);
+    };
+    const out = await c.run(
+      { kind: 'go', path: null, yes: true, acceptTerms: true, json: true },
+      {},
+      { terminal: false }
+    );
+    assert.ok(signedOut, out.output);
+    assert.equal(out.code, EXIT.setup, out.output);
+    assert.match(out.output, /This machine was signed out while the command ran, so no other problem was looked for\./);
+    assert.equal((await ownJournal()).invocations.length, kept + 1, out.output);
+    assert.deepEqual(await c.accounts.guestState(), guestBefore, 'no guest was made');
+    // `--json` reports the settled GO, the only one that ran, with the `go` to type.
+    const report = JSON.parse(out.output.trimEnd().split('\n').at(-1)!);
+    assert.equal(report.closeReason, 'known_result', out.output);
+    assert.equal(report.restarts, undefined);
+    assert.equal(report.next, 'ch go');
+  });
+});
+
 test('go-v2.64: a known result ends a GO unsolved and is cited; a run is told of one and goes on', {
   timeout: 600000,
 }, async (t) => {
@@ -3737,15 +3833,29 @@ test('go-v2.64: a known result ends a GO unsolved and is cited; a run is told of
     // without a solve, and its card says what settles the target.
     c.native.state.scenario = (task) =>
       task.profile.role === 'solve_preparation' ? knownPreparation(task, null) : roleScenario(task);
+    const invocations = (await c.journal()).invocations.length;
     const go = await c.run({ kind: 'go', path: null });
     assert.equal(go.code, EXIT.ok, go.output);
     const settled = (await c.latest()).workflow!;
     assert.deepEqual([settled.status, settled.closeReason], ['completed', 'known_result'], go.output);
     assert.equal(await solves(), 0, go.output);
+    // 0.1.25: every pick is settled, so the command moves on twice on its own, each GO a new scout; only its last
+    // card names the `go` to type again.
+    assert.equal((await c.journal()).invocations.length, invocations + 3, go.output);
+    assert.equal(
+      go.output.match(/CH-\d+ is already settled \(known result\)\. Looking for another problem…\n/g)?.length,
+      2,
+      go.output
+    );
+    assert.equal(
+      go.output.match(/is already settled: A synthetic known theorem, Theorem 2\. Nothing was solved\./g)?.length,
+      2
+    );
     assert.match(
       go.output,
       /CH-\d+ is already settled: A synthetic known theorem, Theorem 2\. Nothing was solved; run `ch go` again for another pick\./
     );
+    assert.equal(go.output.match(/run `ch go` again for another pick/g)?.length, 1, go.output);
     assert(go.output.includes(`Known result: ${cited}\n`), go.output);
     const targetId = settled.selection!.targetId;
 

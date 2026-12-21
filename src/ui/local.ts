@@ -91,6 +91,11 @@ export class LocalUi {
     this.context = context;
     this.status = new StatusBoard(context.stdout, now);
   }
+  /** 0.1.25: this command already introduced itself (a GO it follows on from): its title is not said again. */
+  continued(): this {
+    this.started = true;
+    return this;
+  }
   /** #192 W8: from here on nothing is asked, as outside a terminal; what is shown still renders for one. */
   stopAsking(): void {
     const { stdin: _unasked, ...unasked } = this.context;
