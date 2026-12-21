@@ -164,7 +164,12 @@ export function conciseSearchLimits({ novelty, searchLimits = [] }: PublicationO
   const notes = new Set(
     novelty.headline
       ?.split('\n')
-      .filter((line) => line.startsWith(noveltyHeadlineText.couldNotCheck + ':'))
+      // go-v2.66: an unread source that may settle the claim is a note of its own.
+      .filter(
+        (line) =>
+          line.startsWith(noveltyHeadlineText.couldNotCheck + ':') ||
+          line.startsWith(noveltyHeadlineText.unreadDecisive)
+      )
       .map(normalized)
   );
   return { limits: [result.join(' '), services, ...remaining].filter(Boolean), notes: notes.size };

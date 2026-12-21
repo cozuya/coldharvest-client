@@ -22,6 +22,7 @@ import {
   fidelityLine,
   fidelityTitle,
   type BlindCheckCause,
+  recordedBlindCause,
   unreadCitations,
   verificationFidelityLabel,
   type Fidelity,
@@ -33,6 +34,7 @@ import {
   stagedBackTranslationDefinitions,
   backTranslationLanes,
   backTranslationReceipts,
+  withBlindStop,
   backTranslationRecord,
   parsedJudgement,
   parsedTranslation,
@@ -68,7 +70,8 @@ import {
   type VerificationLanes,
   type VerifyBackTranslation,
 } from '@coldharvest/contracts/go-v2';
-import type { VerificationCheck } from '@coldharvest/contracts/go-v2';
+import type { Hint, VerificationCheck } from '@coldharvest/contracts/go-v2';
+import { runHintLabel } from './run-hint.ts';
 import { EXIT } from '../exit-codes.ts';
 import { ImmutableFileError, publishImmutable, settlePublishedFile } from '../persistence/atomic-file.ts';
 import { acquirePathLock, PathLockBusy } from '../persistence/path-lock.ts';
@@ -223,6 +226,8 @@ type Selection = {
   proof?: SuppliedProof;
   /** #192 W8b: that proof as read, before anything is started. */
   supplied?: SuppliedSources;
+  /** go-v2.66: the hint a new check starts with (`--hint`, `--hint-file`), read and screened; public. */
+  hint?: Hint;
   /**
    * #179: the one attempt named, taken without a terminal to ask in and without `--yes`. Nothing new starts; a saved
    * check of it says how to go on, as with `--yes`.
@@ -239,6 +244,10 @@ type Options = {
   spendMinimumLabels?: boolean;
   /** #192 W8b (go-v2.61): the session can record a check of a supplied proof. */
   suppliedProofs?: boolean;
+  /** go-v2.66: the session can start a check with a hint, and finish one. */
+  proofHints?: boolean;
+  /** go-v2.66: the session can record a blind check's stop cause (`stopped`). */
+  blindStops?: boolean;
   /** go-v2.63: the session can start a check with only some of the account's providers. */
   providerSubsets?: boolean;
   ui: StageUi &
@@ -523,7 +532,8 @@ function unattendedLine(selection: Selection, options: Options, chosen: Candidat
         ? ' --formalizer ' + selection.formalizer
         : '') +
     (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
-    ' --yes'
+    ' --yes' +
+    (selection.hint ? ' with the same --hint/--hint-file options' : '')
   );
 }
 
@@ -538,6 +548,15 @@ async function savedSupplied(directory: string) {
 /** #192 W8b (go-v2.61): a check of a supplied proof is recorded only for a session signed in since then. */
 const suppliedSession = (command: string) =>
   `This sign-in was made by an earlier version of ${command}, which cannot record a check of a supplied proof. Run ${command} login, then ${command} verify again. Nothing was started.`;
+
+const hintSession = (command: string) =>
+  `This sign-in was made by an earlier version of ${command}, which cannot record a check with a hint. Run ${command} login, then ${command} verify again. Nothing was started.`;
+
+/** go-v2.66: whether a saved check started with the hint given now (none matches none). */
+const sameHint = (saved: Hint | undefined, given: Hint | undefined) =>
+  (saved?.text ?? '') === (given?.text ?? '') &&
+  (saved?.file?.name ?? null) === (given?.file?.name ?? null) &&
+  (saved?.file?.content ?? null) === (given?.file?.content ?? null);
 
 const includesRoute = (routes: readonly Route[], route: Route) =>
   routes.some(({ provider, mode }) => provider === route.provider && mode === route.mode);
@@ -862,7 +881,9 @@ async function backTranslate(
    * When the room left cannot hold the judge's reserve: the room under a cap this run may raise, given the
    * translation's spend (both calls when it was retried); null when it is not raised. Without it the judge is refused.
    */
-  judgeRoom?: (translationSpend: readonly number[]) => Promise<number | null>
+  judgeRoom?: (translationSpend: readonly number[]) => Promise<number | null>,
+  /** go-v2.66: the session can record why the blind check gave nothing (`stopped`). */
+  recordStop = false
 ) {
   const lanes = backTranslationLanes(reviewLane);
   const provider = providerName(reviewLane.profile.model.provider);
@@ -982,8 +1003,9 @@ async function backTranslate(
       else if (judged.unsent) stopped = 'The back-translation judge was not sent.';
     }
   }
-  const backTranslation = backTranslationRecord(statement.typeSha256, translated, judged);
-  // #179: why the blind check gave no verdict, as this run saw it (the record does not carry it yet).
+  const recorded = backTranslationRecord(statement.typeSha256, translated, judged);
+  // #179: why the blind check gave no verdict, as this run saw it. go-v2.66: the record says so too, where the session
+  // can record it, so the run page shows "judge unavailable" for it rather than a dispute (CH-5741).
   const cause: BlindCheckCause =
     (translation === null
       ? translated.failure
@@ -992,6 +1014,7 @@ async function backTranslate(
         : null) === 'refusal'
       ? 'refusal'
       : null;
+  const backTranslation = cause === 'refusal' && recordStop ? withBlindStop(recorded) : recorded;
   return {
     backTranslation,
     spendMicrousd: verificationSpend([
@@ -1109,7 +1132,8 @@ function unapprovedOutcome(
     };
   }
   if (!backTranslation) return { status: 'incomplete', cause: 'The statement was not back-translated.' };
-  // #179 (CH-5741): a provider stop is said as one; it is never a verdict.
+  // #179 (CH-5741): a provider stop is said as one; it is never a verdict. go-v2.66: the record may state it.
+  blindCause ??= recordedBlindCause(backTranslation);
   if (backTranslation.translation.statement === null)
     return {
       status: 'incomplete',
@@ -1692,6 +1716,11 @@ async function prepareStatement(
     await ui.line(suppliedSession(commandName));
     return EXIT.setup;
   }
+  // go-v2.66: a hint, given now or saved with the check it started, needs a session that can record it.
+  if ((retained ? retained.start.hint : selection.hint) && !options.proofHints) {
+    await ui.line(hintSession(commandName));
+    return EXIT.setup;
+  }
   if (!retained) {
     const routes = options.routes;
     if (!formalizer && !selection.yes && routes.length > 1 && !supplied) {
@@ -1764,9 +1793,11 @@ async function prepareStatement(
     last?.status === 'incomplete' && last.rereviewedFrom
       ? latest.verified?.find((check) => check.id === last.rereviewedFrom)
       : last;
+  // go-v2.66: nor a hinted one: a re-review's proof stands unchanged, so the hint would be published unread.
   let rereviewCandidate =
     !retained &&
     !supplied &&
+    !selection.hint &&
     !options.foreign &&
     !options.verificationStatementSpike &&
     rereviewBase &&
@@ -1854,7 +1885,8 @@ async function prepareStatement(
           ? installed.map((provider) => ' --provider ' + provider).join('')
           : ' --provider <provider>') +
         (selection.proof ? suppliedArguments(selection.proof) : formalizerKept) +
-        (selection.yes ? ' --yes' : '')
+        (selection.yes ? ' --yes' : '') +
+        (selection.hint ? ' with the same --hint/--hint-file options' : '')
     );
     return true;
   };
@@ -1955,6 +1987,7 @@ async function prepareStatement(
     routes: [...options.routes],
     ...(formalizer && { formalizer }),
     ...(supplied && { supplied: true as const }),
+    ...(selection.hint && { hint: selection.hint }),
   };
   const {
     planning,
@@ -2114,7 +2147,9 @@ async function prepareStatement(
   if (
     context.attempt.attemptId !== attemptId ||
     context.claim.resultRevisionId !== current.resultRevisionId ||
-    canonicalTransportJson(context.attempt.problem) !== canonicalTransportJson(latest.problem)
+    canonicalTransportJson(context.attempt.problem) !== canonicalTransportJson(latest.problem) ||
+    // go-v2.66: the service freezes the start's hint into the check's context unchanged.
+    !sameHint(context.proofHint, request.hint)
   )
     throw new LaunchServiceError('INVALID_RESPONSE', null, 'startVerificationCheck');
   // go-v2.42/go-v2.43: a check started before statements were compared with the catalog problem has no frozen target
@@ -2212,6 +2247,11 @@ async function prepareStatement(
           await ui.line(
             'This check pays only for new proof work: it reuses the statement approved in check ' + prior.id
           );
+          // go-v2.66: the hint is said before the check is agreed to, as on a new statement's card.
+          if (context.proofHint)
+            await ui.line(
+              'Hint: ' + runHintLabel(context.proofHint) + ' · published with the check; only the proof rounds read it'
+            );
           const existingConsent = await readVerificationJson(directory, 'consent.json', consentSchema);
           // #179 W8l: this check pays only for its proof; the reused review was the earlier check's.
           const cap = existingConsent
@@ -2491,7 +2531,8 @@ async function prepareStatement(
             );
             cap = judge.cap;
             return judge.remaining;
-          }
+          },
+          !!options.blindStops
         );
         ({ backTranslation } = translated);
         blindCause = translated.cause;
@@ -2910,6 +2951,12 @@ async function prepareStatement(
     const earlier = earlierProblemChecks(known, context.attempt.problem.targetId);
     if (earlier.length)
       await preNote({ label: 'Earlier checks of ' + context.attempt.problem.target, value: earlier.join(' · ') });
+    // go-v2.66: the hint the service froze into this check, which only its proof rounds read.
+    if (context.proofHint)
+      await preNote({
+        label: 'Hint',
+        value: runHintLabel(context.proofHint) + ' · published with the check; only the proof rounds read it',
+      });
   }
   if (reviewerModel.mode === 'api_key' && !options.onFrozenStatement)
     await preNote(
@@ -3769,7 +3816,8 @@ async function prepareStatement(
           );
           capMicrousd = judge.cap;
           return judge.remaining;
-        }
+        },
+        !!options.blindStops
       );
       ({ backTranslation } = translated);
       blindCause = restatementIssue ? null : translated.cause;
@@ -4406,13 +4454,26 @@ async function runChosen(
     }
     let setAside: string | undefined;
     // #192 W8b: continuing a saved check would leave the supplied files unused, so a saved check of anything else is
-    // continued or set aside first.
+    // continued or set aside first. go-v2.66: so would a saved check started with another hint (or none) leave the
+    // hint given now unused; the service never resumes another hint's draft.
+    const replacing = selection.supplied ? 'proof' : selection.hint ? 'hint' : null;
     if (
-      selection.supplied &&
+      replacing &&
       retained?.start.resultRevisionId === chosen.resultRevisionId &&
       !(await verificationFinishedLocally(retained.directory)) &&
-      !(await sameSuppliedProof(retained.directory, selection.supplied))
+      !(selection.supplied
+        ? await sameSuppliedProof(retained.directory, selection.supplied)
+        : sameHint(retained.start.hint, selection.hint))
     ) {
+      const instead = replacing === 'proof' ? 'check the supplied proof' : 'start a new check with this hint';
+      const option =
+        replacing === 'proof'
+          ? '--proof'
+          : selection.hint?.text
+            ? selection.hint.file
+              ? '--hint and --hint-file'
+              : '--hint'
+            : '--hint-file';
       // #192 W8c: asked, the saved check is set aside and the supplied proof checked in its place; never with --yes, and
       // never one that is ready to send, or one this folder can only send.
       const command = options.commandName + ' verify ' + (selection.selector ?? chosen.attempt.attemptId);
@@ -4427,10 +4488,10 @@ async function runChosen(
             chosen.attempt.problem.target +
             ' is ready to send. Nothing was started. Run ' +
             command +
-            ' without --proof to send it' +
-            (options.retainedOnly || options.foreign?.deliveryOnly
-              ? '.'
-              : ', then run this again to check the supplied proof.')
+            ' without ' +
+            option +
+            ' to send it' +
+            (options.retainedOnly || options.foreign?.deliveryOnly ? '.' : ', then run this again to ' + instead + '.')
         );
         return EXIT.setup;
       }
@@ -4440,9 +4501,9 @@ async function runChosen(
       const choice = selection.yes
         ? null
         : await ui.choose(
-            unfinished + ' Set it aside and check the supplied proof?',
+            unfinished + ' Set it aside and ' + instead + '?',
             [
-              { value: 'aside', label: 'Set it aside and check the supplied proof' },
+              { value: 'aside', label: 'Set it aside and ' + instead },
               ...(partial ? [{ value: 'publish', label: 'Send the saved work as an incomplete check' }] : []),
               { value: 'cancel', label: 'Cancel' },
             ],
@@ -4461,9 +4522,17 @@ async function runChosen(
           unfinished +
             ' Nothing was started. To continue it, run ' +
             command +
-            ' without --proof. To set it aside and check the supplied proof, run ' +
+            ' without ' +
+            option +
+            '. To set it aside and ' +
+            instead +
+            ', run ' +
             command +
-            (selection.proof ? suppliedArguments(selection.proof) : ' with the same --proof files') +
+            (replacing === 'hint'
+              ? ' with the same hint'
+              : selection.proof
+                ? suppliedArguments(selection.proof)
+                : ' with the same --proof files') +
             named +
             ' in an interactive terminal, without --yes.'
         );

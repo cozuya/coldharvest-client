@@ -154,6 +154,8 @@ const phaseSchema = z.object({
   output: verifyReviewStoredOutputSchema,
 });
 
+const withoutProofHint = ({ proofHint: _hint, ...context }: ReviewOrigin['context']) => context;
+
 /** Use the actual input archived with the independent review, not a later
  * proof draft or novelty-search result. Absence supplies no citations. */
 export async function publicationReviewedInput(origin: ReviewOrigin, options: ReadOptions) {
@@ -178,7 +180,8 @@ export async function publicationReviewedInput(origin: ReviewOrigin, options: Re
     phase.executionId !== review.executionId ||
     input.phase !== 'review' ||
     input.typeRepresentation === undefined ||
-    !exact(input.context, context) ||
+    // go-v2.66: only the proof rounds read the check's hint; its review was given the context without it.
+    !exact(input.context, withoutProofHint(context)) ||
     !observed.success ||
     !exact(statementSurface(observed.data), statementSurface(check.statement)) ||
     phase.output.verdict !== review.verdict ||

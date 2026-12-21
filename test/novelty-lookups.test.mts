@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { noveltyContextSchema, noveltyLookupInputSchema } from '@coldharvest/contracts/go-v2';
+import { noveltyContextSchema, noveltyLookupInputSchema, screeningLeadLookup } from '@coldharvest/contracts/go-v2';
 import { fixtureId, fixtureTime } from '@coldharvest/contracts/go-v2/fixtures';
 import { pack } from 'tar-stream';
 import {
@@ -318,6 +318,28 @@ test('retains a cited declaration and line when several links select one file', 
   for (const declaration of ['omitted', 'linked'])
     assert(result.lean.some((lead) => lead.declaration === declaration && lead.matchesTarget === 'unclear'));
   assert.equal(f.calls.filter((url) => url.href === address).length, 1);
+});
+
+test('go-v2.66 (Batch D2): the accepted screen’s leads are the one row the start must carry; none without leads', async () => {
+  const f = await fakeReaders();
+  const plain = context(false);
+  const source = plain.attempt.problem.sources[0]!;
+  const leads = [
+    { source, locator: 'Theorem 2 restates the problem.', kind: 'material_lead' as const },
+    { source: { ...source, url: 'https://example.org/supporting' }, locator: null, kind: 'supporting' as const },
+  ];
+  const screened = noveltyContextSchema.parse({ ...plain, screeningLeads: leads });
+  const input = await noveltyLookups(screened, async () => earlier, new AbortController().signal, f.read);
+  const rows = input.lookups.filter((row) => row.query === 'Accepted screening lead');
+  assert.deepEqual(rows, [screeningLeadLookup(screened.screeningLeads!)]);
+  assert.equal(rows[0]!.service, 'Source links');
+  for (const without of [{ ...plain, screeningLeads: [] }, plain]) {
+    const none = await noveltyLookups(without, async () => earlier, new AbortController().signal, f.read);
+    assert.equal(
+      none.lookups.some((row) => row.query === 'Accepted screening lead'),
+      false
+    );
+  }
 });
 
 test('preserves a throttle, blocked source and unreadable archive and skips an irrelevant sequence service', async () => {

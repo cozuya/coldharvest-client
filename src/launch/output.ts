@@ -10,6 +10,8 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   compactSolveBeforeHeadlineSchema,
   compactSolveHeadlineGrammarSchema,
+  compactSolveLessonsGrammarSchema,
+  supportsHelperLessons,
   compactSolveOutputSchema,
   revisionOutputChecks,
   supportsResultHeadline,
@@ -47,6 +49,7 @@ import {
 
 export type TaskRole = z.infer<typeof taskRoleSchema>;
 export type ValidationIssue = z.infer<typeof validationIssueSchema>;
+type HelperLesson = { helperId: string; used: readonly number[]; rejected: readonly { lesson: number }[] };
 export type OutputContext = z.infer<typeof outputContextSchema>;
 /** Local validation metadata copied from the acknowledged resolver input, not a contract revision. */
 export const catalogTargetsSchema = z.array(targetCardSchema);
@@ -540,12 +543,14 @@ export function modelGrammar(
     return { name, schema, instructions };
   }
   // go-v2.29 (N1): an inline solve's grammar requires the headline, as the contract's solve grammars do; an older
-  // revision keeps exactly its own grammar and rules.
+  // revision keeps exactly its own grammar and rules. go-v2.66: it also asks for the optional helper lesson report.
   const grammar =
     role === 'inline_solve'
-      ? supportsResultHeadline(revision)
-        ? compactSolveHeadlineGrammarSchema
-        : compactSolveBeforeHeadlineSchema
+      ? supportsHelperLessons(revision)
+        ? compactSolveLessonsGrammarSchema
+        : supportsResultHeadline(revision)
+          ? compactSolveHeadlineGrammarSchema
+          : compactSolveBeforeHeadlineSchema
       : role === 'solve_preparation' && !supportsKnownResult(revision)
         ? localPreparationBeforeKnownResultSchema
         : localSchemas[role];
@@ -759,10 +764,28 @@ export function outputIssues(
   const headlineMissing = (solve: unknown) =>
     context.requireHeadline === true &&
     revisionOutputChecks(solve as { kind: string; headline?: string }, true).length > 0;
+  // go-v2.66 (the helper A/B test): a lesson report names only the helpers the solve was given, and only lines within
+  // each note, as the contract's submission check names it.
+  const lessonIssues = (solve: unknown, at: string): ValidationIssue[] => {
+    const lines = context.helperNoteLines;
+    const report = (solve as { helperLessons?: readonly HelperLesson[] | null }).helperLessons;
+    if (!report) return [];
+    // An older plan's solve was never asked for one (the service refuses it).
+    if (!lines) return [{ path: at + 'helperLessons', rule: 'helper_lessons' }];
+    const index = report.findIndex(({ helperId, used, rejected }) => {
+      const count = Object.hasOwn(lines, helperId) ? lines[helperId] : undefined;
+      return count === undefined || [...used, ...rejected.map(({ lesson }) => lesson)].some((line) => line > count);
+    });
+    return index < 0 ? [] : [{ path: at + 'helperLessons.' + index, rule: 'helper_lessons' }];
+  };
   if (local(role)) {
     const issues = localIssues(role, value);
     if (issues.length || role === 'helper') return issues;
     if (role === 'inline_solve' && headlineMissing(value)) return [{ path: 'headline', rule: 'solve_headline' }];
+    if (role === 'inline_solve') {
+      const lessons = lessonIssues(value, '');
+      if (lessons.length) return lessons;
+    }
     // go-v2.64: a preparation whose run goes on after a known result still writes its prompt, as the contract's
     // submission check names it.
     if (
@@ -825,6 +848,8 @@ export function outputIssues(
   if (role === 'compact_solve') {
     const result = (value as { result: { targetVersionId: string } }).result;
     if (headlineMissing(result)) return [{ path: 'result.headline', rule: 'solve_headline' }];
+    const lessons = lessonIssues(result, 'result.');
+    if (lessons.length) return lessons;
     return result.targetVersionId === context.targetVersionId
       ? []
       : [{ path: 'result.targetVersionId', rule: 'input_references' }];

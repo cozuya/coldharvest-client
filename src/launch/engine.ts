@@ -13,6 +13,7 @@ import {
   supportsConciseScout,
   supportsRankedScout,
   supportsResultHeadline,
+  supportsHelperLessons,
   supportsVerificationFidelity,
   supportsCatalogClaim,
   supportsKnownResult,
@@ -147,6 +148,11 @@ export function outputContext(task: LaunchTask, instructions: TaskInstructions, 
     ...(task.profile.role === 'solve' &&
       bindings.contractRevision &&
       supportsResultHeadline(bindings.contractRevision) && { requireHeadline: true as const }),
+    // go-v2.66 (the helper A/B test): each given helper's note line count (`{}` without helpers), so a lesson report
+    // naming another helper, or a line beyond its note, is named while the solve can still fix it.
+    ...(task.profile.role === 'solve' &&
+      bindings.contractRevision &&
+      supportsHelperLessons(bindings.contractRevision) && { helperNoteLines: helperNoteLines(instructions.context) }),
     // go-v2.64 (run 50): a preparation whose known result does not end its run (its context's `knownResultCheck.endsRun`
     // is not true, or it has none) still writes its prompt; the submit tool names `preparation_known_result`.
     ...(task.profile.role === 'solve_preparation' &&
@@ -155,6 +161,15 @@ export function outputContext(task: LaunchTask, instructions: TaskInstructions, 
       !endsRunOnKnownResult(instructions.context) && { requirePreparedPrompt: true as const }),
     producedPaths: [],
   });
+}
+/** go-v2.66: each subfield helper the solve's context gives, by id, with its note's line count. */
+function helperNoteLines(context: unknown): Record<string, number> {
+  const given = z
+    .object({ subfieldHelpers: researchOperations.targetHelpers.response.shape.helpers })
+    .safeParse(context);
+  return Object.fromEntries(
+    (given.success ? given.data.subfieldHelpers : []).map((note) => [note.id, note.text.split('\n').length])
+  );
 }
 /** go-v2.64: whether the task says a known result ends its run (a GO's preparation). */
 const endsRunOnKnownResult = (context: unknown) =>
@@ -328,7 +343,10 @@ export async function launchRequest(
   // The service's grammar is the delivery form. For a solve and a preparation the model-facing form differs
   // (no snapshot or content reference), so the vendored contract's projection is used for those two.
   const delivery = profile.role !== 'solve' && profile.role !== 'solve_preparation';
-  const context = outputContext(task, instructions, bindings);
+  const fresh = z.object({ fresh: z.literal(true) }).safeParse(resolved.continuation).success;
+  const bound = outputContext(task, instructions, bindings);
+  // go-v2.66: a fresh solve is shown no helper notes (below), so its lesson report may name none.
+  const context = fresh && bound.helperNoteLines ? { ...bound, helperNoteLines: {} } : bound;
   // go-v2.42 (VF): a statement review under the fidelity grammar must carry the fidelity review; the submit tool names
   // `verify_fidelity` while the reviewer can still add it.
   if (
@@ -410,7 +428,6 @@ export async function launchRequest(
   ].join('\n\n');
   const inputContext = z.record(z.string(), z.unknown()).safeParse(instructions.context);
   let taskInput = instructions.context;
-  const fresh = z.object({ fresh: z.literal(true) }).safeParse(resolved.continuation).success;
   let lessons: string[] = [];
   if (profile.role === 'solve' && inputContext.success && inputContext.data.subfieldHelpers !== undefined) {
     const { subfieldHelpers, ...rest } = inputContext.data;

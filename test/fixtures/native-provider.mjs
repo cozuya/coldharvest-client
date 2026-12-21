@@ -562,6 +562,12 @@ if (provider === 'claude') {
   // #179 W8j: `retry_refusal` is a refused request the harness retries, as Claude Code's own retry would. With
   // `refusalContinues`, a harness still running a moment after either refusal marks that it was.
   else if (scenario.mode === 'refusal' || scenario.mode === 'retry_refusal') {
+    // go-v2.66 (CH-5741): with `refusalUsage`, the refused response streams its measured usage before the notice, so
+    // a role that stops at the notice has it priced (a minimum: the session has no successful end).
+    if (scenario.mode === 'refusal' && scenario.refusalUsage) {
+      out({ ...common, type: 'stream_event', event: { type: 'message_start', message: { id: 'refused_msg', model: scenario.model, usage: { input_tokens: 10, output_tokens: 0 } } } });
+      out({ ...common, type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 4 } } });
+    }
     if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model });
     else out({ ...common, type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, error: 'synthetic refusal' });
     if (scenario.refusalContinues) {

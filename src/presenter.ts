@@ -137,6 +137,7 @@ export function presentHelp(context: CliContext): void {
     '                       --yes requires one exact attempt and accepts the default stop on an',
     '                       API key and any needed pinned toolchain installation.',
     '                       --provider openai|anthropic (repeatable) uses only those of your providers.',
+    '                       --hint <text> or --hint-file <path> gives the proof rounds a public hint.',
     '  verify <CH-number or attempt ID> --proof MAIN.lean --proof Verification.lean [--yes]',
     '                       Check a formalization you supply: your main Lean file with its proof, and a',
     '                       Verification.lean restating its main theorem (with a witness that its hypotheses',

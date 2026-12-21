@@ -190,6 +190,7 @@ test("the local grammar projection is the contract's own, for every role, provid
     scoutHistoricalOutputSchema,
     solveBeforeHeadlineSchema,
     solveHeadlineGrammarSchema,
+    solveLessonsGrammarSchema,
     verifyReviewBeforeFidelitySchema,
     verifyReviewCatalogClaimOutputSchema,
     noveltyBeforeKnownResultSchema,
@@ -226,7 +227,8 @@ test("the local grammar projection is the contract's own, for every role, provid
           role === 'scout'
             ? json(scoutConciseGrammarSchema)
             : role === 'solve'
-              ? json(solveHeadlineGrammarSchema)
+              ? // go-v2.66: the current solve grammar carries the optional helper lesson report.
+                json(solveLessonsGrammarSchema)
               : // go-v2.42 (VF): the statement review's grammar requires the fidelity review; go-v2.52: and, for a
                 // stronger type, the catalog-claim assessment.
                 role === 'verify_review'
@@ -237,6 +239,13 @@ test("the local grammar projection is the contract's own, for every role, provid
           modelOutputGrammar(role, provider, mode).schema,
           `${role} ${provider} ${mode} native`
         );
+        // go-v2.29 to go-v2.65: a solve's grammar has the headline and no lesson report.
+        if (role === 'solve')
+          assert.deepEqual(
+            projectGrammar(json(solveHeadlineGrammarSchema), provider, 'subscription'),
+            modelOutputGrammar(role, provider, mode, 'go-v2.65').schema,
+            `${role} ${provider} ${mode} go-v2.65`
+          );
         // go-v2.27: a historical scout grammar is the scout's earlier shape, without the ranked verdict estimates.
         assert.deepEqual(
           projectGrammar(role === 'scout' ? json(scoutHistoricalOutputSchema) : schema, provider, mode),

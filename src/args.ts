@@ -79,6 +79,8 @@ export type Command =
       readonly proof?: readonly string[];
       /** #192 W8b: the main declaration of a supplied proof, when not its main file's last top-level theorem. */
       readonly declaration?: string;
+      /** go-v2.66: `verify --hint` / `--hint-file`: a public hint the proof rounds read (text, a file path, or both). */
+      readonly hint?: { readonly text: string | null; readonly file: string | null };
     }
   | {
       readonly kind: 'publish';
@@ -299,18 +301,21 @@ function operands(
     } else if (command === 'sync' && arg === '--relocate') {
       if (relocate) return 'The sync command accepts --relocate only once.';
       relocate = true;
-    } else if (command === 'run' && /^--hint(?:-file)?(?:=|$)/.test(arg)) {
-      // go-v2.46: a human hint for this run's solvers, as text or one text file; `ch run` only.
+    } else if ((command === 'run' || command === 'verify') && /^--hint(?:-file)?(?:=|$)/.test(arg)) {
+      // go-v2.46: a human hint for this run's solvers, as text or one text file. go-v2.66: `verify` takes one too, for
+      // its proof rounds.
       const option = arg.startsWith('--hint-file') ? '--hint-file' : '--hint';
       const value = arg === option ? args[++i] : arg.slice(option.length + 1);
-      if ((option === '--hint' ? hint : hintFile) !== null) return `\`run\` accepts ${option} only once.`;
+      if ((option === '--hint' ? hint : hintFile) !== null) return `\`${command}\` accepts ${option} only once.`;
       // A following option is never taken as the value (`--hint --fresh`); `--hint=<text>` can still say anything.
       if (
         value === undefined ||
         value.trim().length === 0 ||
         (arg === option && (value.startsWith('--') || value === '-h'))
       )
-        return option === '--hint' ? '`run --hint` needs the hint text.' : '`run --hint-file` needs a file path.';
+        return option === '--hint'
+          ? `\`${command} --hint\` needs the hint text.`
+          : `\`${command} --hint-file\` needs a file path.`;
       if (option === '--hint') hint = value;
       else hintFile = value;
     } else if (acceptsFresh && arg === '--fresh') {
@@ -559,6 +564,11 @@ function commandFor(
         return fail('A verify --formalizer is one of the providers named with --provider.');
       // #192 W8b: a supplied proof is checked for one named result, written by no model of ColdHarvest's.
       if (declaration !== null && !proof.length) return fail('verify --declaration goes with --proof.');
+      // go-v2.66: a hint is for the proof rounds, and a supplied proof has none.
+      if (proof.length && (hint !== null || hintFile !== null))
+        return fail(
+          'A supplied proof is checked without a hint: leave out ' + (hint !== null ? '--hint' : '--hint-file') + '.'
+        );
       if (proof.length) {
         // As the command reads the files: `/` is the only separator (Linux, WSL and macOS).
         const base = (file: string) => file.split('/').at(-1)!;
@@ -580,6 +590,7 @@ function commandFor(
         ...(providers.length ? { providers } : {}),
         ...(proof.length ? { proof } : {}),
         ...(declaration !== null && { declaration }),
+        ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
       });
     }
     case 'seed': {

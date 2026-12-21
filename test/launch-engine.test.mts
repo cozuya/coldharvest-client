@@ -1116,6 +1116,17 @@ test('pinned lessons appear in a dedicated solve section exactly once', async ()
     { continuation: { fresh: true }, priorHints: [{ hint: { text: 'Stale idea' } }] }
   );
   assert.doesNotMatch(fresh.user, /subfieldHelpers|Check compactness|Stale idea|Lessons from earlier/);
+  // go-v2.66: a fresh solve is shown no helper notes, so its lesson report may name none of them.
+  for (const continuation of [undefined, { fresh: true as const }]) {
+    const bound = await launchRequest(
+      launchTask(profile),
+      { ...launchInstructions(profile), context: { subfieldHelpers: notes } },
+      randomUUID(),
+      { selectedFieldKeys: [], contractRevision: 'go-v2.67' },
+      continuation ? { continuation } : {}
+    );
+    assert.deepEqual(bound.task.launch!.context.helperNoteLines, continuation ? {} : { [notes[0]!.id]: 1 });
+  }
 });
 
 // go-v2.64 (run 50): a preparation whose run goes on after a known result still owes its prompt; a GO's does not.

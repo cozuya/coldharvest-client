@@ -818,11 +818,23 @@ export function backTranslationRecord(
   };
 }
 
+/**
+ * go-v2.66 (CH-5741): the record of a blind check a provider refused says so (`stopped`) on the call that gave
+ * nothing: the translation without a statement, or else the judge without a verdict. Only a go-v2.66 session records it.
+ */
+export function withBlindStop(record: VerifyBackTranslation): VerifyBackTranslation {
+  if (record.translation.statement === null)
+    return { ...record, translation: { ...record.translation, stopped: 'provider_refusal' } };
+  if (record.judge && !record.judge.verdict)
+    return { ...record, judge: { ...record.judge, stopped: 'provider_refusal' } };
+  return record;
+}
+
 /** The back-translation's receipts, which are billed with the review. */
 export function backTranslationReceipts(backTranslation: VerifyBackTranslation | null | undefined): Receipt[] {
   if (!backTranslation) return [];
-  const { statement: _statement, ...translation } = backTranslation.translation;
+  const { statement: _statement, stopped: _stopped, ...translation } = backTranslation.translation;
   if (!backTranslation.judge) return [translation];
-  const { verdict: _verdict, reason: _reason, ...judge } = backTranslation.judge;
+  const { verdict: _verdict, reason: _reason, stopped: _judgeStopped, ...judge } = backTranslation.judge;
   return [translation, judge];
 }

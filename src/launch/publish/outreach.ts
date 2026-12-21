@@ -228,7 +228,13 @@ export function publicationSearchSummary(novelty: PublicationNovelty, comparison
       ? 'The search found related or weaker prior work.'
       : '';
   if (novelty.paperLimit) return [related, 'The search was incomplete.', novelty.paperLimit].filter(Boolean).join(' ');
-  const limited = novelty.headline?.split('\n').some((line) => line.startsWith(noveltyHeadlineText.couldNotCheck));
+  // go-v2.66: an unread source that may settle the claim has its own headline line.
+  const limited = novelty.headline
+    ?.split('\n')
+    .some(
+      (line) =>
+        line.startsWith(noveltyHeadlineText.couldNotCheck) || line.startsWith(noveltyHeadlineText.unreadDecisive)
+    );
   if (novelty.verdict === 'inconclusive')
     return 'The search was incomplete. Whether an earlier result covers the full claim remains open.';
   if (novelty.verdict === 'prior_partial' && novelty.relatedWork)

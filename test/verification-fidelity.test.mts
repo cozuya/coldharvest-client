@@ -10,6 +10,7 @@ import {
   fidelityLine,
   fidelityTitle,
   passedFidelity,
+  recordedBlindCause,
   unreadCitations,
   verificationFidelityLabel,
   verificationStatementReusable,
@@ -254,6 +255,42 @@ test('panel b1-r2: a dispute between agreeing verdicts names what the review fou
   assert.match(
     fidelityLine('disputed', differs, judged('weaker'), [], s),
     /the statement review found it faithful; the independent judge found it weaker$/u
+  );
+});
+
+test('go-v2.66: a record whose blind check a provider refused says so, as the run that saw it does', () => {
+  const s = statement(false);
+  const faithful = review({ verdict: 'matches', target: 'faithful' });
+  const stoppedJudge = {
+    typeSha256,
+    translation: { statement: 'A translation.' },
+    judge: { verdict: null, reason: null, stopped: 'provider_refusal' },
+  } as never;
+  const stoppedTranslation = {
+    typeSha256,
+    translation: { statement: null, stopped: 'provider_refusal' },
+    judge: null,
+  } as never;
+  for (const [backTranslation, which] of [
+    [stoppedJudge, 'judge'],
+    [stoppedTranslation, 'back-translation'],
+  ] as const) {
+    assert.equal(recordedBlindCause(backTranslation), 'refusal');
+    assert.equal(
+      fidelityLine('disputed', faithful, backTranslation, [], s),
+      `Lean-checked · ${which} unavailable (provider refusal); the statement review found it faithful`
+    );
+  }
+  // Without `stopped` the cause stays unknown, and a judge that gave its verdict has no stop to state.
+  assert.equal(recordedBlindCause(judged(null)), null);
+  assert.equal(recordedBlindCause(undefined), null);
+  assert.equal(
+    recordedBlindCause({
+      typeSha256,
+      translation: { statement: 'A translation.' },
+      judge: { verdict: 'faithful', reason: 'Judged.', stopped: 'provider_refusal' },
+    } as never),
+    null
   );
 });
 

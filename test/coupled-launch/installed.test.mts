@@ -1578,6 +1578,66 @@ test('go-v2.52: installed verify passes a stronger statement whose catalog claim
   );
 });
 
+test('go-v2.66 (CH-5741): installed verify records a judge its provider refused; the run page says the judge was unavailable', {
+  timeout: 6 * 60_000,
+  skip: installedLean ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to the pinned Lean fixture.',
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const client = await recoveryClient(f);
+      assert.match(await client.run(['go']), ended);
+      await installRecordLean(client);
+      const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
+      const [attempt] = (await index.read())!;
+      assert.ok(attempt?.eligibleResultId);
+      const scenario = recordVerificationScenario({
+        header: 'module\nimport Mathlib.Data.Nat.Basic\n',
+        type: '(List.range 20).length = 20',
+        proof: 'by decide',
+        summary: 'The list has twenty entries.',
+        hypotheses: 'None.',
+        moduleSyntax: true,
+      });
+      // The review approves; the blind judge's provider refuses the call (the reviewer's route, Claude here).
+      const roles = scenario.launchRoles as Record<string, any>;
+      roles.verify_backjudge = { ...roles.verify_backjudge, mode: 'refusal', refusalUsage: true };
+      await client.scenario(scenario);
+      // A refused session's spend is only a minimum, so with --yes the check pauses before its proof (V1).
+      const paused = await client.run(['verify', attempt.attemptId, '--yes'], { code: 3, timeoutMs: 150_000 });
+      assert.match(paused, /Judge unavailable \(provider refusal\)/);
+      assert.match(paused, /Run verify interactively to start proof attempt 1\./);
+      const output = await client.run(['verify', attempt.attemptId], {
+        answers: [
+          ['Continue the saved verification of ', '\r'],
+          ['Start proof attempt 1?', '\x1b[D\r'],
+        ],
+        timeoutMs: 150_000,
+      });
+      assert.match(output, /Lean verification passed/);
+      const passed = (await index.read())![0]!.verified!.at(-1)!;
+      assert.equal(passed.status, 'passed');
+      assert.equal(passed.fidelity?.label, 'disputed');
+      assert.equal(passed.backTranslation?.judge?.verdict, null);
+      // The record says why, so the service never reads the missing verdict as a disagreement.
+      assert.equal(passed.backTranslation?.judge?.stopped, 'provider_refusal');
+      const run = await f.collection('runs').findOne({});
+      const { readPublicRunDetail } = await import(
+        pathToFileURL(path.join(f.server.root, 'packages/db/src/accounts/public-run-detail.ts')).href
+      );
+      const detail = await readPublicRunDetail(f.store, run.runNumber);
+      assert.equal(detail?.verification.state, 'available');
+      assert.equal(detail.verification.value.fidelity?.label, 'disputed');
+      assert.deepEqual(detail.verification.value.fidelity?.blindUnavailable, {
+        phase: 'backjudge',
+        cause: 'provider_refusal',
+      });
+    },
+    pricedVerificationFixture
+  );
+});
+
 test('#192 W8b: installed verify --proof checks a supplied formalization: Lean first, then only its review, no formalizer', {
   timeout: 8 * 60_000,
   skip: installedLean ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to the pinned Lean fixture.',
@@ -6027,7 +6087,8 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
         });
         await f.collection('findings').insertOne({ ...findings, targetId, targetVersionId, kind: 'counterexample' });
       };
-      for (let i = 101; i <= 105; i++) await seed(i);
+      // go-v2.66: a helper is due after `helperRefreshInterval` (10) eligible public runs beyond its last version.
+      for (let i = 101; i <= 110; i++) await seed(i);
       const scenario = packagedScenario() as { launchRoles: Record<string, any> };
       scenario.launchRoles.helper = {
         research: { lessons: [{ lesson: 'Check compactness first.', runNumbers: [101] }] },
@@ -6045,7 +6106,10 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       assert.match(await client.run(['helpers', 'refresh', '--due']), /helper v1 published/);
       const note = await f.collection('subfield_helpers').findOne({});
       assert.equal(note.writerRunId, null);
-      for (let i = 106; i <= 110; i++) await seed(i);
+      // Nine more: the run itself is the tenth eligible run since v1, so its wrap-up says the helper became due.
+      for (let i = 111; i <= 119; i++) await seed(i);
+      // The helper A/B test's coin, fixed: this run is given its helper (`pinned`), as the server's own tests fix it.
+      f.store.helperArm = () => 'pinned';
       const file = path.join(launchJournalRoot(client.env), account.accountId + '.json');
       let stale = '';
       const legacy = String(researchContractRevision) === 'go-v2.58';
@@ -6073,13 +6137,18 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       const added = (JSON.parse(atInputs!) as [string, number | null][]).filter(([name]) => !before.has(name));
       const savedFirst = added.length === 1 && (added[0]![1] ?? 0) > 0;
       // #179 (the owner's call): the refresh is the run's wrap-up, in its critique's step, and the run says nothing of
-      // the helper; the card follows the step's line.
+      // the helper at its start. go-v2.66: after the step's line the wrap-up says which helper the run made due; the
+      // card follows.
       assert.equal(savedFirst, true);
       assert.doesNotMatch(run, /Refreshing the|will also refresh|helper v\d|Could not publish/);
       const wrapUp = run.indexOf('Critique and wrap-up…');
       assert.ok(wrapUp > run.indexOf('Starting…'), run);
       assert.ok(run.indexOf('Critique and wrap-up\n') > wrapUp);
-      assert.ok(run.indexOf('Critique and wrap-up\n') < run.indexOf('Results:'));
+      const due = run.search(
+        /The [a-z_.-]+ helper became due for a refresh during this run \(10 eligible public runs since the last version\)\./
+      );
+      assert.ok(due > run.indexOf('Critique and wrap-up\n'), run);
+      assert.ok(due < run.indexOf('Results:'), run);
       const second = await f.collection('subfield_helpers').findOne({ version: 2 });
       const writer = await f.collection('runs').findOne({ _id: second.writerRunId });
       assert.equal(writer.hinted, legacy ? undefined : true);
@@ -6088,7 +6157,7 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       assert.deepEqual(pins.helperIds, [note._id]);
       // Lost terminal reply. The journal still looks active but the server
       // has finished. Even a due field must not trigger paid work on resume.
-      for (let i = 111; i <= 115; i++) await seed(i);
+      for (let i = 121; i <= 130; i++) await seed(i);
       assert.ok(stale);
       await fs.writeFile(file, stale);
       const from = f.exchanges.length;

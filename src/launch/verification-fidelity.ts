@@ -19,8 +19,20 @@ export type Fidelity = NonNullable<VerificationCheck['fidelity']>;
 export type FidelityLabel = Fidelity['label'];
 export type UnreadCitation = Fidelity['unread'][number];
 export { verificationFidelityLabel };
-/** #179: why the blind check gave no verdict, where known (the run that saw it); records do not carry it yet. */
+/** #179: why the blind check gave no verdict, where known: the run that saw it, or (go-v2.66) the record's `stopped`. */
 export type BlindCheckCause = 'refusal' | null;
+
+/** go-v2.66: the cause a record states for its blind check's missing output (`stopped`), or null when it says none. */
+export function recordedBlindCause(backTranslation: VerifyBackTranslation | null | undefined): BlindCheckCause {
+  if (!backTranslation) return null;
+  const stopped =
+    backTranslation.translation.statement === null
+      ? backTranslation.translation.stopped
+      : backTranslation.judge && !backTranslation.judge.verdict
+        ? backTranslation.judge.stopped
+        : undefined;
+  return stopped === 'provider_refusal' ? 'refusal' : null;
+}
 
 /**
  * #179 (CH-5741, run 73): the blind check that gave no verdict on the frozen type: the translation the judge reads, or
@@ -103,6 +115,7 @@ export function fidelityLine(
   prefix = 'Lean-checked',
   cause: BlindCheckCause = null
 ) {
+  cause ??= recordedBlindCause(backTranslation);
   const rests = statement.scope?.hypotheses.length
     ? '; it rests on ' + statement.scope.hypotheses.map((item) => item.theorem + ' (' + item.paper + ')').join(', ')
     : '';

@@ -1,4 +1,4 @@
-import { canonicalTransportJson, noveltyLookupInputSchema } from '@coldharvest/contracts/go-v2';
+import { canonicalTransportJson, noveltyLookupInputSchema, screeningLeadLookup } from '@coldharvest/contracts/go-v2';
 import { LookupUnavailable, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
 import { participantPaper } from './novelty-source.ts';
@@ -112,7 +112,10 @@ export async function noveltyLookups(
   const candidates = formal.flatMap(({ lean }) => lean).sort((a, b) => b.score - a.score);
   const distinct = new Map(candidates.map(({ lead }) => [canonicalTransportJson(lead), lead]));
   const lean = [...distinct.values()].slice(0, 32);
-  const input = { lookups: [...supplied, ...lookups], lean };
+  // go-v2.66 (Batch D2): the accepted screen's leads, frozen into the one row the service requires exactly (none
+  // without leads). Like the supplied paper, it is kept apart from the rows trimming may shorten.
+  const screened = screeningLeadLookup(context.screeningLeads ?? []);
+  const input = { lookups: [...supplied, ...(screened ? [screened] : []), ...lookups], lean };
   const leanSummary = lookups.find(({ service }) => service === 'ColdHarvest')!;
   if (distinct.size > lean.length)
     leanSummary.limitation = [leanSummary.limitation, 'The check input retains up to 32 distinct Lean leads.']

@@ -66,6 +66,9 @@ import {
   supportsVerificationBackTranslation,
   supportsFidelityLabel,
   supportsSuppliedProof,
+  supportsProofHint,
+  supportsBlindStopCause,
+  helperRefreshInterval,
   supportsProviderSubset,
   supportsSessionRevoke,
   supportsSpendMinimum,
@@ -280,6 +283,8 @@ export type LaunchCommand =
       proof?: readonly string[];
       /** #192 W8b: the supplied main declaration, when not the main file's last top-level theorem. */
       declaration?: string;
+      /** go-v2.66: `verify --hint` / `--hint-file`, for the check's proof rounds; public. */
+      hint?: { text: string | null; file: string | null };
     }
   | {
       kind: 'go';
@@ -1015,6 +1020,8 @@ async function launchOnce(
             : []),
           command.yes ? '--yes' : null,
           ownProviders().trim() || null,
+          // go-v2.66: a hint is asked for again, never echoed.
+          command.kind === 'verify' && command.hint ? 'with the same --hint/--hint-file options' : null,
         ]
           .filter(Boolean)
           .join(' ');
@@ -2391,6 +2398,8 @@ async function launchOnce(
     }
 
     const disclosuresByTarget = new Map<string, Set<string>>();
+    /** go-v2.66: the subfield helpers already due when the run started; the wrap-up credits the run with the rest. */
+    const dueAtStart = new Map<string, Set<string>>();
     const previewHelpers = async (targetVersionId: string) => {
       if (!helperAllowed || disclosuresByTarget.has(targetVersionId)) return;
       const disclosed = new Set<string>();
@@ -2400,6 +2409,10 @@ async function launchOnce(
       // Concurrent completions can make any of these keys due. #179 (the owner's call): the refresh is the run's
       // wrap-up, in its critique's step, and is no longer announced here.
       for (const row of current.subfields) disclosed.add(row.subfieldKey);
+      dueAtStart.set(
+        targetVersionId,
+        new Set(current.subfields.filter((row) => row.due).map((row) => row.subfieldKey))
+      );
     };
     if (command.kind === 'close') {
       const workflow = (await latestForSlot(signal)).workflow;
@@ -3087,7 +3100,32 @@ async function launchOnce(
           }
           const [verificationFile] = proofFiles.filter((file) => path.basename(file!) === 'Verification.lean');
           const [mainFile] = proofFiles.filter((file) => path.basename(file!) !== 'Verification.lean');
-          const { proof: _typed, declaration, ...selection } = command;
+          const { proof: _typed, declaration, hint: hintOptions, ...selection } = command;
+          // go-v2.66: `verify --hint`, read where the command was typed and screened as a run's hint is: it is public.
+          let verifyHint: RunHint | null = null;
+          if (hintOptions) {
+            if (context.invocationCwd === null) {
+              await ui.line('The invocation directory no longer exists. Change directory and run it again.');
+              return EXIT.usage;
+            }
+            try {
+              verifyHint = await runHintFromOptions(hintOptions, context.invocationCwd);
+              const kept = await accounts.retainedSecrets().catch(() => {
+                throw new RunHintError(
+                  'The credentials saved on this machine could not be read to check the hint, so it was not sent. Try again in a moment.'
+                );
+              });
+              await screenRunHint(verifyHint, [
+                receipt,
+                ...Object.values(currentAccount.keys).filter((key): key is string => typeof key === 'string'),
+                ...kept,
+              ]);
+            } catch (error) {
+              if (!(error instanceof RunHintError)) throw error;
+              await ui.line(error.message + ' Nothing was started.');
+              return EXIT.usage;
+            }
+          }
           const proof =
             mainFile && verificationFile
               ? { main: mainFile, verification: verificationFile, ...(declaration && { declaration }) }
@@ -3103,6 +3141,7 @@ async function launchOnce(
           const verifySelection = {
             ...selection,
             ...(proof && { proof }),
+            ...(verifyHint && { hint: verifyHint }),
             ...(!command.formalizer &&
               runDefault(currentAccount) !== currentAccount.settings.preferences.defaultProvider && {
                 formalizer: runDefault(currentAccount) as ClientProvider,
@@ -3121,6 +3160,10 @@ async function launchOnce(
             spendMinimumLabels: supportsSpendMinimum(currentAccount.sessionRevision ?? null),
             // #192 W8b: a saved supplied check continues only under a session that can record it.
             suppliedProofs: supportsSuppliedProof(currentAccount.sessionRevision ?? null),
+            // go-v2.66: a hinted check starts, or continues, only under a session that can record its hint.
+            proofHints: supportsProofHint(currentAccount.sessionRevision ?? null),
+            // go-v2.66 (CH-5741): a refused blind check's record says so only where the session can record it.
+            blindStops: supportsBlindStopCause(currentAccount.sessionRevision ?? null),
             // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.
             providerSubsets: supportsProviderSubset(currentAccount.sessionRevision ?? null),
             privateTexts: [
@@ -3864,9 +3907,10 @@ async function launchOnce(
       const current = await service.call('targetHelpers', { targetVersionId }, undefined, receipt, signal);
       if (!current.enabled) return null;
       const keys = current.subfields
-        .filter((row) => disclosed.has(row.subfieldKey) && row.due && row.eligibleCount >= 5)
+        .filter((row) => disclosed.has(row.subfieldKey) && row.due && row.eligibleCount >= helperRefreshInterval)
         .map((row) => row.subfieldKey);
-      return keys.length ? { keys, route, runId: workflow.runId } : null;
+      const before = dueAtStart.get(targetVersionId);
+      return keys.length ? { keys, made: keys.filter((key) => !before?.has(key)), route, runId: workflow.runId } : null;
     };
     reveal = async (workflow) => {
       progress.subject = '';
@@ -4236,6 +4280,17 @@ async function launchOnce(
               }
               show(() => progress.wrapped(signal.aborted));
               await settled;
+              // go-v2.66: nothing is said of helpers before a run; its wrap-up names those that became due for a
+              // refresh while it ran (another participant's run finishing meanwhile can count too).
+              if (write && !signal.aborted && due.made.length)
+                await ui.line(
+                  'The ' +
+                    due.made.join(' and ') +
+                    (due.made.length === 1 ? ' helper' : ' helpers') +
+                    ' became due for a refresh during this run (' +
+                    helperRefreshInterval +
+                    ' eligible public runs since the last version).'
+                );
             }
           : undefined;
         const next = await handle(stop, decide, transfer, signal, waited, wrapUp);

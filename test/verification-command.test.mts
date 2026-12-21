@@ -23,6 +23,7 @@ import {
   targetCardSchema,
   verifyManifestSchema,
   verificationTypeDigest,
+  type Hint,
   type VerificationCheck,
   type VerificationLane,
   verifyApprovedStatementSchema,
@@ -192,6 +193,8 @@ type FixtureOptions = {
   libraryDeclaration?: string;
   /** HW-C2: the attempt is another participant's public result, found by run number; nothing of it is local. */
   foreign?: true;
+  /** go-v2.66: the hint the service froze into the check's context. */
+  proofHint?: Hint;
 };
 
 function lanesFor(formalizer: 'openai' | 'anthropic', sameProvider: boolean) {
@@ -343,6 +346,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
         ]
       : [],
     priorLean: [],
+    ...(fixtureOptions.proofHint && { proofHint: fixtureOptions.proofHint }),
   };
   const bytes = Buffer.from(JSON.stringify(context));
   const ref = { id: fixtureId(7), byteLength: bytes.length, sha256: verificationSha256(bytes) };
@@ -2441,6 +2445,8 @@ test('#179 (CH-5741): a fresh review whose judge the provider stops again says s
       };
     };
     f.budgetReplies.push('');
+    // go-v2.66: only a session that can record it writes the stop's cause (one of the two runs here).
+    f.options.blindStops = !submitted;
     // An incomplete re-review is recorded and ends as any incomplete check does.
     assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
     // The provider is named, and the judge is not retried after a refusal.
@@ -2455,6 +2461,9 @@ test('#179 (CH-5741): a fresh review whose judge the provider stops again says s
     assert.equal(finish.cause, 'The back-translation judge was unavailable (provider refusal), so it gave no verdict.');
     assert.equal(finish.inheritedProof, undefined);
     assert.deepEqual([finish.backTranslation.judge.verdict, finish.backTranslation.judge.reason], [null, null]);
+    // go-v2.66 (CH-5741): the record says the provider refused the judge, so the run page shows it unavailable.
+    assert.equal(finish.backTranslation.judge.stopped, submitted ? undefined : 'provider_refusal');
+    assert.equal(finish.backTranslation.translation.stopped, undefined);
     // The earlier pass keeps its record: it is still the one a later run re-reviews.
     assert.equal(f.state.checkpointBodies.length, 0);
   }
@@ -3650,6 +3659,106 @@ test('an unresolved proof offers a separate verification under the current provi
     'participant started a separate run'
   );
   assert.match(f.prompts.at(-1)!, /Start Lean verification\?/);
+});
+
+// go-v2.66: the service freezes the start's hint into the check's context unchanged; any other context is refused.
+test('go-v2.66: a check whose frozen context lacks the given hint, or has one never given, is refused', async (t) => {
+  const hint = { text: 'Induct on n.', file: null };
+  for (const [frozen, given] of [
+    [undefined, hint],
+    [hint, undefined],
+    [{ text: 'Another idea.', file: null }, hint],
+  ] as const) {
+    const f = await fixture(t, frozen ? { proofHint: frozen } : {});
+    f.options.toolchain = async () => null;
+    f.options.proofHints = true;
+    await assert.rejects(
+      runVerificationCommand({ selector: 'CH-40', yes: true, ...(given && { hint: given }) }, f.options),
+      { code: 'INVALID_RESPONSE' }
+    );
+  }
+});
+
+test('go-v2.66: verify --hint starts the check with it; the statement phases never read it; another hint never continues a saved check', async (t) => {
+  const hint = { text: 'Induct on n.', file: null };
+  const f = await fixture(t, { proofHint: hint });
+  // Stop at the toolchain question: the statement and its review run, and the check stays saved and unfinished.
+  f.options.toolchain = async () => null;
+  // A sign-in from before go-v2.66 cannot record a hinted check: nothing is started.
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, hint }, f.options), EXIT.setup);
+  assert.equal(
+    f.shown.at(-1),
+    'This sign-in was made by an earlier version of ch, which cannot record a check with a hint. Run ch login, then ch verify again. Nothing was started.'
+  );
+  assert.deepEqual(f.startBodies, []);
+  f.options.proofHints = true;
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, hint }, f.options),
+    EXIT.ok,
+    f.shown.join('\n')
+  );
+  assert.deepEqual((f.startBodies.at(-1) as { hint?: unknown } | undefined)?.hint, hint);
+  assert.match(f.shown.join('\n'), /Hint: text · published with the check; only the proof rounds read it/);
+  // The saved check (the phase call below moves the fixture's last directory).
+  const saved = f.state.lastDirectory;
+  // A phase other than the proof is given the context without the hint (the contract refuses it there).
+  assert.equal(f.context.proofHint?.text, 'Induct on n.');
+  const typeSha256 = await verificationTypeDigest('True');
+  const judged = await runVerificationPhase(
+    {
+      phase: 'backjudge',
+      context: f.context,
+      statement: {
+        declaration: 'main',
+        relativePath: 'Main.lean',
+        elaboratedType: 'True',
+        typeSha256,
+        source: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+        origin: { kind: 'written' as const },
+      },
+      translation: 'Synthetic back-translation of the Lean type.',
+    },
+    backTranslationLanes(f.lanes.review as never).judge,
+    {},
+    {
+      directory: await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'phase-')),
+      executor: f.options.executor,
+      checkId: fixtureId(9),
+      contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+      targetVersionId: f.context.attempt.problem.targetVersionId,
+      remainingMicrousd: 10_000_000,
+      signal: t.signal,
+    }
+  );
+  assert.equal(judged.failure, null);
+  const sent = f.requests.at(-1)!;
+  assert.equal(sent.task.launch.outputRole, 'verify_backjudge');
+  assert.doesNotMatch(sent.user, /proofHint|Induct on n/);
+  assert.doesNotMatch(sent.system, /provided hint/);
+  // The same hint continues the saved check; another one, or --yes, never does.
+  const starts = f.startBodies.length;
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true, hint: { text: 'Use strong induction.', file: null } },
+      f.options
+    ),
+    EXIT.setup
+  );
+  assert.equal(
+    f.shown.at(-1),
+    'A saved verification of CH-40 has not finished. Nothing was started. To continue it, run ch verify CH-40 without --hint. To set it aside and start a new check with this hint, run ch verify CH-40 with the same hint in an interactive terminal, without --yes.'
+  );
+  assert.equal(f.startBodies.length, starts);
+  await assert.rejects(fs.stat(path.join(saved, 'closed.json')), { code: 'ENOENT' });
+  f.shown.length = 0;
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, hint }, f.options),
+    EXIT.ok,
+    f.shown.join('\n')
+  );
+  assert.equal(f.startBodies.length, starts);
 });
 
 test('owner 2026-12-20: earlier checks are the verified problem’s own, by any model; the estimate is what this machine knows', async (t) => {

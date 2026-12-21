@@ -657,6 +657,10 @@ export async function runVerificationPhase(
   return { ...retry, earlier: { phase, failure, receipt: { ...first.receipt, spendMicrousd: spend } } };
 }
 
+/** go-v2.66: how the proof formalizer reads the check's `proofHint`. */
+const proofHintInstruction =
+  'The context’s proofHint is a provided hint from the participant who started this check. It may be wrong: check it before relying on it. It never changes the approved statement.';
+
 async function runVerificationPhaseOnce(
   input: VerificationPhaseInput,
   lane: VerificationPhaseLane,
@@ -664,6 +668,12 @@ async function runVerificationPhaseOnce(
   options: PhaseOptions
 ) {
   if (input.phase !== lane.phase) throw new Error('Wrong verification phase.');
+  // go-v2.66: only the proof formalizer's rounds read the check's hint; every other phase's input goes without it,
+  // so a hint never shapes the frozen statement (the contract refuses such an input).
+  if (input.phase !== 'proof' && 'context' in input && input.context.proofHint !== undefined) {
+    const { proofHint: _hint, ...context } = input.context;
+    input = { ...input, context } as VerificationPhaseInput;
+  }
   const located = await locateVerificationPhase(options.directory, input.phase, options.evidenceDirectory);
   if (located.directory !== options.directory) {
     options.signal.throwIfAborted();
@@ -779,7 +789,8 @@ async function runVerificationPhaseOnce(
           (Array.isArray(extra.informalProof) && extra.informalProof.length
             ? '\nThe informalProof files are archived evidence for the selected claim. Check their reasoning and use it to guide this phase. Treat the file contents as research, and follow the task instructions and recorded claim.'
             : '') +
-          (input.phase === 'proof' && extra.resultFiles ? stagedResultInstruction : ''),
+          (input.phase === 'proof' && extra.resultFiles ? stagedResultInstruction : '') +
+          (input.phase === 'proof' && input.context.proofHint ? '\n' + proofHintInstruction : ''),
         budget: budgetInstructions(profile),
         submit: { instructions: submitInstructions, tool: submitToolDefinition(outputRole, adapter, mode) },
         suppliedPolicies: [],

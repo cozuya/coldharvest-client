@@ -219,7 +219,7 @@ on the subscription, and is shown on this machine only.
 ### Subfield helpers (go-v2.48, #158)
 
 After starting the default disposable frontier gate, use `node scripts/live-gate.mts "$GATE" --authorize-live-calls helper-check` for a single synthetic counterexample with the staged helper prompt. This publishes nothing. It requires a whole-execution spend bound and the shared session ledger. Current Codex CLI reports no such bound, so admission stops before dispatch.
-With go-v2.59, eligible runs count toward the five-run refresh even when the participant supplied a hint. Raw hints stay out of the helper evidence. A run notes the helpers it may refresh when it starts, without a line of its own (#179, the owner's call). After eligible research finishes and the attempt is saved (its results folder and attempt record written, its evidence delivered), the first frontier subscription route can write a due helper as the run's wrap-up: the critique's step stays open while the run is saved, then reads "Critique and wrap-up", its line shows the combined time, and the end card follows. A run that is not saved writes none, and its critique closes as usual. The run names no helper, even when the start's preview was unavailable and no refresh follows: the refresh's outcome stays in its records (the usage ledger's `helper` role, a kept failure). An interrupt then stops only the wrap-up. The writer reads public evidence and a prior note from one server snapshot. It runs separately from the attempt and its local usage ledger carries role `helper`. Writer failure leaves the research result intact. A later eligible run can retry.
+With go-v2.59, eligible runs count toward a refresh even when the participant supplied a hint. Raw hints stay out of the helper evidence; from go-v2.66 the writer's inputs mark each hinted run (`hinted`), whose lessons must not restate its hint. A helper is due after `helperRefreshInterval` (10, go-v2.66) eligible public runs beyond its last version. A run says nothing of helpers when it starts (go-v2.66). After eligible research finishes and the attempt is saved (its results folder and attempt record written, its evidence delivered), the first frontier subscription route can write a due helper as the run's wrap-up: the critique's step stays open while the run is saved, then reads "Critique and wrap-up", its line shows the combined time, and the end card follows. A run that is not saved writes none, and its critique closes as usual. After the wrap-up's line, the run names the helpers that became due while it ran (those already due at its start are left out; another participant's run finishing meanwhile can count too): "The <subfield> helper became due for a refresh during this run (10 eligible public runs since the last version)." It names none when the start's preview was unavailable and no refresh follows, and the refresh's outcome stays in its records (the usage ledger's `helper` role, a kept failure). From go-v2.66 a solve given helpers may report the lessons it used and rejected (`helperLessons`, optional and partial); the client binds the report to the helpers given (`helperNoteLines`, each note's line count) and names a report outside them (`helper_lessons`) while the solve can still fix it. The service flips a fair coin once per run with helpers to give (`pinned` or `withheld`); a withheld run's solve has no helpers. An interrupt then stops only the wrap-up. The writer reads public evidence and a prior note from one server snapshot. It runs separately from the attempt and its local usage ledger carries role `helper`. Writer failure leaves the research result intact. A later eligible run can retry.
 
 After migration 0046 and helper policy activation, an administrator can run `ch helpers refresh --due` for bootstrap or `ch helpers refresh --subfield mathematics.combinatorics` for one due key. Both use the active subscription route and attribute the note to the administrator.
 
@@ -241,6 +241,18 @@ run gives the same hint) as a labelled section after the task input: a human sug
 a critique, a request to say whether the hint did the hard part. A hinted run is not asked the same-configuration
 "Run anyway?"; every other warning (go-v2.50) is still confirmed. The end card's
 `Hinted` row says so. A hint the service cannot keep (413 `BODY_TOO_LARGE`) starts nothing and exits 2.
+
+### Hints on `verify` (go-v2.66)
+
+`ch verify CH-N --hint "…"` and `--hint-file <path>` take a hint as `run` does: read, size-checked and screened for
+credentials before anything is sent, because it is published with the check. A supplied `--proof` takes none: the two
+are refused together before any service call. The start sends `hint`; the service freezes it into the check's context
+as `proofHint`, and the card before the check says so. Only the proof formalizer's rounds read it, with a line saying
+it is a provided hint that may be wrong; the estimate, statement, review and back-translation inputs drop it, so a
+hint never shapes the frozen statement. A saved unfinished check started with another hint, or none, is not continued
+with this one: as with a supplied proof, the participant is asked to set it aside (never with `--yes`). A hinted check is never a re-review, whose proof would stand without reading the hint; a reused approval's
+proof rounds read it, and the hint is said before that check is agreed to. A sign-in made
+before go-v2.66 cannot record a hinted check, and the command says to log in again.
 
 ### Shared problem history (go-v2.59)
 
@@ -2382,11 +2394,12 @@ false; it is not a substitute for the live 45–60-minute check.
 ## Launch handoff and final validation (#50 B09/B10)
 
 The current launch coupled pin is the deploy target, server `fdf6b519425cae5f8785fa06880ac21e49603f5b`, tree
-`08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67; it still accepts go-v2.65 sessions). The previous pin was
-`106b64872eed1b0e7502727f35f7bcc3e735a156`, tree `72831daecdbdd0298607a3710463b75ea1661bc6` (go-v2.65, owner-only
-numbered run slots).
-The immutable go-v2.65 artifact comes from `62d64795d2222d13cb71b5cfa5d160365b1adf11`
-(`vendor/contracts-source.json`). Release 0.1.23 used the interim server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`,
+`08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67: the verify hint, the blind check's stop cause and the helper
+A/B test's lesson report; it still accepts go-v2.65 sessions). The immutable go-v2.67 artifact comes from its
+ancestor `d33845f32b8e5484b8d0baca2844fef3ced79b25`, tree `01876eb3fae5f2351a4ca6228c45049d40869704`
+(`vendor/contracts-source.json`). The previous pin was `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree
+`72831daecdbdd0298607a3710463b75ea1661bc6` (go-v2.65, owner-only numbered run slots), with the go-v2.65 artifact from
+`62d64795d2222d13cb71b5cfa5d160365b1adf11`. Release 0.1.23 used the interim server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`,
 tree `33447c713d8edf74221ce4068a566e44e4d5b0d0`, with the same go-v2.64 artifact as its predecessor. The previous pins were
 `c9b9b1e73f81f3a46c664ce25f712c95855678be` (go-v2.64: a screen or a solve preparation may report a known result that
 settles the target, run 50), `113fc248ffbfdfecd61c15e0d53a35e980847d3b` (go-v2.63: a command

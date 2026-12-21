@@ -82,6 +82,10 @@ export const checkWords: Record<Check, string> = {
     'a finding key is a label, not a UUID; historical_note is not allowed; failed_approach needs failureExplanation, computation needs checkedRange, obstacle needs obstacle; dependsOn, restates and evidencePaths have no repeats, and dependsOn and restates never name the finding itself.',
   solve_headline:
     'a solve needs headline: one or two plain sentences, at most 280 characters, saying what this attempt showed at its actual scope.',
+  helper_lessons_unique:
+    'helperLessons names each helper at most once, and gives each lesson line once: used or rejected, not both.',
+  helper_lessons:
+    'helperLessons names only the subfield helpers this solve was given, and only line numbers within each helper’s note.',
   solve_claim:
     'claim and claimKind are both null or both given, and standard_met or partial needs a claim or at least one finding.',
   finding_keys: 'each finding key occurs once in this result.',

@@ -32,7 +32,7 @@ import {
 } from '../src/launch/publish/command.ts';
 import { PassThrough } from 'node:stream';
 import { publicationHeadline, suppliedFormalizationLines } from '../src/launch/publish/presentation.ts';
-import { publicationReferences } from '../src/launch/publish/prior-art.ts';
+import { conciseSearchLimits, publicationReferences } from '../src/launch/publish/prior-art.ts';
 import { savePublicationHandoff } from '../src/launch/publish/handoff.ts';
 import { PublicationHandoffError, publicationRecordSchema } from '../src/launch/publish/record.ts';
 import {
@@ -80,7 +80,7 @@ import {
   suppliedFormalizationInstruction,
 } from '../src/launch/publish/model.ts';
 import { publicationAbout } from '../src/launch/publish/metadata.ts';
-import { formatRetainedPublicationOutreach } from '../src/launch/publish/outreach.ts';
+import { formatRetainedPublicationOutreach, publicationSearchSummary } from '../src/launch/publish/outreach.ts';
 import { publicationDocuments, type PublicationSourceFile } from '../src/launch/publish/package.ts';
 import {
   publicationWarning,
@@ -6290,4 +6290,17 @@ test('#179 W8g: publish reads the service’s attempt list into an empty index b
   assert.deepEqual(shown, [
     'Nothing to publish for eeeeeeee. None of your attempts matches it, on this machine or on the service. Check the CH number or attempt ID.',
   ]);
+});
+
+// go-v2.66: an unread source that may settle the claim has its own headline line, and still leaves the search incomplete.
+test('go-v2.66: an unread decisive source keeps the publication search marked incomplete', () => {
+  const headline = [
+    'No earlier result covering the full claim was found.',
+    "Couldn't read a source that may settle this: Synthetic note (https://example.org/note).",
+  ].join('\n');
+  const novelty = { verdict: 'no_prior_found', relatedWork: null, paperLimit: null, headline } as unknown as Parameters<
+    typeof publicationSearchSummary
+  >[0];
+  assert.match(publicationSearchSummary(novelty), /Parts of the search were incomplete\./);
+  assert.equal(conciseSearchLimits({ novelty } as unknown as Parameters<typeof conciseSearchLimits>[0]).notes, 1);
 });

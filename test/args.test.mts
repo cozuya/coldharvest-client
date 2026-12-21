@@ -296,7 +296,32 @@ test('go-v2.46: run takes one --hint and one --hint-file; no other command takes
     fresh: false,
     hint: { text: '--fresh is not wanted', file: null },
   });
-  for (const first of ['go', 'target', 'resume']) assert.match(usageError([first, '--hint', 'x']), /Unknown option/);
+  for (const first of ['go', 'target', 'resume', 'novelty'])
+    assert.match(usageError([first, '--hint', 'x']), /Unknown option/);
+});
+
+test('go-v2.66: verify takes one --hint and one --hint-file, and never with --proof', () => {
+  assert.deepEqual(command(['verify', 'ch-7', '--hint', 'Induct on n.']), {
+    kind: 'verify',
+    selector: 'CH-7',
+    yes: false,
+    hint: { text: 'Induct on n.', file: null },
+  });
+  assert.deepEqual(command(['verify', '--hint-file=notes.md', 'CH-7', '--yes']), {
+    kind: 'verify',
+    selector: 'CH-7',
+    yes: true,
+    hint: { text: null, file: 'notes.md' },
+  });
+  assert.match(usageError(['verify', 'CH-7', '--hint', 'a', '--hint=b']), /`verify` accepts --hint only once/);
+  assert.match(usageError(['verify', 'CH-7', '--hint', '--yes']), /`verify --hint` needs the hint text/);
+  assert.match(usageError(['verify', 'CH-7', '--hint-file']), /`verify --hint-file` needs a file path/);
+  const proof = ['--proof', 'Main.lean', '--proof', 'Verification.lean'];
+  assert.match(
+    usageError(['verify', 'CH-7', ...proof, '--hint', 'x']),
+    /A supplied proof is checked without a hint: leave out --hint\./
+  );
+  assert.match(usageError(['verify', 'CH-7', '--hint-file', 'n.md', ...proof]), /leave out --hint-file\./);
 });
 
 test('#189: go takes repeatable --subfield keys spelled <field>.<subfield>, and only go does', () => {
