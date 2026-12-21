@@ -67,6 +67,7 @@ import {
   supportsFidelityLabel,
   supportsSuppliedProof,
   supportsProofHint,
+  supportsVerifyTargetResults,
   supportsBlindStopCause,
   helperRefreshInterval,
   supportsProviderSubset,
@@ -3162,6 +3163,8 @@ async function launchOnce(
             suppliedProofs: supportsSuppliedProof(currentAccount.sessionRevision ?? null),
             // go-v2.66: a hinted check starts, or continues, only under a session that can record its hint.
             proofHints: supportsProofHint(currentAccount.sessionRevision ?? null),
+            // go-v2.66 (A2): `verify CH-N` lists the problem's public results only where the session can read them.
+            targetResults: supportsVerifyTargetResults(currentAccount.sessionRevision ?? null),
             // go-v2.66 (CH-5741): a refused blind check's record says so only where the session can record it.
             blindStops: supportsBlindStopCause(currentAccount.sessionRevision ?? null),
             // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.

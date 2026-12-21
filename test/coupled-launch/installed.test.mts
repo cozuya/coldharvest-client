@@ -1309,6 +1309,22 @@ test('HW-C2: installed verify <run> checks another participant’s public candid
       assert.ok(lease && lease.expiresAt.getTime() <= Date.now(), 'the declined check released the lease');
       assert.equal(await f.collection('verification_checks').countDocuments(), 0);
       await assert.rejects(fs.stat(client.env.CH_TEST_NETWORK_MARKER), { code: 'ENOENT' });
+      // go-v2.66 (A2): the problem's public results, as `verify CH-N` reads them, list this run as someone else's
+      // that can be checked now, with no Lean check on record.
+      const targetRef = new RegExp('Run ' + run.runNumber + ' · (CH-\\d+) · solved by lean-solver').exec(output)![1]!;
+      const listed = await f.service.call(
+        'listVerificationTargets',
+        { targetRef },
+        undefined,
+        account.receipt!,
+        f.signal
+      );
+      assert.equal(listed.targetNo, Number(targetRef.slice(3)));
+      const row = listed.results.find(({ runNumber }) => runNumber === run.runNumber);
+      assert.deepEqual(
+        [row?.attemptId, row?.own, row?.available, row?.lean, row?.outcome, row?.solver.label],
+        [history.workflowId, false, true, null, 'standard_met', 'lean-solver']
+      );
     },
     // Both lanes priced: an OpenAI formalizer with the Anthropic reviewer.
     pricedVerificationFixture

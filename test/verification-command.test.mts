@@ -393,6 +393,9 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
       refusal: null as string | null,
     },
     targetMissing: false,
+    /** go-v2.66 (A2): what `listVerificationTargets` answers for CH-40; 'missing' is NOT_FOUND. */
+    listed: 'missing' as 'missing' | 'forbidden' | { targetNo?: number; results: object[]; more: boolean },
+    listings: [] as string[],
     queries: [] as string[],
     heartbeats: [] as string[],
     releases: [] as string[],
@@ -463,6 +466,24 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
   const http: HttpClient = {
     async request(url, request) {
       const uploadRoot = '/v2/verify/checks/' + state.checkId + '/artifacts';
+      const listing = /^\/v2\/verify\/targets\/([^/]+)\/results$/.exec(url.pathname);
+      if (listing) {
+        lease.listings.push(decodeURIComponent(listing[1]!));
+        if (lease.listed === 'missing' || lease.listed === 'forbidden')
+          return {
+            ...json({
+              requestId: fixtureId(98),
+              error: {
+                code: lease.listed === 'missing' ? 'NOT_FOUND' : 'FORBIDDEN',
+                message: 'No listing.',
+                currentRevision: null,
+                retryAfterSeconds: null,
+              },
+            }),
+            status: lease.listed === 'missing' ? 404 : 403,
+          };
+        return json({ targetNo: 40, ...lease.listed });
+      }
       if (url.pathname === '/v2/verify/results') {
         lease.queries.push(url.search);
         if (lease.targetMissing)
@@ -11169,4 +11190,180 @@ test('#192 W8b: a supplied proof is checked locally first, then only its stateme
     publicationEvidence(publication),
     /^Error: The checked main file differs from the supplied source, so this check cannot be published\.$/
   );
+});
+
+test('go-v2.66 (A2): verify CH-N lists the problem’s public results and offers another participant’s that can be checked', async (t) => {
+  const f = await fixture(t, { foreign: true });
+  f.options.targetResults = true;
+  const other = { ...f.lease.target, attemptId: fixtureId(70), resultRevisionId: fixtureId(71) };
+  f.lease.listed = {
+    results: [
+      { ...f.lease.target, outcome: 'partial', lean: 'core' },
+      { ...other, runNumber: 12, outcome: 'standard_met', lean: 'full', available: false, refusal: 'lean_full' },
+    ],
+    more: true,
+  };
+  // Asked, the participant takes the one result that can be checked; it is looked up again by its run, and checked.
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.lease.listings, ['CH-40']);
+  assert.deepEqual(f.shown.slice(0, 4), [
+    'Public results on CH-40, newest run first:',
+    '  Run 17 · solved by ada · Partial progress · Lean on record: core',
+    '  Run 12 · solved by ada · Standard met as stated · Lean on record: full',
+    '  Older runs are not listed; name one by its run number: ch verify <run number>',
+  ]);
+  assert.deepEqual(
+    f.picks[0]!.map(({ value, label }) => [value, label]),
+    [['run:17', 'Run 17 · solved by ada']]
+  );
+  assert.deepEqual(f.lease.queries, ['?run=17']);
+  // Looked up again, the run says what is on record now.
+  assert.ok(f.shown.includes('Run 17 · CH-40 · solved by ada'), f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 1);
+  assert.equal((f.startBodies[0] as { attemptId: string }).attemptId, f.index.attemptId);
+  // With --yes another participant’s result is named by its run; nothing is chosen for the participant.
+  f.shown.length = 0;
+  f.options.providersNamed = ['openai'];
+  assert.equal(await f.run('CH-40', true), EXIT.usage);
+  assert.equal(f.shown.at(-1), 'Select a result by its run number: ch verify <run number> --provider openai --yes');
+  assert.equal(
+    f.shown[3],
+    '  Older runs are not listed; name one by its run number: ch verify <run number> --provider openai'
+  );
+  delete f.options.providersNamed;
+  assert.equal(f.startBodies.length, 1);
+  // A newer result of the run chosen is not checked in place of the one listed.
+  const listedRun = { ...f.lease.target, resultRevisionId: fixtureId(72), outcome: 'partial' };
+  f.lease.listed = { results: [listedRun], more: false };
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40'), EXIT.setup);
+  assert.equal(
+    f.shown.at(-1),
+    'Run 17 has a newer result than the one listed. Nothing was started. Run ch verify CH-40 again to see it.'
+  );
+  assert.equal(f.startBodies.length, 1);
+  // Nothing listed can be checked now (a lease, a full check, or a guest reading): it says so, and why for a guest.
+  f.lease.listed = {
+    results: [
+      {
+        ...f.lease.target,
+        outcome: 'standard_met',
+        available: false,
+        refusal: 'leased',
+        lease: { holder: 'other', expiresAt: '2026-12-09T14:05:00.000Z' },
+      },
+      { ...other, runNumber: 12, outcome: 'partial', available: false, refusal: 'not_allowed' },
+    ],
+    more: false,
+  };
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40'), EXIT.ok);
+  assert.deepEqual(f.shown, [
+    'Public results on CH-40, newest run first:',
+    '  Run 17 · solved by ada · Standard met as stated · no passed Lean check · being verified by someone else until 14:05 UTC',
+    '  Run 12 · solved by ada · Partial progress · no passed Lean check',
+    "Verifying other participants' results needs a signed-in account. Run ch login",
+    'Nothing to verify. None of your attempts is on CH-40, on this machine or on the service. No other participant’s result listed on it can be checked now.',
+  ]);
+  // No public result at all, and a problem that is not public (or a session that cannot list): as before.
+  f.lease.listed = { results: [], more: false };
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40'), EXIT.ok);
+  assert.deepEqual(f.shown, [
+    'Nothing to verify. None of your attempts is on CH-40, on this machine or on the service. It has no public result to verify.',
+  ]);
+  const before =
+    'Nothing to verify. None of your attempts is on CH-40, on this machine or on the service. To verify another participant’s result, name it by its run number: ch verify <run number>';
+  f.lease.listed = 'missing';
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40'), EXIT.ok);
+  assert.deepEqual(f.shown, [before]);
+  f.options.targetResults = false;
+  f.lease.listings.length = 0;
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40'), EXIT.ok);
+  assert.deepEqual(f.shown, [before]);
+  assert.deepEqual(f.lease.listings, []);
+  // A listing of another problem is not used: it says the listing could not be read, and goes on as before.
+  f.options.targetResults = true;
+  f.lease.listed = { targetNo: 41, results: [], more: false };
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40'), EXIT.ok);
+  assert.deepEqual(f.shown, ["Couldn't read the public results on CH-40.", before]);
+  assert.equal(f.startBodies.length, 1);
+});
+
+test('go-v2.66 (A2): beside the account’s own attempt, verify CH-N offers another participant’s result; --yes keeps the own', async (t) => {
+  const f = await fixture(t);
+  f.options.targetResults = true;
+  const other = { ...f.lease.target, attemptId: fixtureId(70), resultRevisionId: fixtureId(71), runNumber: 21 };
+  f.lease.listed = {
+    results: [
+      { ...other, outcome: 'standard_met' },
+      // Another verifier's lease on the solver's own result is shown: their own check would take it over.
+      {
+        ...f.lease.target,
+        own: true,
+        outcome: 'standard_met',
+        lease: { holder: 'other', expiresAt: '2026-12-09T14:05:00.000Z' },
+      },
+    ],
+    more: false,
+  };
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.shown.slice(0, 3), [
+    'Public results on CH-40, newest run first:',
+    '  Run 21 · solved by ada · Standard met as stated · no passed Lean check',
+    '  Run 17 · yours · Standard met as stated · no passed Lean check · being verified by someone else until 14:05 UTC',
+  ]);
+  // The own attempt comes first and is the default; the other participant’s run is offered after it.
+  assert.deepEqual(
+    f.picks[0]!.map(({ value }) => value),
+    [f.index.attemptId, 'run:21']
+  );
+  assert.deepEqual(f.lease.queries, []);
+  assert.equal((f.startBodies[0] as { attemptId: string }).attemptId, f.index.attemptId);
+  // A listing that cannot be read leaves the own attempt to check, as before.
+  const listedBoth = f.lease.listed;
+  f.lease.listed = 'forbidden';
+  f.shown.length = 0;
+  const offeredBefore = f.picks.length;
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.equal(f.shown[0], "Couldn't read the public results on CH-40.");
+  assert.deepEqual(
+    f.picks[offeredBefore]!.map(({ value }) => value),
+    [f.index.attemptId]
+  );
+  assert.equal(f.startBodies.length, 2);
+  // With --yes the one own attempt is taken, as before, with nothing asked (here it stops at its missing routes).
+  f.lease.listed = listedBoth;
+  f.shown.length = 0;
+  f.options.routes = [];
+  const asked = f.picks.length;
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.equal(f.shown[0], 'Public results on CH-40, newest run first:');
+  assert.equal(f.picks.length, asked);
+  assert.deepEqual(f.lease.queries, []);
+});
+
+test('go-v2.66 (A2): a saved finish of a listed result that now refuses a new check is offered through CH-N, to deliver', async (t) => {
+  const f = await legacyFixture(t, { foreign: true, retryWindowMs: 400 });
+  f.state.chargeFailedEstimate = true;
+  f.state.estimateSpend = 40_000;
+  f.state.rejectEstimateBeforeDispatch = true;
+  f.state.finishOutages = Infinity;
+  await assert.rejects(f.run('17', true), { code: 'STORAGE_UNAVAILABLE' });
+  await f.saved('delivery.json');
+  f.lease.target = { ...f.lease.target, available: false, refusal: 'lean_full', lean: 'full' };
+  f.state.finishOutages = 0;
+  f.options.targetResults = true;
+  f.lease.listed = { results: [{ ...f.lease.target, outcome: 'standard_met' }], more: false };
+  const asked = f.picks.length;
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(
+    f.picks[asked]!.map(({ value }) => value),
+    ['run:17']
+  );
+  assert.ok(await f.saved('published.json'));
+  await assert.rejects(f.saved('closed.json'), { code: 'ENOENT' });
 });

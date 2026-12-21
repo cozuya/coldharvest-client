@@ -396,6 +396,17 @@ its run. A finish this verifier saved is delivered even when the result has sinc
 ("Lean by you"). `ch publish` stays solver-only, and the solver's run index and publication keep the solver's own
 checks: another participant's Lean is stored on the result and credited on the run page.
 
+Under a go-v2.66 session `ch verify CH-N` (not with `--proof`) first reads `listVerificationTargets` and lists the
+problem's public results, newest run first (at most 20; `more` adds that older runs are named by their run number):
+each run's solver (or "yours"), outcome, the best Lean check on record and another verifier's lease. Another
+participant's result that can be checked now (or whose finished check this verifier saved and has yet to publish) is
+offered after the account's own attempts; chosen, it is looked up again by its run number and checked as above, and a
+newer result than the one listed starts nothing. With `--yes` the account's one attempt named is checked as before;
+with none, the command asks for a run number, keeping `--formalizer` and `--provider`. When nothing listed can be
+checked, or the problem has no public result, the "Nothing to verify" line says so; a problem that is not public, an
+older session or a listing that cannot be read (said in one line) keeps the earlier behaviour. "Earlier checks of
+CH-N" stays local: the listing carries no check of its own.
+
 ### Statement fidelity reviews and back-translation (go-v2.42/go-v2.43, VF, VF2)
 
 The statement review also judges the Lean statement against the catalog problem, not only the claim: a

@@ -176,7 +176,8 @@ has not confirmed (a new row's, or a target's changed number) for the catalog to
 numbered. An attempt made on another machine is then
 selected as if made here (one with no results folder here is verified from its published result). A selector still
 naming nothing says why: none of your attempts is on that CH number, matches that prefix or has that ID, on this
-machine or on the service (`verify` adds that another participant's result is named by its run number). A `verify`
+machine or on the service (`verify` adds that another participant's result is named by its run number, or, under a
+go-v2.66 session, whether the problem has a public result that can be checked now). A `verify`
 selector that names attempts with nothing to check says which: none has a result review supported against the
 problem as stated, or every one is already Lean-checked.
 

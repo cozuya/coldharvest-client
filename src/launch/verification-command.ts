@@ -55,6 +55,8 @@ import {
   idSchema,
   type VerifyTarget,
   verifyTargetQuerySchema,
+  verifyTargetsParamsSchema,
+  type verifyTargetResultsResponseSchema,
   verificationReviewApproves,
   verifyApprovedStatementSchema,
   verifyDefaultCapMicrousd,
@@ -238,6 +240,10 @@ type Route = { provider: string; mode: string };
 const retainedDeliveryGone =
   'The saved verification is no longer waiting to be published, and its results folder is on a Windows drive. Nothing was started.';
 type Candidate = ReturnType<typeof verificationCandidates>[number];
+type PublicResults = Pick<z.infer<typeof verifyTargetResultsResponseSchema>, 'results' | 'more'>;
+type PublicResult = PublicResults['results'][number];
+/** go-v2.66 (A2): a listed result offered for a check, or for delivering this verifier's saved finish of one. */
+type OfferedResult = PublicResult & { savedDelivery?: true };
 type VerificationOutcome = number | { code: number; unsettledProof: true };
 type Options = {
   /** go-v2.28: the session can deliver a receipt labelled a spend minimum (its login revision supports it). */
@@ -248,6 +254,8 @@ type Options = {
   proofHints?: boolean;
   /** go-v2.66: the session can record a blind check's stop cause (`stopped`). */
   blindStops?: boolean;
+  /** go-v2.66 (A2): the session can list a problem's public results (`listVerificationTargets`). */
+  targetResults?: boolean;
   /** go-v2.63: the session can start a check with only some of the account's providers. */
   providerSubsets?: boolean;
   ui: StageUi &
@@ -475,7 +483,9 @@ async function chooseCandidate(
   options: Options,
   /** #156: the attempts the selector names, resolved once against the whole index. */
   named?: ReadonlySet<string>,
-  entries: readonly NoveltyIndexEntry[] = []
+  entries: readonly NoveltyIndexEntry[] = [],
+  /** go-v2.66 (A2): other participants' public results on the `CH-N` named that can be checked (or delivered) now. */
+  offered: readonly OfferedResult[] = []
 ) {
   const { ui, signal, commandName } = options;
   const { selector, yes } = selection;
@@ -484,13 +494,18 @@ async function chooseCandidate(
   const matches = candidates.filter(
     ({ attempt }) => !selector || selector === attempt.attemptId || !!named?.has(attempt.attemptId)
   );
-  if (matches.length === 0) {
+  if (matches.length === 0 && !offered.length) {
     await ui.line(
       (await alreadyCheckedLine(selection, entries, named, options)) ?? nothingToVerifyLine(selection, entries, named)
     );
     return { code: EXIT.ok };
   }
+  // With --yes the account's one attempt named is checked, as before; another participant's is named by its run.
   if (yes && selector && matches.length === 1) return { chosen: matches[0]! };
+  if (yes && !matches.length) {
+    await ui.line('Select a result by its run number: ' + runCommandLine(selection, options, '<run number>'));
+    return { code: EXIT.usage };
+  }
   if (yes) {
     await ui.line('Select one exact attempt with ' + commandName + ' verify <attempt ID>' + kept + ' --yes');
     for (const candidate of matches)
@@ -502,21 +517,118 @@ async function chooseCandidate(
   const labels = matches.map((candidate) => candidateLabel(candidate, 32));
   const counts = new Map<string, number>();
   for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
-  const id = await ui.choose(
-    'Verify which attempt?',
-    matches.map((candidate, index) => ({
+  const choices = [
+    ...matches.map((candidate, index) => ({
       label: labels[index]! + (counts.get(labels[index]!)! > 1 ? ' · ' + candidate.attempt.attemptId : ''),
       value: candidate.attempt.attemptId,
       hint: candidateDetail(candidate),
     })),
-    matches[0]!.attempt.attemptId,
+    // An attempt ID never starts with "run:".
+    ...offered.map((row) => ({
+      label: 'Run ' + row.runNumber + ' · solved by ' + sanitizeTerminalText(row.solver.label, { maxLength: 32 }),
+      value: 'run:' + row.runNumber,
+      hint: publicResultDetail(row) + (row.savedDelivery ? ' · your finished check waits to be published' : ''),
+    })),
+  ];
+  const id = await ui.choose(
+    offered.length ? 'Verify which result?' : 'Verify which attempt?',
+    choices,
+    choices[0]!.value,
     signal
   );
+  const run = offered.find((row) => id === 'run:' + row.runNumber);
+  if (run) return { run };
   if (id !== null) return { chosen: matches.find(({ attempt }) => attempt.attemptId === id)! };
   // #179: with no terminal to ask in, the one attempt named needs no choosing; what its saved check needs is said.
   if (selector && matches.length === 1) return { chosen: matches[0]!, unattended: true };
-  await ui.line('Use an interactive terminal or ' + commandName + ' verify <target or attempt ID>' + kept + ' --yes');
+  await ui.line(
+    matches.length
+      ? 'Use an interactive terminal or ' + commandName + ' verify <target or attempt ID>' + kept + ' --yes'
+      : 'Use an interactive terminal, or select a result by its run number: ' +
+          runCommandLine(selection, options, '<run number>')
+  );
   return { code: EXIT.usage };
+}
+
+/** go-v2.66 (A2): another participant's result named by its run, with the options this command was given. */
+function runCommandLine(selection: Selection, options: Options, run: string, yes = true) {
+  return (
+    options.commandName +
+    ' verify ' +
+    run +
+    (selection.formalizer ? ' --formalizer ' + selection.formalizer : '') +
+    (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
+    (yes ? ' --yes' : '') +
+    (selection.hint ? ' with the same --hint/--hint-file options' : '')
+  );
+}
+
+/**
+ * go-v2.66 (A2): a `CH-N` selector's public results, newest run first, as `findVerificationTarget` describes each. Null
+ * where the session cannot list them, the problem is not public, or the read failed (said in one line): the account's
+ * own attempts are then all there is, as before the listing.
+ */
+async function publicResults(selector: string, options: Options): Promise<PublicResults | null> {
+  if (!options.targetResults || !verifyTargetsParamsSchema.safeParse({ targetRef: selector }).success) return null;
+  const targetNo = Number(selector.slice(3));
+  try {
+    const { results, more, ...listed } = await options.service.call(
+      'listVerificationTargets',
+      { targetRef: selector },
+      undefined,
+      options.receipt,
+      options.signal
+    );
+    if (
+      listed.targetNo !== targetNo ||
+      results.some((row) => row.targetNo !== targetNo) ||
+      new Set(results.map(({ runNumber }) => runNumber)).size !== results.length
+    )
+      throw new LaunchServiceError('INVALID_RESPONSE', null, 'listVerificationTargets');
+    return { results, more };
+  } catch (error) {
+    if (!(error instanceof LaunchServiceError)) throw error;
+    if (error.code !== 'NOT_FOUND') await options.ui.line("Couldn't read the public results on " + selector + '.');
+    return null;
+  }
+}
+
+/** go-v2.66 (A2): a public result's outcome, the best Lean check on record for it, and why it cannot be checked now. */
+function publicResultDetail(row: PublicResult) {
+  return [
+    outcomeWords(row.outcome, null),
+    row.lean ? 'Lean on record: ' + row.lean : 'no passed Lean check',
+    ...(row.lease?.holder === 'other'
+      ? ['being verified by someone else until ' + row.lease.expiresAt.slice(11, 16) + ' UTC']
+      : []),
+  ].join(' · ');
+}
+
+/** go-v2.66 (A2): the listing `verify CH-N` shows before anything is chosen. */
+function publicResultLines(selection: Selection, listed: PublicResults, options: Options) {
+  const { commandName } = options;
+  const selector = selection.selector!;
+  return [
+    'Public results on ' + selector + ', newest run first:',
+    ...listed.results.map(
+      (row) =>
+        '  Run ' +
+        row.runNumber +
+        ' · ' +
+        (row.own ? 'yours' : 'solved by ' + sanitizeTerminalText(row.solver.label, { maxLength: 64 })) +
+        ' · ' +
+        publicResultDetail(row)
+    ),
+    ...(listed.more
+      ? [
+          '  Older runs are not listed; name one by its run number: ' +
+            runCommandLine(selection, options, '<run number>', false),
+        ]
+      : []),
+    ...(listed.results.some((row) => !row.own && row.refusal === 'not_allowed')
+      ? ["Verifying other participants' results needs a signed-in account. Run " + commandName + ' login']
+      : []),
+  ];
 }
 
 /** #179: the command to type again in an interactive terminal, or with `--yes`. */
@@ -3962,13 +4074,15 @@ async function prepareStatement(
 async function findOthersResult(
   selection: Selection,
   entries: readonly NoveltyIndexEntry[],
-  options: Options
+  options: Options,
+  /** go-v2.66 (A2): the selector is a run chosen from a `CH-N` listing, never an attempt prefix. */
+  byRun = false
 ): Promise<VerifyTarget | number | null> {
   const { selector } = selection;
   if (!selector) return null;
   const run =
     verifyTargetQuerySchema.safeParse({ run: selector }).success &&
-    (!isVerificationPrefix(selector) || !verificationPrefixMatches(entries, selector).length);
+    (byRun || !isVerificationPrefix(selector) || !verificationPrefixMatches(entries, selector).length);
   const result = !run && idSchema.safeParse(selector).success && !entries.some((e) => e.attemptId === selector);
   if (!run && !result) return null;
   const { ui, service, receipt, signal, commandName } = options;
@@ -4267,14 +4381,39 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     await ui.line(moved);
     return EXIT.usage;
   }
+  // go-v2.66 (A2): `verify CH-N` lists the problem's public results with the Lean on record for each, and offers
+  // another participant's that can be checked now. A supplied proof is checked only for the account's own results.
+  const listed =
+    numbered && /^CH-/u.test(selection.selector!) && !selection.proof
+      ? await publicResults(selection.selector!, options)
+      : null;
+  if (listed?.results.length) for (const line of publicResultLines(selection, listed, options)) await ui.line(line);
+  // A result that now refuses a new check is still offered where this verifier's saved finish of it waits to be
+  // delivered, as naming its run does.
+  const offered: OfferedResult[] = [];
+  const saved = listed?.results.length ? await pendingVerification(options.root) : null;
+  for (const row of listed?.results ?? []) {
+    if (row.own) continue;
+    const pending = saved?.get(row.attemptId);
+    if (row.available) offered.push(row);
+    else if (
+      pending?.start.resultRevisionId === row.resultRevisionId &&
+      (await retainedVerificationDelivery(pending.directory).catch(() => null))
+    )
+      offered.push({ ...row, savedDelivery: true });
+  }
   // #179 W8g: a CH number none of the account's attempts is on, here or on the service, says so.
-  if (numbered && !numbered.entries.length && /^CH-/u.test(selection.selector!)) {
+  if (numbered && !numbered.entries.length && /^CH-/u.test(selection.selector!) && !offered.length) {
     await ui.line(
       'Nothing to verify. ' +
         noAttemptLine(selection.selector!) +
-        ' To verify another participant’s result, name it by its run number: ' +
-        options.commandName +
-        ' verify <run number>'
+        (!listed
+          ? ' To verify another participant’s result, name it by its run number: ' +
+            options.commandName +
+            ' verify <run number>'
+          : listed.results.length
+            ? ' No other participant’s result listed on it can be checked now.'
+            : ' It has no public result to verify.')
     );
     return EXIT.ok;
   }
@@ -4295,7 +4434,27 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   }
   // #156: the attempts a CH-N selector names, resolved once against the whole index, bound recovery as well.
   const named = numbered ? new Set(numbered.entries.map(({ attemptId }) => attemptId)) : undefined;
-  const choice = await chooseCandidate(selection, candidates, options, named, entries);
+  const choice = await chooseCandidate(selection, candidates, options, named, entries, offered);
+  if (choice.run) {
+    const chosen = { ...selection, selector: String(choice.run.runNumber) };
+    const target = await findOthersResult(chosen, entries, options, true);
+    if (typeof target === 'number') return target;
+    if (!target || target.own || target.attemptId !== choice.run.attemptId)
+      throw new LaunchServiceError('INVALID_RESPONSE', null, 'findVerificationTarget');
+    if (target.resultRevisionId !== choice.run.resultRevisionId) {
+      await ui.line(
+        'Run ' +
+          target.runNumber +
+          ' has a newer result than the one listed. Nothing was started. Run ' +
+          options.commandName +
+          ' verify ' +
+          selection.selector +
+          ' again to see it.'
+      );
+      return EXIT.setup;
+    }
+    return verifyOthersResult(target, entries, chosen, options);
+  }
   if (!choice.chosen) return choice.code;
   if (choice.unattended) selection = { ...selection, unattended: true };
   if (
