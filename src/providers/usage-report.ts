@@ -73,6 +73,8 @@ export const spendRates: Readonly<Record<string, ModelRates>> = Object.freeze({
   // Opus 5.5 and Sonnet 5.5 cache hits are 0.05x base input on the 2026-11-17 page (footnote 2), unlike Opus 5 /
   // Sonnet 5 (0.1x): $0.20/M and $0.10/M respectively. Recheck the page before changing these rates.
   'claude-opus-5-5': anthropic(r(4000, 200, 5000, 8000, 20000)),
+  // #193: Opus 5.6 at Opus 5.5's rates, as the owner set them on 2026-12-21.
+  'claude-opus-5-6': { ...anthropic(r(4000, 200, 5000, 8000, 20000)), asOf: '2026-12-21' },
   'claude-opus-5': anthropic(r(5000, 500, 6250, 10000, 25000)),
   'claude-sonnet-5-5': anthropic(r(2000, 100, 2500, 4000, 10000)),
   'claude-sonnet-5': anthropic(r(2000, 200, 2500, 4000, 10000)),

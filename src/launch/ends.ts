@@ -5,6 +5,7 @@ import type { BuildProfile } from '../profile.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import type { CardRow } from '../ui/card.ts';
 import { modelUnavailableLine } from './model-access.ts';
+import { modelDisplayName } from './model-names.ts';
 import type { LaunchWorkflow } from './session.ts';
 
 /** The ends that are research results or a finished collection: the attempt says it is complete. */
@@ -61,6 +62,21 @@ const screenCauses: Readonly<Record<string, string>> = {
   provider_failure: 'the provider failed',
   authority_lost_before_start: 'its lease was lost before it started',
 };
+
+/**
+ * #193: a solve the model's safety check refused, named with its target. Opus 5.6 refusing research as
+ * `cryptanalysis` (its category for much of number theory and nearby fields) is said with the fields it currently
+ * declines; any other refusal names the model alone.
+ */
+export function solveRefusedLine(modelId: string, category: string | null, targetNo: number | null): string {
+  const target = targetNo === null ? 'this problem' : `CH-${targetNo}`;
+  return (
+    `${sanitizeTerminalText(modelDisplayName(modelId), { maxLength: 60 })}'s safety check refused ${target}` +
+    (modelId === 'claude-opus-5-6' && category === 'cryptanalysis'
+      ? ': it currently declines some research in number theory, algebraic geometry, combinatorics and theoretical computer science.'
+      : '.')
+  );
+}
 
 /** Plain words for an end key; an unknown key is said as it is, made safe for the terminal. */
 export function endReason(reason: string): string {

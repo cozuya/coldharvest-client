@@ -11,6 +11,7 @@ import {
   settledLine,
   goRestartLine,
   maxGoRestarts,
+  solveRefusedLine,
 } from '../src/launch/ends.ts';
 import { LOCAL_DEVELOPMENT, releaseProfile } from '../src/profile.ts';
 import { accountChangedLine } from '../src/launch/commands.ts';
@@ -53,6 +54,18 @@ test('a research result or a finished collection is complete; every other end sa
   ] as const)
     assert.equal(endedWithoutResearch({ status, closeReason: reason }), ended, reason);
   assert.equal(endedWithoutResearch({ status: 'active', closeReason: null } as never), false);
+});
+
+test('#193: a refused solve names the model and the target; Opus 5.6 on cryptanalysis names the fields', () => {
+  assert.equal(
+    solveRefusedLine('claude-opus-5-6', 'cryptanalysis', 54),
+    "Opus 5.6's safety check refused CH-54: it currently declines some research in number theory, algebraic geometry, combinatorics and theoretical computer science."
+  );
+  // Any other category, or none, falls back to the model's name alone.
+  assert.equal(solveRefusedLine('claude-opus-5-6', 'other_label', 54), "Opus 5.6's safety check refused CH-54.");
+  assert.equal(solveRefusedLine('claude-opus-5-6', null, null), "Opus 5.6's safety check refused this problem.");
+  // Another model's refusal is said with the name the site uses for it, never the Opus 5.6 fields.
+  assert.equal(solveRefusedLine('claude-mythos-5-2', 'cryptanalysis', 54), "Fable 5.2's safety check refused CH-54.");
 });
 
 test('#157: a GO with nothing left in the seed inventory says so plainly, with the step that helps', () => {

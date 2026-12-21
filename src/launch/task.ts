@@ -1,5 +1,5 @@
 import { preparationIntent } from './journal.ts';
-import { modelUnavailable } from './model-access.ts';
+import { modelRefused, modelUnavailable } from './model-access.ts';
 import { carriedArtifactIds, carriesFiles, materializeCarried } from './carried.ts';
 import { usesNativeHarness } from '@coldharvest/contracts/go-v2';
 // One go-v2 task from its instructions to an acknowledged delivery.
@@ -165,6 +165,16 @@ export interface LaunchTaskResult {
   largestScratchFile?: ScratchFile | undefined;
   capacityStop?: CapacityStop | undefined;
   diagnosticStop?: 'cleanup_unconfirmed' | 'hard_limit' | undefined;
+  /**
+   * #193: a delivered failure the provider's safety check caused: the category of the refusal that stood, or null when
+   * the last one recorded was continued past (the end that stood was not stated with one).
+   */
+  refusal?: { readonly category: string | null } | undefined;
+  /**
+   * #193: the plan refused the task's model (a typed `model_not_found` before any output), whatever cause closes the
+   * attempt: the command records a probed model as unavailable.
+   */
+  modelRefused?: true | undefined;
   workflow: LaunchWorkflow;
   delivered: 'complete' | 'failure';
   /** `evidence_only`: the dispatch was closed or superseded, so the receipt changed no research state. */
@@ -1220,8 +1230,18 @@ async function deliver(
       options.credentials ?? [],
       scope
     );
+    const refused = outcome.launch?.refusals?.at(-1);
+    const captured = [...earlier.map((value) => value.outcome), outcome].some((value) => value.launch?.outputCaptured);
     return {
       ...(usageStop && { usageStop }),
+      ...(delivered === 'failure' &&
+        settlement?.cause === 'provider_refusal' && {
+          refusal: { category: refused && !refused.continued ? refused.category : null },
+        }),
+      ...(delivered === 'failure' &&
+        settlement?.state === 'failed' &&
+        !captured &&
+        modelRefused(outcome) && { modelRefused: true as const }),
       workflow: response.workflow,
       delivered,
       disposition: response.disposition,

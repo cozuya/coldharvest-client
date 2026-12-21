@@ -870,6 +870,7 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
           unknownFrames?: number;
           transportRetries?: number;
           refusals?: LaunchRefusal[];
+          refusalRequestIds?: string[];
           usageResetsAt?: string;
         };
       },
@@ -893,6 +894,10 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
               ...(run?.launch?.transportRetries ? { transportRetries: run.launch.transportRetries } : {}),
               // #67 H01: stated only when the provider's safeguards stopped a response.
               ...(run?.launch?.refusals?.length ? { refusals: run.launch.refusals.map((r) => ({ ...r })) } : {}),
+              // #193: private, in the local receipt only.
+              ...(run?.launch?.refusalRequestIds?.length
+                ? { refusalRequestIds: [...run.launch.refusalRequestIds] }
+                : {}),
               // U1c: private account telemetry, in the local receipt only.
               ...(run?.launch?.usageResetsAt ? { usageResetsAt: run.launch.usageResetsAt } : {}),
               // Only an execution that offered the tool states these; any other receipt keeps its shape.

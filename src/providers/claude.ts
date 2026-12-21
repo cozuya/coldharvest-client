@@ -67,6 +67,7 @@ import {
   type ProviderEvent,
   type FailureKind,
   launchRefusalLimit,
+  providerRequestIdSchema,
 } from './types.ts';
 import { compactProfile } from './profile-format.ts';
 import {
@@ -736,6 +737,17 @@ export async function dispatchClaude(
         continued: false,
       });
   };
+  /**
+   * #193: the request IDs of refused requests, kept privately with the receipt. Claude Code names one on its
+   * `model_refusal_no_fallback` notice and on the refused response's frames; a response the harness then continued past
+   * is named by the synthetic user frame (`refused_message_id`), so the last response's request ID is held until then.
+   */
+  let lastResponse: { messageId: string; requestId: unknown } | null = null;
+  const noteRefusedRequest = (requestId: unknown) => {
+    if (!run.launch || !providerRequestIdSchema.safeParse(requestId).success) return;
+    const ids = (run.launch.refusalRequestIds ??= []);
+    if (!ids.includes(requestId as string) && ids.length < launchRefusalLimit) ids.push(requestId as string);
+  };
   const refusedEnd = (message: Record<string, any>) =>
     message.stop_reason === 'refusal' && message.subtype === 'success' && message.is_error === true;
   /**
@@ -956,8 +968,9 @@ export async function dispatchClaude(
         if (message.error) {
           // #67 H01: while a refusal stands, the harness states it once more as a synthetic error frame (Claude
           // Code 2.1.321: `invalid_request` from `<synthetic>`). It is the refused end, which the terminal frame
-          // settles, not another failure.
-          if (!refused) {
+          // settles, not another failure. #193: its request ID is the refused request's.
+          if (refused) noteRefusedRequest(message.request_id);
+          else {
             // K4: Claude Code states a request refused for its length in the synthetic frame's text, and in the end
             // reason of the result frame that follows. Only a refusal before any model frame is the request's length.
             const before = !run.launch?.frames;
@@ -1006,6 +1019,10 @@ export async function dispatchClaude(
           return;
         }
         const assistant = record(message.message);
+        // #193: the response a later refusal notice or synthetic user frame may name, and a refused one's request.
+        if (typeof assistant.id === 'string') lastResponse = { messageId: assistant.id, requestId: message.request_id };
+        if (assistant.stop_reason === 'refusal' || (refused !== null && refused.messageId === assistant.id))
+          noteRefusedRequest(message.request_id);
         // A usage cutoff can stop processing this frame. Retain complete research
         // already inside it without consuming any later frames or weakening the stop.
         if (budget && Array.isArray(assistant.content))
@@ -1149,6 +1166,13 @@ export async function dispatchClaude(
           throw new ProviderError('invalid_output');
         const user = record(message.message);
         if (user.role !== 'user') throw new ProviderError('invalid_output');
+        // #193: the response the harness names as refused, whether or not it continues after it.
+        if (
+          message.isSynthetic === true &&
+          typeof message.refused_message_id === 'string' &&
+          lastResponse?.messageId === message.refused_message_id
+        )
+          noteRefusedRequest(lastResponse.requestId);
         // #67 H01: the harness continues after the refused response it names; the refusal no longer stands.
         if (
           refused &&
@@ -1280,7 +1304,10 @@ export async function dispatchClaude(
         // frames and its terminal frame, which is the evidence of that end (the result branch settles it, and an
         // exit without one is settled after the process ends). The wall clock still bounds it.
         if (!run.launch) stop('refusal');
-        else refuse(streamMessage, message.api_refusal_category, message.api_refusal_explanation, true);
+        else {
+          noteRefusedRequest(message.request_id);
+          refuse(streamMessage, message.api_refusal_category, message.api_refusal_explanation, true);
+        }
       } else if (message.type === 'system' && message.subtype === 'model_refusal_fallback') {
         observeModel(message.fallback_model);
         stop('model_rollback');
@@ -1320,6 +1347,9 @@ export async function dispatchClaude(
             // The details are diagnostics only: a shape this adapter does not know is the same refusal without them.
             const details = event.delta.stop_details;
             const known = details && typeof details === 'object' && !Array.isArray(details) ? details : {};
+            // #193: the refused response's request, when its frame has come.
+            if (streamMessage !== null && lastResponse?.messageId === streamMessage)
+              noteRefusedRequest(lastResponse.requestId);
             refuse(streamMessage, known.category, known.explanation, false);
           }
         }

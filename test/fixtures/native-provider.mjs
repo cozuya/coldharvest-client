@@ -568,7 +568,8 @@ if (provider === 'claude') {
       out({ ...common, type: 'stream_event', event: { type: 'message_start', message: { id: 'refused_msg', model: scenario.model, usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } } });
       out({ ...common, type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 4 } } });
     }
-    if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model });
+    // #193: with `refusalCategory` and `refusalRequestId`, the notice carries the provider's label and request ID.
+    if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model, ...(scenario.refusalCategory && { api_refusal_category: scenario.refusalCategory, api_refusal_explanation: 'A synthetic refusal label.' }), ...(scenario.refusalRequestId && { request_id: scenario.refusalRequestId }) });
     else out({ ...common, type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, error: 'synthetic refusal' });
     if (scenario.refusalContinues) {
       await new Promise((resolve) => setTimeout(resolve, scenario.refusalContinues.afterMs));

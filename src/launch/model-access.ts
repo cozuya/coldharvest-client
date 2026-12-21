@@ -6,10 +6,24 @@ import { z } from 'zod';
 import type { LaunchExecutionOutcome } from '../providers/types.ts';
 import type { CheckRoute } from './route-check.ts';
 
-/** The preferred models this client can probe: today, Mythos 5.2 on a Claude subscription. */
-export const probedModels = [{ provider: 'anthropic', mode: 'subscription', model: 'claude-mythos-5-2' }] as const;
+/**
+ * The models this client probes on a Claude subscription: Mythos 5.2, the preferred frontier route (go-v2.55), and
+ * #193's Opus 5.6, each at the same small cost.
+ */
+export const probedModels = [
+  { provider: 'anthropic', mode: 'subscription', model: 'claude-mythos-5-2' },
+  { provider: 'anthropic', mode: 'subscription', model: 'claude-opus-5-6' },
+] as const;
 export type ProbedModel = (typeof probedModels)[number];
-export const probedModelNames: Readonly<Record<string, string>> = { 'claude-mythos-5-2': 'Mythos 5.2' };
+export const probedModelNames: Readonly<Record<string, string>> = {
+  'claude-mythos-5-2': 'Mythos 5.2',
+  'claude-opus-5-6': 'Opus 5.6',
+};
+/**
+ * go-v2.55: the probed models whose refusal by the plan closes the attempt (`model_unavailable`), after which the
+ * service stages its fallback, Fable 5.2. Only Mythos 5.2: the end line and the fallback are both about it.
+ */
+const closesUnavailable: ReadonlySet<string> = new Set(['claude-mythos-5-2']);
 
 /** What a probe found, kept with the account. An inconclusive probe keeps nothing (and replaces nothing). */
 export const storedModelAccessSchema = z
@@ -77,7 +91,8 @@ export const modelUnavailable = (
   settlement: { readonly state: string },
   outcome: Pick<LaunchExecutionOutcome, 'failure' | 'detail' | 'launch'>,
   profile: Pick<ExecutionProfile, 'model'>
-) => settlement.state === 'failed' && modelRefused(outcome) && probedModelOf(profile) !== null;
+) =>
+  settlement.state === 'failed' && modelRefused(outcome) && closesUnavailable.has(probedModelOf(profile)?.model ?? '');
 
 /**
  * #179 W8h: Claude Code's own words, on its standard error, refusing the effort argument it was given: an argument
@@ -170,6 +185,21 @@ export function probeRoute(model: ProbedModel, lanes: readonly NoveltyLane[]): C
  */
 export const knownAvailable = (stored: StoredModelAccess | undefined, model: ProbedModel): ModelAccessEntry | null =>
   stored?.find((entry) => sameModel(entry, model) && entry.access === 'available') ?? null;
+
+/**
+ * What a probe found, in the participant's words. Mythos 5.2 says what new runs start on; #193's Opus 5.6 only says
+ * whether the plan has it.
+ */
+export function accessLine(model: string, access: 'available' | 'unavailable'): string {
+  const label = probedModelNames[model] ?? model;
+  if (!closesUnavailable.has(model))
+    return access === 'available'
+      ? `Your Claude plan includes ${label}`
+      : `Your Claude plan doesn't include ${label} right now`;
+  return access === 'available'
+    ? `Your Claude plan includes ${label}; new runs can use it`
+    : `Your Claude plan doesn't include ${label} right now; new runs start on Fable 5.2`;
+}
 
 /** go-v2.55: the participant's words when a run's model was refused by their plan. */
 export const modelUnavailableLine = (model: string) =>

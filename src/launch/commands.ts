@@ -10,6 +10,7 @@ import {
 import {
   knownAvailable,
   modelAccessBody,
+  accessLine,
   probedModelNames,
   probedModelOf,
   probedModels,
@@ -187,6 +188,7 @@ import {
   preparationKnownResult,
   publicPageRows,
   settledLine,
+  solveRefusedLine,
   type KnownResultCitation,
 } from './ends.ts';
 import {
@@ -4267,8 +4269,10 @@ async function launchOnce(
               completedHere = true;
             // go-v2.55: the plan refused the run's preferred model; the next start of this machine is staged on the
             // fallback. Recorded before the end is said, whatever else this command does.
+            // #193: a probed model the plan refused that does not close the attempt (Opus 5.6) is recorded too.
             const refused =
-              event.kind === 'delivered' && event.result.settlement?.cause === 'model_unavailable'
+              event.kind === 'delivered' &&
+              (event.result.settlement?.cause === 'model_unavailable' || event.result.modelRefused)
                 ? probedModelOf(event.task.profile)
                 : null;
             if (refused)
@@ -5089,6 +5093,8 @@ async function launchOnce(
   const reported = new Set<string>();
   /** #192: the providers whose solve ran without computation in this command, for the end card. */
   const computationOff = new Set<string>();
+  // #193: the solves the model's safety check refused in this command, by task, said on the end card with the target.
+  const solveRefusals = new Map<string, { model: string; category: string | null }>();
   const progress = new GoProgress(ui);
   // go-v2.53 (#162): each part's usual duration, said once as its step opens (the reader is set once the session is
   // known; a screen shown in the candidates' list opens no step and says nothing). A role every enabled provider runs
@@ -5264,7 +5270,13 @@ async function launchOnce(
           `${who}: found a known result that may already settle this target as stated: ${sanitizeTerminalText(known.title ?? known.url, { maxLength: 300 })}, ${sanitizeTerminalText(known.locator, { maxLength: 200 })}. The run goes on.`
         );
     } else {
-      say(`${who}: stopped (${result.settlement?.cause ?? 'unknown'}).`);
+      if (result.refusal) {
+        if (role === 'solve' && result.disposition === 'adopted')
+          solveRefusals.set(event.task.id, { model: model.modelId, category: result.refusal.category });
+        say(
+          `${who}: stopped: ${sanitizeTerminalText(modelDisplayName(model.modelId), { maxLength: 60 })}'s safety check refused it.`
+        );
+      } else say(`${who}: stopped (${result.settlement?.cause ?? 'unknown'}).`);
       // R1d: the validation message, as schema paths and rule names only.
       if (result.issues.length) say(`${who}: the output was refused: ${issueText(result.issues)}`);
     }
@@ -6060,11 +6072,9 @@ async function launchOnce(
         }
       }
       await ui.line(
-        (result.modelAccess === 'available'
-          ? `Your Claude plan includes ${label}; new runs can use it`
-          : result.modelAccess === 'unavailable'
-            ? `Your Claude plan doesn't include ${label} right now; new runs start on Fable 5.2`
-            : `Could not tell whether your Claude plan includes ${label} (${result.failure ?? 'no answer'}); the last answer stands`) +
+        (result.modelAccess
+          ? accessLine(model.model, result.modelAccess)
+          : `Could not tell whether your Claude plan includes ${label} (${result.failure ?? 'no answer'}); the last answer stands`) +
           `${spend}.`
       );
     }
@@ -6481,7 +6491,7 @@ async function launchOnce(
     const headline = researched ? resultHeadline(workflow.results, refutes) : null;
     let title = headline?.title ?? ended;
     // An attempt that ended without a research result is incomplete (▲) unless it was closed (■).
-    const tone: CardTone =
+    let tone: CardTone =
       headline?.tone ??
       (workflow.status === 'closed'
         ? 'stop'
@@ -6765,6 +6775,24 @@ async function launchOnce(
         };
       if (known && workflow.command === 'go' && workflow.closeReason === 'known_result')
         title = settledLine(resultTarget?.targetNo ?? null, known, name, oneOff, again, restarting);
+      // #193: each model whose safety check refused a solve of this attempt, with the target. With no result, it is the
+      // card's title in place of an end that names no reason; any other end keeps its own title.
+      const refusedLines = [
+        ...new Set(
+          workflow.tasks.flatMap((task) => {
+            const refusal = task.role === 'solve' ? solveRefusals.get(task.id) : undefined;
+            return refusal ? [solveRefusedLine(refusal.model, refusal.category, resultTarget?.targetNo ?? null)] : [];
+          })
+        ),
+      ];
+      if (
+        refusedLines.length &&
+        !workflow.results.length &&
+        (!endedWithoutResearch(workflow) || workflow.closeReason === 'provider_refusal')
+      ) {
+        title = refusedLines.join(' ');
+        tone = 'warning';
+      } else rows.unshift(...refusedLines);
       const subject = resultTarget ? targetSubject(resultTarget) : '';
       const pages = resultTarget ? publicPageRows(context.profile, resultTarget.targetNo) : [];
       locations.push(...pages);

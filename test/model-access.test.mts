@@ -4,11 +4,13 @@ import { profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import { endLine } from '../src/launch/ends.ts';
 import { maintenanceRefusal, maintenanceUnderWay } from '../src/launch/maintenance.ts';
 import {
+  accessLine,
   knownAvailable,
   modelAccessBody,
   modelUnavailable,
   modelUnavailableLine,
   probeRoute,
+  probedModels,
   effortArgumentRefused,
   probeVerdict,
   settingRefused,
@@ -41,6 +43,50 @@ test('go-v2.55: what was found is sent with a start only to a session that knows
   assert.deepEqual(
     modelAccessBody([{ ...mythos, model: 'claude-other', access: 'available', probedAt: at }], 'go-v2.55'),
     {}
+  );
+});
+
+test('#193: Opus 5.6 is probed and reported beside Mythos 5.2; only Mythos closes an attempt as unavailable', () => {
+  const opus = { provider: 'anthropic', mode: 'subscription', model: 'claude-opus-5-6' } as const;
+  assert.deepEqual(
+    probedModels.map((model) => model.model),
+    ['claude-mythos-5-2', 'claude-opus-5-6']
+  );
+  const stored = withModelAccess(withModelAccess(undefined, { ...mythos, access: 'available', probedAt: at }), {
+    ...opus,
+    access: 'unavailable',
+    probedAt: at,
+  });
+  // Each model's answer is kept and sent on its own; one never replaces the other.
+  assert.deepEqual(modelAccessBody(stored, 'go-v2.55'), {
+    modelAccess: [
+      { ...mythos, access: 'available' },
+      { ...opus, access: 'unavailable' },
+    ],
+  });
+  assert.equal(knownAvailable(stored, opus), null);
+  assert.deepEqual(knownAvailable(stored, mythos), { ...mythos, access: 'available', probedAt: at });
+  // The plan refusing Opus 5.6 midway is no `model_unavailable` close: that end and the service's fallback are Mythos's.
+  const base = profileFixture('solve', 'subscription');
+  const profile = (modelId: string) => ({ ...base, model: { ...base.model, provider: 'anthropic', modelId } });
+  const failed = { state: 'failed' };
+  assert.equal(modelUnavailable(failed, refusal, profile('claude-mythos-5-2')), true);
+  assert.equal(modelUnavailable(failed, refusal, profile('claude-opus-5-6')), false);
+  assert.equal(modelUnavailable(failed, refusal, profile('claude-fable-5-2')), false);
+  // What a probe found, in the participant's words: only Mythos says what new runs start on.
+  assert.deepEqual(
+    [
+      accessLine('claude-mythos-5-2', 'available'),
+      accessLine('claude-mythos-5-2', 'unavailable'),
+      accessLine('claude-opus-5-6', 'available'),
+      accessLine('claude-opus-5-6', 'unavailable'),
+    ],
+    [
+      'Your Claude plan includes Mythos 5.2; new runs can use it',
+      "Your Claude plan doesn't include Mythos 5.2 right now; new runs start on Fable 5.2",
+      'Your Claude plan includes Opus 5.6',
+      "Your Claude plan doesn't include Opus 5.6 right now",
+    ]
   );
 });
 

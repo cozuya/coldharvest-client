@@ -662,6 +662,8 @@ test('a refusal with no continuation settles provider_refusal at the harness’s
     [['reasoning_extraction', false]]
   );
   assert.equal(outcome.launch?.terminalStatus, 'success');
+  // #193: a refusal stated by the stream's delta keeps the refused response's request ID (a placeholder here).
+  assert.equal(outcome.launch?.refusalRequestIds?.length, 1);
 });
 
 test('the harness is left to end a session it says it will not continue, as a live one writes it (H01)', async () => {
@@ -682,6 +684,108 @@ test('the harness is left to end a session it says it will not continue, as a li
       ['reasoning_extraction', false],
     ]
   );
+});
+
+/**
+ * #193: an Opus 5.6 session its safety check refused, in the shape Claude Code 2.1.3xx wrote it on 2026-12-21. Every
+ * value here is synthetic. `thinking`: the refused response first streamed thinking (its own request), which the
+ * harness's continuation names; otherwise the first request was refused before any frame.
+ */
+async function opusRefusal(thinking: boolean) {
+  const f = await nativeFixture(roots, 'anthropic');
+  f.scenario.research = { ...launchOutput('novelty'), targetVersionId: fixtureId(2) };
+  const bind = { session: f.request.executionId, model: f.profile.model.modelId, effort: f.profile.model.effort };
+  const init = replayLines(await recorded('solve-refusal-2026-11-17-a.json.gz'), bind)
+    .map((line) => JSON.parse(line))
+    .find((frame) => frame.type === 'system' && frame.subtype === 'init');
+  init.tools = init.tools.filter((tool: string) => tool !== 'Bash');
+  const common = { session_id: f.request.executionId };
+  const label = 'A synthetic refusal label.';
+  const frames = [
+    init,
+    ...(thinking
+      ? [
+          {
+            ...common,
+            type: 'assistant',
+            parent_tool_use_id: null,
+            request_id: 'req_syntheticFirst',
+            message: {
+              id: 'msg_refused',
+              model: bind.model,
+              role: 'assistant',
+              content: [{ type: 'thinking', thinking: '' }],
+            },
+          },
+        ]
+      : []),
+    { ...common, type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } },
+    { ...common, type: 'system', subtype: 'informational', content: 'synthetic', level: 'info' },
+    {
+      ...common,
+      type: 'user',
+      parent_tool_use_id: null,
+      isSynthetic: true,
+      refusal_retry: true,
+      refused_message_id: 'msg_refused',
+      message: { role: 'user', content: [{ type: 'text', text: 'synthetic' }] },
+    },
+    {
+      ...common,
+      type: 'system',
+      subtype: 'model_refusal_no_fallback',
+      original_model: bind.model,
+      request_id: 'req_syntheticRetry',
+      api_refusal_category: 'cryptanalysis',
+      api_refusal_explanation: label,
+    },
+    {
+      ...common,
+      type: 'assistant',
+      parent_tool_use_id: null,
+      error: 'invalid_request',
+      request_id: 'req_syntheticRetry',
+      message: {
+        id: 'msg_synthetic',
+        model: '<synthetic>',
+        role: 'assistant',
+        stop_reason: 'refusal',
+        stop_details: { type: 'refusal', category: 'cryptanalysis', explanation: label },
+        content: [{ type: 'text', text: 'synthetic' }],
+      },
+    },
+    {
+      ...common,
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      stop_reason: 'refusal',
+      terminal_reason: 'api_error',
+      num_turns: 2,
+    },
+  ];
+  const file = path.join(f.root, 'replay.ndjson');
+  await fs.writeFile(file, frames.map((frame) => `${JSON.stringify(frame)}\n`).join(''));
+  f.scenario.replayFile = file;
+  await f.setScenario();
+  const prepared = await f.executor.prepareLaunch(f.request, signal());
+  return f.executor.dispatchLaunch(prepared, signal(), async () => {});
+}
+
+test('#193: an Opus 5.6 refusal settles provider_refusal and keeps each refused request ID privately', async () => {
+  const before = await opusRefusal(false);
+  assert.deepEqual([before.state, before.failure], ['interrupted', 'refusal']);
+  assert.deepEqual(
+    before.launch?.refusals?.map((r) => [r.category, r.continued]),
+    [['cryptanalysis', false]]
+  );
+  // The notice and the synthetic frame name the same request: it is kept once. Nothing was model output.
+  assert.deepEqual(before.launch?.refusalRequestIds, ['req_syntheticRetry']);
+  assert.equal(before.launch?.outputCaptured, false);
+  // Thinking on the refused response came first: its own request, named by the continuation, is kept too.
+  const after = await opusRefusal(true);
+  assert.deepEqual([after.state, after.failure], ['interrupted', 'refusal']);
+  assert.deepEqual(after.launch?.refusalRequestIds, ['req_syntheticFirst', 'req_syntheticRetry']);
 });
 
 test('a refusal whose details have a shape the adapter does not know is still a refusal, without them (H01)', async () => {

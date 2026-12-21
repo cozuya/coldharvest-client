@@ -940,6 +940,8 @@ export interface NativeRun extends NativeControl {
     transportRetries?: number;
     /** #67 H01: each model response the provider's safeguards stopped, in order (see `LaunchRefusal`). */
     refusals?: LaunchRefusal[];
+    /** #193: the request IDs of the refused requests, each once (private; never uploaded). */
+    refusalRequestIds?: string[];
     /** U1c: when the usage window the provider last reported exhausted resets (private; never uploaded). */
     usageResetsAt?: string;
   };

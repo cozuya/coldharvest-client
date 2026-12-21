@@ -105,6 +105,24 @@ test('Claude Code: reported write lifetimes price exactly; Haiku long context is
   assert.deepEqual(opus.estimateMicrousd!.total, { low: 34_000, high: 34_000 });
   assert.deepEqual(opus.assumptions, []);
 
+  // #193: Opus 5.6 is priced at Opus 5.5's rates, dated when the owner set them.
+  const ledger56 = new UsageLedger('claude_code');
+  ledger56.observe(
+    claudeMessage('msg_1', 'claude-opus-5-6', {
+      input_tokens: 1_000,
+      cache_read_input_tokens: 10_000,
+      cache_creation_input_tokens: 3_000,
+      cache_creation: { ephemeral_5m_input_tokens: 2_000, ephemeral_1h_input_tokens: 1_000 },
+      output_tokens: 500,
+      service_tier: 'standard',
+    })
+  );
+  ledger56.observe(success);
+  const opus56 = buildUsageReport(ledger56.report(), bytes(1), 'claude-opus-5-6', 'claude-opus-5-6');
+  assert.deepEqual(opus56.estimateMicrousd!.total, { low: 34_000, high: 34_000 });
+  assert.equal(opus56.pricing.known, true);
+  assert.equal(opus56.pricing.asOf, '2026-12-21');
+
   // Fable and Mythos 5.2 share standard rates across the full context window.
   for (const model of ['claude-fable-5-2', 'claude-mythos-5-2']) {
     const ledger = new UsageLedger('claude_code');

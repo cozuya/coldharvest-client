@@ -896,6 +896,8 @@ export const launchRefusalSchema = z.strictObject({
   continued: z.boolean(),
 });
 export type LaunchRefusal = z.infer<typeof launchRefusalSchema>;
+/** #193: a provider's identifier of one request (Claude Code's `request_id`, `req_…`), as it gave it. */
+export const providerRequestIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/);
 /** What a go-v2 execution adds to its receipt: the counts and causes the delivery record states. */
 const capacityStopSchema = z.strictObject({
   reason: z.enum(['volume_allowance', 'host_reserve', 'already_reserved', 'evidence_reserve']),
@@ -969,6 +971,11 @@ export const launchOutcomeSchema = z.strictObject({
    * provider gave, and whether the harness then continued the session. Present only when one was seen.
    */
   refusals: z.array(launchRefusalSchema).min(1).max(launchRefusalLimit).optional(),
+  /**
+   * #193: the provider's request IDs of the refused requests (Claude Code's `request_id`), in order, each once. Private:
+   * it stays in this receipt and is never uploaded with the public evidence.
+   */
+  refusalRequestIds: z.array(providerRequestIdSchema).min(1).max(launchRefusalLimit).optional(),
   /**
    * U1c (go-v2.32): when the usage window the provider reported exhausted resets, from its own rate-limit report.
    * Private account telemetry: it stays in this receipt and the local journal and is never uploaded.

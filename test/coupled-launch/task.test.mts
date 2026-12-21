@@ -372,6 +372,62 @@ test('without an accepted submission the same disconnect is not a completion', a
   });
 });
 
+/** #193: an account with only a Claude subscription, so its scout runs on Claude Code, whose notices name requests. */
+const claudeOnly = { routes: [{ provider: 'anthropic' as const, mode: 'subscription' as const }] };
+
+test('#193: a refused task keeps its request ID in the private receipt; its uploads state only the category', async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const { native, options, scout, session, transfer } = await running(f);
+      assert.equal((await session.task(scout.id, f.signal)).profile.model.provider, 'anthropic');
+      const requestId = 'req_syntheticCoupledRefusal';
+      await native.setScenario({ mode: 'refusal', refusalCategory: 'cryptanalysis', refusalRequestId: requestId });
+      const result = await runLaunchTask(options, scout.id);
+      assert.deepEqual([result?.delivered, result?.settlement?.cause], ['failure', 'provider_refusal']);
+      assert.deepEqual(result?.refusal, { category: 'cryptanalysis' });
+      const uploads = (await session.entry()).uploads.filter((upload) => upload.artifact);
+      const evidence = uploads.findLast((upload) => upload.label.startsWith('evidence:'))!;
+      const summary = JSON.parse((await transfer.download(evidence.artifact!, f.signal)).toString());
+      assert.deepEqual(
+        summary.refusals.map((refusal: { category: string }) => refusal.category),
+        ['cryptanalysis']
+      );
+      // Nothing uploaded (public evidence, the failure record) names the request.
+      for (const upload of uploads)
+        assert(!(await transfer.download(upload.artifact!, f.signal)).toString().includes(requestId), upload.label);
+      // The private receipt on this machine keeps it.
+      const receipts = (await fs.readdir(options.executionsRoot, { recursive: true })).filter(
+        (name) => path.basename(name) === 'outcome.json'
+      );
+      const kept = await Promise.all(
+        receipts.map(async (name) => JSON.parse(await fs.readFile(path.join(options.executionsRoot, name), 'utf8')))
+      );
+      assert(kept.some((value) => value.outcome?.launch?.refusalRequestIds?.includes(requestId)));
+    },
+    claudeOnly
+  );
+});
+
+test('#193: a task whose model the plan refused says so, whatever cause closes it, for the command to record', async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const { native, options, scout, session } = await running(f);
+      const model = (await session.task(scout.id, f.signal)).profile.model;
+      assert.equal(model.provider, 'anthropic');
+      await native.setScenario({ mode: 'model_not_found' });
+      const result = await runLaunchTask(options, scout.id);
+      assert.equal(result?.delivered, 'failure');
+      // Only Mythos 5.2 closes the attempt as model_unavailable; the refusal is told either way.
+      assert.equal(result?.settlement?.cause === 'model_unavailable', model.modelId === 'claude-mythos-5-2');
+      assert.equal(result?.modelRefused, true);
+      assert.equal(result?.refusal, undefined);
+    },
+    claudeOnly
+  );
+});
+
 test('an answer the harness kept refusing but normalization accepts is delivered, with its corrections counted', async (t) => {
   await withLaunchCoupled(t, async (f) => {
     const { native, options, scout, session, transfer } = await running(f);

@@ -313,7 +313,8 @@ time ("Maintenance at 14:00 (in 2 h). New runs are paused until it's over so non
 
 ### Preferred models (go-v2.55)
 
-`setup` and `check` ask whether the participant's Claude plan includes Mythos 5.2: one small subscription task, said
+`setup` and `check` ask whether the participant's Claude plan includes Mythos 5.2, and (#193) Opus 5.6 the same way at
+the same cost: one small subscription task each, said
 beforehand ("one small task, a tiny amount of your plan"). #179: it is an access probe on the post-solve novelty lane,
 with Mythos in its place at low effort: it asks for the shortest output at once, with no status line and no retrieval
 tools offered, a limit of two tool calls and a 4,096-token output budget (both told, as a subscription harness enforces
@@ -334,7 +335,9 @@ it probes again when the client pins another model, when the last answer was una
 refused (which records unavailable), and with `setup --recheck` (not in the help). `check` always probes. A run whose
 plan refuses Mythos midway settles that task as `model_unavailable`: the service closes the attempt, the client
 records Mythos as unavailable, and the command ends "Your Claude plan can't use Mythos 5.2 right now; run the same
-command again to start on Fable 5.2." (`resume` cannot change a pinned model.)
+command again to start on Fable 5.2." (`resume` cannot change a pinned model.) #193: Opus 5.6's answer is kept and sent
+the same way ("Your Claude plan includes Opus 5.6"), but the plan refusing it is no `model_unavailable` close: that end
+and the service's fallback are about Mythos.
 
 ### Carried solve files (go-v2.35, client-go U2)
 
@@ -2058,6 +2061,17 @@ response, a synthetic error frame and its terminal frame, `subtype: success`, `i
 uncertain, like any other, and is reconciled. The wall clock still bounds the wait. The H01 spike (2026-11-17) found the trigger is `max` effort on solve work: every
 `max` solve was refused, whatever the instructions, input, schema, tools or problem, and the continuation was
 refused as well; at `xhigh` and `high` none was.
+
+#193 (2026-12-21): Opus 5.6 refuses much research in number theory, algebraic geometry, combinatorics and theoretical
+computer science as `cryptanalysis`, on the first request and before any output. The adapter keeps the provider's
+request ID of each refused request (Claude Code's `request_id` on the `model_refusal_no_fallback` notice and the
+refused response's frames, and the response a continuation names) in `launch.refusalRequestIds` on the private
+receipt only; the shape-only evidence never carries it. A solve a model's safety check refused says so when it stops
+(`Opus 5.6's safety check refused it`), and the end card names the target: for Opus 5.6 and `cryptanalysis`, "Opus
+5.6's safety check refused CH-N: it currently declines some research in number theory, algebraic geometry,
+combinatorics and theoretical computer science."; any other refusal names the model alone. With no result, that line
+is the card's title in place of an end that names no reason. A run the plan refused Opus 5.6 (`model_not_found` before
+any output) records it as unavailable, as a refused Mythos run does, without the `model_unavailable` close.
 
 **Tolerant adapters (#57 R3).** On a go-v2 execution the two subscription adapters stop for what a launch
 depends on and observe the rest:
