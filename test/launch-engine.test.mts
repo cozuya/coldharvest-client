@@ -25,6 +25,7 @@ import {
   engineProfile,
   launchAccounting,
   hintSection,
+  inheritedResearchHeader,
   launchRequest,
   launchSettlement,
   withheldSettlement,
@@ -187,6 +188,41 @@ test("go-v2.46: the plan's hint is a labelled section of every solve, preparatio
     hint: null,
   });
   assert.equal(plain.user.includes('Human hint'), false);
+});
+
+test('go-v2.68: inherited research is leads, not facts, and its assisted entries keep their mark', async () => {
+  const profile = launchProfile('solve', 'openai');
+  // The resolved shape the engine receives (resolveInputs parses the plan's continuation with the vendored schema).
+  const continuation = {
+    fresh: false,
+    findings: [{ text: 'A synthetic finding.', assisted: true }],
+    results: [],
+    filesNotSupplied: [],
+    omitted: [],
+  };
+  const user = async (contractRevision?: 'go-v2.67') =>
+    (
+      await launchRequest(
+        launchTask(profile),
+        launchInstructions(profile),
+        randomUUID(),
+        { selectedFieldKeys: [], hint: null, ...(contractRevision && { contractRevision }) },
+        { continuation }
+      )
+    ).user.split('\n');
+  const lines = await user();
+  const at = lines.indexOf(inheritedResearchHeader);
+  assert.ok(at >= 0, lines.join('\n'));
+  assert.match(
+    inheritedResearchHeader,
+    /leads, not facts: check them before relying on them\. Entries marked assisted/
+  );
+  assert.deepEqual(JSON.parse(lines[at + 1]!), continuation);
+  assert.equal(lines.includes('Earlier research on this target (JSON):'), false);
+  // A go-v2.67 plan's continuation carries no mark: its request keeps the earlier header, byte for byte.
+  const older = await user('go-v2.67');
+  assert.equal(older.includes(inheritedResearchHeader), false);
+  assert.ok(older.includes('Earlier research on this target (JSON):'));
 });
 
 test('resolve the real continuation schema and bytes before showing a suggestion', async (t) => {

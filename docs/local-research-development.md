@@ -2473,11 +2473,14 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is the deploy target, server `fdf6b519425cae5f8785fa06880ac21e49603f5b`, tree
-`08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67: the verify hint, the blind check's stop cause and the helper
-A/B test's lesson report; it still accepts go-v2.65 sessions). The immutable go-v2.67 artifact comes from its
-ancestor `d33845f32b8e5484b8d0baca2844fef3ced79b25`, tree `01876eb3fae5f2351a4ca6228c45049d40869704`
-(`vendor/contracts-source.json`). The previous pin was `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree
+The current launch coupled pin is the deploy target, server `ee24186da413fd23287b1eddd3d5bbc81fe66f98`, tree
+`2611ffe92c8664d09ddced03145aeeaf3335001f` (go-v2.68: the server marks the inherited findings and results of runs
+that had human input `assisted: true`, and the client's header above inherited research says it is leads, not facts,
+and what the mark means; an older plan keeps the earlier header; it still accepts go-v2.65 sessions). The immutable go-v2.68 artifact comes from the same
+commit (`vendor/contracts-source.json`). The pin before was the deploy target
+`fdf6b519425cae5f8785fa06880ac21e49603f5b`, tree `08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67: the verify
+hint, the blind check's stop cause and the helper A/B test's lesson report), with the go-v2.67 artifact from
+`d33845f32b8e5484b8d0baca2844fef3ced79b25`. Before that the pin was `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree
 `72831daecdbdd0298607a3710463b75ea1661bc6` (go-v2.65, owner-only numbered run slots), with the go-v2.65 artifact from
 `62d64795d2222d13cb71b5cfa5d160365b1adf11`. Release 0.1.23 used the interim server `2e9d94c86d218ba4076c5025c5660df2020fe8a4`,
 tree `33447c713d8edf74221ce4068a566e44e4d5b0d0`, with the same go-v2.64 artifact as its predecessor. The previous pins were

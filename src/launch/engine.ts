@@ -16,6 +16,7 @@ import {
   supportsHelperLessons,
   supportsVerificationFidelity,
   supportsCatalogClaim,
+  supportsAssistedRuns,
   supportsKnownResult,
   supportsScoutTriage,
   supportsComputationOff,
@@ -53,6 +54,15 @@ import {
 import type { LaunchTask } from './session.ts';
 import { menuPartIds, menuRetrievalAllowance, menuSignificance } from './target-source.ts';
 import { deliveredEstimate, spendPricingDate, usageReportFormat } from '../providers/usage-report.ts';
+
+/**
+ * go-v2.68 (the owner's decision): the header above inherited research. Inherited work is leads, not facts, and the
+ * server marks the findings and results of runs that had human input `assisted: true`. An older plan's continuation
+ * carries no mark, so it keeps the earlier header (and a resumed preparation its exact request).
+ */
+export const inheritedResearchHeader =
+  'Earlier research on this target (JSON). Hints and earlier findings are leads, not facts: check them before relying on them. Entries marked assisted came from runs that had human input:';
+const earlierResearchHeader = 'Earlier research on this target (JSON):';
 
 export type Settlement = z.infer<typeof settlementSchema>;
 /** The task's instruction artifact: what the service acknowledged for this role and profile. */
@@ -456,7 +466,14 @@ export async function launchRequest(
       : []),
     ...(resolved.continuation === undefined
       ? []
-      : [section('Earlier research on this target (JSON):', JSON.stringify(resolved.continuation))]),
+      : [
+          section(
+            supportsAssistedRuns(bindings.contractRevision ?? researchContractRevision)
+              ? inheritedResearchHeader
+              : earlierResearchHeader,
+            JSON.stringify(resolved.continuation)
+          ),
+        ]),
     ...(!fresh &&
     resolved.priorHints?.length &&
     !resolved.outputRole &&

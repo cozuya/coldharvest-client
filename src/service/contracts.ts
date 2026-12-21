@@ -1,14 +1,14 @@
 // Provenance only: schemas, limits and protocol semantics come from the server-owned package.
-// The go-v2.67 package also carries the frozen go-v1 module (byte-identical to go-v1.10), which the
+// The go-v2.68 package also carries the frozen go-v1 module (byte-identical to go-v1.10), which the
 // retained go-v1 code paths import until they are replaced.
 export const CONTRACT_SOURCE = Object.freeze({
-  revision: 'go-v2.67',
-  commit: 'd33845f32b8e5484b8d0baca2844fef3ced79b25',
-  tree: '01876eb3fae5f2351a4ca6228c45049d40869704',
-  artifact: 'vendor/coldharvest-contracts-go-v2.67.tgz',
-  sha256: 'be3fc42b079e421390c16a8493baa2ec53a9a07523451af4e6385e9ff45e3630',
-  bytes: 819896,
-  inputDigest: '9207dc8d86cf15615277ad15625268744b4c2fe868012ad42937bdb1bb3c13f7',
+  revision: 'go-v2.68',
+  commit: 'ee24186da413fd23287b1eddd3d5bbc81fe66f98',
+  tree: '2611ffe92c8664d09ddced03145aeeaf3335001f',
+  artifact: 'vendor/coldharvest-contracts-go-v2.68.tgz',
+  sha256: 'feb8231d933b97b7078e58b62aafa858a4f0e0df2594b56cf4fc77bf47445a76',
+  bytes: 820880,
+  inputDigest: 'ae96b35d64d1160d64a6f7f152664639ce591c41a7657c50a1c7b124b0ca2919',
 });
 /** The last go-v1 artifact. Its go-v1 module is the one the current package ships. */
 export const LEGACY_CONTRACT_SOURCE = Object.freeze({

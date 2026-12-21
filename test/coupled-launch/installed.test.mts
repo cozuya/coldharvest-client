@@ -35,6 +35,7 @@ import { installLayout, verifyInstall } from '../../scripts/install-local.mts';
 import { runNpm } from '../../scripts/package-contents.mts';
 import { LaunchAccounts, launchAccountFile } from '../../src/launch/accounts.ts';
 import { LAUNCH_CONTRIBUTION_VERSION } from '../../src/launch/commands.ts';
+import { inheritedResearchHeader } from '../../src/launch/engine.ts';
 import { BYOK_VERSION } from '../../src/workflow/readiness.ts';
 import { LaunchJournal, launchJournalRoot } from '../../src/launch/journal.ts';
 import { verificationToolchainRoot } from '../../src/launch/verification-toolchain.ts';
@@ -4405,7 +4406,7 @@ test('installed CLI / Fastify / isolated Mongo: login and setup in a terminal, g
               const lines = request.user.split('\n');
               const hints = lines.findIndex((line: string) => line.startsWith('Human suggestions from earlier runs'));
               assert.deepEqual(hints < 0 ? [] : JSON.parse(lines[hints + 1]), previous);
-              return JSON.parse(lines[lines.indexOf('Earlier research on this target (JSON):') + 1]);
+              return JSON.parse(lines[lines.indexOf(inheritedResearchHeader) + 1]);
             })
         );
       };
