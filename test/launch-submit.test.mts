@@ -720,7 +720,7 @@ test('#65: a grouped-binder draft restated with distinct named defs passes the a
     await checkStatement(
       directory,
       draft(
-        'module\n@[expose] public def Step : Type := Nat → Nat\n@[expose] public def Pick : Type := {n : Nat} → Nat\n' +
+        'module\n@[expose] public def Step : Type := Nat → Nat\n@[expose] public def Pick : Type := {_n : Nat} → Nat\n' +
           'public theorem main (f : Step) (g : Pick) : f 0 = @g 0 → True := by sorry\n'
       ),
       t.signal

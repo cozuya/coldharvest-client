@@ -1180,7 +1180,8 @@ test('installed verify backfills candidates and asks for a cap before any provid
           ['Start Lean verification?', '\x1b[B\r'],
         ],
       });
-      assert.match(result, /none yet: 0 comparable checks known on this machine, 3 needed/);
+      // The card wraps the estimate at the terminal's width.
+      assert.match(result.replace(/\r?\n│ +/g, ' '), /none yet: 0 comparable checks known on this machine, 3 needed/);
       assert.match(result, /Lean checks the formal proof/);
       assert.match(result, /Verification skipped/);
       const dispatches = (await client.audits()).slice(earlier).filter(({ kind }) => kind === 'dispatch');
@@ -1627,12 +1628,15 @@ test('go-v2.66 (CH-5741): installed verify records a judge its provider refused;
       assert.match(paused, /Run verify interactively to start proof attempt 1\./);
       const output = await client.run(['verify', attempt.attemptId], {
         answers: [
+          ['Verify which attempt?', '\r'],
           ['Continue the saved verification of ', '\r'],
           ['Start proof attempt 1?', '\x1b[D\r'],
         ],
         timeoutMs: 150_000,
       });
-      assert.match(output, /Lean verification passed/);
+      // Lean passed; with no judge's verdict the card says the statement match is unconfirmed (0.1.23).
+      assert.match(output, /Statement match unconfirmed: judge unavailable/);
+      assert.match(output, /Proof +Passed local Lean check/);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
       assert.equal(passed.fidelity?.label, 'disputed');
@@ -6131,8 +6135,6 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       assert.equal(note.writerRunId, null);
       // Nine more: the run itself is the tenth eligible run since v1, so its wrap-up says the helper became due.
       for (let i = 111; i <= 119; i++) await seed(i);
-      // The helper A/B test's coin, fixed: this run is given its helper (`pinned`), as the server's own tests fix it.
-      f.store.helperArm = () => 'pinned';
       const file = path.join(launchJournalRoot(client.env), account.accountId + '.json');
       let stale = '';
       const legacy = String(researchContractRevision) === 'go-v2.58';
@@ -6189,6 +6191,14 @@ test('installed subfield helper bootstrap, pin and solve', { timeout: 300000 }, 
       assert.ok(!f.exchanges.slice(from).some((row) => row.path.includes('/helpers/')));
       assert.equal(await f.collection('subfield_helpers').countDocuments(), 2);
     },
-    { helpers: true, wallClock: true }
+    {
+      helpers: true,
+      wallClock: true,
+      // The helper A/B test's coin, fixed before the API starts (its research routes keep a copy of the store): this
+      // run is given its helper (`pinned`), as the server's own tests fix it.
+      async beforeSeed({ store }) {
+        store.helperArm = () => 'pinned';
+      },
+    }
   );
 });

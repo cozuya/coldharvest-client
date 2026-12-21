@@ -565,7 +565,7 @@ if (provider === 'claude') {
     // go-v2.66 (CH-5741): with `refusalUsage`, the refused response streams its measured usage before the notice, so
     // a role that stops at the notice has it priced (a minimum: the session has no successful end).
     if (scenario.mode === 'refusal' && scenario.refusalUsage) {
-      out({ ...common, type: 'stream_event', event: { type: 'message_start', message: { id: 'refused_msg', model: scenario.model, usage: { input_tokens: 10, output_tokens: 0 } } } });
+      out({ ...common, type: 'stream_event', event: { type: 'message_start', message: { id: 'refused_msg', model: scenario.model, usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } } });
       out({ ...common, type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 4 } } });
     }
     if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model });
