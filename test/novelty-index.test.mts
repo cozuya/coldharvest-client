@@ -2684,6 +2684,9 @@ test('N2b: a prior_found label without a readable record, and a check with no re
   const card = noveltyCard(parsed, { time: null, report: null });
   assert.equal(card.tone, 'warning');
   assert.ok(card.rows.some((row) => typeof row === 'string' && /cannot be published/.test(row)));
+  // go-v2.66 (Batch D3): its only proof could not be read, so the search is incomplete and that source leads the card.
+  assert.equal(card.title, 'Search incomplete');
+  assert.match(String(card.rows[0]), /^Couldn't read a source that may settle this: A blocked proof/);
   assert.equal(noveltyNext(parsed, 'ch', 'CH-1', 'novelty.md'), 'Review the earlier work flagged in novelty.md');
 
   // Every lane failed: the answer is the contract's, but the card warns and the next step is a fresh check.
@@ -2856,4 +2859,53 @@ test("the owner's CH-1 run: a partial result's novelty check ends with the run t
     label: 'Check the proof in Lean',
     command: 'ch verify CH-40',
   });
+});
+
+// go-v2.66 (Batch D3): nothing was found, but a source that may settle the claim could not be read. The
+// card says the search is incomplete and names that source first, beside the headline; the report lines say it too.
+test('go-v2.66 (Batch D3): an unread source that may settle the claim stands beside the headline', () => {
+  const check = makeCheck(makeAttempt(1, 40), 70, fixtureTime);
+  const output = check.providers[0]!.delivery.output!;
+  output.sources = [
+    {
+      url: 'https://example.org/survey',
+      title: 'A survey read in full',
+      authors: null,
+      year: null,
+      relation: 'related',
+      evidenceKind: 'context',
+      evidence: 'Background only.',
+      access: 'full_text',
+    },
+    {
+      url: 'https://example.org/record',
+      title: 'A counterexample in dimension four',
+      authors: null,
+      year: null,
+      relation: 'same_result',
+      evidenceKind: 'proof',
+      evidence: 'The record could not be opened.',
+      access: 'blocked',
+    },
+  ];
+  output.coverage = [];
+  output.verdict = 'no_prior_found';
+  // A concluded check (one report of an inconclusive check is a search limit of its own).
+  const parsed = { ...noveltyCheckSchema.parse(check), verdict: 'no_prior_found' as const };
+  const line =
+    "Couldn't read a source that may settle this: A counterexample in dimension four (https://example.org/record).";
+  const card = noveltyCard(parsed, { time: null, report: null });
+  assert.equal(card.title, 'Search incomplete');
+  assert.equal(card.tone, 'warning');
+  assert.equal(card.rows[0], line);
+  assert.ok(!card.rows.some((row) => typeof row === 'string' && row.startsWith("Couldn't check")));
+  assert.equal(noveltyReportLines(parsed)[1], line);
+  // Without the unread source the same check is the plain clear card.
+  output.sources = output.sources.slice(0, 1);
+  const clear = noveltyCard(
+    { ...noveltyCheckSchema.parse(check), verdict: 'no_prior_found' as const },
+    { time: null, report: null }
+  );
+  assert.equal(clear.title, 'No earlier record found');
+  assert.ok(!clear.rows.includes(line));
 });

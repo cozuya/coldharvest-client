@@ -1,4 +1,10 @@
-import { canonicalTransportJson, noveltyLookupInputSchema, screeningLeadLookup } from '@coldharvest/contracts/go-v2';
+import {
+  canonicalTransportJson,
+  noveltyLookupInputSchema,
+  screeningLeadLookup,
+  screeningLeadQuery,
+} from '@coldharvest/contracts/go-v2';
+import { doiAddress, doiMetadataLookups } from './novelty-doi.ts';
 import { LookupUnavailable, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
 import { participantPaper } from './novelty-source.ts';
@@ -26,6 +32,14 @@ export function noveltySearchGuidance(input: {
   if (input.lookups.some((row) => row.service === 'Source links' && row.query === participantPaper))
     guidance.push(
       'Open the participant-supplied DOI and assess it explicitly in your sources. It is an unverified lead. If the landing page is unavailable, record that gap and search the web for the bare DOI in quotes to find another copy. Cite the copy actually consulted with its true access level. Continue the independent search.'
+    );
+  if (input.lookups.some((row) => row.service === 'Source links' && row.query === screeningLeadQuery))
+    guidance.push(
+      'Assess each accepted screening lead explicitly in your sources. Each is an unverified lead from the screen of this attempt: open it, compare it with this result, and if it cannot be read, record that gap. Continue the independent search.'
+    );
+  if (input.lookups.some((row) => row.service === 'DOI metadata'))
+    guidance.push(
+      'A DOI metadata row is what a DOI registry says of a work: a metadata claim, not a checked proof. Open the full text it names when there is one and assess the work itself. If you cannot read it, record that gap and say what the metadata claims, without treating the claim as a proof.'
     );
   if (guidance.length)
     guidance.push(
@@ -81,9 +95,16 @@ export async function noveltyLookups(
     return contents;
   };
 
-  const [scholarly, formal] = await Promise.all([
-    scholarlyLookups(context, read, signal, clock),
+  const searched = scholarlyLookups(context, read, signal, clock);
+  // go-v2.66 (Batch D1): a high-relevance DOI's registry metadata, at most three rows of one result, kept apart from
+  // trimming. Only a go-v2.66 session records one; its context carries the screen's leads (an older one's never does).
+  // They start once the searches end, beside the Lean scans, so a slow archive never spends their time.
+  const [scholarly, formal, registered] = await Promise.all([
+    searched,
     leanLookups(context, read, readEarlier, signal, clock),
+    searched.then((records) =>
+      context.screeningLeads === undefined ? [] : doiMetadataLookups(context, records, read, signal, clock, doi)
+    ),
   ]);
   signal.throwIfAborted();
   // Keep each search and its reported count even when the stored input cannot hold every lead.
@@ -99,9 +120,7 @@ export async function noveltyLookups(
           results: [
             {
               title: 'DOI ' + doi,
-              url:
-                'https://doi.org/' +
-                doi.split('/').map(encodeURIComponent).join('/').replaceAll('(', '%28').replaceAll(')', '%29'),
+              url: doiAddress(doi),
               detail: 'Unverified lead for review.',
             },
           ],
@@ -115,7 +134,7 @@ export async function noveltyLookups(
   // go-v2.66 (Batch D2): the accepted screen's leads, frozen into the one row the service requires exactly (none
   // without leads). Like the supplied paper, it is kept apart from the rows trimming may shorten.
   const screened = screeningLeadLookup(context.screeningLeads ?? []);
-  const input = { lookups: [...supplied, ...(screened ? [screened] : []), ...lookups], lean };
+  const input = { lookups: [...supplied, ...(screened ? [screened] : []), ...registered, ...lookups], lean };
   const leanSummary = lookups.find(({ service }) => service === 'ColdHarvest')!;
   if (distinct.size > lean.length)
     leanSummary.limitation = [leanSummary.limitation, 'The check input retains up to 32 distinct Lean leads.']

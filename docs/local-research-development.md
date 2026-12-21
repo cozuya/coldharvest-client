@@ -1161,6 +1161,25 @@ The terminal flags a missing second report when two are required for a negative 
 and outreach draft describe the selected search's coverage. The stored verdict, verbatim headline and
 publication eligibility rules are unchanged.
 
+From go-v2.66 a session's novelty context carries the accepted screen's leads for the attempt and target version
+(`screeningLeads`). The start freezes them as the one `Source links` row `screeningLeadLookup` makes (query
+`Accepted screening lead`), or no row without leads, kept apart from the rows trimming shortens; each reviewer is told
+to assess each lead explicitly. A go-v2.66 session also gives at most three high-relevance DOIs a `DOI metadata` row:
+the supplied paper, then the leads (material first; a recorded DOI before one read from a Zenodo address), then
+OpenAlex search results whose titles share at least two words with the problem and claim (a Semantic Scholar result
+keeps its page address, not its DOI). The target's own sources and arXiv DOIs are left out. Each row
+reads DataCite's record and, for a Zenodo DOI, Zenodo's record API, which resolves a concept DOI to its version and
+names the work's files; a record that is neither the DOI's nor a version of it is left out. It keeps the title,
+authors, date (both, when DataCite and Zenodo differ), version, abstract, the record's PDF as its full text (another
+attachment leaves the record's page) and DOI address, and starts by saying it is a metadata claim, not a checked proof.
+A failed or unrecognized read is the row's limitation; a DOI neither DataCite nor Zenodo holds has no row. These rows are kept apart from trimming too, and
+the reviewers are told to open the full text and never treat the claim as a proof.
+
+When nothing was found but a source that may settle the claim could not be read, the headline's next line names it
+("Couldn't read a source that may settle this: <title> (<url>).", go-v2.66), in the report and on the card, where it
+is the first row and the title reads "Search incomplete" (also for a check a reviewer labelled earlier work found).
+Publication summaries count it as an incomplete search.
+
 `ch check --novelty` runs a small post-solve output task on each configured subscription lane.
 Fresh capped #69 checks stop before either current native adapter dispatches. The following #69 procedure requires bounded subscription routes. Stage the role in a disposable backend with `serve --novelty` and use
 `route-check --novelty --client <absolute-installed-binary>`. After both routes pass, prepare a

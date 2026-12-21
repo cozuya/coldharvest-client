@@ -3620,8 +3620,14 @@ test('installed novelty uses the chosen non-default subscription for one check',
       const selector = { _id: f.account.participant.id };
       const before = await f.collection('participants').findOne(selector);
       const other = before!.defaultProvider === 'openai' ? 'anthropic' : 'openai';
-      await client.run(['novelty', attempt!.attemptId, '--formalizer', other, '--yes']);
+      // go-v2.66 (Batch D1): the supplied DOI's registry metadata is frozen into the start, which the server accepts.
+      await client.run(['novelty', attempt!.attemptId, '--formalizer', other, '--doi', '10.5281/zenodo.42', '--yes']);
       const [check] = (await index.read())![0]!.noveltyCheck;
+      const registered = check!.input.lookups.filter(({ service }) => service === 'DOI metadata');
+      assert.equal(registered[0]?.query, 'DOI 10.5281/zenodo.42');
+      assert.equal(registered[0]?.results[0]?.title, 'Synthetic registry record');
+      const replayed = await fs.readFile(path.join(f.scratch, 'novelty-lookups.log'), 'utf8');
+      assert.match(replayed, /^api\.datacite\.org$/m);
       assert.deepEqual(
         check!.providers.map(({ profile: { model } }) => [model.provider, model.mode]),
         [[other, 'subscription']]

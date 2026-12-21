@@ -333,6 +333,10 @@ test('go-v2.66 (Batch D2): the accepted screen’s leads are the one row the sta
   const rows = input.lookups.filter((row) => row.query === 'Accepted screening lead');
   assert.deepEqual(rows, [screeningLeadLookup(screened.screeningLeads!)]);
   assert.equal(rows[0]!.service, 'Source links');
+  assert.match(
+    noveltySearchGuidance({ problem: screened.attempt.problem, lookups: input.lookups }).join('\n'),
+    /Assess each accepted screening lead explicitly in your sources\./
+  );
   for (const without of [{ ...plain, screeningLeads: [] }, plain]) {
     const none = await noveltyLookups(without, async () => earlier, new AbortController().signal, f.read);
     assert.equal(
@@ -340,6 +344,41 @@ test('go-v2.66 (Batch D2): the accepted screen’s leads are the one row the sta
       false
     );
   }
+});
+
+test('go-v2.66 (Batch D1): only a go-v2.66 session records a DOI metadata row, kept apart from trimming', async () => {
+  const f = await fakeReaders();
+  const registry = new Set(['api.datacite.org', 'zenodo.org']);
+  const read: typeof f.read = async (url, options) => {
+    if (!registry.has(url.hostname)) return f.read(url, options);
+    // Only the supplied DOI is registered here; a search result's DOI DataCite does not hold has no row.
+    if (url.href !== 'https://api.datacite.org/dois/10.5281/zenodo.42')
+      throw new LookupUnavailable('HTTP 404.', 404, null, url.hostname);
+    const body = { data: { attributes: { titles: [{ title: 'Supplied record' }], publicationYear: 2026 } } };
+    return { status: 200, url, headers: {}, body: Buffer.from(JSON.stringify(body)) };
+  };
+  const plain = context(false);
+  const doi = '10.5281/zenodo.42';
+  const older = await noveltyLookups(plain, async () => earlier, new AbortController().signal, read, doi);
+  assert.equal(
+    older.lookups.some((row) => row.service === 'DOI metadata'),
+    false
+  );
+  const current = noveltyContextSchema.parse({ ...plain, screeningLeads: [] });
+  const input = await noveltyLookups(current, async () => earlier, new AbortController().signal, read, doi);
+  const rows = input.lookups.filter((row) => row.service === 'DOI metadata');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.query, 'DOI ' + doi);
+  assert.equal(rows[0]!.results[0]!.title, 'Supplied record');
+  // Zenodo holds no such record: DataCite's stands, with nothing unread.
+  assert.equal(rows[0]!.limitation, null);
+  // The check is told what such a row is; the guidance never names the DOI (it stays in the frozen data).
+  const guidance = noveltySearchGuidance({ problem: current.attempt.problem, lookups: input.lookups }).join('\n');
+  assert.match(
+    guidance,
+    /A DOI metadata row is what a DOI registry says of a work: a metadata claim, not a checked proof\./
+  );
+  assert.doesNotMatch(guidance, /zenodo/i);
 });
 
 test('preserves a throttle, blocked source and unreadable archive and skips an irrelevant sequence service', async () => {

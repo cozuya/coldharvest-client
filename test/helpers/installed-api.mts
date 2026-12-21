@@ -264,6 +264,18 @@ if (process.env.CH_TEST_NOVELTY_REPLAY) {
           return json(metadata.mathOverflow);
         case 'oeis.org':
           return json(metadata.oeis);
+        // go-v2.66 (Batch D1): a DOI's registry record (any DOI), and no Zenodo record, never the live registries.
+        case 'api.datacite.org': {
+          const doi = decodeURIComponent(address.pathname.replace(/^\/dois\//, ''));
+          return json({
+            data: {
+              id: doi,
+              attributes: { doi, titles: [{ title: 'Synthetic registry record' }], publicationYear: 2026 },
+            },
+          });
+        }
+        case 'zenodo.org':
+          return [Buffer.from('{}'), 'application/json', 404] as const;
         case 'codeload.github.com':
           return [archive, 'application/gzip'] as const;
         case 'example.com':
@@ -278,12 +290,12 @@ if (process.env.CH_TEST_NOVELTY_REPLAY) {
     })();
     if (!reply) return real(address, options, callback);
     appendFileSync(process.env.CH_TEST_NOVELTY_REPLAY!, address.hostname + '\n');
-    const [body, contentType] = reply;
+    const [body, contentType, status = 200] = reply as readonly [Buffer, string, number?];
     const request = new EventEmitter();
     return Object.assign(request, {
       end() {
         const response = Object.assign(Readable.from([body]), {
-          statusCode: 200,
+          statusCode: status,
           headers: { 'content-type': contentType },
         });
         queueMicrotask(() => callback(response as unknown as http.IncomingMessage));

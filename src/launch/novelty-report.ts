@@ -1,5 +1,10 @@
 import { proofConflictWarning, sameOrStrongerProof, type LocalNoveltyNote } from './novelty-repair.ts';
-import { noveltyHeadlineLines, type NoveltyCheck, type PostSolveNoveltyOutput } from '@coldharvest/contracts/go-v2';
+import {
+  noveltyHeadlineLines,
+  noveltyHeadlineText,
+  type NoveltyCheck,
+  type PostSolveNoveltyOutput,
+} from '@coldharvest/contracts/go-v2';
 import { sanitizeTerminalText } from '../text.ts';
 import {
   isOriginalNoveltySource,
@@ -427,7 +432,9 @@ export function noveltyCard(
   const headline = checkNoveltyHeadline(check);
   const [contractTitle, ...lines] = noveltyHeadlineLines(headline);
   const full = noveltyTitle(check, contractTitle!);
-  const rows: CardRow[] = lines.filter(Boolean);
+  // go-v2.66 (Batch D3): an unread source that may settle the claim stands beside the headline, first of the rows.
+  const unread = lines.filter((line) => line.startsWith(noveltyHeadlineText.unreadDecisive));
+  const rows: CardRow[] = lines.filter((line) => line && !unread.includes(line));
   const outcome = noveltyOutcome(check);
   const limited = full === snippetsOnlyHeadline || full === unreadHeadline;
   const paperLimit = participantPaperLimit(check);
@@ -436,7 +443,9 @@ export function noveltyCard(
   const title =
     outcome === 'found'
       ? 'Earlier work found'
-      : outcome === 'unchecked' || (outcome === 'clear' && (paperLimit || singleProvider))
+      : outcome === 'unchecked' ||
+          (outcome === 'clear' && (paperLimit || singleProvider)) ||
+          ((outcome === 'clear' || outcome === 'labelled') && unread.length)
         ? 'Search incomplete'
         : 'No earlier record found';
   if (paperLimit) rows.unshift({ label: 'Requested paper', value: paperLimit });
@@ -449,13 +458,14 @@ export function noveltyCard(
           ? 'Only search results, abstracts or summaries. No earlier work read in full.'
           : 'No earlier work read in full.',
     });
+  rows.unshift(...unread);
   if (outcome === 'found') rows.push('This check blocks publication through ColdHarvest.');
   else if (outcome === 'clear') rows.push('The search cannot establish novelty.');
   if (outcome === 'labelled') rows.push(labelledRow(check));
   for (const value of findingSummaries(check)) rows.push({ label: 'Findings', value });
   if (extras.time) rows.push({ label: 'Time', value: extras.time });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
-  const tone = outcome === 'clear' && !limited && !paperLimit && !singleProvider ? 'info' : 'warning';
+  const tone = outcome === 'clear' && !limited && !paperLimit && !singleProvider && !unread.length ? 'info' : 'warning';
   const subject = extras.target ? 'Novelty · ' + extras.target : 'Novelty';
   return { compact: true, subject, tone, title, rows };
 }
