@@ -148,7 +148,10 @@ test('#193: the lines name the model the ordinary route runs, the target and the
   );
   assert.equal(fallbackQuestion('Fable 5.2'), 'If Opus 5.6 declines a problem, continue on Fable 5.2?');
   assert.match(fallbackHelp, /about twice as much usage per token/);
-  assert.match(fallbackCheckLine(true), /continue on Mythos 5\.2 or Fable 5\.2/);
+  assert.equal(
+    fallbackCheckLine(true),
+    'If Opus 5.6 declines a problem (when Claude is your only provider): continue on Mythos 5.2 or Fable 5.2 (change it with setup)'
+  );
   assert.match(fallbackCheckLine(false), /stop and say so/);
 });
 

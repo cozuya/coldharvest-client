@@ -4200,7 +4200,7 @@ test('#193: setup asks whether a run Opus 5.6 declines continues, keeps the answ
     const checked = await c.run({ kind: 'check' });
     assert.match(
       checked.output,
-      /\nIf Opus 5\.6 declines a problem: stop and say so \(change it with setup\)\n/,
+      /\nIf Opus 5\.6 declines a problem \(when Claude is your only provider\): stop and say so \(change it with setup\)\n/,
       checked.output
     );
   });

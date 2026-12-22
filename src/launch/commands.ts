@@ -5135,7 +5135,9 @@ async function launchAttempt(
               await ui.line(`That answer could not be saved (${error.reason}); the last one stands.`);
             });
         } else if (ask === yesSetup && probed.refusalFallback === undefined)
-          await stateDefault(`If Opus 5.6 declines a problem, it continues on ${model}.`);
+          await stateDefault(
+            `If Opus 5.6 declines a problem (when Claude is your only provider), it continues on ${model}.`
+          );
       }
       if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
       return EXIT.ok;

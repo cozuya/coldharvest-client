@@ -169,7 +169,7 @@ export const fallbackHelp =
   'Applies when Claude is your only provider. Mythos and Fable use about twice as much usage per token.';
 /** `check`: the saved answer. */
 export const fallbackCheckLine = (on: boolean) =>
-  `If ${solveOnlyName} declines a problem: ${on ? 'continue on Mythos 5.2 or Fable 5.2' : 'stop and say so'} (change it with setup)`;
+  `If ${solveOnlyName} declines a problem (when Claude is your only provider): ${on ? 'continue on Mythos 5.2 or Fable 5.2' : 'stop and say so'} (change it with setup)`;
 /** go-v2.71: Opus 5.6's lane declined the target; the run goes on with the other lane (`model`, its display name). */
 /** Null: the other lane has already ended, so nothing is said to continue. */
 export const laneDeclinedLine = (targetNo: number | null, category: string | null, model: string | null) =>
