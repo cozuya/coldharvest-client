@@ -566,7 +566,8 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
         },
       });
       assert.ok(interruptedOnDispatch, 'signal the installed command after its first provider dispatch');
-      const interrupted = (await client.invocations()).at(-1)!;
+      const beforeResume = await client.invocations();
+      const interrupted = beforeResume.at(-1)!;
       assert.equal(interrupted.command, 'target');
       assert.equal(interrupted.workflow!.lease, null);
       await client.scenario(scenario(false));
@@ -579,10 +580,12 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
       assert.match(resumed, ended);
       assert.match(resumed, /Refute an accepted claim\. Source edition: Second edition\./);
       assert.match(resumed, /Where the claim appears: Theorem 3/);
+      // resume continued the interrupted invocation and started none. (#193: the GO before it may hold two, its start
+      // naming Opus 5.6 that this policy does not offer, and the one retry on the ordinary route.)
       const resumedEntries = await client.invocations();
-      assert.equal(resumedEntries.length, 2);
-      assert.equal(resumedEntries[1]!.invocationId, interrupted.invocationId);
-      const chosen = resumedEntries[1]!.workflow!.selection!;
+      assert.equal(resumedEntries.length, beforeResume.length);
+      assert.equal(resumedEntries.at(-1)!.invocationId, interrupted.invocationId);
+      const chosen = resumedEntries.at(-1)!.workflow!.selection!;
       const target = await f.collection('targets').findOne({ _id: chosen.targetId });
       const version = await f.collection('target_versions').findOne({ _id: chosen.targetVersionId });
       assert.equal(version.workType, refuteClaimWorkType);
