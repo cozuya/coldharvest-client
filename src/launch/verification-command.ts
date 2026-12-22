@@ -207,7 +207,6 @@ import {
 import {
   borrowedRefusals,
   fallbackLane,
-  type refusalFallbackModel,
   refusedSpend,
   type RefusedStep,
   withoutRefusals,
@@ -284,8 +283,6 @@ type Options = {
   targetResults?: boolean;
   /** go-v2.63: the session can start a check with only some of the account's providers. */
   providerSubsets?: boolean;
-  /** #193: how a lane names its fallback model, for tests until the vendored contract parses one (go-v2.74). */
-  refusalFallbackModel?: typeof refusalFallbackModel;
   ui: StageUi &
     Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
     Partial<Pick<LocalUi, 'card' | 'outro' | 'request'>>;
@@ -1544,8 +1541,7 @@ async function continueApproved(
   const { lanes } = scope.draft;
   // #193: a review its lane's model declined is the fallback's.
   const declined = approval.refusedSteps?.some(({ phase }) => phase === 'review');
-  const reviewer = ((declined && fallbackLane(lanes.review, options.refusalFallbackModel)) || lanes.review).profile
-    .model;
+  const reviewer = ((declined && fallbackLane(lanes.review)) || lanes.review).profile.model;
   const { provider, mode, modelId, effort } = approval.review.route;
   // Independence belongs to the original statement draft and review. Only the proof author changes on reuse.
   if (
@@ -1586,7 +1582,7 @@ async function continueApproved(
     contextRef: scope.draft.context,
     checkId: scope.draft.id,
     lane: lanes.proof,
-    fallback: fallbackLane(lanes.proof, options.refusalFallbackModel),
+    fallback: fallbackLane(lanes.proof),
     ...(archive ? { informalProof: archive.files } : {}),
     ...(resultFiles ? { resultFiles } : {}),
   });
@@ -2489,7 +2485,6 @@ async function prepareStatement(
     false,
     !!supplied
   );
-  const fallbackOf = (lane: VerificationLane) => fallbackLane(lane, options.refusalFallbackModel);
   const reviewerModel = draft.lanes.review.profile.model;
   // go-v2.53 (#162): a new check's usual duration, by its formalizer's model as the service records checks.
   if (!savedScope && !retained && !supplied) {
@@ -2509,7 +2504,7 @@ async function prepareStatement(
     : [draft.lanes.estimate, draft.lanes.statement, draft.lanes.review, draft.lanes.proof];
   const priceStop = async (lanes: readonly (typeof draft.lanes)[keyof typeof draft.lanes][]) => {
     const unpriced = lanes
-      .flatMap((lane) => [lane, fallbackOf(lane) ?? lane])
+      .flatMap((lane) => [lane, fallbackLane(lane) ?? lane])
       .map((lane) => lane.profile.model)
       .find((model) => !verificationRates(model));
     if (!unpriced) return false;
@@ -2834,7 +2829,7 @@ async function prepareStatement(
           inputs.extra,
           {
             ...phaseOptions,
-            fallback: fallbackOf(reviewLane),
+            fallback: fallbackLane(reviewLane),
             remainingMicrousd: cap!,
             beforeDispatch: async (dispatchDirectory, previousSpend = 0) => {
               await options.sessionBudget?.admit(Math.max(routeReserveMicrousd, previousSpend), dispatchDirectory);
@@ -2948,7 +2943,7 @@ async function prepareStatement(
             return judge.remaining;
           },
           !!options.blindStops,
-          fallbackOf(reviewLane)
+          fallbackLane(reviewLane)
         );
         ({ backTranslation } = translated);
         blindCause = translated.cause;
@@ -3268,7 +3263,7 @@ async function prepareStatement(
           { calibration: history.samples, existingLean, ...(archive ? { informalProof } : {}) },
           {
             ...execute,
-            fallback: fallbackOf(estimate),
+            fallback: fallbackLane(estimate),
             remainingMicrousd: verifyDefaultCapMicrousd,
             beforeDispatch: async (directory) => {
               await options.sessionBudget?.admit(routeReserveMicrousd, directory);
@@ -3470,7 +3465,7 @@ async function prepareStatement(
           { existingLean, ...(archive ? { informalProof } : {}), ...(redrafts && { earlierDraft: redrafts }) },
           {
             ...execute,
-            fallback: fallbackOf(statementLane),
+            fallback: fallbackLane(statementLane),
             statementCheck: { toolchain: installation, sources: previousSources },
             remainingMicrousd,
             ...(informalProof.length && {
@@ -4048,7 +4043,7 @@ async function prepareStatement(
         },
         {
           ...execute,
-          fallback: fallbackOf(reviewLane),
+          fallback: fallbackLane(reviewLane),
           directory: reviewAttempt.directory,
           recoverOnly: !!previousReview || unsendable,
           ...(reviewer.mode === 'api_key' && {
@@ -4288,7 +4283,7 @@ async function prepareStatement(
           return judge.remaining;
         },
         !!options.blindStops,
-        fallbackOf(reviewLane)
+        fallbackLane(reviewLane)
       );
       ({ backTranslation } = translated);
       blindCause = restatementIssue ? null : translated.cause;

@@ -24,7 +24,7 @@ import { repairRequest } from '../src/launch/repair.ts';
 import { checkRoute, checkRoutes, uncheckedRoutes } from '../src/launch/route-check.ts';
 import { explainedValue, submissionIssues } from '../src/launch/submit.ts';
 import { menuSignificance } from '../src/launch/target-source.ts';
-import { withSpendMinimum } from '../src/launch/verification-delivery.ts';
+import { withSpendMinimum } from '../src/launch/verification-fallback.ts';
 import { launchInstructions, launchProfile, launchTask } from './helpers/launch-native.mts';
 
 const ids = ['low#1', 'high#1', 'high#2', 'mid#1'];

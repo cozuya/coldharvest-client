@@ -8,25 +8,33 @@ import { test, type TestContext } from 'node:test';
 import {
   canonicalTransportJson,
   commandAllowanceNativeComputationLimits,
+  researchOperations,
   turnAllowanceFor,
+  verificationCheckSchema,
   verificationLanesSchema,
+  verificationReceipts,
+  verificationResultSchema,
   verificationTypeDigest,
   type VerificationLane,
+  type VerifyRefusalDetail,
 } from '@coldharvest/contracts/go-v2';
 import { fixtureId, fixtureTime, profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import { EXIT } from '../src/exit-codes.ts';
 import { backTranslationLanes } from '../src/launch/verification-backtranslation.ts';
-import { billedReceipts, withSpendMinimum } from '../src/launch/verification-delivery.ts';
+import {
+  deliverVerificationResult,
+  retainedVerificationDelivery,
+  stageVerificationDelivery,
+} from '../src/launch/verification-delivery.ts';
 import {
   borrowedRefusals,
   fallbackLane,
   recordedFinish,
   refusalDetails,
-  refusalFallbackModel,
   refusedSpend,
   type RefusedStep,
-  withRefusedBy,
   withoutRefusals,
+  withSpendMinimum,
 } from '../src/launch/verification-fallback.ts';
 import {
   proofRoundDirectory,
@@ -59,7 +67,8 @@ const toolchainEvidence = {
   manifestSha256: 'e'.repeat(64),
 };
 
-function lanesFor(mode: Mode = 'subscription') {
+/** A policy's lanes for a check on Opus 5.6, each naming Fable 5.2 as its fallback, or naming none. */
+function lanesFor(mode: Mode = 'subscription', fallback = true) {
   const roles = {
     estimate: 'solve_preparation',
     statement: 'solve_preparation',
@@ -102,6 +111,7 @@ function lanesFor(mode: Mode = 'subscription') {
                 : null,
           },
           instructions: 'Verify this synthetic research claim.',
+          ...(fallback && { refusalFallback: { modelId: fable } }),
         },
       ];
     })
@@ -124,8 +134,10 @@ const refusedLastLedger = {
   failedAttemptCalls: noCalls,
 };
 
-/** Puts a lane on an OpenAI model, through Codex on either route. */
-function onCodex({ profile }: Pick<VerificationLane, 'profile'>, mode: Mode) {
+/** Puts a lane on an OpenAI model, through Codex on either route. Such a lane names no fallback. */
+function onCodex(lane: Pick<VerificationLane, 'profile' | 'refusalFallback'>, mode: Mode) {
+  const { profile } = lane;
+  delete lane.refusalFallback;
   Object.assign(profile.model, { provider: 'openai', mode, modelId: sol, effort: 'high' });
   if (mode === 'api_key')
     Object.assign(profile, {
@@ -219,7 +231,9 @@ function scripted(script: Call[]) {
           },
           call.ledger as Record<string, unknown> | undefined
         );
-      const { modelId, effort } = request.task.model;
+      const { provider, modelId, effort } = request.task.model;
+      // Claude Code's capture keeps the project's files under its scratch root.
+      const root = provider === 'anthropic' ? 'scratch/' : '';
       const failure = call.refused ? 'refusal' : (call.failure ?? null);
       call.then?.();
       const answered = call.refused === 'answered';
@@ -245,7 +259,7 @@ function scripted(script: Call[]) {
         ...(call.files && {
           computation: await writeCapture(
             directory,
-            Object.entries(call.files).map(([name, text]) => ({ path: name, bytes: Buffer.from(text) }))
+            Object.entries(call.files).map(([name, text]) => ({ path: root + name, bytes: Buffer.from(text) }))
           ),
         }),
         ...(call.refused && {
@@ -368,7 +382,7 @@ async function step(
     backtranslate: { phase: 'backtranslate', elaboratedType: 'True', typeSha256, definitions: [] },
     backjudge: { phase: 'backjudge', context, statement, translation: 'Synthetic back-translation.' },
   } as const;
-  const lanes = lanesFor(mode);
+  const lanes = lanesFor(mode, fallback);
   const { translate, judge } = backTranslationLanes(lanes.review);
   const lane = structuredClone(
     {
@@ -382,13 +396,14 @@ async function step(
   if (codex) onCodex(lane, mode);
   const { executor, models, requests } = scripted(script);
   const lines: string[] = [];
+  const declines = fallbackLane(lane);
   const again = (signal: AbortSignal = t.signal, recoverOnly = false) =>
     runVerificationPhase(inputs[phase] as never, lane, phase === 'review' ? { typeRepresentation: 'True' } : {}, {
       directory,
       evidenceDirectory: directory,
       executor,
       recoverOnly,
-      ...(fallback && { fallback: fallbackLane(lane, () => fable) }),
+      ...(declines && { fallback: declines }),
       ...(repair && {
         statementCheck: {
           sources: [],
@@ -642,32 +657,26 @@ test('#193: usage a refused session never reported holds up an API key’s step 
   assert.equal(held.refused[0]!.continuedBy, null);
 });
 
-test('go-v2.74: a lane’s fallback is the same lane with only its model replaced; anything else names none', () => {
-  const { review } = lanesFor();
-  // The vendored contract's lanes name none, so a check started under it has no fallback.
-  assert.equal(refusalFallbackModel(review), null);
-  assert.equal(fallbackLane(review), undefined);
-  const named = (refusalFallback: unknown) => ({ ...review, refusalFallback }) as VerificationLane;
-  const lane = fallbackLane(named({ modelId: fable }))!;
-  assert.equal(lane.profile.model.modelId, fable);
-  assert.deepEqual(
-    { ...lane, profile: { ...lane.profile, model: { ...lane.profile.model, modelId: opus } } },
-    named({ modelId: fable })
-  );
-  for (const other of [undefined, null, {}, { modelId: null }, { modelId: '' }, 'claude-fable-5-2'])
-    assert.equal(fallbackLane(named(other)), undefined, JSON.stringify(other));
-  // The step's own model is no fallback for it.
-  assert.equal(fallbackLane(named({ modelId: opus })), undefined);
+test('go-v2.74: a lane’s fallback is the same lane with only its model replaced, and names none itself', () => {
+  assert.equal(fallbackLane(lanesFor('subscription', false).review), undefined);
+  const { estimate, statement, review, proof } = lanesFor();
   // The back-translation and its judge are the review's lane, so they share its fallback.
-  for (const blind of Object.values(backTranslationLanes(named({ modelId: fable }))))
-    assert.equal(fallbackLane(blind)?.profile.model.modelId, fable);
+  for (const lane of [estimate, statement, review, proof, ...Object.values(backTranslationLanes(review))]) {
+    const { refusalFallback, ...same } = lane;
+    assert.deepEqual(refusalFallback, { modelId: fable });
+    const { profile } = same;
+    assert.deepEqual(fallbackLane(lane), {
+      ...same,
+      profile: { ...profile, model: { ...profile.model, modelId: fable } },
+    });
+  }
 });
 
-const route = (modelId: string) => ({
+const route = (modelId: string, effort: 'low' | 'max' = 'max') => ({
   provider: 'anthropic' as const,
   mode: 'subscription' as const,
   modelId,
-  effort: 'max' as const,
+  effort,
 });
 const receipt = (id: number, spendMicrousd: number | null = 100, modelId = opus) => ({
   executionId: fixtureId(id),
@@ -689,35 +698,171 @@ const declinedCall = (
     providerRequestIds: ['req_' + id],
     providerExplanation: explanation,
   },
-  receipt: { ...receipt(id, spendMicrousd), ...extra },
+  receipt: { ...receipt(id, spendMicrousd), route: route(opus, phase === 'estimate' ? 'low' : 'max'), ...extra },
   continuedBy: continuedBy === null ? null : fixtureId(continuedBy),
 });
-const typeSha256 = 'b'.repeat(64);
-/** A labelled check of one proof round; every receipt used 100. */
-const checkResult = () => ({
-  estimate: { ...receipt(11), output: null },
-  statementExecution: receipt(12),
-  review: { ...receipt(13), typeSha256, verdict: 'matches' as const, note: 'Matches.' },
-  backTranslation: {
-    typeSha256,
-    translation: { ...receipt(14), statement: 'Synthetic.' },
-    judge: { ...receipt(15), verdict: 'faithful' as const, reason: 'Synthetic.' },
-  },
-  fidelity: undefined,
-  retriedExecutions: undefined,
-  proofExecutions: [receipt(16)],
-  spendMicrousd: 600 as number | null,
-});
-type Mapped = Omit<ReturnType<typeof checkResult>, 'fidelity' | 'retriedExecutions'> & { spendMinimum?: true };
-const mapped = (result: object, steps: RefusedStep[]) =>
-  withRefusedBy(
-    withSpendMinimum(result as never) as never,
-    steps,
-    billedReceipts(result as never)
-  ) as unknown as Mapped & Record<string, any>;
-const carried = (value: unknown) => (value as { refusedBy?: Record<string, unknown> } | null | undefined)?.refusedBy;
 
-test('go-v2.74: each declined call goes on the receipt of the call that did its step, and into the total', () => {
+const trueSha256 = await verificationTypeDigest('True');
+const statementSource = 'module\npublic theorem exactClaim : True := by sorry\n';
+const statementEvidence = {
+  declaration: 'exactClaim',
+  relativePath: 'Main.lean',
+  elaboratedType: 'True',
+  typeSha256: trueSha256,
+  source: {
+    id: fixtureId(7),
+    sha256: verificationSha256(statementSource),
+    byteLength: Buffer.byteLength(statementSource),
+  },
+  origin: { kind: 'written' as const },
+};
+const { kind: _review, catalogClaim: _none, ...matching } = answers.verify_review as Record<string, unknown>;
+const { kind: _judge, ...faithful } = answers.verify_backjudge as Record<string, unknown>;
+const translationOf = (translation: object, judge: object | null) => ({
+  typeSha256: trueSha256,
+  translation: { ...translation, statement: 'Synthetic.' },
+  judge: judge && { ...judge, ...faithful },
+});
+/** A labelled check of one proof round, as `verify` saves it; every receipt used 100, and `ran` ran on the fallback. */
+const checkResult = (...ran: number[]) => {
+  const own = (id: number) => receipt(id, 100, ran.includes(id) ? fable : opus);
+  return {
+    status: 'incomplete' as const,
+    cause: 'Synthetic.',
+    formalizer: route(opus),
+    estimate: {
+      ...own(11),
+      route: route(ran.includes(11) ? fable : opus, 'low'),
+      output: answers.verify_estimate,
+    },
+    statement: statementEvidence,
+    statementExecution: own(12),
+    review: { ...own(13), typeSha256: trueSha256, ...matching },
+    backTranslation: translationOf(own(14), own(15)),
+    fidelity: { label: 'matches' as const, unread: [], redraft: null },
+    toolchain: null,
+    checker: null,
+    proofExecutions: [own(16)],
+    capMicrousd: 50_000_000,
+    spendMicrousd: 600 as number | null,
+    elapsedMs: 60,
+  };
+};
+const reviewOnly = (result: object) => {
+  const { fidelity: _label, backTranslation: _blind, ...rest } = result as ReturnType<typeof checkResult>;
+  const unread = { verdict: null, note: null, targetVerdict: null, targetNote: null, checklist: null };
+  return { ...rest, review: { ...rest.review, ...unread }, proofExecutions: [], spendMicrousd: 300 };
+};
+
+type Sent = Record<string, any>;
+const keyless = ({ protocol: _protocol, idempotencyKey: _key, ...body }: Sent): Sent => body;
+/**
+ * What the service is sent for a saved delivery, by the code that sends it: the statement's checkpoint (null when it
+ * does not stand) and the finish, each as the vendored contract parses it, with the finish's private half apart, and
+ * the published files' paths. The record it answers with is what the contract's check is.
+ */
+async function send(t: TestContext, directory: string, pending: unknown, lanes = lanesFor()) {
+  const bodies = new Map<string, string>();
+  let stored = Buffer.alloc(0);
+  let manifest: string[] = [];
+  let artifacts = 0;
+  const service = {
+    async call(name: 'finishVerificationCheck', _params: unknown, body: unknown) {
+      const sent = (await researchOperations[name].body.parseAsync(body)) as Sent;
+      if (/Artifact$/u.test(name)) {
+        const { sha256, byteLength } = sent;
+        return {
+          artifact: { id: fixtureId(200 + (/^register/u.test(name) ? ++artifacts : artifacts)), sha256, byteLength },
+        };
+      }
+      bodies.set(name, JSON.stringify(sent));
+      if (name !== 'finishVerificationCheck') return {};
+      // The service's record: everything but the private half.
+      const { refusalDetails: _private, ...result } = keyless(sent);
+      stored = Buffer.from(
+        JSON.stringify({
+          ...result,
+          id: fixtureId(9),
+          checkedAt: fixtureTime,
+          attemptId: fixtureId(2),
+          targetId: fixtureId(3),
+          targetVersionId: fixtureId(4),
+          resultRevisionId: fixtureId(5),
+          contributorId: fixtureId(8),
+          attestation: 'client-attested',
+        })
+      );
+      return { check: { id: fixtureId(199), sha256: verificationSha256(stored), byteLength: stored.byteLength } };
+    },
+    async putVerificationChunk({ body }: { body: Buffer }) {
+      const text = body.toString('utf8');
+      if (text.startsWith('{"files":')) manifest = JSON.parse(text).files.map((file: Sent) => file['relativePath']);
+      assert.ok(!text.includes('req_') && !text.includes(explanation), text);
+    },
+    getContent: async () => stored,
+  };
+  const code = await deliverVerificationResult(
+    directory,
+    {
+      id: fixtureId(9),
+      idempotencyKey: fixtureId(1),
+      replayed: false,
+      context: statementEvidence.source,
+      lanes,
+    } as never,
+    { idempotencyKey: fixtureId(1), attemptId: fixtureId(2), resultRevisionId: fixtureId(5) } as never,
+    pending as never,
+    path.join(directory, 'lean'),
+    {
+      service: service as never,
+      receipt: 'a'.repeat(43),
+      signal: t.signal,
+      ui: { line: async () => {}, exact: async () => {}, path: async () => {} } as never,
+      index: { file: path.join(directory, 'index'), upsert: async () => null } as never,
+      localPaths: async () => new Map(),
+      retainedOnly: true,
+    }
+  );
+  assert.equal(code, EXIT.ok);
+  const parsed = (name: string) => (bodies.has(name) ? keyless(JSON.parse(bodies.get(name)!)) : null);
+  const { refusalDetails: details, ...finish } = parsed('finishVerificationCheck')!;
+  const checkpoint = parsed('checkpointVerificationStatement');
+  return { finish, details: details as VerifyRefusalDetail[] | undefined, checkpoint, manifest, bodies };
+}
+
+/** Saves `result` as a check with these declined calls, its phase files but `missing` on this machine, and sends it. */
+async function delivered(
+  t: TestContext,
+  result: object,
+  steps?: RefusedStep[],
+  { missing = [], lanes }: { missing?: number[]; lanes?: ReturnType<typeof lanesFor> } = {}
+) {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-delivery-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const { receipts } = verificationReceipts(result as never);
+  for (const { executionId, route, spendMicrousd } of [...receipts, ...(steps ?? []).map((step) => step.receipt)]) {
+    if (missing.some((id) => fixtureId(id) === executionId)) continue;
+    const key = verificationSha256(canonicalTransportJson({ route, spendMicrousd }));
+    await fs.writeFile(path.join(directory, `phase-${executionId}-${key}.json`), '{}', { mode: 0o600 });
+  }
+  const bytes = Buffer.from(statementSource);
+  const pending = await stageVerificationDelivery(
+    directory,
+    { ...result, ...(steps && { refusedSteps: steps }) } as never,
+    [{ relativePath: 'evidence/statement.lean', bytes, sha256: verificationSha256(bytes) }]
+  );
+  assert.deepEqual(await retainedVerificationDelivery(directory), pending);
+  return send(t, directory, pending, lanes);
+}
+const carried = (value: unknown) => (value as { refusedBy?: Record<string, unknown> } | null | undefined)?.refusedBy;
+const phaseFile = (id: number) => 'evidence/phase-' + fixtureId(id) + '.json';
+/** A result as its finish holds it: published, with the statement's source and the manifest under their own IDs. */
+const asSent = ({ statement, manifest: _manifest, ...rest }: Sent) => ({
+  ...rest,
+  statement: { ...statement, source: { ...statement.source, id: null } },
+});
+
+test('go-v2.74: each declined call goes on the receipt of the call that did its step, and into the total', async (t) => {
   const steps = [
     declinedCall('estimate', 21, 11),
     declinedCall('statement', 22, 12),
@@ -726,97 +871,150 @@ test('go-v2.74: each declined call goes on the receipt of the call that did its 
     declinedCall('backjudge', 25, 15),
     declinedCall('proof', 26, 16),
   ];
-  const sent = mapped(checkResult(), steps);
-  const all = [
-    sent.estimate,
-    sent.statementExecution,
-    sent.review,
-    sent.backTranslation.translation,
-    sent.backTranslation.judge,
-    sent.proofExecutions[0],
+  const result = checkResult(11, 12, 13, 14, 15, 16);
+  // One of the declined calls' phase files is not on this machine.
+  const { finish, checkpoint, details, manifest, bodies } = await delivered(t, result, steps, { missing: [24] });
+  const receipts = (sent: Sent) => [
+    sent['estimate'],
+    sent['statementExecution'],
+    sent['review'],
+    sent['backTranslation'].translation,
+    sent['backTranslation'].judge,
   ];
+  const expected = steps.map(({ receipt }) => ({ ...receipt, category: 'cryptanalysis', beforeOutput: true }));
+  assert.deepEqual([...receipts(finish), finish['proofExecutions'][0]].map(carried), expected);
+  assert.deepEqual(receipts(checkpoint!).map(carried), expected.slice(0, 5));
+  assert.equal(finish['spendMicrousd'], 600 + 6 * 40);
+  assert.equal(finish['spendMinimum'], undefined);
   assert.deepEqual(
-    all.map(carried),
-    [21, 22, 23, 24, 25, 26].map((id) => ({ ...receipt(id, 40), category: 'cryptanalysis', beforeOutput: true }))
+    details,
+    [21, 22, 23, 24, 25, 26].map((id) => ({
+      executionId: fixtureId(id),
+      providerRequestIds: ['req_' + id],
+      providerExplanation: explanation,
+    }))
   );
-  assert.equal(sent.spendMicrousd, 600 + 6 * 40);
-  assert.equal(sent.spendMinimum, undefined);
-  assert.ok(!JSON.stringify(sent).includes('req_') && !JSON.stringify(sent).includes(explanation));
+  // Only the finish's private half says what the provider did.
+  assert.ok(!bodies.get('checkpointVerificationStatement')!.includes('req_'));
+  assert.ok(!JSON.stringify(finish).includes('req_') && !JSON.stringify(finish).includes(explanation));
+  // The declined calls' files are published after the check's own; the missing one is no error.
+  assert.deepEqual(
+    manifest.filter((name) => name.includes('/phase-')),
+    [11, 12, 13, 14, 15, 16, 21, 22, 23, 25, 26].map(phaseFile)
+  );
   // The check's own receipts are otherwise as they were.
-  assert.deepEqual(withoutRefusals({ ...sent, spendMicrousd: 600 }), checkResult());
-  // Nothing declined, or an unknown call: the result is the one the service has always had.
-  assert.deepEqual(mapped(checkResult(), []), checkResult());
+  assert.deepEqual(asSent(withoutRefusals({ ...finish, spendMicrousd: 600 } as Sent)), asSent(result));
+  // Nothing declined: the result is the one the service has always had.
+  const plain = await delivered(t, checkResult(), []);
+  assert.deepEqual([asSent(plain.finish), plain.details], [asSent(checkResult()), undefined]);
 });
 
-test('go-v2.74: a refused call’s unreported spend counts as 0 and makes the total a minimum, never unknown', () => {
-  const unreported = mapped(checkResult(), [declinedCall('review', 23, 13, null), declinedCall('proof', 26, 16)]);
-  assert.equal(carried(unreported.review)?.spendMicrousd, null);
-  assert.equal(unreported.spendMicrousd, 640);
-  assert.equal(unreported.spendMinimum, true);
-  // A measured minimum does the same.
-  const least = mapped(checkResult(), [declinedCall('review', 23, 13, 40, { spendMinimum: true })]);
-  assert.deepEqual([least.spendMicrousd, least.spendMinimum], [640, true]);
-  assert.equal(carried(least.review)?.spendMinimum, true);
-  // A step's own unreported spend still leaves the total unknown, and an unknown total is no minimum.
-  const unknown = mapped({ ...checkResult(), statementExecution: receipt(12, null), spendMicrousd: null }, [
+test('go-v2.74: a refused call’s unreported spend counts as 0 and makes the total a minimum, never unknown', async (t) => {
+  const { finish: unreported, checkpoint } = await delivered(t, checkResult(13, 16), [
     declinedCall('review', 23, 13, null),
+    declinedCall('proof', 26, 16),
   ]);
-  assert.deepEqual([unknown.spendMicrousd, unknown.spendMinimum], [null, undefined]);
-  // An elapsed time that was not measured is left out rather than sent as null.
-  const untimed = mapped(checkResult(), [declinedCall('review', 23, 13, 40, { elapsedMs: null })]);
-  assert.ok(!('elapsedMs' in carried(untimed.review)!));
+  assert.equal(carried(unreported['review'])?.spendMicrousd, null);
+  assert.equal(carried(checkpoint!['review'])?.spendMicrousd, null);
+  assert.deepEqual([unreported['spendMicrousd'], unreported['spendMinimum']], [640, true]);
+  // A measured minimum does the same.
+  const { finish: least } = await delivered(t, checkResult(13), [
+    declinedCall('review', 23, 13, 40, { spendMinimum: true }),
+  ]);
+  assert.deepEqual([least['spendMicrousd'], least['spendMinimum']], [640, true]);
+  assert.equal(carried(least['review'])?.spendMinimum, true);
+  // A step's own unreported spend still leaves the total unknown, and an unknown total is no minimum.
+  const { finish: unknown } = await delivered(
+    t,
+    { ...checkResult(13), statementExecution: receipt(12, null), spendMicrousd: null },
+    [declinedCall('review', 23, 13, null)]
+  );
+  assert.deepEqual([unknown['spendMicrousd'], unknown['spendMinimum']], [null, undefined]);
+  // An elapsed time that was not measured is recorded as not measured.
+  const { finish: untimed } = await delivered(t, checkResult(13), [
+    declinedCall('review', 23, 13, 40, { elapsedMs: null }),
+  ]);
+  assert.equal(carried(untimed['review'])?.elapsedMs, null);
 });
 
-test('go-v2.74: a retried or superseded fallback call carries its step’s refusal, and the final receipt none', () => {
-  // The fallback's first call was rate limited; its retry gave the review.
-  const retried = mapped(
+test('go-v2.74: a retried or superseded fallback call carries its step’s refusal, and the final receipt none', async (t) => {
+  // The fallback's first call was rate limited; its retry gave the step's answer. The draft's is checked by the contract.
+  for (const [phase, final, field] of [
+    ['review', 13, 'review'],
+    ['statement', 12, 'statementExecution'],
+  ] as const) {
+    const { finish, checkpoint, manifest } = await delivered(
+      t,
+      {
+        ...checkResult(final),
+        retriedExecutions: [{ phase, failure: 'rate_limited', receipt: receipt(17, 100, fable) }],
+        spendMicrousd: 700,
+      },
+      [declinedCall(phase, 23, 17)]
+    );
+    for (const sent of [finish, checkpoint!]) {
+      assert.equal(carried(sent[field]), undefined, phase);
+      assert.equal(carried(sent['retriedExecutions'][0].receipt)?.executionId, fixtureId(23), phase);
+    }
+    assert.equal(finish['spendMicrousd'], 740, phase);
+    assert.ok(manifest.includes(phaseFile(17)) && manifest.includes(phaseFile(23)), phase);
+  }
+  // The fallback's draft was replaced by a redraft: its receipt is the superseded draft's, and is billed with it.
+  const different = { verdict: 'different', reason: 'Synthetic difference.' };
+  const { finish: redrafted, details } = await delivered(
+    t,
     {
-      ...checkResult(),
-      retriedExecutions: [{ phase: 'review', failure: 'rate_limited', receipt: receipt(17, 100, fable) }],
-      spendMicrousd: 700,
-    },
-    [declinedCall('review', 23, 17)]
-  );
-  assert.equal(carried(retried.review), undefined);
-  assert.equal(carried(retried['retriedExecutions'][0].receipt)?.executionId, fixtureId(23));
-  assert.equal(retried.spendMicrousd, 740);
-  // The fallback's draft was replaced by a redraft: its receipt is the superseded draft's.
-  const redrafted = mapped(
-    {
-      ...checkResult(),
+      ...checkResult(12),
       fidelity: {
         label: 'matches',
         unread: [],
         redraft: {
+          reason: 'Synthetic redraft.',
+          statement: statementEvidence,
           statementExecution: receipt(31, 100, fable),
-          review: { ...receipt(32), typeSha256, verdict: 'different', note: 'Differs.' },
+          review: {
+            ...receipt(32),
+            typeSha256: trueSha256,
+            ...matching,
+            verdict: 'differs',
+            targetVerdict: 'different',
+          },
           backTranslation: {
-            typeSha256,
-            translation: { ...receipt(33), statement: 'Synthetic.' },
-            judge: { ...receipt(34), verdict: 'different', reason: 'Synthetic.' },
+            ...translationOf(receipt(33), null),
+            judge: { ...receipt(34, 100, fable), ...different },
           },
         },
       },
+      spendMicrousd: 1000,
     },
-    [declinedCall('statement', 22, 31), declinedCall('backjudge', 25, 34)]
+    [declinedCall('statement', 22, 31), declinedCall('backjudge', 25, 34, null)]
   );
-  assert.equal(carried(redrafted.statementExecution), undefined);
-  assert.equal(carried(redrafted['fidelity'].redraft.statementExecution)?.executionId, fixtureId(22));
-  assert.equal(carried(redrafted['fidelity'].redraft.backTranslation.judge)?.executionId, fixtureId(25));
+  const { redraft } = redrafted['fidelity'];
+  assert.equal(carried(redrafted['statementExecution']), undefined);
+  assert.equal(carried(redraft.statementExecution)?.executionId, fixtureId(22));
+  assert.equal(carried(redraft.backTranslation.judge)?.executionId, fixtureId(25));
+  assert.deepEqual([redrafted['spendMicrousd'], redrafted['spendMinimum']], [1040, true]);
+  assert.deepEqual(
+    details?.map(({ executionId }) => executionId),
+    [22, 25].map(fixtureId)
+  );
   // A draft replaced within its session (the display limit) is one execution, so its receipt carries the refusal once.
-  const repaired = mapped(checkResult(), [declinedCall('statement', 22, 12)]);
-  assert.equal(carried(repaired.statementExecution)?.executionId, fixtureId(22));
-  assert.equal(repaired.spendMicrousd, 640);
+  const { finish: repaired } = await delivered(t, checkResult(12), [declinedCall('statement', 22, 12)]);
+  assert.equal(carried(repaired['statementExecution'])?.executionId, fixtureId(22));
+  assert.equal(repaired['spendMicrousd'], 640);
 });
 
-test('go-v2.74: the finish names each fresh refused call once, privately, and says why only for a step’s own receipt', () => {
+test('go-v2.74: the finish names each refused call of this check once, privately, and says why only for a step’s own receipt', async (t) => {
   // Both models declined the review: the first is carried by the second, which is the review's own receipt.
-  const steps = [declinedCall('review', 23, 13), { ...declinedCall('review', 13, null), receipt: receipt(13) }];
-  const sent = mapped(checkResult(), steps);
-  assert.equal(carried(sent.review)?.executionId, fixtureId(23));
-  assert.equal(sent.spendMicrousd, 640);
-  const { refusalDetails: details } = refusalDetails(sent as never, steps);
-  assert.deepEqual(details, [
+  const steps = [
+    declinedCall('review', 23, 13),
+    { ...declinedCall('review', 13, null), receipt: receipt(13, 100, fable) },
+  ];
+  const sent = await delivered(t, reviewOnly(checkResult(13)), steps);
+  assert.equal(carried(sent.finish['review'])?.executionId, fixtureId(23));
+  assert.equal(sent.finish['spendMicrousd'], 340);
+  assert.equal(sent.checkpoint, null);
+  assert.deepEqual(sent.details, [
     { executionId: fixtureId(23), providerRequestIds: ['req_23'], providerExplanation: explanation },
     {
       executionId: fixtureId(13),
@@ -826,65 +1024,109 @@ test('go-v2.74: the finish names each fresh refused call once, privately, and sa
       beforeOutput: true,
     },
   ]);
+  // Its phase file is published once, though it is a declined call and the review's own.
+  assert.deepEqual(
+    sent.manifest.filter((name) => name.includes('/phase-')),
+    [11, 12, 13, 23].map(phaseFile)
+  );
   // Stopped between the refusal and the fallback: the declined call is its step's own receipt, and its cost is counted
   // once, as that receipt's.
-  const stopped = mapped(checkResult(), [declinedCall('proof', 16, null, 100)]);
-  assert.deepEqual(stopped, checkResult());
+  const own = declinedCall('proof', 16, null, 100);
+  const stopped = await delivered(t, checkResult(), [own]);
+  assert.deepEqual(asSent(stopped.finish), asSent(checkResult()));
   assert.deepEqual(
-    refusalDetails(stopped as never, [declinedCall('proof', 16, null, 100)]).refusalDetails?.map(
-      ({ executionId, category }) => [executionId, category]
-    ),
+    stopped.details?.map(({ executionId, category }) => [executionId, category]),
     [[fixtureId(16), 'cryptanalysis']]
   );
-  // An unsaid category is said to be unsaid; a refusal without a request ID, or of a call this check does not hold, is
-  // not named.
-  const quiet = declinedCall('proof', 16, null);
-  assert.equal(
-    refusalDetails(checkResult() as never, [{ ...quiet, refusal: { ...quiet.refusal, category: null } }])
-      .refusalDetails?.[0]?.category,
-    null
-  );
-  const { providerRequestIds: _ids, ...unnamed } = quiet.refusal;
-  assert.deepEqual(refusalDetails(checkResult() as never, [{ ...quiet, refusal: unnamed }]), {});
-  assert.deepEqual(refusalDetails(checkResult() as never, [declinedCall('proof', 90, 91)]), {});
+  // A provider that gave no request ID, explanation or category: a step's own receipt still says so, and a call another
+  // receipt carries has nothing left to say.
+  const quiet = { category: null, beforeOutput: false };
+  assert.deepEqual((await delivered(t, checkResult(), [{ ...own, refusal: quiet }])).details, [
+    { executionId: fixtureId(16), category: null, beforeOutput: false },
+  ]);
+  const review = declinedCall('review', 23, 13);
+  const unsaid = await delivered(t, checkResult(13), [{ ...review, refusal: quiet }]);
+  assert.equal(unsaid.details, undefined);
+  assert.deepEqual(carried(unsaid.finish['review']), { ...review.receipt, ...quiet });
+  const explained = { ...quiet, providerExplanation: explanation };
+  assert.deepEqual((await delivered(t, checkResult(13), [{ ...review, refusal: explained }])).details, [
+    { executionId: fixtureId(23), providerExplanation: explanation },
+  ]);
+  // A call this check does not hold is not named, and its file is not published.
+  const other = await delivered(t, checkResult(), [declinedCall('proof', 90, 91)]);
+  assert.equal(other.details, undefined);
+  assert.ok(!other.manifest.includes(phaseFile(90)));
   assert.deepEqual(refusalDetails(checkResult() as never, undefined), {});
   // The public record is compared without them.
-  assert.deepEqual(recordedFinish({ ...checkResult(), refusalDetails: details }), checkResult());
+  assert.deepEqual(recordedFinish({ ...checkResult(), refusalDetails: sent.details }), checkResult());
 });
 
-test('go-v2.74: a reused approval’s receipts keep their refusals, unbilled, and their details are not sent again', () => {
-  const earlier = borrowedRefusals([declinedCall('statement', 22, 12, null), declinedCall('review', 23, 13)]);
-  const steps = [...earlier, declinedCall('proof', 26, 16)];
-  const reused = { ...checkResult(), reusedApprovalFrom: fixtureId(50), spendMicrousd: 100 };
-  const sent = mapped(reused, steps);
-  assert.equal(carried(sent.statementExecution)?.executionId, fixtureId(22));
-  assert.equal(carried(sent.review)?.executionId, fixtureId(23));
+test('go-v2.74: a reused approval’s receipts keep their refusals, unbilled, and their details are not sent again', async (t) => {
+  const approval = [declinedCall('statement', 22, 12, null), declinedCall('review', 23, 13)];
+  const { finish: recorded } = await delivered(t, checkResult(12, 13), approval);
+  // Neither does the judge's own refusal, which the earlier check's label counted as no verdict.
+  const unjudged = { ...declinedCall('backjudge', 15, null), receipt: receipt(15) };
+  const steps = [...borrowedRefusals([...approval, unjudged]), declinedCall('proof', 26, 16)];
+  const reused = {
+    ...checkResult(12, 13, 16),
+    estimate: null,
+    reusedApprovalFrom: fixtureId(50),
+    spendMicrousd: 100,
+  };
+  const { finish, checkpoint, details } = await delivered(t, reused, steps);
   // Only the proof is this check's: the borrowed unreported amount does not make its total a minimum.
-  assert.deepEqual([sent.spendMicrousd, sent.spendMinimum], [140, undefined]);
-  assert.deepEqual(
-    refusalDetails(sent as never, steps).refusalDetails?.map(({ executionId }) => executionId),
-    [fixtureId(26)]
-  );
+  assert.deepEqual([finish['spendMicrousd'], finish['spendMinimum']], [140, undefined]);
+  assert.deepEqual(details, [
+    { executionId: fixtureId(26), providerRequestIds: ['req_26'], providerExplanation: explanation },
+  ]);
   // The borrowed receipts are the ones the earlier check recorded.
-  const recorded = mapped(checkResult(), [declinedCall('statement', 22, 12, null), declinedCall('review', 23, 13)]);
-  assert.deepEqual(sent.review, recorded.review);
-  assert.deepEqual(sent.statementExecution, recorded.statementExecution);
-  // A re-review holds the earlier check's receipts as the service gave them, and bills its own calls only.
-  const rereviewed = mapped(
-    {
-      ...recorded,
-      review: { ...receipt(41, 100, fable), typeSha256, verdict: 'matches', note: 'Matches.' },
-      rereviewedFrom: fixtureId(50),
-      inheritedProof: true,
-      spendMinimum: undefined,
-      spendMicrousd: 300,
-    },
-    [declinedCall('review', 42, 41)]
-  );
-  assert.equal(carried(rereviewed.statementExecution)?.executionId, fixtureId(22));
-  assert.equal(carried(rereviewed.review)?.executionId, fixtureId(42));
-  assert.deepEqual([rereviewed.spendMicrousd, rereviewed.spendMinimum], [340, undefined]);
+  for (const field of ['review', 'statementExecution', 'backTranslation'])
+    for (const sent of [finish, checkpoint!]) assert.deepEqual(sent[field], recorded[field], field);
   assert.equal(refusedSpend(steps), 80);
+});
+
+test('go-v2.74: a check saved before it, and a delivery 0.1.27 saved, read and deliver byte for byte as they did', async (t) => {
+  const result = checkResult();
+  // A minimum, a retried call and the label: every shape 0.1.27 could save without a declined call.
+  const saved = {
+    ...result,
+    review: { ...result.review, spendMinimum: true as const },
+    retriedExecutions: [{ phase: 'statement', failure: 'transport', receipt: receipt(17) }],
+    spendMicrousd: 700,
+  };
+  const lanes = lanesFor('subscription', false);
+  const { bodies, manifest, finish } = await delivered(t, saved, undefined, { lanes });
+  assert.equal(finish['spendMinimum'], true);
+  assert.deepEqual(
+    manifest.filter((name) => name.includes('/phase-')),
+    [11, 12, 13, 14, 15, 17, 16].map(phaseFile)
+  );
+  // The digests of what 0.1.27 (72fb0ab, with the go-v2.73 contract) sent for this delivery, its manifest's ID apart.
+  assert.deepEqual(
+    [...bodies].map(([name, body]) => [
+      name,
+      verificationSha256(body.replace(/"manifest":\{[^}]*\}/u, '"manifest":null')),
+    ]),
+    [
+      ['checkpointVerificationStatement', 'dcca07bb386eeab7873856b12f49d4b3bdc0eca9cb40020a67b0e654314f813c'],
+      ['finishVerificationCheck', '95f0fb15b61624c00555aeb544d997a3c0ad8661d7f755655b345246d551e12f'],
+    ]
+  );
+  // The record of such a check: nothing is added to it, and it is compared with its saved approval as before.
+  const check = {
+    ...finish,
+    id: fixtureId(9),
+    checkedAt: fixtureTime,
+    attemptId: fixtureId(2),
+    targetId: fixtureId(3),
+    targetVersionId: fixtureId(4),
+    resultRevisionId: fixtureId(5),
+    contributorId: fixtureId(8),
+    attestation: 'client-attested',
+  };
+  const read = await verificationCheckSchema.parseAsync(check);
+  assert.deepEqual(read, check);
+  assert.equal(JSON.stringify(withoutRefusals(read)), JSON.stringify(read));
 });
 
 const existingLead = {
@@ -907,7 +1149,7 @@ async function approved(
     cap?: number;
     /** Runs the judge's step in the check's directory and returns its receipt. */
     judge?: (directory: string) => Promise<ReturnType<typeof receipt>>;
-    /** The proof's lane is an OpenAI model's on this route, which names no fallback. */
+    /** The proof's lane is an OpenAI model's on this route. */
     codex?: Mode;
   } = {}
 ) {
@@ -922,6 +1164,7 @@ async function approved(
   const evidence = toolchainEvidence;
   const lanes = lanesFor();
   if (extra.codex) onCodex(lanes.proof, extra.codex);
+  const fallback = fallbackLane(lanes.proof);
   const { executor, models, requests, starts } = scripted(script);
   const lines: string[] = [];
   const { checklist, targetNote } = answers.verify_review as { checklist: object; targetNote: string };
@@ -941,7 +1184,7 @@ async function approved(
     statementExecution: null,
     estimate: null,
     review: {
-      ...receipt(13),
+      ...receipt(13, 100, extra.refusedSteps ? fable : opus),
       typeSha256: digest,
       verdict: 'matches' as const,
       note: 'Matches.',
@@ -978,7 +1221,7 @@ async function approved(
       leanPath: path.join(directory, 'lean'),
       startedAt: fixtureTime,
       lane: lanes.proof,
-      ...(!extra.codex && { fallback: fallbackLane(lanes.proof, () => fable) }),
+      ...(fallback && { fallback }),
       spendMinimumLabels: true,
       installation: { directory, bin: directory, packages: directory, evidence } as VerificationToolchain,
       executor,
@@ -1015,12 +1258,19 @@ test('#193: a proof Opus 5.6 declines goes on as the next round on the fallback,
     })
   );
   assert.deepEqual(inputs[1], inputs[0]);
-  // On the wire: the approval's refusal and the proof's, each on its step, and both in the total.
-  const { refusedSteps, ...rest } = pending;
-  const sent = withRefusedBy(withSpendMinimum(rest), refusedSteps, billedReceipts(rest));
-  assert.equal(carried(sent.review)?.executionId, fixtureId(23));
-  assert.equal(carried(sent.proofExecutions[0])?.category, 'cryptanalysis');
-  assert.equal(sent.spendMicrousd, 3 * 100 + 40 + 100 + 40);
+  // As it is sent: the approval's refusal and the proof's, each on its step, and both in the total.
+  const { finish, checkpoint, details, manifest } = await send(t, proof.directory, pending);
+  for (const sent of [finish, checkpoint!]) assert.equal(carried(sent['review'])?.executionId, fixtureId(23));
+  const declined = carried(finish['proofExecutions'][0])!;
+  assert.deepEqual([declined['category'], declined['beforeOutput']], ['cryptanalysis', false]);
+  assert.equal(finish['spendMicrousd'], 3 * 100 + 40 + 100 + 40);
+  assert.deepEqual(
+    details?.map(({ executionId }) => executionId),
+    [fixtureId(23), declined['executionId']]
+  );
+  // The declined round's phase file is published with the fallback's; the review's is not on this machine.
+  assert.ok(manifest.includes('evidence/phase-' + String(declined['executionId']) + '.json'), manifest.join(' '));
+  assert.ok(!manifest.includes(phaseFile(23)));
   // Publication finds the round's folder by its execution: the declined round's comes first.
   const [round] = pending.proofExecutions;
   assert.equal(
@@ -1045,6 +1295,54 @@ test('#193: a proof both models decline ends as a refusal; the second is the pro
       [opus, round!.executionId],
       [fable, null],
     ]
+  );
+  const { finish, details } = await send(t, proof.directory, result.pending);
+  assert.deepEqual(
+    details?.map(({ executionId, category }) => [executionId, category]),
+    [
+      [carried(finish['proofExecutions'][0])?.executionId, undefined],
+      [round!.executionId, null],
+    ]
+  );
+});
+
+test('go-v2.74: a proof’s rounds stay on the fallback from the first declined one on, which is the order the contract holds them to', async (t) => {
+  // Refused by the check's own source audit, which needs no Lean, so another round follows.
+  const round = (note: string) => {
+    const files = {
+      'Main.lean': 'module\npublic theorem exactClaim : True := by trivial\n',
+      'Verification.lean': `module\npublic import Main\n-- ${note}\npublic theorem restatement : True := by sorry\n`,
+    };
+    return { answer: { kind: 'formalize', summary: 'Synthetic proof.', files: Object.keys(files) }, files };
+  };
+  const proof = await approved(t, [
+    round('first'),
+    { refused: 'before', spend: null },
+    round('second'),
+    { failure: 'invalid_output' },
+  ]);
+  const result = await proof.run();
+  assert.ok('pending' in result, proof.lines.join('\n'));
+  assert.deepEqual(proof.models, [opus, opus, fable, fable], proof.lines.join('\n'));
+  const { finish } = await send(t, proof.directory, result.pending);
+  const rounds = finish['proofExecutions'] as Sent[];
+  assert.deepEqual(
+    rounds.map((sent) => [sent['route'].modelId, carried(sent)?.spendMicrousd]),
+    [
+      [opus, undefined],
+      [fable, null],
+      [fable, undefined],
+    ]
+  );
+  assert.deepEqual([finish['spendMicrousd'], finish['spendMinimum']], [6 * 100, true]);
+  // The same rounds with the refusal on the last one: the contract refuses a fallback's round before any refusal.
+  const [first, { refusedBy, ...second }, third] = rounds as [Sent, Sent, Sent];
+  const parse = (proofExecutions: Sent[]) => verificationResultSchema.safeParseAsync({ ...finish, proofExecutions });
+  assert.equal((await parse(rounds)).success, true);
+  const late = await parse([first, second, { ...third, refusedBy }]);
+  assert.deepEqual(
+    late.error?.issues.map(({ message }) => message),
+    ['Statement and proof receipts must use the selected formalizer.']
   );
 });
 
@@ -1130,8 +1428,8 @@ test('a proof round answered before the stop that fails the local check goes on 
       [100, undefined],
     ]
   );
-  const sent = withRefusedBy(withSpendMinimum(rest), refusedSteps, billedReceipts(rest));
-  assert.deepEqual([sent.spendMicrousd, sent.spendMinimum], [5 * 100, true]);
+  const { finish } = await send(t, proof.directory, result.pending);
+  assert.deepEqual([finish['spendMicrousd'], finish['spendMinimum']], [5 * 100, true]);
   assert.equal(await spendIsMinimum(proof.directory), false);
 
   // Any other gap in its usage: the files are checked, and --yes pauses before the second round.
@@ -1196,9 +1494,8 @@ test('with --yes a check pauses before its proof for usage nobody can place, not
     assert.deepEqual(proof.models, pauses ? [] : [opus], name);
     // Either way the receipt and the total say the spend is a minimum.
     if (!('pending' in result)) continue;
-    const { refusedSteps, ...rest } = result.pending;
-    assert.equal(rest.backTranslation?.judge?.spendMinimum, true, name);
-    assert.equal(withRefusedBy(withSpendMinimum(rest), refusedSteps, billedReceipts(rest)).spendMinimum, true, name);
+    assert.equal(result.pending.backTranslation?.judge?.spendMinimum, true, name);
+    assert.equal((await send(t, proof.directory, result.pending)).finish['spendMinimum'], true, name);
   }
 });
 

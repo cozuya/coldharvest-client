@@ -2271,6 +2271,28 @@ test('estimate calibration uses observed comparable passes from the same formali
       .length,
     0
   );
+  // go-v2.74: a check whose review its planned model declined is still one of that plan, with the declined call's time.
+  const { review } = measured;
+  const declined = {
+    ...measured,
+    review: {
+      ...review,
+      route: { ...review.route, modelId: 'claude-fallback-fixture' },
+      refusedBy: {
+        executionId: fixtureId(520),
+        route: review.route,
+        elapsedMs: 7,
+        spendMicrousd: 1,
+        category: null,
+        beforeOutput: true,
+      },
+    },
+    spendMicrousd: measured.spendMicrousd! + 1,
+  };
+  assert.deepEqual(
+    (await verificationObservations([{ ...row, verified: [declined] }], context, check.formalizer!, planning)).samples,
+    [{ sameTarget: true, elapsedMs: 67, spendMicrousd: 4 }]
+  );
   const unavailable = await verificationObservations([row], context, check.formalizer!, {
     ...planning,
     readManifest: async () => null,

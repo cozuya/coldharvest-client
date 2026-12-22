@@ -87,8 +87,9 @@ export const coupledServer = () => (loaded ??= loadServer());
 // Then to 61c7887, which serves go-v2.72 (go-v2.71's solve-only route as one lane beside another provider's, and
 // go-v2.72's `stronger` label for a statement whose only checklist issue is the hypotheses it drops).
 // Then to 3a3f69f, which serves go-v2.73 (upload chunks may travel compressed).
-export const LAUNCH_SERVER_COMMIT = '3a3f69fe32de89b304bb72811661c6595bd6741d';
-export const LAUNCH_SERVER_TREE = '3a6a7611348fa51fbe168d142d32a83ba78e209c';
+// Then to 26dbe5b, which serves go-v2.74 (`ch verify` runs a Claude check on Opus 5.6, and a step it declines on Fable 5.2).
+export const LAUNCH_SERVER_COMMIT = '26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a';
+export const LAUNCH_SERVER_TREE = '924d8bbc7c6fca4b1d0292ae0e0f96b687939be6';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

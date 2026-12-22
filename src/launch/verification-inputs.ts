@@ -9,6 +9,7 @@ import {
   type verifyStatementOutputSchema,
   type VerificationLane,
   type verifyManifestSchema,
+  withRefusedReceipts,
 } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
 import { publishImmutable } from '../persistence/atomic-file.ts';
@@ -317,6 +318,8 @@ export async function verificationObservations(
         )
     )
   );
+  // go-v2.74: a review its model declined was planned on that model, as this one is.
+  const planned = ({ review }: (typeof history)[number]) => review?.refusedBy?.route ?? review?.route;
   const comparable = history.filter(
     (check) =>
       check.toolchain?.lean === 'v' + verificationLeanPin.version &&
@@ -324,10 +327,10 @@ export async function verificationObservations(
       (!planning ||
         (check.toolchain.manifestSha256 === expectedManifest &&
           check.statement?.origin.kind === planning.origin &&
-          check.review?.route.provider === planning.reviewer.provider &&
-          check.review.route.mode === planning.reviewer.mode &&
-          check.review.route.modelId === planning.reviewer.modelId &&
-          check.review.route.effort === planning.reviewer.effort))
+          planned(check)?.provider === planning.reviewer.provider &&
+          planned(check)?.mode === planning.reviewer.mode &&
+          planned(check)?.modelId === planning.reviewer.modelId &&
+          planned(check)?.effort === planning.reviewer.effort))
   );
   const completed = comparable
     // go-v2.28: a check whose spend is only a minimum is not an observed cost.
@@ -361,12 +364,15 @@ export async function verificationObservations(
       continue;
     }
     if (!matchesVerificationPins(manifest, check.toolchain!.toolchainSha256, planning.pin)) continue;
-    const phases = [
-      check.statementExecution,
-      check.review,
-      ...(check.retriedExecutions ?? []).map(({ receipt }) => receipt),
-      ...check.proofExecutions,
-    ].filter((phase) => phase !== null);
+    // go-v2.74: with the calls a model declined, whose spend the check's total holds.
+    const phases = withRefusedReceipts(
+      [
+        check.statementExecution,
+        check.review,
+        ...(check.retriedExecutions ?? []).map(({ receipt }) => receipt),
+        ...check.proofExecutions,
+      ].filter((phase) => phase !== null)
+    );
     const elapsedMs = phases.every((phase) => phase.elapsedMs != null)
       ? phases.reduce((sum, phase) => sum + phase.elapsedMs!, 0)
       : null;

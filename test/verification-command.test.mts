@@ -670,7 +670,13 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
             requestIdHeader: fixtureId(98),
           };
         }
-        const { idempotencyKey, protocol: _protocol, ...result } = JSON.parse(String(request.body));
+        // go-v2.74: the service keeps the private half of a refusal out of the record.
+        const {
+          idempotencyKey,
+          protocol: _protocol,
+          refusalDetails: _private,
+          ...result
+        } = JSON.parse(String(request.body));
         const check = {
           ...result,
           id: state.checkId,
@@ -2906,10 +2912,7 @@ test('#179 (CH-5741): a fresh review whose judge the provider stops again says s
   }
 });
 
-/**
- * #193 (go-v2.74): `modelId` declines the steps `roles` name, and each lane it runs names Fable 5.2 as its fallback. The
- * lanes name it here through the test option, since the vendored contract does not parse a fallback yet.
- */
+/** #193 (go-v2.74): `modelId` declines the steps `roles` name, and each lane it runs names Fable 5.2 as its fallback. */
 function declines(
   f: Awaited<ReturnType<typeof fixture>>,
   modelId: string,
@@ -2917,8 +2920,8 @@ function declines(
   then: () => void = () => {}
 ) {
   const create = f.options.executor;
-  f.options.refusalFallbackModel = (lane) =>
-    (lane as VerificationLane).profile.model.modelId === modelId ? 'claude-fable-5-2' : null;
+  for (const lane of Object.values(f.lanes))
+    if (lane.profile.model.modelId === modelId) lane.refusalFallback = { modelId: 'claude-fable-5-2' };
   f.options.executor = (...args) => {
     const native = create(...args);
     return {
@@ -2951,8 +2954,7 @@ test('#193: a fresh review and judge Opus 5.6 declines are done by the fallback,
   const { prior } = await judgeUnavailablePass(f);
   declines(f, 'claude-opus-5-6', ['verify_review', 'verify_backjudge']);
   f.budgetReplies.push('');
-  // The vendored contract (go-v2.73) has no `refusedBy`, so this body is not sent under it; the saved delivery is whole.
-  await assert.rejects(f.run(f.index.attemptId), { name: 'ZodError' });
+  assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
   assert.deepEqual(
     f.requests.map(({ task }) => [task.launch.outputRole, task.model.modelId]),
     [
@@ -2972,23 +2974,114 @@ test('#193: a fresh review and judge Opus 5.6 declines are done by the fallback,
       f.shown.join('\n')
     );
   assert.ok(!f.shown.some((line) => /unavailable \(provider refusal\)/u.test(line)), f.shown.join('\n'));
-  // The last call ran in the judge step's fallback folder, inside the check's own.
-  const delivery = await f.saved('../delivery.json');
-  assert.equal(delivery.status, 'passed', delivery.cause);
-  assert.equal(delivery.rereviewedFrom, prior.id);
-  assert.equal(delivery.review.route.modelId, 'claude-fable-5-2');
-  assert.equal(delivery.backTranslation.translation.route.modelId, 'claude-opus-5-6');
-  assert.equal(delivery.backTranslation.judge.route.modelId, 'claude-fable-5-2');
-  assert.equal(delivery.backTranslation.judge.stopped, undefined);
-  // A refusal is not a retry.
-  assert.equal(delivery.retriedExecutions, undefined);
-  assert.deepEqual(
-    delivery.refusedSteps.map(({ phase, continuedBy }: { phase: string; continuedBy: string }) => [phase, continuedBy]),
-    [
-      ['review', delivery.review.executionId],
-      ['backjudge', delivery.backTranslation.judge.executionId],
-    ]
+  // Each declined call is on the receipt of the call that did its step, in the checkpoint and in the finish.
+  const [declinedReview, , , declinedJudge] = f.requests.map(({ executionId }) => executionId);
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  const checkpoint = JSON.parse(f.state.checkpointBodies[0]!);
+  assert.equal(finish.status, 'passed', finish.cause);
+  assert.deepEqual([finish.rereviewedFrom, finish.inheritedProof], [prior.id, true]);
+  for (const { review, backTranslation } of [finish, checkpoint]) {
+    assert.equal(review.route.modelId, 'claude-fable-5-2');
+    assert.deepEqual(
+      [review.refusedBy.executionId, review.refusedBy.route.modelId, review.refusedBy.category],
+      [declinedReview, 'claude-opus-5-6', 'cryptanalysis']
+    );
+    assert.equal(backTranslation.translation.route.modelId, 'claude-opus-5-6');
+    assert.equal(backTranslation.translation.refusedBy, undefined);
+    assert.equal(backTranslation.judge.route.modelId, 'claude-fable-5-2');
+    assert.equal(backTranslation.judge.refusedBy.executionId, declinedJudge);
+    assert.equal(backTranslation.judge.stopped, undefined);
+  }
+  // A refusal is not a retry, and its cost is the check's.
+  assert.equal(finish.retriedExecutions, undefined);
+  const { review, backTranslation } = finish;
+  assert.equal(
+    finish.spendMicrousd,
+    [review, review.refusedBy, backTranslation.translation, backTranslation.judge, backTranslation.judge.refusedBy]
+      .map(({ spendMicrousd }) => spendMicrousd)
+      .reduce((sum, spend) => sum + spend, 0)
   );
+  // The provider's request IDs go with the finish alone, and the declined calls' files with the check's.
+  assert.deepEqual(
+    finish.refusalDetails,
+    [declinedReview, declinedJudge].map((executionId) => ({ executionId, providerRequestIds: ['req_synthetic'] }))
+  );
+  assert.ok(!f.state.checkpointBodies[0]!.includes('req_synthetic'));
+  const paths = await publishedPaths(f);
+  for (const { executionId } of f.requests) assert.ok(paths.includes('evidence/phase-' + executionId + '.json'));
+});
+
+/** The paths of the files the fixture's delivered check published. */
+async function publishedPaths(f: Awaited<ReturnType<typeof fixture>>): Promise<string[]> {
+  // The last call may have run in a step's fallback folder, inside the check's own.
+  const name = 'manifest-' + f.state.checkId + '.json';
+  for (const directory of [f.state.lastDirectory, path.dirname(f.state.lastDirectory)]) {
+    const text = await fs.readFile(path.join(directory, name), 'utf8').catch(() => null);
+    if (text) return JSON.parse(text).files.map(({ relativePath }: { relativePath: string }) => relativePath);
+  }
+  return assert.fail('The check published no manifest.');
+}
+
+test('go-v2.74: a re-review keeps the earlier check’s receipts as recorded, and carries the files of the calls they name as declined', async (t) => {
+  for (const approved of [true, false]) {
+    const f = await fixture(t, {
+      formalizer: 'anthropic',
+      ...(!approved && { fidelity: fidelity('different') }),
+    });
+    const phaseFile = (id: number) => 'evidence/phase-' + fixtureId(id) + '.json';
+    // Of the drafting (110), of the proof round (111), and of the earlier review (112).
+    const passed = await passBeforeFidelity(f, undefined, (artifact) =>
+      [110, 111, 112].map((id) => ({
+        relativePath: phaseFile(id),
+        artifact: artifact(id + 10, Buffer.from(JSON.stringify({ executionId: fixtureId(id) }))),
+      }))
+    );
+    const onFallback = <R extends { route: { modelId: string } }>(
+      receipt: R,
+      id: number,
+      spendMicrousd: number | null
+    ) => ({
+      ...receipt,
+      route: { ...receipt.route, modelId: 'claude-fallback-fixture' },
+      refusedBy: {
+        executionId: fixtureId(id),
+        route: receipt.route,
+        elapsedMs: null,
+        spendMicrousd,
+        category: null,
+        beforeOutput: true,
+      },
+    });
+    const prior = {
+      ...passed.prior,
+      statementExecution: onFallback(passed.prior.statementExecution!, 110, null),
+      review: onFallback(passed.prior.review!, 112, 5),
+      proofExecutions: passed.prior.proofExecutions.map((round) => onFallback(round, 111, 6)),
+    } as typeof passed.prior;
+    f.index.verified = [prior];
+    f.budgetReplies.push('');
+    assert.equal(await f.run(f.index.attemptId), approved ? EXIT.ok : EXIT.setup, f.shown.join('\n'));
+    const finish = JSON.parse(f.state.finishBodies[0]!);
+    assert.equal(finish.rereviewedFrom, prior.id);
+    assert.deepEqual(finish.statementExecution, prior.statementExecution);
+    assert.deepEqual(finish.proofExecutions, approved ? prior.proofExecutions : []);
+    if (approved) {
+      assert.deepEqual([finish.status, finish.inheritedProof], ['passed', true]);
+      assert.deepEqual(JSON.parse(f.state.checkpointBodies[0]!).statementExecution, prior.statementExecution);
+    }
+    // This check paid for its own calls only, none of them declined.
+    assert.deepEqual([finish.spendMicrousd, finish.spendMinimum, finish.refusalDetails], [0, undefined, undefined]);
+    const own = f.requests.map(({ executionId }) => 'evidence/phase-' + executionId + '.json');
+    const carried = (await publishedPaths(f)).filter((name) => name.includes('/phase-') && !own.includes(name));
+    const kept = [prior.statementExecution!, ...(approved ? prior.proofExecutions : [])];
+    assert.deepEqual(
+      carried.sort(),
+      kept
+        .flatMap(({ executionId, refusedBy }) => [executionId, refusedBy!.executionId])
+        .map((executionId) => 'evidence/phase-' + executionId + '.json')
+        .sort()
+    );
+  }
 });
 
 test('#193: a check interrupted after Opus 5.6 declined its estimate goes on with the fallback, without asking Opus again', async (t) => {

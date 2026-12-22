@@ -1253,10 +1253,12 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       // Reserve the next checked snapshot, the final project, all phase envelopes and provenance.
       // A checked snapshot has up to 256 project sources plus the fixed checker source.
       const retainedBytes = [...checkedRounds.values()].reduce((sum, file) => sum + file.byteLength, 0);
+      // go-v2.74: a declined call's envelope is one more.
+      const declined = refusedBefore.length + refused.length + (declinedRound ? 1 : 0);
+      const envelopes = rounds.length - archivedRoundCount + declined;
       if (
-        checkedRounds.size + 2 * maxVerificationSources + rounds.length - archivedRoundCount + 16 >
-          transportLimits.snapshotEntries ||
-        retainedBytes + (rounds.length - archivedRoundCount + 6) * jsonArtifactBytes > transportLimits.snapshotBytes
+        checkedRounds.size + 2 * maxVerificationSources + envelopes + 16 > transportLimits.snapshotEntries ||
+        retainedBytes + (envelopes + 6) * jsonArtifactBytes > transportLimits.snapshotBytes
       ) {
         finalCause = 'The evidence limit cannot admit another proof round.';
         break;

@@ -276,7 +276,7 @@ export async function publicationProofInventory(origin: ReviewOrigin, options: R
         local.receipt.spendMicrousd === 0 &&
         local.output === null &&
         !local.computation &&
-        exact(local.receipt, execution)
+        exact(local.receipt, withoutRefusals({ proofExecutions: [execution] }).proofExecutions[0])
       )
         continue;
       return null; // No evidence proving a later request started from the initial project.

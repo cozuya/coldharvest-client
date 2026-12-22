@@ -3,12 +3,16 @@
 // model; the finished steps are kept. A refusal is not a failed step and uses up no retry.
 //
 // This machine's records keep each declined call apart from the check's receipts (`RefusedStep`), with the provider's
-// private request IDs. The wire is the second half of this file alone: how a lane names its fallback
-// (`refusalFallbackModel`) and what the service is told of the declined calls (`withRefusedBy`, `refusalDetails`).
+// private request IDs. The second half of this file is what the service is told of them (`withRefusedBy`,
+// `refusalDetails`).
 import {
+  verificationReceipts,
+  verifyBilledMinimum,
+  verifyBilledSpend,
   verifyExecutionReceiptSchema,
   type VerificationCheck,
   type VerificationLane,
+  type VerifyRefusalDetail,
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { launchRefusalLimit, launchRefusalSchema, providerRequestIdSchema } from '../providers/types.ts';
@@ -64,24 +68,12 @@ const stepWords: Readonly<Record<Phase, string>> = {
 export const refusedStepLine = ({ phase, refusal, receipt }: RefusedStep, lane: Pick<VerificationLane, 'profile'>) =>
   stepDeclinedLine(receipt.route.modelId, stepWords[phase], refusal.category, lane.profile.model.modelId);
 
-// The wire (go-v2.74). The vendored contract does not have it yet: no lane it parses names a fallback, so no step is ever
-// kept as declined, and nothing below adds anything.
-
-const refusalFallbackSchema = z.object({ refusalFallback: z.object({ modelId: z.string().min(1).max(200) }) });
-/** The model a lane's step goes on with when the lane's own declines it; null under a policy that names none. */
-export function refusalFallbackModel(lane: object): string | null {
-  const named = refusalFallbackSchema.safeParse(lane);
-  return named.success ? named.data.refusalFallback.modelId : null;
-}
-
-/** The lane a declined step goes on with: the same one, with only its model replaced. */
-export function fallbackLane<T extends Pick<VerificationLane, 'profile'>>(
-  lane: T,
-  modelOf: (lane: object) => string | null = refusalFallbackModel
-): T | undefined {
-  const modelId = modelOf(lane);
-  if (modelId === null || modelId === lane.profile.model.modelId) return undefined;
-  return { ...lane, profile: { ...lane.profile, model: { ...lane.profile.model, modelId } } };
+/** The lane a declined step goes on with: the same one, on the model it names for that. None when it names none. */
+export function fallbackLane<T extends Pick<VerificationLane, 'profile' | 'refusalFallback'>>(lane: T): T | undefined {
+  const { refusalFallback, ...rest } = lane;
+  if (!refusalFallback) return undefined;
+  const { profile } = lane;
+  return { ...rest, profile: { ...profile, model: { ...profile.model, modelId: refusalFallback.modelId } } } as T;
 }
 
 type Receipt = z.infer<typeof verifyExecutionReceiptSchema>;
@@ -131,74 +123,64 @@ function eachReceipt<T extends Receipts>(result: T, change: <R extends Receipt>(
   };
 }
 
-/** The receipt's `refusedBy`: the declined call's own receipt, and why it was declined. Never the private details. */
-function refusedBy({ receipt, refusal: { category, beforeOutput } }: RefusedStep) {
-  const { elapsedMs, ...rest } = receipt;
-  return { ...rest, ...(elapsedMs != null && { elapsedMs }), category, beforeOutput };
+type Billed = Receipts & Parameters<typeof verificationReceipts>[0] & { spendMicrousd: number | null };
+/** The receipts a check pays for: all of them, but an earlier check's that it borrows. */
+export const billedReceipts = (result: Billed) => verificationReceipts(result).billed;
+
+/** go-v2.28: a check's known spend is a minimum exactly when a billed receipt's is, or a declined call's it names. */
+export function withSpendMinimum<T extends Billed>(result: T): T & { spendMinimum?: true } {
+  const { spendMinimum: _earlier, ...rest } = result as T & { spendMinimum?: true };
+  return {
+    ...(rest as T),
+    ...(result.spendMicrousd !== null &&
+      verifyBilledMinimum(billedReceipts(result)) && { spendMinimum: true as const }),
+  };
 }
 
 /**
  * A check's result as the service records it: each declined call as `refusedBy` on the fallback's first execution of its
- * step, wherever that is, and a total that holds what they spent. Each is billed with the receipt that carries it
- * (`billed`), so a borrowed one is not. An amount the provider never reported counts as 0 and makes the total a minimum;
- * a step's own unreported amount still leaves the total unknown.
+ * step, wherever that is, and a total that holds what they spent. Each is billed with the receipt that carries it, so a
+ * borrowed one is not. An amount the provider never reported counts as 0 and makes the total a minimum; a step's own
+ * unreported amount still leaves the total unknown. The private details never go here.
  */
-export function withRefusedBy<T extends Receipts & { spendMicrousd: number | null; spendMinimum?: true | undefined }>(
-  result: T,
-  steps: readonly RefusedStep[] | undefined,
-  billed: readonly (Pick<Receipt, 'executionId'> | null)[]
-): T {
+export function withRefusedBy<T extends Billed>(result: T, steps: readonly RefusedStep[] | undefined) {
   const declined = new Map((steps ?? []).flatMap((step) => (step.continuedBy ? [[step.continuedBy, step]] : [])));
-  if (!declined.size) return result;
+  if (!declined.size) return withSpendMinimum(result);
   const carried = eachReceipt(result, (receipt) => {
     const step = declined.get(receipt.executionId);
-    return step ? { ...receipt, refusedBy: refusedBy(step) } : receipt;
+    if (!step) return receipt;
+    const { category, beforeOutput } = step.refusal;
+    return { ...receipt, refusedBy: { ...step.receipt, category, beforeOutput } };
   });
-  const carriers = new Set(billed.map((receipt) => receipt?.executionId));
-  const counted = [...declined].flatMap(([carrier, step]) => (carriers.has(carrier) ? [step] : []));
-  if (result.spendMicrousd === null || !counted.length) return carried;
-  const minimum = counted.some(({ receipt }) => receipt.spendMicrousd === null || receipt.spendMinimum);
-  return {
+  return withSpendMinimum({
     ...carried,
-    spendMicrousd: result.spendMicrousd + refusedSpend(counted),
-    ...(minimum && { spendMinimum: true as const }),
-  };
+    spendMicrousd: result.spendMicrousd === null ? null : verifyBilledSpend(billedReceipts(carried)),
+  });
 }
 
 /** A recorded check's receipts as this machine keeps them: without the declined calls they carry. */
 export const withoutRefusals = <T extends Receipts>(check: T): T =>
-  eachReceipt(check, <R extends Receipt>(receipt: R) => {
-    const { refusedBy: _declined, ...own } = receipt as R & { refusedBy?: unknown };
-    return own as unknown as R;
-  });
+  eachReceipt(check, <R extends Receipt>({ refusedBy: _declined, ...own }: R) => own as R);
 
-/** The most refusals one finish names. */
-const refusalDetailsLimit = 16;
 /**
  * The private half of a check's refusals, sent with its finish only and kept out of its public record: the provider's
- * request IDs and explanation, by the declined call's execution. A declined call that is its step's own receipt has no
- * `refusedBy` to say why, so its category goes here too. The service refuses an execution the check does not hold.
+ * request IDs and explanation, where it gave any, by the declined call's execution. A declined call that is its step's
+ * own receipt has no `refusedBy` to say why, so its category goes here too. Only calls this check pays for are named: a
+ * borrowed receipt's were sent with its own check.
  */
-export function refusalDetails(result: Receipts, steps: readonly RefusedStep[] | undefined) {
+export function refusalDetails(result: Billed, steps: readonly RefusedStep[] | undefined) {
   if (!steps?.length) return {};
-  const held = new Set<string>();
-  eachReceipt(result, (receipt) => {
-    held.add(receipt.executionId);
-    return receipt;
-  });
-  const details = steps.flatMap(({ receipt: { executionId }, refusal, continuedBy }) => {
+  const billed = new Set(billedReceipts(result).map(({ executionId }) => executionId));
+  const details = steps.flatMap(({ receipt: { executionId }, refusal, continuedBy }): VerifyRefusalDetail[] => {
     const { providerRequestIds, providerExplanation, category, beforeOutput } = refusal;
-    if (!providerRequestIds || !held.has(continuedBy ?? executionId)) return [];
-    return [
-      {
-        executionId,
-        providerRequestIds,
-        ...(providerExplanation && { providerExplanation }),
-        ...(continuedBy === null && { category, beforeOutput }),
-      },
-    ];
+    const said = {
+      ...(providerRequestIds && { providerRequestIds }),
+      ...(providerExplanation && { providerExplanation }),
+      ...(continuedBy === null && { category, beforeOutput }),
+    };
+    return billed.has(continuedBy ?? executionId) && Object.keys(said).length ? [{ executionId, ...said }] : [];
   });
-  return details.length ? { refusalDetails: details.slice(0, refusalDetailsLimit) } : {};
+  return details.length ? { refusalDetails: details } : {};
 }
 
 /** A finish as the check's public record repeats it: without the private details. */

@@ -6,7 +6,9 @@ import {
   canonicalTransportJson,
   transportLimits,
   verifyManifestSchema,
+  withRefusedReceipts,
   type VerificationCheck,
+  type VerifyReceipt,
 } from '@coldharvest/contracts/go-v2';
 import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
 import type { LaunchService } from './service.ts';
@@ -88,9 +90,10 @@ export async function rereviewInputs(
   } catch {
     return null;
   }
-  const carried = new Set(
-    [prior.statementExecution, ...prior.proofExecutions].flatMap((item) => (item ? [item.executionId] : []))
-  );
+  // go-v2.74: with the calls a model declined for them (`refusedBy`): the service counts their files as carried too.
+  const executions = (receipts: readonly (VerifyReceipt | null)[]) =>
+    withRefusedReceipts(receipts.filter((item) => item !== null)).map(({ executionId }) => executionId);
+  const carried = new Set(executions([prior.statementExecution, ...prior.proofExecutions]));
   const files: { relativePath: string; bytes: Buffer; sha256: string }[] = [];
   for (const { relativePath, artifact } of manifest.files) {
     const phase = phaseExecution(relativePath);
@@ -102,11 +105,9 @@ export async function rereviewInputs(
     ? 'evidence/statement.lean'
     : prior.statement.relativePath;
   // A review that does not approve publishes only the borrowed statement and its drafting record.
+  const drafting = new Set(executions([prior.statementExecution]));
   const statementFiles = files.filter(
-    ({ relativePath }) =>
-      relativePath === statementPath ||
-      (prior.statementExecution !== null &&
-        relativePath === 'evidence/phase-' + prior.statementExecution.executionId + '.json')
+    ({ relativePath }) => relativePath === statementPath || drafting.has(phaseExecution(relativePath) ?? '')
   );
   if (!statementFiles.some(({ relativePath }) => relativePath === statementPath)) return null;
   // Cited sources an earlier review could not read leave the statement unapprovable, as in a first review.

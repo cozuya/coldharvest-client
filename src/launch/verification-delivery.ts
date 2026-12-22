@@ -20,6 +20,8 @@ import {
   verifyManifestSchema,
   verifyCheckerEvidenceSchema,
   verificationLanesSchema,
+  verificationReceipts,
+  withRefusedReceipts,
   jsonArtifactRefSchema,
 } from '@coldharvest/contracts/go-v2';
 import { backTranslationReceipts } from './verification-backtranslation.ts';
@@ -386,15 +388,10 @@ export async function stageVerificationDelivery(
   // published them with its own check). One that is missing here is named now rather than refused at finish. A judge
   // that returned no verdict (never sent, or unusable) may have no evidence and is delivered as it stands.
   const required = requiredBackTranslationEvidence(result);
-  for (const receipt of [
-    result.estimate,
-    result.statementExecution,
-    result.review,
-    ...backTranslationReceipts(result.backTranslation),
-    ...(result.retriedExecutions ?? []).map(({ receipt }) => receipt),
-    ...result.proofExecutions,
-  ]) {
-    if (!receipt) continue;
+  // go-v2.74: and those of the calls a model declined, last. One this machine does not have is not an error.
+  for (const receipt of withRefusedReceipts(
+    verificationReceipts(withRefusedBy(result, result.refusedSteps)).receipts
+  )) {
     if (proofPaths.has(proofPhasePath(receipt.executionId))) continue;
     const research = await readVerificationPhaseResearch(directory, receipt);
     if (research) retained.push(await retainEvidenceFile(directory, research));
@@ -411,44 +408,6 @@ export async function stageVerificationDelivery(
 }
 
 const proofPhasePath = (executionId: string) => 'evidence/phase-' + executionId + '.json';
-
-type Billed = Pick<
-  Pending,
-  | 'estimate'
-  | 'statementExecution'
-  | 'review'
-  | 'backTranslation'
-  | 'retriedExecutions'
-  | 'proofExecutions'
-  | 'reusedApprovalFrom'
-  | 'rereviewedFrom'
-  | 'inheritedProof'
->;
-/** The receipts a check pays for: all of them, but an earlier check's that it borrows. */
-export function billedReceipts(result: Billed) {
-  if (result.reusedApprovalFrom) return result.proofExecutions;
-  const reviewed = [
-    result.review,
-    ...backTranslationReceipts(result.backTranslation),
-    ...(result.retriedExecutions ?? []).map(({ receipt }) => receipt),
-  ];
-  return result.rereviewedFrom
-    ? [...reviewed, ...(result.inheritedProof ? [] : result.proofExecutions)]
-    : [result.estimate, result.statementExecution, ...reviewed, ...result.proofExecutions];
-}
-
-/**
- * go-v2.28: a check's known spend is a minimum exactly when a billed receipt's is (all receipts, or only the proof
- * rounds when the approval is reused), as `verificationResultSchema` requires of the finish body.
- */
-export function withSpendMinimum<T extends Billed & Pick<Pending, 'spendMicrousd'>>(
-  result: T
-): T & { spendMinimum?: true } {
-  const { spendMinimum: _earlier, ...rest } = result as T & { spendMinimum?: true };
-  return result.spendMicrousd !== null && billedReceipts(result).some((receipt) => receipt?.spendMinimum === true)
-    ? { ...(rest as T), spendMinimum: true as const }
-    : (rest as T);
-}
 
 const archivedProofFiles = z.object({ files: z.array(z.object({ base64: z.base64().optional() })) });
 const archivedProofPhase = z.object({
@@ -755,7 +714,7 @@ async function publishVerificationResult(
 ): Promise<number> {
   const { service, receipt, signal, ui } = options;
   const { files, checker: localChecker, inheritedChecker, unapprovedReview, refusedSteps, ...unlabelled } = pending;
-  const result = withRefusedBy(withSpendMinimum(unlabelled), refusedSteps, billedReceipts(unlabelled));
+  const result = withRefusedBy(unlabelled, refusedSteps);
   // Keep a readable, immutable copy of the exact published project beside the active Lean sources.
   // A new check has its own directory, so it cannot overwrite an earlier result's logs.
   let current = await readVerificationRenewal(directory, initial, start.idempotencyKey, signal);

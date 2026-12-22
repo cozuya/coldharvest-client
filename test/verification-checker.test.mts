@@ -35,6 +35,7 @@ import {
   unavailableBecause,
   processReason,
   leanActionTimeoutMs,
+  proofBuildLimits,
   publicationAuditTimeoutMs,
   buildLimitCause,
   verificationBuildTimeoutMs,
@@ -1720,6 +1721,16 @@ test('#179 W8o: a proof build has 30 minutes, as does the publication reader bui
   assert.equal(verificationProofBuildTimeoutMs, 30 * 60_000);
   assert.equal(leanActionTimeoutMs({ kind: 'build', draft: false }, false), verificationProofBuildTimeoutMs);
   assert.equal(leanActionTimeoutMs({ kind: 'build', draft: true }, false), verificationBuildTimeoutMs);
+  // A supplied proof's first pass builds the whole proof (Kourovka 21.128: 50 modules in one file), so it has a proof's
+  // time and memory scope; a drafted statement keeps its own time and per-process limits.
+  const supplied: LeanAction = { kind: 'build', draft: true, supplied: true };
+  assert.equal(leanActionTimeoutMs(supplied, false), verificationProofBuildTimeoutMs);
+  assert.deepEqual(
+    [{ kind: 'build', draft: false } as LeanAction, supplied, { kind: 'build', draft: true } as LeanAction].map(
+      proofBuildLimits
+    ),
+    [true, true, false]
+  );
   assert.equal(leanActionTimeoutMs({ kind: 'readerBuild' }, true), verificationProofBuildTimeoutMs);
   assert.equal(leanActionTimeoutMs({ kind: 'publication' }, true), 60 * 60_000);
 });

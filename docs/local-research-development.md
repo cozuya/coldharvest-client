@@ -1194,7 +1194,7 @@ audit's importer reads them only for a module-system file. The replay of all mod
 on Linux, the same memory limit as a computing session. A replay that runs out of time or memory is
 `incomplete`, and one stopped for memory says so as a local limit.
 
-A proof's build has 30 minutes; a drafted statement's build keeps 5. On Linux the build runs in a systemd user scope
+A proof's build has 30 minutes, the first pass over a supplied proof (`--proof`) included; a drafted statement's build keeps 5. On Linux the build runs in a systemd user scope
 with the publication build's memory limit (half of physical memory up to 12 GiB, no swap) and no per-process address
 or data limit: those counted every Lean thread's 256 MiB stack reservation, and Lean starts threads beyond
 `LEAN_NUM_THREADS`, so CH-55352's proof attempt 4 lost the two modules with the most kernel decisions to `failed to
@@ -2615,8 +2615,13 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `3a3f69fe32de89b304bb72811661c6595bd6741d`, tree
-`3a6a7611348fa51fbe168d142d32a83ba78e209c`, which serves go-v2.73 (`vendor/contracts-source.json`): an upload chunk
+The current launch coupled pin is `26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a`, tree
+`924d8bbc7c6fca4b1d0292ae0e0f96b687939be6`, which serves go-v2.74 (`vendor/contracts-source.json`): a
+verify lane may name the model its declined step goes on with (`refusalFallback`), and the check's receipts, checkpoint
+and finish say which call was declined (`refusedBy`, and privately `refusalDetails`). The server is deployed, and its
+policy published, before a client that vendors it is released. Before it was
+`3a3f69fe32de89b304bb72811661c6595bd6741d`, tree
+`3a6a7611348fa51fbe168d142d32a83ba78e209c`, which serves go-v2.73 (`vendor/contracts-source-go-v2.73.json`): an upload chunk
 may travel compressed (`x-coldharvest-encoding: gzip`), its digest staying that of the chunk itself. The hosted gateway
 answers 403 to a body whose text looks like an attack, which a solve's own command log can (CH-226489), so the client
 compresses every chunk, unless its compressed body would pass the 4 MiB a request may carry. A server before go-v2.73 refuses such a chunk (its digest does not match), so the
@@ -2703,8 +2708,10 @@ models declining ends the step as any safety stop does. The declined call's rece
 did its step (`refusedBy`) and into the check's total and cap; usage it never reported counts as 0 and makes the total a
 minimum, without the pause `--yes` otherwise makes there. On an API key such a step does not go on until the amount is
 known. The provider's request IDs and explanation stay in the 0600 receipt and go to the service with the finish alone
-(`refusalDetails`), never into the public record. `src/launch/verification-fallback.ts` holds all of it that touches the
-wire; until the vendored contract has go-v2.74, no lane names a fallback and none of this happens.
+(`refusalDetails`: this check's own calls only, not those of an approval it reuses), never into the public record. The
+declined call's phase file is published with the check's when this machine has it; a missing one is no error. A re-review
+that keeps an earlier proof keeps its receipts as recorded and carries their declined calls' files too. A policy whose
+lanes name no fallback behaves as before. `src/launch/verification-fallback.ts` holds all of it that touches the wire.
 With `--yes`, verification reuses a matching approval and spends its cap on the new proof. The drafting cap is $15 API-equivalent. Existing cap-only policies keep
 the original frontier drafting lane until the owner activates a new revision.
 An already paid draft keeps the model and evidence it was bound to. The recorded

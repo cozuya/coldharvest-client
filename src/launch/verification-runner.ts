@@ -215,7 +215,8 @@ export function processReason(
 export type VerificationAuditFormat = 'legacy' | 'compact' | 'qualified' | 'elided';
 
 export type LeanAction =
-  | { kind: 'build'; draft: boolean }
+  /** `supplied`: the first pass over a person's own main file (`--proof`), a complete proof rather than a draft. */
+  | { kind: 'build'; draft: boolean; supplied?: true }
   | {
       kind: 'inspect';
       draft: boolean;
@@ -278,10 +279,20 @@ const limits = {
   readerBuild: verificationProofBuildTimeoutMs,
 } as const;
 
+/**
+ * Whether a build has a proof's limits: 30 minutes, held to its memory by a scope where one can be started. Only a
+ * drafted statement's single-file build does not. A supplied proof has them from its first pass (#179, Kourovka 21.128):
+ * its main file holds the whole proof, and one of 50 modules' work aborted at random under a draft's data limit, which
+ * counts every thread's reserved stack.
+ */
+export function proofBuildLimits(action: LeanAction): boolean {
+  return action.kind === 'build' && (!action.draft || action.supplied === true);
+}
+
 /** A Lean command's time limit: the publication declaration audit has its own (`publicationAuditTimeoutMs`). */
 export function leanActionTimeoutMs(action: LeanAction, forPublication: boolean): number {
   if (action.kind === 'signature' || action.kind === 'replay') return action.timeoutMs ?? limits[action.kind];
-  if (action.kind === 'build' && !action.draft) return verificationProofBuildTimeoutMs;
+  if (proofBuildLimits(action)) return verificationProofBuildTimeoutMs;
   if (action.kind === 'inspect' && forPublication && !action.draft) return publicationAuditTimeoutMs;
   return limits[action.kind];
 }
@@ -638,8 +649,7 @@ export async function runVerificationSandbox(
     // the 16 GiB data limit, while the proof session had built them. Where no scope can be started, a verify build
     // keeps the per-process limits, and so does a drafted statement's single-file build, whose failure is the draft's.
     // The publication builds always run in their own memory scope, so they have neither limit.
-    const scopedBuild =
-      action.kind === 'build' && !action.draft && !limitPublicationResources && (await memoryScopeAvailable());
+    const scopedBuild = proofBuildLimits(action) && !limitPublicationResources && (await memoryScopeAvailable());
     const sandboxArgs = [
       ...mounts,
       '--',

@@ -774,7 +774,7 @@ export async function withVerificationDraft<T>(
       project,
       driver,
       options.toolchain,
-      { kind: 'build', draft: true },
+      { kind: 'build', draft: true, ...(options.suppliedSource && { supplied: true as const }) },
       options.signal,
       undefined,
       undefined,
