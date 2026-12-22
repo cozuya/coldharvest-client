@@ -1,10 +1,33 @@
 // How a citation's `theorem` names its result: "Theorem 1.2", "Theorems 1.2 and 4.2 (split case)", "Theorem II (final
-// remark)", "Theorem A", or an unnumbered "Theorem, p. 289" or "Main Theorem".
+// remark)", "Theorem A and Lemma 3", or an unnumbered "Theorem, p. 289" or "Main Theorem". A reference is read whole or
+// not at all: when anything after its labels still names a result, the citation is left unread.
 const kinds = 'theorems?|thms?|lemmas?|lemmata|propositions?|props?|corollary|corollaries|cors?';
+const plurals = /^(?:theorems|thms|lemmas|lemmata|propositions|props|corollaries|cors)$/iu;
 const numbered = '(?:[a-z]\\.)?\\d+(?:\\.\\d+)*[a-z]?';
+/** What may not follow a label: it would be another one, such as “A′”, “II-1” or “III.8.1” for “A”, “II” or “III”. */
+export const labelEnd = "(?![\\p{L}\\p{N}]|['’′](?!s\\b)|\\.[\\p{L}\\p{N}]|[-–—]\\p{N})";
 /** The kind word just before a label in a paper. */
 export const kindBefore = new RegExp('\\b(' + kinds + ')\\.?\\s*$', 'iu');
 export const maxCitedLabels = 6;
+const kindWord = new RegExp('^(?:' + kinds + ')$', 'iu');
+// What else a paper numbers, often in one sequence with its theorems.
+const otherWord =
+  /^(?:definitions?|defs?|remarks?|examples?|conjectures?|claims?|questions?|problems?|exercises?|facts?|observations?|notations?|axioms?|assumptions?|hypothes[ie]s|sections?|secs?|chapters?|figures?|figs?|tables?|equations?|eqs?|algorithms?|steps?|cases?|parts?|pages?|see|by|and)$/iu;
+
+/**
+ * What a paper calls the result a number belongs to: its kind's initial, before the number or after it (“1.2 Theorem.”);
+ * `other` for anything else it numbers; `unknown` for a word not known here, as in a paper in another language (“Satz
+ * 1.2”); null for a number alone.
+ */
+export function kindNear(text: string, pos: number, end: number): string | null {
+  const before = /(\p{L}+)\.?\s*\(?$/u.exec(text.slice(Math.max(0, pos - 30), pos))?.[1];
+  const opens = /(?:^|\n) ?\(?$/u.test(text.slice(Math.max(0, pos - 3), pos));
+  const after = opens ? /^\)?\.?[ \n]?(\p{L}+)/u.exec(text.slice(end, end + 30))?.[1] : undefined;
+  if (after && kindWord.test(after)) return initial(after);
+  if (before && kindWord.test(before)) return initial(before);
+  if ((before && otherWord.test(before)) || (after && otherWord.test(after))) return 'other';
+  return before && /^\p{Lu}\p{L}{2}/u.test(before) ? 'unknown' : null;
+}
 
 export type CitedLabel = {
   label: string;
@@ -20,82 +43,101 @@ type CitedLabels = {
 };
 
 const initial = (kind: string) => kind[0]!.toLowerCase();
-// A whole Roman numeral or capital letter: “III.8.1”, “A′” and “A-1” are other labels than “III” and “A”.
-const named = "(?:[IVXLC]+|[A-Z])(?![\\p{L}\\p{N}'’′])(?!\\.[\\p{L}\\p{N}])(?!-\\p{N})";
-const namedAt = new RegExp('^' + named, 'u');
-// A listed number. A year or a page (“p.158”) that follows the list is no label of it.
-const numberAt = new RegExp(
-  '^(?!\\d{4}(?!\\d|\\.\\d))(?!pp?\\.)' + numbered + "(?![\\p{L}\\p{N}'’′])(?!\\.[\\p{L}\\p{N}])",
-  'iu'
-);
+const year = '(?:1[5-9]|20)\\d\\d(?![\\p{L}\\p{N}]|\\.\\d)';
 const kindAt = new RegExp('^(' + kinds + ')(?!\\p{L})\\.?\\s*', 'iu');
+const numberAt = new RegExp('^(?!' + year + ')(?!pp?\\.)' + numbered + '(?![-–—]\\p{N})' + labelEnd, 'iu');
+const namedAt = new RegExp('^(?:[IVXLC]+|[A-Z])' + labelEnd, 'u');
 const separator = /^\s*(?:,\s*and\b|,|;|&|and\b)\s*/iu;
-const subpart = /^\s*\((?:[a-z]|[ivx]+|\d+)\)/u;
-const range = /^\s*(?:[-–—]|to\b|through\b)\s*/iu;
-// What still looks like a result after the list: a label in a form not read above.
-const labelLike = /^(?!\d{4}(?!\d|\.\d))(?!pp?\.)(?:\p{L}?\.?\d|[IVXLC]+(?!\p{L})|\p{Lu}(?!\p{L}))/u;
+/** “1.2(a)”, “1.2 (i), (ii)”. */
+const subparts = /^\s*\((?:[a-z]|[ivx]+|\d+)\)(?:\s*(?:,|&|and\b|or\b|[-–—])\s*\((?:[a-z]|[ivx]+)\))*/u;
+
+// What a reference can say beside its results: where they are, its edition, a source in the paper's own list, or a
+// condition such as “n ≥ 3”.
+const elsewhere = new RegExp(
+  '\\[[^\\]]*\\]|\\barxiv:\\S+|\\bv\\d+\\b|\\b\\d+(?:st|nd|rd|th)\\b|\\b\\p{L}\\s*[=≠<>≤≥]\\s*\\d+(?![.\\d])|\\b' +
+    year +
+    '|(?:§+|\\b(?:pp?|pages?|sections?|secs?|chapters?|ch|appendix|definitions?|defs?|remarks?|equations?|eqs?' +
+    '|volumes?|vol|versions?|editions?|parts?|cases?|steps?)\\b)\\.?\\s*\\(?(?:' +
+    numbered +
+    '|[ivxlc]+|[a-z])(?!\\p{L}|\\s*[=≠<>≤≥])\\)?(?:\\s*[-–—]\\s*\\d+(?![.\\d]))?',
+  'giu'
+);
+const anyLabel = '\\(?(?:\\p{L}?\\.?\\d|[IVXLC]+(?!\\p{L})|\\p{Lu}(?!\\p{L}))';
+const anyKind = '(?<!\\p{L})(?i:' + kinds + ')(?!\\p{L})';
+const labelLike = new RegExp('^' + anyLabel, 'u');
+/** Another result: any label, however it is joined on, or a second kind word. */
+const another = new RegExp(
+  '(?<![\\p{L}\\p{N}.])' + anyLabel + '|(?:&|(?<!\\p{L})(?i:and|or))\\s+(?:(?i:the|its|main)\\s+)*' + anyKind,
+  'u'
+);
+/** Whether the words after a reference's labels still name a result. */
+const namesMore = (words: string) => another.test(words.replace(elsewhere, ' '));
 
 function labelAt(text: string, kind: string | undefined): (CitedLabel & { length: number }) | null {
   const number = numberAt.exec(text)?.[0];
-  const label = number ?? namedAt.exec(text)?.[0];
+  const label = number ?? (kind && namedAt.exec(text)?.[0]);
   return label ? { label, kind, named: !number, length: label.length } : null;
 }
 
-/** The labels of a plural locator; null when it names a range, or a result in a form that is not read. */
-function listed(wording: string, kind: string): CitedLabel[] | null {
+/** The labels a reference lists from its first one on; `unsupported` when it names more than was read. */
+function listed(wording: string, first: string | undefined): CitedLabels | 'unsupported' {
   const labels: CitedLabel[] = [];
+  let kind = first && initial(first);
   let rest = wording;
+  let tail = wording;
   for (;;) {
-    // “Theorems 1.2 and Lemma 3.4”: a listed result can bring its own kind word.
+    // “Theorems 1 and Lemmas 2 and 3”: a kind word holds for the labels after it.
     const own = kindAt.exec(rest);
     const at = own?.[0].length ?? 0;
     const found = labelAt(rest.slice(at), own ? initial(own[1]!) : kind);
-    // The list ends at words that name no result; one named in another form leaves the whole locator unread.
-    if (!found) return own || labelLike.test(rest) ? null : labels;
+    if (!found) break;
     const { length, ...label } = found;
     if (!labels.some((item) => item.label === label.label && item.kind === label.kind)) labels.push(label);
-    rest = rest.slice(at + length).replace(subpart, '');
-    const next = separator.exec(rest) ?? range.exec(rest);
-    if (!next) return labels;
-    rest = rest.slice(next[0].length);
-    // A range does not say what it holds; a dash before a comment is none.
-    if (range.test(next[0]) && labelLike.test(rest)) return null;
-    if (range.test(next[0])) return labels;
+    kind = label.kind;
+    tail = rest.slice(at + length).replace(subparts, '');
+    const next = separator.exec(tail);
+    if (!next) break;
+    rest = tail.slice(next[0].length);
   }
+  return labels.length > maxCitedLabels || namesMore(tail) ? 'unsupported' : { labels };
 }
 
-/** What a citation's theorem locator names. Null: no label of its own. `unsupported`: a range, or too many to supply. */
+/** What a citation's theorem locator names. Null: no label of its own. `unsupported`: not a reference read whole. */
 export function citedLabels(theorem: string): CitedLabels | 'unsupported' | null {
   const wording = theorem.trim();
-  const plural = new RegExp('\\b(theorems|thms|lemmas|lemmata|propositions|props|corollaries|cors)\\.?\\s+', 'iu').exec(
-    wording
-  );
-  const rest = plural && wording.slice(plural.index + plural[0].length);
-  if (rest && labelLike.test(rest)) {
-    const labels = listed(rest, initial(plural[1]!));
-    return labels && labels.length <= maxCitedLabels ? { labels } : 'unsupported';
-  }
   // A section or publication year can precede the actual theorem locator.
-  const number = new RegExp('\\b(' + kinds + ')\\.?\\s+(' + numbered + ')\\b', 'iu').exec(wording);
-  if (number) return { labels: [{ label: number[2]!, kind: initial(number[1]!), named: false }] };
-  for (const match of wording.matchAll(new RegExp('\\b(' + kinds + ')\\.?\\s+', 'giu'))) {
-    const label = namedAt.exec(wording.slice(match.index + match[0].length))?.[0];
-    if (label) return { labels: [{ label, kind: initial(match[1]!), named: true }] };
+  for (const match of wording.matchAll(new RegExp(anyKind + '\\.?\\s*', 'gu'))) {
+    const kind = kindAt.exec(match[0])![1]!;
+    const rest = wording.slice(match.index + match[0].length);
+    if (!labelLike.test(rest)) continue;
+    // “Theorem and Lemma 2”, “1.2 and Theorem 1.3”: the reference starts before this label.
+    if (/(?:&|\b(?:and|or))\s*$/iu.test(wording.slice(0, match.index))) return 'unsupported';
+    if (labelAt(rest, initial(kind))) return listed(rest, kind);
+    // A label in another form, such as “III.8.1” or “(1.2)”, is only looked for as the whole reference is written.
+    return plurals.test(kind) || namesMore(rest.replace(/^\(?[\p{L}\p{N}.'’′-]+\)?/u, '')) ? 'unsupported' : null;
   }
-  const bare = /^((?:[a-z]\.)?\d+(?:\.\d+)*[a-z]?)\b/iu.exec(wording)?.[1];
-  if (bare) return { labels: [{ label: bare, kind: undefined, named: false }] };
+  if (labelAt(wording, undefined)) return listed(wording, undefined);
   const unnumbered = new RegExp(
     '^((?:(?:the|main|only|unnumbered)\\s+)*)(' + kinds + ')(?=$|\\s*[,;:(]|\\.(?:\\s|$)|\\s+(?:on|in|of|at|p\\.))',
     'iu'
   ).exec(wording);
-  return unnumbered
-    ? { labels: [], unnumbered: { kind: initial(unnumbered[2]!), main: /\bmain\b/iu.test(unnumbered[1]!) } }
-    : null;
+  if (!unnumbered) return null;
+  if (namesMore(wording.slice(unnumbered[0].length))) return 'unsupported';
+  return { labels: [], unnumbered: { kind: initial(unnumbered[2]!), main: /\bmain\b/iu.test(unnumbered[1]!) } };
 }
 
 /** Where a paper declares an unnumbered result: its kind word opens a line ("THEOREM . Let …", "Main Theorem (…)"). */
 export function unnumberedDeclarations(text: string, { kind, main }: NonNullable<CitedLabels['unnumbered']>) {
-  const opening = new RegExp('(?:^|\\n) ?((main )?(' + kinds + ') ?)(?=[.:(\\n])(?!\\s*' + numbered + '\\b)', 'giu');
+  const opening = new RegExp(
+    '(?:^|\\n) ?((main )?(' +
+      kinds +
+      ') ?)(?=[.:(\\n])(?!\\s*' +
+      numbered +
+      '\\b)(?!\\((?:' +
+      numbered +
+      '|[ivxlc]+|[a-z])\\))',
+    'giu'
+  );
   return Array.from(text.matchAll(opening)).flatMap((match) => {
     const start = match.index + match[0].length - match[1]!.length;
     return initial(match[3]!) === kind && (!main || match[2]) ? [{ start, end: start + match[1]!.length }] : [];

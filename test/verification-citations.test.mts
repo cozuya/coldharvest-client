@@ -602,6 +602,75 @@ Theorem 7′. Let F be a graph.`;
     assert.equal((await readLocator(t.signal, theorem, paper)).passages, null, theorem);
 });
 
+// References that were read only in part, matched another result, or stopped being read (#179, second panel).
+const two = 'Theorem 1.2. Let A be a ring.\nTheorem 1.3. Let B be a field.';
+const restated = 'Main Theorem. Let A be a ring.\nWe prove it below.\nMain Theorem. Let A be a ring.';
+for (const [name, theorem, paper, found] of [
+  ['a list joined by “or”', 'Theorems 1.2 or 1.3', two, null],
+  ['a list with a note on each result', 'Theorems 1.2 (split case) and 1.3 (nonsplit case)', two, null],
+  ['a list with a source inside it', 'Theorems 1.2 of [4] and 1.3', two, null],
+  ['a second result the paper does not have', 'Theorem A and Lemma B', 'Theorem A. Let A be a ring.', null],
+  ['a primed label in the paper', 'Theorem II, p. 45', 'Theorem II′. Let A be a ring.', null],
+  ['another number in parentheses', 'Theorem (1.2)', 'Theorem (1.1). Let A be a ring.', null],
+  [
+    'a number in parentheses',
+    'Theorem (1.2)',
+    'Theorem (1.1). Let A be a ring.\nTheorem (1.2). Let B be a field.',
+    [/Theorem \(1\.2\)\. Let B/u],
+  ],
+  ['a main theorem stated twice', 'Main Theorem', restated, [/Main Theorem\. Let A/u, /Main Theorem\. Let A/u]],
+] as const)
+  test('a cited reference is read whole or left unread: ' + name, async (t) => {
+    const { passages, unread } = await readLocator(t.signal, theorem, paper);
+    assert.equal(passages?.length, found?.length);
+    if (found) found.forEach((pattern, i) => assert.match(passages![i]!, pattern));
+    else assert.ok(unread!.includes(theorem), unread);
+  });
+
+test('a cited theorem is not read from another kind of result with its number', async (t) => {
+  const others =
+    'Lemma 1.2. Let A be a ring.\nSee Section 1.2, Definition 1.2 and (1.2).\n1.2 Preliminaries\n1.2. Remark. No.';
+  const { passages, unread } = await readLocator(t.signal, 'Theorem 1.2', others);
+  assert.equal(passages, null);
+  assert.match(unread!, /Theorem 1\.2/u);
+  // Beside the theorem itself, the others are not supplied for it.
+  const both = await readLocator(t.signal, 'Theorem 1.2', others + '\nTheorem 1.2. Let B be a field.');
+  assert.match(both.passages![0]!, /Theorem 1\.2\. Let B/u);
+  // The kind can follow its number, or be written in the paper's own language.
+  for (const paper of [
+    '1.2 Theorem. Let B be a field.',
+    '(1.2) THEOREM. Let B be a field.',
+    'Satz 1.2. Let B be a field.',
+  ])
+    assert.equal((await readLocator(t.signal, 'Theorem 1.2', paper)).passages?.length, 1, paper);
+});
+
+test('any label left over leaves a reference unread, and what is no label does not', async (t) => {
+  for (const theorem of [
+    'Theorem 1.2 as well as 1.3',
+    'Theorem 1.2 (and 1.3)',
+    'Theorem 1.2 together with Theorem 1.3',
+    'Theorems 1.2, & 1.3',
+    'Theorem 1.2 and its corollary',
+    'Theorem 1.2–1.3',
+    'Lemma and Theorem 1.2',
+  ]) {
+    const { passages, unread } = await readLocator(t.signal, theorem, two);
+    assert.equal(passages, null, theorem);
+    assert.match(unread!, /not a form of reference that is read/u);
+  }
+  // Places, editions, conditions and remarks beside one theorem, as real checks have cited them.
+  for (const theorem of [
+    'Theorem 1.2 (index in Definition 4.2)',
+    'Theorem 1.2, pp. 12–15',
+    'Theorem 1.2 in Section 3, 2nd edition',
+    'Theorem 1.2, case n = 2',
+    'Theorem 1.2(a), (b) of [4]',
+    'Section 3, Theorem 1.2',
+  ])
+    assert.match((await readLocator(t.signal, theorem, two)).passages![0]!, /Theorem 1\.2\. Let A/u, theorem);
+});
+
 test('a compound or primed label is never cut to the numeral or letter it starts with', async (t) => {
   const paper = `Theorem III. Let A be a ring.
 Theorem A. Let B be a field.

@@ -594,8 +594,12 @@ re-review are unchanged. One check alone finding it different is a disagreement,
 
 A cited theorem is read from its edition by its label (`verification-citation-locators.ts`): arabic, Roman and
 lettered labels, a list of up to six ("Theorems 1.2 and Lemma 3.4", each of which must be declared there), and an
-unnumbered theorem when the edition has only one, or one main one. A list is read whole or not at all: a range
-("Theorems 1.2–1.4"), a longer list, or a label in a form not read leaves the citation unread. The recorded citation sources say why an edition was left unread (`unread`), so a formatting miss is told apart from a missing theorem.
+unnumbered theorem when the edition has only one, or its main theorem. A reference is read whole or not at all.
+Places, editions, conditions ("n ≥ 3") and remarks may follow the labels; anything else that still names a result
+("Theorems 1.2 or 1.3", "Theorems 1.2–1.4", a longer list) leaves the citation unread, however it is joined on. A
+label matches only the same whole label of the same kind: "Theorem II" is not "Theorem II′", nor "Theorem 1.2" "Lemma
+1.2". The recorded citation sources say why an
+edition was left unread (`unread`), so a form of reference that is not read is told apart from a missing theorem.
 
 ## Contract provenance
 

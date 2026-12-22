@@ -10,6 +10,8 @@ import {
   type CitedLabel,
   citedLabels,
   kindBefore,
+  kindNear,
+  labelEnd,
   maxCitedLabels,
   unnumberedDeclarations,
 } from './verification-citation-locators.ts';
@@ -54,21 +56,26 @@ const statementAt = (text: string, { pos, end }: Occurrence) => {
   return body.slice(0, firstBoundary(body));
 };
 
-/** Every place a label occurs, best first. A named label counts only behind its kind word, in its own case. */
+/**
+ * Every place a label occurs, best first. A cited kind must be the paper's: “Theorem 1.2” is not read from an edition
+ * that has only a Lemma 1.2 or a Section 1.2. A named label counts only behind its kind word, in its own case.
+ */
 function occurrences(text: string, { label, kind, named }: CitedLabel): Occurrence[] {
   const needle = label.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const matches = text.matchAll(
-    new RegExp('(?<![\\p{L}\\p{N}.])' + needle + '(?![\\p{L}\\p{N}]|\\.\\d)', named ? 'gu' : 'giu')
-  );
+  const matches = text.matchAll(new RegExp('(?<![\\p{L}\\p{N}.])' + needle + labelEnd, named ? 'gu' : 'giu'));
   const candidates = Array.from(matches, ({ index: pos }) => {
     const prefix = kindBefore.exec(text.slice(Math.max(0, pos - 30), pos));
     const start = pos - (prefix?.[0].length ?? 0);
     const lineStart = /(?:^|\n) ?$/u.test(text.slice(Math.max(0, start - 2), start));
     const end = pos + label.length;
     const declaration = declarationAt(text, start, end);
-    const rightKind = !kind || prefix?.[1]?.[0]?.toLowerCase() === kind;
-    return { pos, end, rightKind, labeled: Boolean(prefix), lineStart, declaration };
-  }).filter(({ labeled, rightKind }) => !named || (labeled && rightKind));
+    const near = kind ? kindNear(text, pos, end) : null;
+    const rightKind = !kind || near === kind;
+    return { pos, end, near, rightKind, labeled: Boolean(prefix), lineStart, declaration };
+  }).filter(({ near, labeled, rightKind }) =>
+    named ? labeled && rightKind : rightKind || near === null || near === 'unknown'
+  );
+  if (kind && !candidates.some(({ near, rightKind }) => rightKind || near === 'unknown')) return [];
   // Labeled declarations outrank any bare numeric match, even for a user-supplied numeric locator.
   candidates.sort(
     (a, b) =>
@@ -90,7 +97,8 @@ function occurrences(text: string, { label, kind, named }: CitedLabel): Occurren
 function excerpts(text: string, theorem: string): { statement: string; passages: string[]; missing?: string } {
   const normalized = text.replace(/[^\S\n]+/gu, ' ').replace(/\n+/gu, '\n');
   const cited = citedLabels(theorem);
-  if (cited === 'unsupported') return { statement: '', passages: [], missing: theorem };
+  const missed = (reason = '') => ({ statement: '', passages: [], missing: theorem + (reason && ' (' + reason + ')') });
+  if (cited === 'unsupported') return missed('not a form of reference that is read');
   const one = (found: Occurrence[]) => {
     const chosen = found.find(({ declaration }) => declaration);
     return {
@@ -105,13 +113,18 @@ function excerpts(text: string, theorem: string): { statement: string; passages:
       occurrences(normalized, label).find(({ declaration, lineStart }) => declaration && lineStart)
     );
     const missing = cited.labels.filter((_, i) => !declared[i]).map(({ label }) => label);
-    if (missing.length) return { statement: '', passages: [], missing: theorem + ' (' + missing.join(', ') + ')' };
+    if (missing.length) return missed(missing.join(', '));
     return {
       statement: declared.map((found) => statementAt(normalized, found!)).join('\n'),
       passages: declared.map((found) => passageAt(normalized, found!.pos)),
     };
   }
-  if (cited?.labels.length) return one(occurrences(normalized, cited.labels[0]!));
+  if (cited?.labels.length) {
+    const [label] = cited.labels as [CitedLabel];
+    const found = occurrences(normalized, label);
+    // A numeral or a letter is too common to be read from a mention alone.
+    return label.named && !found.some(({ declaration }) => declaration) ? missed() : one(found);
+  }
   if (cited?.unnumbered) {
     const found = unnumberedDeclarations(normalized, cited.unnumbered)
       .filter(
@@ -119,10 +132,10 @@ function excerpts(text: string, theorem: string): { statement: string; passages:
           declarationAt(normalized, start, end) && !/\bthe\s*$/iu.test(normalized.slice(0, start).slice(-12))
       )
       .map(({ start, end }) => ({ pos: start, end, declaration: true, lineStart: true }));
-    if (found.length === 1) return one(found);
+    // A paper can state its main theorem twice, in the introduction and before the proof.
+    if (found.length === 1 || (found.length && cited.unnumbered.main)) return one(found);
     // Nothing in the locator says which of several is meant, and a bare “Theorem” is found in every numbered one.
-    if (found.length || !cited.unnumbered.main)
-      return { statement: '', passages: [], missing: theorem + (found.length ? ' (more than one is unnumbered)' : '') };
+    if (!cited.unnumbered.main) return missed(found.length ? 'more than one is unnumbered' : '');
   }
   return one(occurrences(normalized, { label: theorem.trim(), kind: undefined, named: false }));
 }
