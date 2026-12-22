@@ -511,7 +511,7 @@ service neither checkpoints nor accepts a proof of it); the next check drafts af
 
 An approval without the fidelity review and the back-translation is never reused. A published pass approved before
 go-v2.43 is offered again ("Fidelity review needed") as a re-review (an unpublished one is published first, since a
-re-reviewed check has no local approval to publish from). #179: so is a published pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a stopped response is never taken as the judge's verdict. So is a published pass the statement review approved
+re-reviewed check has no local approval to publish from). #179: so is a published pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a session the provider stopped before the judge submitted its verdict is never taken as one (a verdict `submit` accepted before the stop stands: see the provider safety stop below). So is a published pass the statement review approved
 whose label is disputed because its judge disagreed (or `different` when that judge's verdict alone made it so, as for
 a scoped review approved with `weaker`), when that judge ran before it was told the claim's direction ("Judged without
 the claim’s direction: re-review offered"). The check records no client version, so the client reads the judge's
@@ -2686,7 +2686,14 @@ On a newly staged policy, the publication lane uses GPT-6.1 Terra or Claude Sonn
 at medium effort. With both subscriptions enabled, verify, novelty and publish offer a provider for this command.
 The participant’s default is preselected. Pass `--formalizer anthropic` or `--formalizer openai` to select a subscription directly.
 A saved verification keeps its original routes. A measured operational failure in statement drafting or review can retry once.
-A provider safety stop retains the check and its receipt. After a failed proof phase, interactive verification offers to reuse the approved statement or draft a new one.
+A provider safety stop retains the check and its receipt. A stop that comes after `submit` accepted the step's answer
+takes nothing from it, on either provider: Codex's next request, which only ends the turn, can be flagged although the
+answer was not. The answer stands under the usual identity, route and schema checks (a proof's files still have to pass
+Lean), so nothing falls back, nothing is retried and the record states no stop; the reason stays in the 0600 receipt
+(`stoppedAfterAnswer`). A statement draft that only repeats the one its display repair refused is not an answer yet. The
+flagged request reports no usage, so the step's spend is a minimum. On a subscription, when the saved usage ledger shows
+that this last request is the only one without usage, `--yes` does not pause for it before the next proof attempt (Codex
+only: Claude Code's ledger cannot show it); any other gap, and an API key, still pauses. After a failed proof phase, interactive verification offers to reuse the approved statement or draft a new one.
 #193 (go-v2.74): a lane may name the model its step falls back to (`refusalFallback`: Opus 5.6's is Fable 5.2). When the
 lane's own model declines a step, only that step is done again, from the same input, on the same lane with that model;
 the finished steps are kept, and a line says so ("Opus 5.6 declined the statement review (cryptography-related math) ·

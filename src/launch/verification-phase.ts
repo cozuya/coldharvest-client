@@ -62,7 +62,7 @@ import { proofScratchUnavailable, VerificationProofSetupError } from './verifica
 import { stagedResultInstruction, type StagedResultFile } from './verification-inputs.ts';
 import { redraftInstruction } from './verification-redraft.ts';
 import { approvedMainFile, sourceEvidenceInstruction } from './verification-submit-audit.ts';
-import { providerRefusal } from './refusal.ts';
+import { answeredBeforeRefusal, onlyRefusedRequestUnmeasured, providerRefusal } from './refusal.ts';
 import { refusalContinues, refusedStepLine, stepRefusalSchema, type RefusedStep } from './verification-fallback.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
@@ -294,6 +294,8 @@ const receiptSchema = z.strictObject({
   spendMinimum: z.literal(true).optional(),
   /** #193: why the provider declined the call, with its private request IDs. */
   refusal: stepRefusalSchema.optional(),
+  /** Why the provider stopped the session after its answer was accepted. The answer stands; this record is local only. */
+  stoppedAfterAnswer: stepRefusalSchema.optional(),
 });
 
 const providerStartSchema = z.strictObject({ executionId: z.string().uuid() });
@@ -1175,7 +1177,7 @@ async function runVerificationPhaseOnce(
     identity.requestedEffort === effort &&
     (identity.effectiveModel === null || identity.effectiveModel === modelId) &&
     (identity.effectiveEffort === null || identity.effectiveEffort === effort);
-  const accepted = returned && completedSubmission(returned);
+  const accepted = returned && (completedSubmission(returned) || answeredBeforeRefusal(returned));
   const output =
     ((returned?.state === 'returned' && !returned.failure) || accepted) &&
     matchingRoute &&
@@ -1189,7 +1191,7 @@ async function runVerificationPhaseOnce(
     returned.failure === 'storage' &&
     returned.detail === proofScratchUnavailable &&
     receipt.spendMicrousd === 0;
-  const safetyStop =
+  const providerStop =
     previous?.failure === 'refusal' ||
     failure === 'refusal' ||
     returned?.failure === 'refusal' ||
@@ -1199,11 +1201,20 @@ async function runVerificationPhaseOnce(
     returned?.state === 'returned' ||
     (returned && hasSettledNativeControl(returned.profile, returned.identity));
   const statementCheck = input.phase === 'statement' && request.task.launch.statementCheck;
-  const draftDirectory =
-    statementCheck && !safetyStop && (matchingRoute || (!returned && boundPrepared && submittedUncertain))
-      ? directory
-      : null;
-  const displayRepair = draftDirectory && (await readStatementDisplayRepair(draftDirectory));
+  const boundDraft =
+    statementCheck && (matchingRoute || (!returned && boundPrepared && submittedUncertain)) ? directory : null;
+  const repair = boundDraft && (!providerStop || output !== null) ? await readStatementDisplayRepair(boundDraft) : null;
+  // A provider's stop takes nothing from an answer the session had already given. A draft that only repeats the one its
+  // display repair refused is not an answer yet, and a call already settled as a refusal stays one.
+  const answered =
+    providerStop &&
+    output !== null &&
+    failure !== 'refusal' &&
+    previous?.failure !== 'refusal' &&
+    (!repair || canonicalTransportJson(output) !== canonicalTransportJson(repair.draft));
+  const safetyStop = providerStop && !answered;
+  const draftDirectory = safetyStop ? null : boundDraft;
+  const displayRepair = safetyStop ? null : repair;
   const rejected = displayRepair && canonicalTransportJson(displayRepair.draft);
   const replacement = output !== null && canonicalTransportJson(output) !== rejected;
   const candidate =
@@ -1358,9 +1369,19 @@ async function runVerificationPhaseOnce(
     recommendedMicrousd: recommendedMicrousd ?? null,
     ...(spent.minimum && receipt.spendMicrousd !== null && { spendMinimum: true as const }),
     ...(safetyStop && options.refusal && { refusal: stepRefusal(returned) }),
+    ...(answered && { stoppedAfterAnswer: stepRefusal(returned) }),
   };
-  if (result.spendMinimum && !(safetyStop && options.refusal === 'continues'))
-    await markSpendMinimum(options.evidenceDirectory ?? options.directory);
+  // The pause a minimum asks for before the next proof round is for usage nobody can place. It is not made for a step
+  // that goes on with another model, nor for an answer whose session is missing only the refused request after it: on a
+  // subscription alone, since an API key's amount is money.
+  const placed =
+    (safetyStop && options.refusal === 'continues') ||
+    (answered &&
+      mode === 'subscription' &&
+      !!directory &&
+      !!returned &&
+      (await onlyRefusedRequestUnmeasured(directory, returned)));
+  if (result.spendMinimum && !placed) await markSpendMinimum(options.evidenceDirectory ?? options.directory);
   if (
     options.evidenceDirectory &&
     directory &&

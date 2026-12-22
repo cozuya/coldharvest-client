@@ -38,13 +38,21 @@ import { runVerificationProof, verificationInventory } from '../src/launch/verif
 import { captureVerificationSources, verificationSha256 } from '../src/launch/verification-snapshot.ts';
 import type { VerificationToolchain } from '../src/launch/verification-toolchain.ts';
 import { parseLaunchResearch, type LaunchRequest } from '../src/providers/types.ts';
+import { usageLedgerFormat } from '../src/providers/usage-ledger.ts';
 import { writeUsageReport } from './helpers/launch-native.mts';
 
 const opus = 'claude-opus-5-6';
 const fable = 'claude-fable-5-2';
+const sol = 'gpt-6.2-sol';
 const requestId = 'req_synthetic_private_1';
 const explanation = 'Synthetic private explanation.';
 type Mode = 'subscription' | 'api_key';
+const toolchainEvidence = {
+  lean: 'v4.35.0',
+  mathlib: 'c'.repeat(40),
+  toolchainSha256: 'd'.repeat(64),
+  manifestSha256: 'e'.repeat(64),
+};
 
 function lanesFor(mode: Mode = 'subscription') {
   const roles = {
@@ -96,9 +104,27 @@ function lanesFor(mode: Mode = 'subscription') {
   return verificationLanesSchema.parse(lanes);
 }
 
-/** What the next call does: answers, fails, or is declined (`refused`: before any output, or partway through). */
+/** The ledger of a Codex turn whose last request, after the accepted submission, was refused (shape only). */
+const noCalls = { commands: 0, emptyPolls: 0, stdin: 0, web: 0, internal: 0 };
+const refusedLastLedger = {
+  format: usageLedgerFormat,
+  harness: 'codex',
+  accounting: 'lower_bound',
+  reasons: ['attempts_without_usage', 'failed_terminal'],
+  responses: [{ complete: true }],
+  attemptsWithoutUsage: 1,
+  failedAttemptCalls: noCalls,
+};
+
+/**
+ * What the next call does: answers, fails, or is declined (`refused`: before any output, or partway through; `answered`:
+ * once `submit` had accepted its answer, which is `answer` when it is not the role's own).
+ */
 type Call = {
-  refused?: 'before' | 'partway';
+  refused?: 'before' | 'partway' | 'answered';
+  answer?: object;
+  /** What the execution's saved usage ledger says. */
+  ledger?: object;
   category?: string | null;
   failure?: 'rate_limited' | 'transport' | 'invalid_output';
   /** What the call used; null when the provider never reported it. */
@@ -156,19 +182,25 @@ function scripted(script: Call[]) {
       requests.push(request);
       const spend = call.spend === undefined ? 100 : call.spend;
       if (spend !== null)
-        await writeUsageReport(directory, {
-          ...(call.minimum && { accounting: 'lower_bound', reasons: ['failed_terminal'] }),
-          estimateMicrousd: {
-            ordinaryInput: spend,
-            cacheRead: 0,
-            cacheWrite: { low: 0, high: 0 },
-            output: 0,
-            total: { low: spend, high: spend },
+        await writeUsageReport(
+          directory,
+          {
+            ...(call.minimum && { accounting: 'lower_bound', reasons: ['failed_terminal'] }),
+            estimateMicrousd: {
+              ordinaryInput: spend,
+              cacheRead: 0,
+              cacheWrite: { low: 0, high: 0 },
+              output: 0,
+              total: { low: spend, high: spend },
+            },
           },
-        });
+          call.ledger as Record<string, unknown> | undefined
+        );
       const { modelId, effort } = request.task.model;
       const failure = call.refused ? 'refusal' : (call.failure ?? null);
       call.then?.();
+      const answered = call.refused === 'answered';
+      const answer = call.answer ?? answers[request.task.launch.outputRole]!;
       return {
         identity: {
           executionId: request.executionId,
@@ -186,7 +218,7 @@ function scripted(script: Call[]) {
         observedTools: [],
         directory,
         responseTerminal: true,
-        research: failure ? null : parseLaunchResearch(request.task.launch, answers[request.task.launch.outputRole]!),
+        research: failure && !answered ? null : parseLaunchResearch(request.task.launch, answer),
         ...(call.refused && {
           launch: {
             requests: 1,
@@ -203,6 +235,7 @@ function scripted(script: Call[]) {
             ],
             refusalRequestIds: [requestId],
             refusedBeforeOutput: call.refused === 'before',
+            ...(answered && { submitted: true, submissions: { calls: 1, accepted: 1, rejected: 0 } }),
             endedAt: fixtureTime,
           },
         }),
@@ -271,10 +304,25 @@ async function step(
   t: TestContext,
   phase: Phase,
   script: Call[],
-  { mode = 'subscription', fallback = true }: { mode?: Mode; fallback?: boolean } = {}
+  {
+    mode = 'subscription',
+    fallback = true,
+    codex = false,
+    within,
+    repair,
+  }: {
+    mode?: Mode;
+    fallback?: boolean;
+    /** The step's lane is an OpenAI model's. */
+    codex?: boolean;
+    /** The check's own directory, when the step is part of one. */
+    within?: string;
+    /** The statement's display repair: the draft it refused is still waiting for another. */
+    repair?: object;
+  } = {}
 ) {
-  const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-fallback-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const directory = within ?? (await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-fallback-')));
+  if (!within) t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const typeSha256 = await verificationTypeDigest('True');
   const statement = {
     declaration: 'main',
@@ -293,21 +341,37 @@ async function step(
   } as const;
   const lanes = lanesFor(mode);
   const { translate, judge } = backTranslationLanes(lanes.review);
-  const lane = {
-    estimate: lanes.estimate,
-    statement: lanes.statement,
-    review: lanes.review,
-    backtranslate: translate,
-    backjudge: judge,
-  }[phase];
+  const lane = structuredClone(
+    {
+      estimate: lanes.estimate,
+      statement: lanes.statement,
+      review: lanes.review,
+      backtranslate: translate,
+      backjudge: judge,
+    }[phase]
+  );
+  if (codex) Object.assign(lane.profile.model, { provider: 'openai', modelId: sol, effort: 'high' });
   const { executor, models, requests } = scripted(script);
   const lines: string[] = [];
   const again = (signal: AbortSignal = t.signal, recoverOnly = false) =>
     runVerificationPhase(inputs[phase] as never, lane, phase === 'review' ? { typeRepresentation: 'True' } : {}, {
       directory,
+      evidenceDirectory: directory,
       executor,
       recoverOnly,
       ...(fallback && { fallback: fallbackLane(lane, () => fable) }),
+      ...(repair && {
+        statementCheck: {
+          sources: [],
+          toolchain: { directory, bin: directory, packages: directory, evidence: toolchainEvidence },
+        },
+        beforeDispatch: (prepared: string) =>
+          fs.writeFile(
+            path.join(prepared, 'statement-display-repair.json'),
+            canonicalTransportJson({ cause: 'Too long.', draft: repair, feedback: 'Too long.' }),
+            { mode: 0o600 }
+          ),
+      }),
       report: async (line: string) => void lines.push(line),
       checkId: fixtureId(9),
       contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
@@ -406,6 +470,54 @@ test('#193: a refused verify step uses up no retry, and a used retry stays used'
   assert.equal(failed.failure, 'rate_limited');
   assert.equal(failed.earlier?.receipt.route.modelId, opus);
   assert.equal(failed.refused[0]!.continuedBy, failed.receipt.executionId);
+});
+
+test('a verify step whose answer was accepted before its provider stopped the session is done, on either provider', async (t) => {
+  for (const codex of [false, true])
+    for (const phase of phases) {
+      const f = await step(t, phase, [{ refused: 'answered', minimum: true, ledger: refusedLastLedger }], { codex });
+      const result = await f.again();
+      const at = [phase, codex].join(' ');
+      assert.equal(result.failure, null, at);
+      assert.equal((result.output as { kind?: string } | null)?.kind, 'verify_' + phase, at);
+      // Neither model is asked again, nothing is said, and the step carries no refusal.
+      assert.deepEqual(f.models, [codex ? sol : opus], at);
+      assert.deepEqual(f.declinedLines(), [], at);
+      assert.deepEqual([result.refused, result.earlier], [[], null], at);
+      assert.equal('refusal' in result, false, at);
+      assert.equal(result.receipt.spendMinimum, true, at);
+      const names = await files(f.directory);
+      assert.ok(!names.some((name) => name.includes('fallback')), names.join(' '));
+      // Why it was stopped is in the private receipt, and in no file that is published.
+      const saved = JSON.parse(await fs.readFile(path.join(f.directory, phase + '-receipt.json'), 'utf8'));
+      assert.equal(saved.stoppedAfterAnswer.beforeOutput, false, at);
+      assert.deepEqual(saved.stoppedAfterAnswer.providerRequestIds, [requestId], at);
+      const evidence = names.filter((name) => name.startsWith('phase-'));
+      assert.equal(evidence.length, 1, names.join(' '));
+      const published = await fs.readFile(path.join(f.directory, evidence[0]!), 'utf8');
+      assert.ok(!published.includes(requestId) && !published.includes('stoppedAfterAnswer'), at);
+      // A continued check reads the saved step.
+      assert.deepEqual((await f.again()).output, result.output, at);
+      assert.equal(f.models.length, 1, at);
+    }
+});
+
+test('a statement draft its display repair refused is no answer when the provider stops the session; a corrected one is', async (t) => {
+  const refusedDraft = answers.verify_statement!;
+  const corrected = { ...refusedDraft, source: 'module\npublic theorem exactClaim : 1 = 1 := by sorry\n' };
+  for (const fallback of [true, false]) {
+    const f = await step(t, 'statement', [{ refused: 'answered' }, {}], { repair: refusedDraft, fallback });
+    const result = await f.again();
+    assert.deepEqual(f.models, fallback ? [opus, fable] : [opus]);
+    if (!fallback) assert.deepEqual([result.failure, result.output], ['refusal', null]);
+    else assert.equal(result.refused.length, 1);
+  }
+  const f = await step(t, 'statement', [{ refused: 'answered', answer: corrected }], { repair: refusedDraft });
+  const result = await f.again();
+  assert.deepEqual(f.models, [opus]);
+  assert.equal(result.failure, null);
+  assert.deepEqual(result.output, corrected);
+  assert.equal(result.statementDisplayRepair?.replacement, true);
 });
 
 test('#193: a verify step both models decline ends as a refusal, with neither asked again', async (t) => {
@@ -758,7 +870,16 @@ const existingLead = {
   mathlibVersion: null,
 };
 /** A saved approval of a module-form statement that needs no Lean before its first proof round. */
-async function approved(t: TestContext, script: Call[], extra: { refusedSteps?: RefusedStep[]; cap?: number } = {}) {
+async function approved(
+  t: TestContext,
+  script: Call[],
+  extra: {
+    refusedSteps?: RefusedStep[];
+    cap?: number;
+    /** Runs the judge's step in the check's directory and returns its receipt. */
+    judge?: (directory: string) => Promise<ReturnType<typeof receipt>>;
+  } = {}
+) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-proof-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const source = 'module\npublic theorem exactClaim : True := by sorry\n';
@@ -767,18 +888,14 @@ async function approved(t: TestContext, script: Call[], extra: { refusedSteps?: 
   await fs.writeFile(path.join(directory, 'statement.lean'), source, { mode: 0o600 });
   const digest = await verificationTypeDigest('True');
   const own = { declaration: 'exactClaim', relativePath: 'Main.lean', elaboratedType: 'True', typeSha256: digest };
-  const evidence = {
-    lean: 'v4.35.0',
-    mathlib: 'c'.repeat(40),
-    toolchainSha256: 'd'.repeat(64),
-    manifestSha256: 'e'.repeat(64),
-  };
+  const evidence = toolchainEvidence;
   const lanes = lanesFor();
   const { executor, models } = scripted(script);
   const lines: string[] = [];
   const { checklist, targetNote } = answers.verify_review as { checklist: object; targetNote: string };
   // The service requires the back-translation's phase files, so a proof is not paid for without them.
-  for (const { executionId, route, spendMicrousd } of [receipt(14), receipt(15)]) {
+  const judge = (await extra.judge?.(directory)) ?? receipt(15);
+  for (const { executionId, route, spendMicrousd } of [receipt(14), ...(extra.judge ? [] : [judge])]) {
     const key = verificationSha256(canonicalTransportJson({ route, spendMicrousd }));
     await fs.writeFile(path.join(directory, `phase-${executionId}-${key}.json`), '{}', { mode: 0o600 });
   }
@@ -803,7 +920,7 @@ async function approved(t: TestContext, script: Call[], extra: { refusedSteps?: 
     backTranslation: {
       typeSha256: digest,
       translation: { ...receipt(14), statement: 'Synthetic.' },
-      judge: { ...receipt(15), verdict: 'faithful' as const, reason: 'Synthetic.' },
+      judge: { ...judge, verdict: 'faithful' as const, reason: 'Synthetic.' },
     },
     capMicrousd: extra.cap ?? 50_000_000,
     toolchain: evidence,
@@ -917,5 +1034,84 @@ test('#193: a proof interrupted between the refusal and the fallback goes on wit
   assert.deepEqual(
     saved.refusedSteps.map((step: RefusedStep) => [step.receipt.executionId, step.continuedBy]),
     [[saved.proofExecutions[0].executionId, null]]
+  );
+});
+
+test('a proof round whose answer was accepted before the stop is judged by its files, with neither a fallback nor a refusal', async (t) => {
+  const answer = { kind: 'formalize', summary: 'Synthetic proof.', files: ['Main.lean'] };
+  const proof = await approved(t, [{ refused: 'answered', answer, minimum: true }]);
+  const result = await proof.run();
+  assert.ok('pending' in result, proof.lines.join('\n'));
+  assert.deepEqual(proof.models, [opus]);
+  assert.ok(!proof.lines.some((line) => /declined|safety policy/u.test(line)), proof.lines.join('\n'));
+  // It returned no Lean files, so it proves nothing.
+  assert.equal(result.pending.status, 'incomplete');
+  assert.doesNotMatch(result.pending.cause ?? '', /refus|safety/u);
+  assert.equal(result.pending.refusedSteps, undefined);
+  assert.equal(result.pending.proofExecutions.length, 1);
+  assert.equal(await spendIsMinimum(proof.directory), true);
+});
+
+test('with --yes a check pauses before its proof for usage nobody can place, not for the request refused after a step’s answer', async (t) => {
+  const paused = 'Run verify interactively to start proof attempt 1.';
+  const stopped = { refused: 'answered', minimum: true } as const;
+  const cases: [string, Call, boolean][] = [
+    ['only the refused request', { ...stopped, ledger: refusedLastLedger }, false],
+    ['more than one request', { ...stopped, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } }, true],
+    [
+      'an earlier response',
+      {
+        ...stopped,
+        ledger: {
+          ...refusedLastLedger,
+          reasons: ['incomplete_response_usage', ...refusedLastLedger.reasons],
+          responses: [{ complete: false }, { complete: true }],
+        },
+      },
+      true,
+    ],
+    [
+      'the submission’s own request',
+      { ...stopped, ledger: { ...refusedLastLedger, failedAttemptCalls: { ...noCalls, internal: 1 } } },
+      true,
+    ],
+    ['no response at all', { ...stopped, ledger: { ...refusedLastLedger, responses: [] } }, true],
+    ['Claude Code’s ledger', { ...stopped, ledger: { ...refusedLastLedger, harness: 'claude_code' } }, true],
+    ['a ledger that shows nothing', stopped, true],
+  ];
+  for (const [name, call, pauses] of cases) {
+    const proof = await approved(t, [{ failure: 'invalid_output' }], {
+      judge: async (within) => {
+        const judged = await (await step(t, 'backjudge', [call], { codex: true, within })).again();
+        assert.equal(judged.failure, null, name);
+        return judged.receipt as ReturnType<typeof receipt>;
+      },
+    });
+    const result = await proof.run();
+    assert.equal(proof.lines.includes(paused), pauses, name + ': ' + proof.lines.join('\n'));
+    assert.deepEqual(proof.models, pauses ? [] : [opus], name);
+    // Either way the receipt and the total say the spend is a minimum.
+    if (!('pending' in result)) continue;
+    const { refusedSteps, ...rest } = result.pending;
+    assert.equal(rest.backTranslation?.judge?.spendMinimum, true, name);
+    assert.equal(withRefusedBy(withSpendMinimum(rest), refusedSteps, billedReceipts(rest)).spendMinimum, true, name);
+  }
+});
+
+test('an API key’s step stopped after its answer has no known amount, so the check does not go on', async (t) => {
+  const call = { refused: 'answered', minimum: true, ledger: refusedLastLedger } as const;
+  const proof = await approved(t, [], {
+    judge: async (within) => {
+      const judged = await (await step(t, 'backjudge', [call], { codex: true, mode: 'api_key', within })).again();
+      assert.equal(judged.failure, null);
+      assert.equal(judged.receipt.spendMicrousd, null);
+      return judged.receipt as ReturnType<typeof receipt>;
+    },
+  });
+  assert.ok('code' in (await proof.run()), proof.lines.join('\n'));
+  assert.deepEqual(proof.models, []);
+  assert.ok(
+    proof.lines.some((line) => line.includes('Provider spend is unavailable')),
+    proof.lines.join('\n')
   );
 });

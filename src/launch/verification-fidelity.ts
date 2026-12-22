@@ -36,7 +36,7 @@ export function recordedBlindCause(backTranslation: VerifyBackTranslation | null
 
 /**
  * #179 (CH-5741, run 73): the blind check that gave no verdict on the frozen type: the translation the judge reads, or
- * the judge itself (its call failed, or its provider stopped it, even after a submission). Null when the judge gave a
+ * the judge itself (its call failed, or its provider stopped it before it submitted one). Null when the judge gave a
  * verdict, or for a record without a back-translation of this type. A missing verdict is not a finding: it is shown
  * apart from a judge that disagreed.
  */

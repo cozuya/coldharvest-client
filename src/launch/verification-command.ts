@@ -1279,7 +1279,8 @@ async function backTranslate(
           if (value.interrupted || value.unsent)
             return { text: 'The back-translation judge was interrupted', end: 'cancel' };
           const judgement = parsedJudgement(value.output);
-          // #179 (CH-5741): a provider stop is never a verdict, even after the judge's submission was accepted.
+          // #179 (CH-5741): a provider stop is never a verdict. One that came after the judge's submission was accepted is
+          // no failure: the submission is its verdict.
           return judgement
             ? 'Back-translation judged · ' + provider + ': ' + judgement.verdict
             : value.failure === 'refusal'
@@ -1424,7 +1425,8 @@ function unapprovedOutcome(
     };
   }
   if (!backTranslation) return { status: 'incomplete', cause: 'The statement was not back-translated.' };
-  // #179 (CH-5741): a provider stop is said as one; it is never a verdict. go-v2.66: the record may state it.
+  // #179 (CH-5741): a provider stop before the answer is said as one; it is never a verdict. go-v2.66: the record may
+  // state it.
   blindCause ??= recordedBlindCause(backTranslation);
   if (backTranslation.translation.statement === null)
     return {

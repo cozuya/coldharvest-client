@@ -2653,39 +2653,47 @@ test('VF2 (hardening): the back-translation and its judge get the review’s sin
   }
 });
 
-/** #179 (CH-5741): the provider's stop of the judge, before its submission or after the submission tool accepted one. */
-function refusedJudge(
-  result: Awaited<ReturnType<ReturnType<Options['executor']>['dispatchLaunch']>>,
-  submitted: boolean
-) {
+/**
+ * #179 (CH-5741): the provider's stop of the judge: `before` its submission, `after` the submission tool accepted one, or
+ * `completed` (after it too, on a turn that had completed, as the adapter once reported it).
+ */
+type JudgeStop = 'before' | 'after' | 'completed';
+function refusedJudge(result: Awaited<ReturnType<ReturnType<Options['executor']>['dispatchLaunch']>>, stop: JudgeStop) {
   const refusals = [{ category: 'flagged', explanation: 'The provider flagged the prompt.', continued: false }];
-  if (!submitted)
+  if (stop === 'before')
     return { ...result, failure: 'refusal', research: null, launch: { refusals } } as never as typeof result;
-  // Its submission was accepted (the research it carries), then the provider failed the turn: a completed submission
-  // would otherwise count as the output.
+  // Its submission was accepted: that is the research it carries. Codex 0.179.0 then ended the turn's last request with a
+  // flagged-prompt error and a failed turn, which names no refusal and no terminal status (shape only).
+  const completed = stop === 'completed';
   const stopped = {
     ...result,
-    failure: 'transport',
+    state: 'unknown',
+    failure: completed ? 'transport' : 'refusal',
     profile: {
       termination: null,
       control: {
         clientExecutionId: result.identity.executionId,
         terminal: {
           harness: 'codex',
-          status: 'completed',
+          status: completed ? 'completed' : 'failed',
           providerRequestId: result.identity.requestId,
           providerSessionId: result.identity.sessionId,
         },
       },
     },
-    launch: { submitted: true, terminalStatus: 'completed', refusals },
+    launch: {
+      submitted: true,
+      submissions: { calls: 1, accepted: 1, rejected: 0 },
+      terminalStatus: completed ? 'completed' : null,
+      ...(completed && { refusals }),
+    },
   } as never as typeof result;
-  assert.equal(completedSubmission(stopped as never), true);
+  assert.equal(completedSubmission(stopped as never), completed);
   return stopped;
 }
 
-test('#179 (CH-5741): a provider stop is never the judge’s verdict, and a negative verdict still is one', async (t) => {
-  for (const problem of ['submitted then refused', 'refused before submission', 'negative verdict'] as const) {
+test('#179 (CH-5741): a verdict the judge submitted stands when its provider then stops it; a stop before one gives none; a negative verdict is one', async (t) => {
+  for (const problem of ['after', 'completed', 'before', 'negative verdict'] as const) {
     const f = await fixture(t, { judgeVerdict: 'different' });
     const directory = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'phase-'));
     const create = f.options.executor;
@@ -2695,7 +2703,7 @@ test('#179 (CH-5741): a provider stop is never the judge’s verdict, and a nega
         ...native,
         async dispatchLaunch(...args) {
           const result = await native.dispatchLaunch(...args);
-          return problem === 'negative verdict' ? result : refusedJudge(result, problem === 'submitted then refused');
+          return problem === 'negative verdict' ? result : refusedJudge(result, problem);
         },
       };
     };
@@ -2738,15 +2746,20 @@ test('#179 (CH-5741): a provider stop is never the judge’s verdict, and a nega
       ...storedFidelity('faithful'),
     };
     const label = verificationFidelityLabel(statement as never, review as never, record, []);
-    if (problem === 'negative verdict') {
-      assert.equal(judged.failure, null);
-      assert.equal(parsedJudgement(judged.output)?.verdict, 'different');
-      assert.equal(record.judge?.verdict, 'different');
+    const saved = await fs.readFile(path.join(directory, 'backjudge-receipt.json'), 'utf8');
+    if (problem !== 'before') {
+      assert.equal(judged.failure, null, problem);
+      assert.equal(parsedJudgement(judged.output)?.verdict, 'different', problem);
+      assert.equal(record.judge?.verdict, 'different', problem);
+      assert.equal(record.judge?.stopped, undefined, problem);
+      // The provider's stop after the answer is kept beside the private receipt only.
+      assert.equal(saved.includes('stoppedAfterAnswer'), problem !== 'negative verdict', problem);
       // A contrary verdict: the label is disputed, and the line names the judge's finding (see the fidelity tests).
       assert.equal(label, 'disputed');
       continue;
     }
-    // The stop is kept as the phase's failure, and nothing it carried becomes the verdict.
+    // The stop is the phase's failure.
+    assert.ok(!saved.includes('stoppedAfterAnswer'));
     assert.equal(judged.failure, 'refusal', problem);
     assert.equal(judged.output, null, problem);
     assert.deepEqual([record.judge?.verdict, record.judge?.reason], [null, null], problem);
@@ -2840,8 +2853,13 @@ test('#179 (CH-5741): a pass disputed only because its judge gave no verdict is 
   assert.notEqual(finish.backTranslation.judge.executionId, fixtureId(87));
 });
 
-test('#179 (CH-5741): a fresh review whose judge the provider stops again says so, and leaves the earlier pass as it was', async (t) => {
-  for (const submitted of [false, true]) {
+test('#179 (CH-5741): a fresh review whose judge the provider stops again says so, and leaves the earlier pass as it was; one stopped after its verdict passes', async (t) => {
+  for (const [stop, blindStops] of [
+    ['before', true],
+    ['before', false],
+    ['after', true],
+    ['completed', true],
+  ] as const) {
     const f = await fixture(t);
     const { prior } = await judgeUnavailablePass(f);
     const create = f.options.executor;
@@ -2851,31 +2869,37 @@ test('#179 (CH-5741): a fresh review whose judge the provider stops again says s
         ...native,
         async dispatchLaunch(prepared, ...rest) {
           const result = await native.dispatchLaunch(prepared, ...rest);
-          return prepared.request.task.launch.outputRole === 'verify_backjudge'
-            ? refusedJudge(result, submitted)
-            : result;
+          return prepared.request.task.launch.outputRole === 'verify_backjudge' ? refusedJudge(result, stop) : result;
         },
       };
     };
     f.budgetReplies.push('');
-    // go-v2.66: only a session that can record it writes the stop's cause (one of the two runs here).
-    f.options.blindStops = !submitted;
+    // go-v2.66: only a session that can record it writes the stop's cause.
+    f.options.blindStops = blindStops;
     // An incomplete re-review is recorded and ends as any incomplete check does.
     assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
     // The provider is named, and the judge is not retried after a refusal.
     assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
-    assert.ok(
+    assert.equal(
       f.shown.some((line) => /^Judge unavailable \(provider refusal\) · /u.test(line)),
+      stop === 'before',
       f.shown.join('\n')
     );
     const finish = JSON.parse(f.state.finishBodies[0]!);
     assert.equal(finish.rereviewedFrom, prior.id);
+    if (stop !== 'before') {
+      // The verdict was accepted before the stop: the re-review passes on it, and nothing public says it was stopped.
+      assert.equal(finish.status, 'passed', finish.cause);
+      assert.equal(finish.backTranslation.judge.verdict, 'faithful');
+      assert.doesNotMatch(f.state.finishBodies[0]!, /provider_refusal|stoppedAfterAnswer|refusedBy|flagged/u);
+      continue;
+    }
     assert.equal(finish.status, 'incomplete');
     assert.equal(finish.cause, 'The back-translation judge was unavailable (provider refusal), so it gave no verdict.');
     assert.equal(finish.inheritedProof, undefined);
     assert.deepEqual([finish.backTranslation.judge.verdict, finish.backTranslation.judge.reason], [null, null]);
     // go-v2.66 (CH-5741): the record says the provider refused the judge, so the run page shows it unavailable.
-    assert.equal(finish.backTranslation.judge.stopped, submitted ? undefined : 'provider_refusal');
+    assert.equal(finish.backTranslation.judge.stopped, blindStops ? 'provider_refusal' : undefined);
     assert.equal(finish.backTranslation.translation.stopped, undefined);
     // The earlier pass keeps its record: it is still the one a later run re-reviews.
     assert.equal(f.state.checkpointBodies.length, 0);
@@ -8878,6 +8902,84 @@ test('native statement final prose remains unconfirmed after a display refusal',
   );
   assert.deepEqual(await readSubmissions(prepared), { calls: 1, accepted: 0, rejected: 1 });
   assert.equal((await native.audit()).filter((entry) => entry.kind === 'dispatch').length, 1);
+});
+
+test('a verdict accepted before the provider flags the next request stands, through either native adapter', async (t) => {
+  const answer = { kind: 'verify_backjudge', verdict: 'different', reason: 'Synthetic judge.' };
+  const flagged = 'Invalid prompt: your prompt was flagged as potentially violating our usage policy.';
+  const typeSha256 = await verificationTypeDigest('True');
+  const statement = {
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    elaboratedType: 'True',
+    typeSha256,
+    source: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+    origin: { kind: 'written' as const },
+  };
+  const measured = publicationPhase('judged', answer).postSubmitRawResponses;
+  for (const [judge, variant, pauses] of [
+    ['openai', {}, false],
+    // An earlier request of the same session that reported no usage: `--yes` still asks before the next proof.
+    ['openai', { retryNotices: 1 }, true],
+    // The request that submitted is the one without usage.
+    ['openai', { rawResponses: measured, postSubmitRawResponses: [] }, true],
+    // Claude Code's ledger never counts the refused request, so it cannot show that only that one is missing.
+    ['anthropic', {}, true],
+  ] as const) {
+    const f = await fixture(t, { formalizer: judge === 'openai' ? 'anthropic' : 'openai' });
+    const directory = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'native-stop-'));
+    const native = await nativeBinaries(directory);
+    const lane = structuredClone(backTranslationLanes(f.lanes.review as never).judge);
+    assert.equal(lane.profile.model.provider, judge);
+    lane.profile.model.capabilities = ['isolated_context', 'structured_output', 'files'];
+    await native.setScenario({
+      launchRoles: {
+        verify_backjudge: {
+          ...publicationPhase('judged', answer),
+          // Shape only, from Codex 0.179.0: an error frame that will not be retried, then a failed turn.
+          errorBeforeTerminal: { message: flagged, codexErrorInfo: 'other' },
+          terminalStatus: judge === 'openai' ? 'failed' : 'error_during_execution',
+          ...variant,
+        },
+      },
+    });
+    const result = await runVerificationPhase(
+      { phase: 'backjudge', context: f.context, statement, translation: 'Synthetic.' },
+      lane,
+      {},
+      {
+        directory,
+        evidenceDirectory: directory,
+        executor: (_task, root) => new SubscriptionExecutor({ ...native, root }),
+        checkId: fixtureId(9),
+        contextRef: { id: fixtureId(8), sha256: 'a'.repeat(64), byteLength: 1 },
+        targetVersionId: fixtureId(4),
+        remainingMicrousd: 10_000_000,
+        spendMinimumLabels: true,
+        signal: t.signal,
+      }
+    );
+    const label = JSON.stringify([judge, variant, result]);
+    const root = path.join(directory, 'backjudge', result.receipt.executionId);
+    const { outcome } = JSON.parse(await fs.readFile(path.join(root, 'outcome.json'), 'utf8'));
+    assert.deepEqual([outcome.failure, outcome.launch.submitted], ['refusal', true], label);
+    assert.deepEqual(outcome.launch.submissions, { calls: 1, accepted: 1, rejected: 0 }, label);
+    if (judge === 'openai') assert.equal(outcome.profile.control.terminal.status, 'failed', label);
+    // The answer is the step's, the call is not made again, and its spend is a minimum.
+    assert.equal(result.failure, null, label);
+    assert.deepEqual(result.output, answer, label);
+    assert.equal(result.refused.length, 0, label);
+    assert.equal((await native.audit()).filter((entry) => entry.kind === 'dispatch').length, 1, label);
+    assert.equal(result.receipt.spendMinimum, true, label);
+    assert.equal(await spendIsMinimum(directory), pauses, label);
+    // Only the private receipt says the session was stopped.
+    const [evidence] = (await fs.readdir(directory)).filter((name) => name.startsWith('phase-'));
+    assert.doesNotMatch(
+      await fs.readFile(path.join(directory, evidence!), 'utf8'),
+      /stoppedAfterAnswer|refusal|flagged/u
+    );
+    assert.match(await fs.readFile(path.join(directory, 'backjudge-receipt.json'), 'utf8'), /"stoppedAfterAnswer"/u);
+  }
 });
 
 test('an abandoned preparation claim closes its execution unsent and the phase retries under a fresh one', async (t) => {
