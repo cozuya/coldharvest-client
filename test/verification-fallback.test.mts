@@ -35,10 +35,15 @@ import {
   spendIsMinimum,
 } from '../src/launch/verification-phase.ts';
 import { runVerificationProof, verificationInventory } from '../src/launch/verification-proof.ts';
-import { captureVerificationSources, verificationSha256 } from '../src/launch/verification-snapshot.ts';
+import {
+  captureVerificationSources,
+  verificationSha256,
+  type VerificationSource,
+} from '../src/launch/verification-snapshot.ts';
 import type { VerificationToolchain } from '../src/launch/verification-toolchain.ts';
 import { parseLaunchResearch, type LaunchRequest } from '../src/providers/types.ts';
 import { usageLedgerFormat } from '../src/providers/usage-ledger.ts';
+import { writeCapture } from './helpers/capture-fixture.mts';
 import { writeUsageReport } from './helpers/launch-native.mts';
 
 const opus = 'claude-opus-5-6';
@@ -104,17 +109,30 @@ function lanesFor(mode: Mode = 'subscription') {
   return verificationLanesSchema.parse(lanes);
 }
 
-/** The ledger of a Codex turn whose last request, after the accepted submission, was refused (shape only). */
+/**
+ * The ledger of a Codex turn whose last request, after the accepted submission, was refused. Shape only, as every such
+ * session saved so far left it: 2 to 13 measured responses, then the one request without usage, with no call of its own.
+ */
 const noCalls = { commands: 0, emptyPolls: 0, stdin: 0, web: 0, internal: 0 };
 const refusedLastLedger = {
   format: usageLedgerFormat,
   harness: 'codex',
   accounting: 'lower_bound',
   reasons: ['attempts_without_usage', 'failed_terminal'],
-  responses: [{ complete: true }],
+  responses: [{ complete: true }, { complete: true }],
   attemptsWithoutUsage: 1,
   failedAttemptCalls: noCalls,
 };
+
+/** Puts a lane on an OpenAI model, through Codex on either route. */
+function onCodex({ profile }: Pick<VerificationLane, 'profile'>, mode: Mode) {
+  Object.assign(profile.model, { provider: 'openai', mode, modelId: sol, effort: 'high' });
+  if (mode === 'api_key')
+    Object.assign(profile, {
+      harness: 'native_cli',
+      limits: { ...profile.limits, tokenEnforcement: 'observed_usage' },
+    });
+}
 
 /**
  * What the next call does: answers, fails, or is declined (`refused`: before any output, or partway through; `answered`:
@@ -125,6 +143,8 @@ type Call = {
   answer?: object;
   /** What the execution's saved usage ledger says. */
   ledger?: object;
+  /** The Lean files a proof round leaves in its workspace, by path. */
+  files?: Record<string, string>;
   category?: string | null;
   failure?: 'rate_limited' | 'transport' | 'invalid_output';
   /** What the call used; null when the provider never reported it. */
@@ -169,7 +189,9 @@ const answers: Record<string, object> = {
 function scripted(script: Call[]) {
   const models: string[] = [];
   const requests: LaunchRequest[] = [];
-  const executor = ((_task: unknown, root: string) => ({
+  /** The Lean files each call's workspace starts from. */
+  const starts: Record<string, string>[] = [];
+  const executor = ((_task: unknown, root: string, sources: readonly VerificationSource[] = []) => ({
     async prepareLaunch(request: LaunchRequest) {
       const directory = path.join(root, request.executionId);
       await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -180,6 +202,7 @@ function scripted(script: Call[]) {
       assert.ok(call, 'no further call is expected');
       models.push(request.task.model.modelId);
       requests.push(request);
+      starts.push(Object.fromEntries(sources.map(({ relativePath, bytes }) => [relativePath, bytes.toString('utf8')])));
       const spend = call.spend === undefined ? 100 : call.spend;
       if (spend !== null)
         await writeUsageReport(
@@ -219,6 +242,12 @@ function scripted(script: Call[]) {
         directory,
         responseTerminal: true,
         research: failure && !answered ? null : parseLaunchResearch(request.task.launch, answer),
+        ...(call.files && {
+          computation: await writeCapture(
+            directory,
+            Object.entries(call.files).map(([name, text]) => ({ path: name, bytes: Buffer.from(text) }))
+          ),
+        }),
         ...(call.refused && {
           launch: {
             requests: 1,
@@ -246,7 +275,7 @@ function scripted(script: Call[]) {
     },
     cancel() {},
   })) as never;
-  return { executor, models, requests };
+  return { executor, models, requests, starts };
 }
 
 const context = {
@@ -350,7 +379,7 @@ async function step(
       backjudge: judge,
     }[phase]
   );
-  if (codex) Object.assign(lane.profile.model, { provider: 'openai', modelId: sol, effort: 'high' });
+  if (codex) onCodex(lane, mode);
   const { executor, models, requests } = scripted(script);
   const lines: string[] = [];
   const again = (signal: AbortSignal = t.signal, recoverOnly = false) =>
@@ -878,6 +907,8 @@ async function approved(
     cap?: number;
     /** Runs the judge's step in the check's directory and returns its receipt. */
     judge?: (directory: string) => Promise<ReturnType<typeof receipt>>;
+    /** The proof's lane is an OpenAI model's on this route, which names no fallback. */
+    codex?: Mode;
   } = {}
 ) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-proof-'));
@@ -890,7 +921,8 @@ async function approved(
   const own = { declaration: 'exactClaim', relativePath: 'Main.lean', elaboratedType: 'True', typeSha256: digest };
   const evidence = toolchainEvidence;
   const lanes = lanesFor();
-  const { executor, models } = scripted(script);
+  if (extra.codex) onCodex(lanes.proof, extra.codex);
+  const { executor, models, requests, starts } = scripted(script);
   const lines: string[] = [];
   const { checklist, targetNote } = answers.verify_review as { checklist: object; targetNote: string };
   // The service requires the back-translation's phase files, so a proof is not paid for without them.
@@ -946,12 +978,15 @@ async function approved(
       leanPath: path.join(directory, 'lean'),
       startedAt: fixtureTime,
       lane: lanes.proof,
-      fallback: fallbackLane(lanes.proof, () => fable),
+      ...(!extra.codex && { fallback: fallbackLane(lanes.proof, () => fable) }),
+      spendMinimumLabels: true,
       installation: { directory, bin: directory, packages: directory, evidence } as VerificationToolchain,
       executor,
     });
-  return { directory, models, lines, run };
+  return { directory, models, requests, starts, lines, run };
 }
+/** The task input a proof round's request carries. */
+const proofInput = ({ user }: LaunchRequest) => JSON.parse(user.split('Task input (JSON):\n')[1]!.split('\n')[0]!);
 const proofLine = 'Opus 5.6 declined the proof (cryptography-related math) · continuing on Fable 5.2';
 
 test('#193: a proof Opus 5.6 declines goes on as the next round on the fallback, which carries the refusal', async (t) => {
@@ -976,8 +1011,7 @@ test('#193: a proof Opus 5.6 declines goes on as the next round on the fallback,
   const inputs = await Promise.all(
     [1, 2].map(async (number) => {
       const saved = await fs.readFile(path.join(proof.directory, 'proof-' + number, 'proof-dispatch.json'), 'utf8');
-      const { user } = JSON.parse(saved).request;
-      return JSON.parse(user.split('Task input (JSON):\n')[1].split('\n')[0]).projectFiles;
+      return proofInput(JSON.parse(saved).request).projectFiles;
     })
   );
   assert.deepEqual(inputs[1], inputs[0]);
@@ -1050,6 +1084,76 @@ test('a proof round whose answer was accepted before the stop is judged by its f
   assert.equal(result.pending.refusedSteps, undefined);
   assert.equal(result.pending.proofExecutions.length, 1);
   assert.equal(await spendIsMinimum(proof.directory), true);
+});
+
+test('a proof round answered before the stop that fails the local check goes on with another, from the files it left', async (t) => {
+  // Refused by the check's own source audit, which comes before any build: no Lean is needed.
+  const files = {
+    'Main.lean': 'module\npublic theorem exactClaim : True := by trivial\n',
+    'Verification.lean': 'module\npublic import Main\npublic theorem restatement : True := by sorry\n',
+  };
+  const round = {
+    refused: 'answered',
+    answer: { kind: 'formalize', summary: 'Synthetic proof.', files: Object.keys(files) },
+    files,
+    minimum: true,
+    ledger: refusedLastLedger,
+  } as const;
+  const failed = /Verification\.lean:3: Forbidden Lean source mechanism: sorry/u;
+
+  const proof = await approved(t, [round, { failure: 'invalid_output' }], { codex: 'subscription' });
+  const result = await proof.run();
+  assert.ok('pending' in result, proof.lines.join('\n'));
+  // With --yes on a subscription the next round is sent, from the files the first one left, and told why they failed.
+  assert.deepEqual(proof.models, [sol, sol]);
+  assert.ok(!proof.lines.some((line) => /interactively|declined|safety policy/u.test(line)), proof.lines.join('\n'));
+  assert.notDeepEqual(proof.starts[0], files);
+  assert.deepEqual(proof.starts[1], files);
+  const input = proofInput(proof.requests[1]!);
+  assert.deepEqual(
+    input.projectFiles.map(({ relativePath, sha256 }: { relativePath: string; sha256: string }) => [
+      relativePath,
+      sha256,
+    ]),
+    Object.entries(files).map(([name, text]) => [name, verificationSha256(text)])
+  );
+  assert.equal(input.previousCheck.status, 'failed');
+  assert.match(input.previousCheck.cause, failed);
+  assert.equal(input.approvedMain.restoredBecause, undefined);
+  // The first round's receipt and the check's total still say the spend is a minimum.
+  const { refusedSteps, ...rest } = result.pending;
+  assert.equal(refusedSteps, undefined);
+  assert.deepEqual(
+    rest.proofExecutions.map(({ spendMicrousd, spendMinimum }) => [spendMicrousd, spendMinimum]),
+    [
+      [100, true],
+      [100, undefined],
+    ]
+  );
+  const sent = withRefusedBy(withSpendMinimum(rest), refusedSteps, billedReceipts(rest));
+  assert.deepEqual([sent.spendMicrousd, sent.spendMinimum], [5 * 100, true]);
+  assert.equal(await spendIsMinimum(proof.directory), false);
+
+  // Any other gap in its usage: the files are checked, and --yes pauses before the second round.
+  const gap = await approved(t, [{ ...round, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } }], {
+    codex: 'subscription',
+  });
+  assert.ok('code' in (await gap.run()), gap.lines.join('\n'));
+  assert.deepEqual(gap.models, [sol]);
+  assert.ok(gap.lines.includes('Run verify interactively to start proof attempt 2.'), gap.lines.join('\n'));
+  const saved = JSON.parse(await fs.readFile(path.join(gap.directory, 'cap-pause.json'), 'utf8'));
+  assert.equal(saved.proofExecutions[0].spendMinimum, true);
+  assert.equal(withSpendMinimum(saved).spendMinimum, true);
+
+  // On an API key the amount is not known, so the check pauses with the round's files saved, before their local check.
+  const key = await approved(t, [round], { codex: 'api_key' });
+  assert.ok('code' in (await key.run()), key.lines.join('\n'));
+  assert.deepEqual(key.models, [sol]);
+  assert.match(key.lines.join('\n'), /Provider spend is unavailable\. .*its files and measured usage are saved/u);
+  const returned = JSON.parse(await fs.readFile(path.join(key.directory, 'proof-1', 'proof-receipt.json'), 'utf8'));
+  assert.deepEqual([returned.failure, returned.receipt.spendMicrousd], [null, null]);
+  const kept = path.join(key.directory, 'proof-1', 'executions', returned.receipt.executionId, 'computation', 'files');
+  assert.deepEqual((await fs.readdir(kept)).sort(), Object.keys(files));
 });
 
 test('with --yes a check pauses before its proof for usage nobody can place, not for the request refused after a step’s answer', async (t) => {

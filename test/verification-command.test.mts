@@ -8918,7 +8918,7 @@ test('a verdict accepted before the provider flags the next request stands, thro
   };
   const measured = publicationPhase('judged', answer).postSubmitRawResponses;
   for (const [judge, variant, pauses] of [
-    ['openai', {}, false],
+    ['openai', { rawResponses: [{ ...measured[0], id: 'earlier' }] }, false],
     // An earlier request of the same session that reported no usage: `--yes` still asks before the next proof.
     ['openai', { retryNotices: 1 }, true],
     // The request that submitted is the one without usage.
@@ -8965,6 +8965,14 @@ test('a verdict accepted before the provider flags the next request stands, thro
     assert.deepEqual([outcome.failure, outcome.launch.submitted], ['refusal', true], label);
     assert.deepEqual(outcome.launch.submissions, { calls: 1, accepted: 1, rejected: 0 }, label);
     if (judge === 'openai') assert.equal(outcome.profile.control.terminal.status, 'failed', label);
+    if (!pauses) {
+      // The ledger every such session saved so far left: measured responses, then one request with nothing of its own.
+      const ledger = JSON.parse(await fs.readFile(path.join(root, usageLedgerFile), 'utf8'));
+      assert.deepEqual(ledger.reasons, ['attempts_without_usage', 'failed_terminal'], label);
+      assert.deepEqual([ledger.accounting, ledger.attemptsWithoutUsage], ['lower_bound', 1], label);
+      assert.equal(ledger.responses.length, 2, label);
+      assert.deepEqual(new Set(Object.values(ledger.failedAttemptCalls)), new Set([0]), label);
+    }
     // The answer is the step's, the call is not made again, and its spend is a minimum.
     assert.equal(result.failure, null, label);
     assert.deepEqual(result.output, answer, label);
