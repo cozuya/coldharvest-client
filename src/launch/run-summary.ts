@@ -85,6 +85,11 @@ export interface RunSummary {
   readonly keepCredit?: { readonly command: string; readonly why: string };
   /** `refused`: the service's code and its own words (go-v2.61: NONINTERACTIVE_CLOSED). */
   readonly refusal?: { readonly code: string; readonly message: string | null };
+  /**
+   * 0.1.26: the HTTP status of the web page something in front of the service answered with in place of its reply (the
+   * command ended on it). Absent otherwise.
+   */
+  readonly edgeStatus?: number;
   /** `--yes`: the setup answers that were filled in for this machine, each as said on stderr. */
   readonly setupDefaults?: readonly string[];
   /**
@@ -213,6 +218,7 @@ export function finalSummary(parts: RunSummaryPart, exitCode: number, loginComma
         }
       : {}),
     ...(parts.refusal ? { refusal: parts.refusal } : {}),
+    ...(parts.edgeStatus !== undefined ? { edgeStatus: parts.edgeStatus } : {}),
     ...(parts.setupDefaults?.length ? { setupDefaults: parts.setupDefaults } : {}),
     ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
     ...(parts.restarts ? { restarts: parts.restarts, skipped: parts.skipped ?? [] } : {}),

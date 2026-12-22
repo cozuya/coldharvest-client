@@ -276,7 +276,7 @@ import {
   scoutingOverride,
   selectionRefusal,
 } from './registries.ts';
-import { launchMutation, LaunchService, LaunchServiceError, serviceWords } from './service.ts';
+import { edgeWords, launchMutation, LaunchService, LaunchServiceError, serviceWords } from './service.ts';
 import { LaunchSession, settlingRefusals, switchReasons, type LaunchWorkflow } from './session.ts';
 import { repairExecutionId } from './repair.ts';
 import {
@@ -7410,6 +7410,17 @@ async function launchAttempt(
         await ui.line(down);
         if (attempted)
           await ui.line(`Retained work is kept. Run ${name} resume${slotOption} to continue it after maintenance.`);
+        return EXIT.connectivity;
+      }
+      // 0.1.26: a web page from something in front of the service, in place of its reply, is said as that, with its
+      // status: the request never reached the service.
+      const edge = edgeWords(error);
+      if (edge) {
+        summary({ edgeStatus: error.edgeStatus! });
+        await ui.line(edge);
+        if (attempted) await ui.line(`Retained work is kept. Run ${name} resume${slotOption} to reconcile it.`);
+        if (command.kind === 'verify')
+          await ui.line(`Run ${name} ${retry()} again to reconcile saved verification work.`);
         return EXIT.connectivity;
       }
       // C2: the service's own words come first whenever it sent some; this client's text stands in only without them.

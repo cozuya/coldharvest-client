@@ -1852,6 +1852,49 @@ for (const codexMode of ['managed_approval_forced', 'signed_out', 'signed_out_af
     });
   });
 
+test('0.1.26: a web page in place of the service’s reply to an upload says so, for go and resume; resume then finishes', {
+  timeout: 300000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    assert.equal((await c.run({ kind: 'setup' })).code, EXIT.ok);
+    // Something in front of the service (a site firewall) answers every chunk with a 403 page.
+    let refused = 0;
+    const edge = {
+      httpClient: {
+        request: async (url: URL, message: Parameters<typeof f.http.request>[1], signal: AbortSignal) => {
+          if (message.method === 'PUT' && /^\/v2\/artifacts\/[^/]+\/chunks\//u.test(url.pathname)) {
+            refused += 1;
+            return {
+              status: 403,
+              mediaType: 'text/html',
+              requestIdHeader: null,
+              body: new TextEncoder().encode('<html><body>Forbidden</body></html>'),
+            };
+          }
+          return f.http.request(url, message, signal);
+        },
+      },
+    };
+    const said =
+      /The site answered HTTP 403 before ColdHarvest did \(a web page, not the service's reply\), so this upload never reached it\.\nRetained work is kept\. Run ch resume to reconcile it\.\n/u;
+    const go = await c.run({ kind: 'go', path: null, yes: true, json: true }, edge, { terminal: false });
+    assert.ok(refused > 0, go.output);
+    assert.equal(go.code, EXIT.connectivity, go.output);
+    assert.match(go.output, said);
+    assert.doesNotMatch(go.output, /INVALID_RESPONSE/u);
+    assert.equal(JSON.parse(go.output.trimEnd().split('\n').at(-1)!).edgeStatus, 403);
+    // resume says the same while the page answers, and finishes the retained work once the upload gets through.
+    const blocked = await c.run({ kind: 'resume' }, edge, { terminal: false });
+    assert.equal(blocked.code, EXIT.connectivity, blocked.output);
+    assert.match(blocked.output, said);
+    const resumed = await c.run({ kind: 'resume' }, {}, { terminal: false });
+    assert.equal(resumed.code, EXIT.ok, resumed.output);
+    assert.doesNotMatch(resumed.output, /The site answered/u);
+  });
+});
+
 test('#192: go --yes without a terminal stops for a person: an account’s new contribution policy, and providers it is not set up to use', {
   timeout: 240000,
 }, async (t) => {

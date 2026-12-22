@@ -65,6 +65,11 @@ export class LaunchServiceError extends Error {
   readonly serverMessage: string | null;
   /** go-v2.54 (#164): the window behind MAINTENANCE_SCHEDULED or IN_MAINTENANCE, when the service sent it. */
   readonly maintenance: MaintenanceWindow | null;
+  /**
+   * 0.1.26: the HTTP status of an error reply that was not the service's JSON (a web page from something in front of
+   * it, such as the site's firewall or gateway). Null otherwise. The code stays INVALID_RESPONSE.
+   */
+  readonly edgeStatus: number | null;
   constructor(
     code: LaunchServiceError['code'],
     requestId: string | null = null,
@@ -73,9 +78,11 @@ export class LaunchServiceError extends Error {
     policyRoute?: string,
     retryAfterSeconds: number | null = null,
     serverMessage: string | null = null,
-    maintenance: MaintenanceWindow | null = null
+    maintenance: MaintenanceWindow | null = null,
+    edgeStatus: number | null = null
   ) {
     super(`ColdHarvest service: ${code}.`);
+    this.edgeStatus = edgeStatus;
     this.maintenance = maintenance;
     this.retryAfterSeconds = retryAfterSeconds;
     this.serverMessage = serverMessage;
@@ -152,13 +159,34 @@ export const serviceWords = (error: LaunchServiceError): string | null => {
   if (!said || /^(?:Local )?research request failed \([A-Z_]+\)\.?$/iu.test(said)) return null;
   return /[.!?…]$/u.test(said) ? said : `${said}.`;
 };
-const refusedBeforeService =
-  'A firewall or proxy between this computer and ColdHarvest answered instead of the service (HTTP 403), so the request may not have reached it.';
+/** The operations that send an artifact's bytes or register them: an edge's refusal of one is of an upload. */
+const uploadOperations: readonly ResearchOperation[] = [
+  'registerArtifact',
+  'registerArtifactBatch',
+  'putChunk',
+  'finalizeArtifact',
+  'registerVerificationArtifact',
+  'putVerificationChunk',
+  'finalizeVerificationArtifact',
+];
+/**
+ * 0.1.26: what answered in place of the service, for an error reply that was not its JSON (the status, which is all
+ * that is known of it); null for any other error. A refusal (below 500) came before the service; a gateway's 5xx may
+ * come after the request reached it, so it isn't known whether it did.
+ */
+export function edgeWords(error: LaunchServiceError): string | null {
+  if (error.code !== 'INVALID_RESPONSE' || error.edgeStatus === null) return null;
+  const what = error.operation && uploadOperations.includes(error.operation) ? 'upload' : 'request';
+  return error.edgeStatus < 500
+    ? `The site answered HTTP ${error.edgeStatus} before ColdHarvest did (a web page, not the service's reply), so this ${what} never reached it.`
+    : `The site answered HTTP ${error.edgeStatus} in place of ColdHarvest's reply (a web page), so it isn't known whether this ${what} reached it.`;
+}
 /** A failed reply, as the registry's error envelope. Anything else is an invalid response. */
 function serviceFailure(reply: HttpReply): LaunchServiceError {
+  // go-v2.73 (#179): the service refuses only in its own envelope, so an error page is something in front of it (a
+  // gateway's firewall, a company proxy). 0.1.26: its status is kept, and said (`edgeWords`); "INVALID_RESPONSE" alone
+  // reads as a fault of the service.
   if (reply.mediaType !== 'application/json')
-    // go-v2.73 (#179): the service refuses only in its own envelope, so a 403 page is something in front of it (a
-    // gateway's firewall, a company proxy). Said as that: "INVALID_RESPONSE" alone reads as a fault of the service.
     return new LaunchServiceError(
       'INVALID_RESPONSE',
       null,
@@ -166,7 +194,9 @@ function serviceFailure(reply: HttpReply): LaunchServiceError {
       null,
       undefined,
       null,
-      reply.status === 403 ? refusedBeforeService : null
+      null,
+      null,
+      reply.status >= 400 && reply.status <= 599 ? reply.status : null
     );
   const failure = parseTransportJson(researchErrorSchema, reply.body);
   if (researchErrorStatus[failure.error.code] !== reply.status) return new LaunchServiceError('INVALID_RESPONSE');
@@ -203,7 +233,8 @@ const forOperation = (error: LaunchServiceError, operation: ResearchOperation) =
     error.policyRoute,
     error.retryAfterSeconds,
     error.serverMessage,
-    error.maintenance
+    error.maintenance,
+    error.edgeStatus
   );
 /**
  * #150: a throttled request waits as long as the service asks, at most this long, and tries again at most this

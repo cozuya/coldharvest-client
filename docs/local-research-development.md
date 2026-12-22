@@ -186,6 +186,15 @@ authorization, which the service keys by address, with windows up to an hour) is
 with the same line without sending the request again. Research budgets are not kept: their waits are short and a
 command takes them itself.
 
+An error reply that is not the service's JSON came from something in front of it (the site's firewall or gateway).
+`LaunchService` keeps its HTTP status (`edgeStatus`) and the code stays `INVALID_RESPONSE`, so nothing is retried or
+settled differently. Below 500 it is a refusal before the service: the command ends with "The site answered HTTP 403
+before ColdHarvest did (a web page, not the service's reply), so this upload never reached it." A gateway's 5xx may
+come after the request reached the service: "The site answered HTTP 502 in place of ColdHarvest's reply (a web page),
+so it isn't known whether this upload reached it." Both say "request" for anything but an artifact's registration,
+chunks or finalize (a run's or a proof file's), and are followed by the usual resume line; `--json` carries
+`edgeStatus`.
+
 ### Usage-limit pauses (go-v2.32, client-go U1c)
 
 A solve the provider stops at its usage limit (a settlement cause `capacity_exhausted` or `billing_exhausted`) on a

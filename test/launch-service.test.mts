@@ -9,6 +9,7 @@ import { researchOperations, transportLimits } from '@coldharvest/contracts/go-v
 import type { HttpClient, HttpReply } from '../src/http.ts';
 import {
   decodeLaunchMessage,
+  edgeWords,
   encodeLaunchMessage,
   launchMutation,
   LaunchService,
@@ -317,8 +318,11 @@ test('go-v2.73: a 403 page from in front of the service is said as that, never a
     body,
   };
   for (const [status, said] of [
-    [403, /firewall or proxy .* may not have reached it\.$/u],
-    [502, null],
+    [403, /^The site answered HTTP 403 before ColdHarvest did .*, so this (upload|request) never reached it\.$/u],
+    [
+      502,
+      /^The site answered HTTP 502 in place of ColdHarvest's reply .*, so it isn't known whether this (upload|request) reached it\.$/u,
+    ],
   ] as const) {
     const { service: s } = service(() => page(status));
     for (const attempt of [
@@ -328,11 +332,90 @@ test('go-v2.73: a 403 page from in front of the service is said as that, never a
       await assert.rejects(attempt, (error: unknown) => {
         assert.ok(error instanceof LaunchServiceError);
         assert.equal(error.code, 'INVALID_RESPONSE');
-        if (said) assert.match(serviceWords(error) ?? '', said);
-        else assert.equal(serviceWords(error), null);
+        // 0.1.26: what answered is said from its status (`edgeWords`), never as the service's own words.
+        assert.match(edgeWords(error) ?? '', said);
+        assert.equal(serviceWords(error), null);
         return true;
       });
   }
+});
+
+test('0.1.26: a web page in place of the service’s reply keeps its status, and says the request never reached it', async () => {
+  const page = (status: number, mediaType: string | null = 'text/html'): HttpReply => ({
+    status,
+    body: Buffer.from('<html><body>Forbidden</body></html>'),
+    mediaType,
+    requestIdHeader: null,
+  });
+  const artifactId = randomUUID(),
+    body = Buffer.from('synthetic chunk'),
+    sha256 = createHash('sha256').update(body).digest('hex');
+  const authority = {
+    kind: 'dispatch' as const,
+    executionId: randomUUID(),
+    dispatchId: randomUUID(),
+    clientExecutionId: randomUUID(),
+  };
+  const chunk = { params: { artifactId, offset: '0' }, headers: { sha256 }, authority, body };
+  // An edge's 403 to a chunk: the code stays INVALID_RESPONSE, sent once (a reply is not resent).
+  let { service: s, sent } = service(() => page(403));
+  const refused = await s.putChunk(chunk, receipt, signal).then(
+    () => assert.fail('the chunk was accepted'),
+    (error: unknown) => error as LaunchServiceError
+  );
+  assert.deepEqual(
+    [refused.code, refused.edgeStatus, refused.operation, sent.length],
+    ['INVALID_RESPONSE', 403, 'putChunk', 1]
+  );
+  assert.equal(
+    edgeWords(refused),
+    "The site answered HTTP 403 before ColdHarvest did (a web page, not the service's reply), so this upload never reached it."
+  );
+  // A proof file's chunk is an upload too.
+  assert.match(
+    edgeWords(
+      new LaunchServiceError('INVALID_RESPONSE', null, 'putVerificationChunk', null, undefined, null, null, null, 413)
+    )!,
+    /HTTP 413 before ColdHarvest did .*, so this upload never reached it\.$/u
+  );
+  // Any other request in the same words, a reply with no media type too. A gateway's 5xx may come after the request
+  // reached the service: it isn't known whether it did.
+  const workflow = workflowFixture();
+  for (const [status, mediaType, words] of [
+    [429, null, "before ColdHarvest did (a web page, not the service's reply), so this request never reached it."],
+    [
+      502,
+      'text/html',
+      "in place of ColdHarvest's reply (a web page), so it isn't known whether this request reached it.",
+    ],
+  ] as const) {
+    ({ service: s } = service(() => page(status, mediaType)));
+    const error = await s.call('getWorkflow', { workflowId: workflow.id }, undefined, receipt, signal).then(
+      () => assert.fail('the reply was read'),
+      (failure: unknown) => failure as LaunchServiceError
+    );
+    assert.deepEqual([error.code, error.edgeStatus], ['INVALID_RESPONSE', status]);
+    assert.equal(edgeWords(error), `The site answered HTTP ${status} ${words}`);
+  }
+  // A success status with a page, or the service's own error envelope, is not an edge's: nothing is said of one.
+  ({ service: s } = service(() => page(200)));
+  const unread = await s.call('getWorkflow', { workflowId: workflow.id }, undefined, receipt, signal).then(
+    () => assert.fail('the reply was read'),
+    (failure: unknown) => failure as LaunchServiceError
+  );
+  assert.deepEqual([unread.code, unread.edgeStatus, edgeWords(unread)], ['INVALID_RESPONSE', null, null]);
+  ({ service: s } = service(() =>
+    json(researchErrorStatus.FORBIDDEN, {
+      protocol: 'go-v2',
+      error: { code: 'FORBIDDEN', message: 'Forbidden.', retryAfterSeconds: null, currentRevision: null },
+      requestId: '11111111-1111-4111-8111-111111111111',
+    })
+  ));
+  const own = await s.call('getWorkflow', { workflowId: workflow.id }, undefined, receipt, signal).then(
+    () => assert.fail('the reply was read'),
+    (failure: unknown) => failure as LaunchServiceError
+  );
+  assert.deepEqual([own.code, own.edgeStatus, edgeWords(own)], ['FORBIDDEN', null, null]);
 });
 
 test('a chunk carries its digest and authority; content replies are bounded by the request', async () => {
