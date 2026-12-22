@@ -2615,8 +2615,9 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a`, tree
-`924d8bbc7c6fca4b1d0292ae0e0f96b687939be6`, which serves go-v2.74 (`vendor/contracts-source.json`): a
+The current launch coupled pin is `f2cc6e63bb861ca86a619ecc28e8f5d6f9d01f57`, tree
+`91963492442692a828cd42d4a39cadd7ef27c68d`. It is `26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a`, whose contract
+the client vendors, plus a change to the run page. It serves go-v2.74 (`vendor/contracts-source.json`): a
 verify lane may name the model its declined step goes on with (`refusalFallback`), and the check's receipts, checkpoint
 and finish say which call was declined (`refusedBy`, and privately `refusalDetails`). The server is deployed, and its
 policy published, before a client that vendors it is released. Before it was
