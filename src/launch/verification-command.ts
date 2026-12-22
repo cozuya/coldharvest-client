@@ -49,6 +49,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import {
   canonicalTransportJson,
+  jsonArtifactBytes,
   researchOperations,
   verifyToolchainSchema,
   verificationContextSchema,
@@ -82,7 +83,7 @@ import { usdText } from '../providers/usage-report.ts';
 import { readableVerificationStatement } from './verification-statement-text.ts';
 import { sanitizeTerminalText, terminalShowsVerbatim } from '../text.ts';
 import type { LocalUi } from '../ui/local.ts';
-import { readArtifactJson } from './artifacts.ts';
+import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
 import {
   attemptsForTarget,
   targetSelectorLine,
@@ -138,6 +139,7 @@ import { moduleConversion, proofMainSource, statementWarningLines } from './veri
 import {
   readVerificationJson,
   dispatchedProofs,
+  markSpendMinimum,
   type VerificationPhaseExecutor,
   readVerificationPhaseReceipt,
   translationStarted,
@@ -145,6 +147,7 @@ import {
   historicalReviewAttempt,
   retainVerificationJson,
   runVerificationPhase,
+  spendIsMinimum,
   savedVerificationProgress,
   restoredPhase,
   type VerificationSessionBudget,
@@ -202,6 +205,15 @@ import {
   verificationStatementCheckpoint,
 } from './verification-proof.ts';
 import { verificationPinFilesFor, type VerificationLeanPin } from './verification-pins.ts';
+import {
+  bothFoundDifferent,
+  earlierDraft,
+  earlierDraftFile,
+  type Redraft,
+  type SavedRedraft,
+  savedRedraftSchema,
+  stoppedAsDifferent,
+} from './verification-redraft.ts';
 import { publicationLineageAvailable } from './publish/evidence.ts';
 import { publicationScanner, publicationTextCheck } from './publish/privacy.ts';
 import {
@@ -247,7 +259,7 @@ type PublicResults = Pick<z.infer<typeof verifyTargetResultsResponseSchema>, 're
 type PublicResult = PublicResults['results'][number];
 /** go-v2.66 (A2): a listed result offered for a check, or for delivering this verifier's saved finish of one. */
 type OfferedResult = PublicResult & { savedDelivery?: true };
-type VerificationOutcome = number | { code: number; unsettledProof: true };
+type VerificationOutcome = number | { code: number; unsettledProof: true } | { code: number; redraft: Redraft };
 type Options = {
   /** go-v2.28: the session can deliver a receipt labelled a spend minimum (its login revision supports it). */
   spendMinimumLabels?: boolean;
@@ -1863,6 +1875,34 @@ function reviewedStatementFiles(
   ];
 }
 
+/** A recorded statement's Lean source, or null when it cannot be read back: its objections still stand without it. */
+async function recordedSource(
+  source: ReviewedStatement['source'],
+  { service, receipt, signal }: Pick<Options, 'service' | 'receipt' | 'signal'>
+) {
+  try {
+    return (await readArtifactBytes(service, receipt, source, jsonArtifactBytes, signal)).toString('utf8');
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}
+
+/**
+ * The last check of a result this machine finished. Another participant's result has no run index entry here, so this
+ * stands in for its latest check, for the objections a redraft answers and nothing else.
+ */
+async function finishedHere(root: string, attemptId: string, resultRevisionId: string) {
+  let latest: { directory: string; time: number } | null = null;
+  for await (const { directory, start } of verificationJournals(root)) {
+    if (start?.attemptId !== attemptId || start.resultRevisionId !== resultRevisionId) continue;
+    if (!(await verificationFinishedLocally(directory))) continue;
+    const time = (await fs.stat(path.join(directory, 'start.json'))).mtimeMs;
+    if (!latest || time > latest.time) latest = { directory, time };
+  }
+  return latest && (await retainedVerificationDelivery(latest.directory));
+}
+
 async function prepareStatement(
   chosen: Candidate,
   entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
@@ -1872,7 +1912,13 @@ async function prepareStatement(
   {
     retained,
     setAside,
-  }: { retained?: { directory: string; start: z.infer<typeof verificationJournalStartSchema> }; setAside?: string } = {}
+    redraft,
+  }: {
+    retained?: { directory: string; start: z.infer<typeof verificationJournalStartSchema> };
+    setAside?: string;
+    /** This check redrafts the statement the check just recorded stopped at. */
+    redraft?: Redraft;
+  } = {}
 ): Promise<VerificationOutcome> {
   const { ui, signal, service, receipt, commandName } = options;
   let formalizer = selection.formalizer;
@@ -2255,8 +2301,39 @@ async function prepareStatement(
     signal.throwIfAborted();
     await retainVerificationJson(setAside, 'closed.json', { reason: 'participant started a separate run' });
   }
+  // The draft this check redrafts: the one just stopped in this command, or the result's latest check when it stopped so.
+  const recordedDraft = async () => {
+    if (!fresh || supplied || options.verificationStatementSpike) return null;
+    const check = options.foreign
+      ? await finishedHere(root, attemptId, chosen.resultRevisionId)
+      : last?.resultRevisionId === chosen.resultRevisionId
+        ? last
+        : null;
+    if (!check || !stoppedAsDifferent(check)) return null;
+    return {
+      earlierDraft: earlierDraft(check, await recordedSource(check.statement!.source, options)),
+      capMicrousd: null,
+    };
+  };
+  const savedRedraft: SavedRedraft | null = retained
+    ? await readVerificationJson(retained.directory, earlierDraftFile, savedRedraftSchema)
+    : redraft
+      ? {
+          earlierDraft: redraft.earlierDraft,
+          capMicrousd: redraft.capMicrousd,
+          ...(redraft.spendMinimum && { spendMinimum: true as const }),
+        }
+      : await recordedDraft();
+  const redrafts = savedRedraft?.earlierDraft ?? null;
+  // Kept with the draft from before the check starts: an interrupted redraft continues under it, never a new cap.
+  const redraftCap = savedRedraft?.capMicrousd ?? null;
+  if (redrafts) options.checkPublicEvidence?.(JSON.stringify(redrafts));
   const directory = retained?.directory ?? (await fs.mkdtemp(path.join(root, 'verify-')));
   if (supplied && !retained) await retainSuppliedProof(directory, supplied);
+  if (savedRedraft && !retained) await retainVerificationJson(directory, earlierDraftFile, savedRedraft);
+  // V1: what the first check left of its cap is not exact after a minimum, so this check's proof waits for the
+  // participant's word as the first one's would have.
+  if (savedRedraft?.spendMinimum) await markSpendMinimum(directory);
   await retainVerificationJson(directory, 'start.json', localStart);
   const draft = savedScope?.draft ?? (await service.call('startVerificationCheck', {}, request, receipt, signal));
   // HW-C2: the result's lease is renewed for as long as this check of another participant's result runs.
@@ -3152,9 +3229,13 @@ async function prepareStatement(
     ? forecast.output.minutes.low + '–' + forecast.output.minutes.high + ' min'
     : historyEstimate;
   await flushPre(estimateText);
+  // A redraft goes on under what the first check, already agreed to, left of its cap.
+  if (redraftCap !== null && !retainedConsent && basisPays(basis)) await ui.line(stopsAtLine(redraftCap, basis));
   let capMicrousd = retainedConsent
     ? retainedConsent.capMicrousd
-    : await consent(forecast?.output ?? null, selection.yes, options, forecast?.spendMicrousd ?? 0, basis);
+    : redraftCap !== null
+      ? redraftCap
+      : await consent(forecast?.output ?? null, selection.yes, options, forecast?.spendMicrousd ?? 0, basis);
   signal.throwIfAborted();
   await retainVerificationJson(directory, 'consent.json', { capMicrousd });
   if (capMicrousd === null) {
@@ -3214,12 +3295,14 @@ async function prepareStatement(
     const remainingMicrousd = statementRoom.remaining;
     const drafted = await runStage(
       ui,
-      'Drafting the main Lean statement…',
+      redrafts
+        ? 'Redrafting the main Lean statement from the reviewers’ objections…'
+        : 'Drafting the main Lean statement…',
       () =>
         runVerificationPhase(
           { phase: 'statement', context },
           statementLane,
-          { existingLean, ...(archive ? { informalProof } : {}) },
+          { existingLean, ...(archive ? { informalProof } : {}), ...(redrafts && { earlierDraft: redrafts }) },
           {
             ...execute,
             statementCheck: { toolchain: installation, sources: previousSources },
@@ -4073,7 +4156,63 @@ async function prepareStatement(
       fidelityLine(fidelity.label, review, backTranslation, unread, statement, 'Statement fidelity', blindCause),
       320
     );
-  if (retireReview || !approved) {
+  // Owner, 2026-12-21: a statement both checks call different is not proved unasked. Its first draft is redrafted once
+  // from their objections; a redraft (or an existing statement, which is not drafted) that is still different needs the
+  // participant's word, and stops under --yes. A supplied proof is already written, so its check goes on to Lean.
+  const different =
+    approved &&
+    !supplied &&
+    !options.onStatementCheckpoint &&
+    !options.verificationStatementSpike &&
+    bothFoundDifferent({ review, backTranslation: backTranslation! });
+  let next: Redraft | null = null;
+  let declinedDifferent = false;
+  if (different) {
+    const billed = [
+      ...retryReceipts(),
+      checkpoint.estimate,
+      statementExecution,
+      review,
+      ...backTranslationReceipts(backTranslation),
+    ].flatMap((item) => (item ? [item.spendMicrousd] : []));
+    const left =
+      !redrafts && statement.origin.kind === 'written'
+        ? await remainingVerificationSpend(billed, capMicrousd, ui, basis, true)
+        : null;
+    if (left !== null) {
+      next = {
+        earlierDraft: earlierDraft({ statement, review, backTranslation }, source.toString('utf8')),
+        capMicrousd: left,
+        spendMinimum: await spendIsMinimum(directory),
+        routes: request.routes,
+        formalizer: provider as Redraft['formalizer'],
+        hint: request.hint,
+      };
+      await ui.line(
+        'Both model checks found this statement different from the catalog problem, so it is not proved. This check is saved without a proof, and a second one redrafts the statement once from their objections.'
+      );
+    } else {
+      await ui.line(
+        'Both model checks found ' +
+          (redrafts ? 'the redrafted' : 'this') +
+          ' statement different from the catalog problem.'
+      );
+      const prove = selection.yes
+        ? false
+        : await ui.confirm(
+            'Prove it anyway? A passing check would be labelled a different statement, not a proof of the problem.',
+            signal
+          );
+      if (prove == null) {
+        await ui.line('Verification paused before the proof. Run verify again to continue.');
+        await ui.path(directory, 'Saved verification:');
+        return EXIT.setup;
+      }
+      declinedDifferent = !prove;
+    }
+  }
+  const unproved = next !== null || declinedDifferent;
+  if (retireReview || !approved || unproved) {
     await ui.line('Verification stopped before proof.');
     if (!retireReview && options.onStatementCheckpoint) {
       await options.onStatementCheckpoint(false);
@@ -4084,7 +4223,15 @@ async function prepareStatement(
       ? { status: 'incomplete' as const, cause: retireCause }
       : backTranslationStop
         ? { status: 'incomplete' as const, cause: backTranslationStop }
-        : unapprovedOutcome(statement, review, backTranslation, undefined, undefined, blindCause);
+        : unproved
+          ? {
+              status: 'incomplete' as const,
+              cause:
+                'The statement review and the back-translation judge both found the ' +
+                (redrafts ? 'redrafted ' : '') +
+                'Lean statement different from the catalog problem, so no proof was started.',
+            }
+          : unapprovedOutcome(statement, review, backTranslation, undefined, undefined, blindCause);
     const pending = await stageVerificationDelivery(
       directory,
       {
@@ -4092,6 +4239,8 @@ async function prepareStatement(
         // An unapproved statement is never checkpointed, whichever rule its review was written under.
         unapprovedReview: true,
         ...(backTranslation && { backTranslation }),
+        // The label both checks gave is recorded with a statement that was not proved for it.
+        ...(unproved && fidelity && { fidelity }),
         status: outcome.status,
         cause: outcome.cause,
         formalizer: formalizerRoute,
@@ -4114,7 +4263,8 @@ async function prepareStatement(
       },
       reviewedStatementFiles(source, sources, installation.pin, suppliedFiles)
     );
-    return deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+    const code = await deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+    return next && code === EXIT.ok ? { code, redraft: next } : code;
   }
   // go-v2.52: a review with a catalog-claim assessment approves only with its back-translation, so both are bound.
   if (!(await verifyApprovedStatementSchema.safeParseAsync({ statement, review, backTranslation, fidelity })).success)
@@ -4689,6 +4839,26 @@ async function runChosen(
     await ui.line('Another verification is running for this attempt.');
     return EXIT.setup;
   }
+  // A redraft's own check never asks for another: the statement is drafted at most twice in one command.
+  const redrafted = async ({ redraft }: { redraft: Redraft }) => {
+    signal.throwIfAborted();
+    const { formalizer, hint, routes } = redraft;
+    // The first check's providers, as agreed: one set up since is not added, and one no longer used here is not replaced.
+    const missing = routes.filter((route) => !includesRoute(options.routes, route));
+    if (missing.length) {
+      await ui.line(
+        'The statement was not redrafted: that check used ' +
+          providersText(routes) +
+          ', which this command does not. Run ' +
+          options.commandName +
+          ' verify again to redraft it with your current providers.'
+      );
+      return EXIT.setup;
+    }
+    const again = { ...selection, formalizer, ...(hint && { hint }) };
+    const outcome = await prepareStatement(chosen, entries, again, { ...options, routes }, root, { redraft });
+    return typeof outcome === 'number' ? outcome : outcome.code;
+  };
   try {
     if (
       options.verificationStatementSpike &&
@@ -4952,6 +5122,7 @@ async function runChosen(
           const outcome = await prepareStatement(chosen, entries, selection, options, root, { retained });
           if (typeof outcome === 'number') return outcome;
           if (deliveryOnly) return outcome.code;
+          if ('redraft' in outcome) return await redrafted(outcome);
           if (selection.yes) {
             await ui.line('Run verify interactively to start a separate verification.');
             return outcome.code;
@@ -4986,6 +5157,7 @@ async function runChosen(
       root,
       setAside ? { setAside } : undefined
     );
+    if (typeof outcome !== 'number' && 'redraft' in outcome) return await redrafted(outcome);
     return typeof outcome === 'number' ? outcome : outcome.code;
   } catch (error) {
     signal.throwIfAborted();

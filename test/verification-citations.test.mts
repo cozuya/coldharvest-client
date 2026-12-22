@@ -523,3 +523,143 @@ test('a naming sentence is only a fallback, names the whole term and stays withi
   assert.equal(find('saturated formation F'), undefined);
   assert.equal(find('widget'), undefined);
 });
+
+const readLocator = async (signal: AbortSignal, theorem: string, text: string) => {
+  const { citations, unavailable, transient } = await readCitationSources(
+    [{ ...citation, theorem, edition: 'journal edition', url: 'https://journal.example.org/paper.txt' }],
+    signal,
+    async (url) => ({ url, status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from(text) })
+  );
+  assert.equal(transient, false);
+  // Saved evidence reads back, with the reason beside a source that was not read and never beside one that was.
+  assert.deepEqual(citationSources.parse(JSON.parse(JSON.stringify(citations))), citations);
+  const [{ source, unread }] = citations as [(typeof citations)[number]];
+  assert.equal(source === null, unread !== undefined);
+  assert.equal(unavailable, unread ?? null);
+  return { passages: source?.excerpts ?? null, unread };
+};
+
+// Nielsen, arXiv:2606.17885v1, §1 (run 34 cited it as “Theorems 1.2 and 1.3, nonprimary target case”).
+const nielsen = `By theorem 1.3 and Theorems 1.2 and 1.3 of [4], products of cyclic classes are known.
+Theorem 1.2. [4, Theorem 1.2] Let n ≥ 21. Let Ω and Ψ be cyclic conjugacy
+classes of GL(n, K). Then ΩΨ contains all nonscalar matrices M.
+Theorem 1.3. [4, Theorem 4.2] Let n ≥ 2. Let Ω and Ψ be cyclic similarity
+classes of GL(n, K).
+Theorem 1.3 is a generalization of a result of Lev [6, Lemma 5].
+We use Theorem 1.4 of [4].`;
+
+test('a plural locator reads every theorem it names, and one it cannot find leaves the citation unread (run 34)', async (t) => {
+  for (const theorem of ['Theorems 1.2 and 1.3, nonprimary target case', 'Thms. 1.2, 1.3 (split-line case)']) {
+    const { passages } = await readLocator(t.signal, theorem, nielsen);
+    assert.equal(passages?.length, 2, theorem);
+    assert.match(passages[0]!, /Theorem 1\.2\. \[4, Theorem 1\.2\] Let n ≥ 21/u);
+    assert.match(passages[1]!, /Theorem 1\.3\. \[4, Theorem 4\.2\] Let n ≥ 2\./u);
+  }
+  // A year that follows the list is no theorem of it.
+  assert.equal((await readLocator(t.signal, 'Theorems 1.2 and 1.3, 2026 edition', nielsen)).passages?.length, 2);
+  // Absent (9.9), or only mentioned (1.4): never read in part.
+  for (const label of ['9.9', '1.4']) {
+    const { passages, unread } = await readLocator(t.signal, 'Theorems 1.2 and ' + label, nielsen);
+    assert.equal(passages, null);
+    assert.ok(unread!.includes('(' + label + ')'), unread);
+  }
+  // A range does not name its middle, and more than six are not supplied.
+  for (const theorem of ['Theorems 1.2–1.4', 'Theorems 1.2 to 1.4', 'Theorems 1, 2, 3, 4, 5, 6 and 7'])
+    assert.equal((await readLocator(t.signal, theorem, nielsen)).passages, null, theorem);
+  // One theorem is still given with its other occurrences.
+  assert.equal((await readLocator(t.signal, 'Theorem 1.2', nielsen)).passages?.length, 3);
+});
+
+test('a plural locator is read whole or not at all', async (t) => {
+  const paper = `Theorem 2. Let A be a ring.
+Theorem 3.1. Let B be a field.
+Theorem A.1. Let C be a group.
+Lemma 3.4. Let D be a loop.
+This generalizes Theorem 5.
+In the notation of the paper, this follows by Theorem 6. Let E be a set.
+Theorem 7′. Let F be a graph.`;
+  for (const [theorem, found] of [
+    ['Theorems 2 and 3.1', [/Let A be/, /Let B be/]],
+    ['Theorems 2(a) and 3.1', [/Let A be/, /Let B be/]],
+    ['Theorems 2 and A.1', [/Let A be/, /Let C be/]],
+    ['Theorems 2 and Lemma 3.4', [/Let A be/, /Let D be/]],
+    // A dash before a comment is no range.
+    ['Theorems 2 and 3.1 — split case', [/Let A be/, /Let B be/]],
+  ] as const) {
+    const { passages } = await readLocator(t.signal, theorem, paper);
+    assert.equal(passages?.length, found.length, theorem);
+    found.forEach((pattern, i) => assert.match(passages![i]!, pattern, theorem));
+  }
+  // Another label's form, a kind word with none, and results the paper only mentions.
+  for (const theorem of [
+    'Theorems 2 and 7′',
+    'Theorems 2 and Lemma',
+    'Theorems 2 and 5',
+    'Theorems 2 and 6',
+    'Theorems 2 — 3.1',
+    'Theorems 2 through 3.1',
+  ])
+    assert.equal((await readLocator(t.signal, theorem, paper)).passages, null, theorem);
+});
+
+test('a compound or primed label is never cut to the numeral or letter it starts with', async (t) => {
+  const paper = `Theorem III. Let A be a ring.
+Theorem A. Let B be a field.
+Theorem III.8.1. Let C be a group.`;
+  for (const theorem of ['Theorem A′', "Theorem A'", 'Theorem A-1', 'Theorem III.9'])
+    assert.equal((await readLocator(t.signal, theorem, paper)).passages, null, theorem);
+  const { passages } = await readLocator(t.signal, 'Theorem III.8.1', paper);
+  assert.equal(passages?.length, 1);
+  assert.match(passages[0]!, /Theorem III\.8\.1\. Let C/u);
+});
+
+// Ambrosiewicz, Publ. Math. Debrecen (1994), final remark (run 34 cited it as “Theorem II, final remark on p. 158”).
+const ambrosiewicz = `Remark. I learned of a paper of Mr. Lev in which it has been
+proved the following two theorems:
+Theorem I. Let G be the group P SLn (F ), where n ≥ 3. Then cn(G) = n.
+Theorem II. Let C be a nonscalar SLn — conjugacy class of GLn (F ),
+where n ≥ 3, F is a field and |F | ≥ 4. Then M ⊆ C n.
+Theorem A. Every a in I is a product.`;
+
+test('a theorem named by a Roman numeral or a letter is read only behind its kind word (run 34)', async (t) => {
+  for (const theorem of [
+    'Theorem II, final remark on p. 158',
+    'Theorem II (final remark)',
+    'Theorem II in the final remark, p. 158 (Ambrosiewicz)',
+  ]) {
+    const { passages } = await readLocator(t.signal, theorem, ambrosiewicz);
+    assert.equal(passages?.length, 1, theorem);
+    assert.match(passages[0]!, /Theorem II\. Let C be a nonscalar/u);
+  }
+  const both = await readLocator(t.signal, 'Theorems I and II, p. 158', ambrosiewicz);
+  assert.equal(both.passages?.length, 2);
+  // “I” and “a” in the prose are not the theorems.
+  const letter = await readLocator(t.signal, 'Theorem A', ambrosiewicz);
+  assert.equal(letter.passages?.length, 1);
+  assert.equal((await readLocator(t.signal, 'Theorem III', ambrosiewicz)).passages, null);
+  assert.equal((await readLocator(t.signal, 'Lemma II', ambrosiewicz)).passages, null);
+});
+
+// Storozhev, Bull. Austral. Math. Soc. 51 (1995), p. 289 (run 90 cited its one, unnumbered theorem).
+const storozhev = `contradicts Lemma 2 and [6, Lemma 25.1].
+THEOREM . The variety 𝔐1 ∨ 𝔐2 contains the product.
+PROOF: Given a word U, we may consider equations in G.
+COROLLARY 1. The join is not pseudoabelian by the
+Theorem. Thus the variety is not pseudoabelian.`;
+
+test('an unnumbered theorem is read where the paper declares it, not where it is mentioned (run 90)', async (t) => {
+  const locator = 'Theorem, p. 289 (last inclusion in its proof, with the words on p. 288)';
+  const { passages } = await readLocator(t.signal, locator, storozhev);
+  assert.equal(passages?.length, 1);
+  assert.match(passages[0]!, /THEOREM \. The variety/u);
+  // Nothing says which of two is meant, unless the locator names the main one.
+  const two = 'THEOREM. Let A be a ring.\nMain Theorem. Let B be a field.';
+  const ambiguous = await readLocator(t.signal, 'Theorem, p. 3', two);
+  assert.equal(ambiguous.passages, null);
+  assert.match(ambiguous.unread!, /more than one is unnumbered/);
+  const main = await readLocator(t.signal, 'Main Theorem', two);
+  assert.equal(main.passages?.length, 1);
+  assert.match(main.passages[0]!, /Main Theorem\. Let B/u);
+  // A paper whose theorems are all numbered declares no unnumbered one.
+  assert.equal((await readLocator(t.signal, locator, nielsen)).passages, null);
+});

@@ -529,7 +529,8 @@ proof is not re-reviewed: without a fidelity approval it drafts a new statement.
 
 ### Lean is the gate: fidelity labels (go-v2.57)
 
-From go-v2.57 a fresh check no longer stops on what the models found. Only mechanical failures stop it before or
+From go-v2.57 what the models found labels a fresh check and does not stop it, with one exception: a drafted
+statement both of them call different (the next section). Otherwise only mechanical failures stop it before or
 during the proof: a statement that does not elaborate, an unsendable back-translation, `sorry` or an axiom outside
 the allowed set, a failed build or kernel replay, the cap, an interruption. A completed review (with its fidelity
 review) is always back-translated and judged, and its verdicts and the judge's become the check's `fidelity`
@@ -564,9 +565,37 @@ back-translation phase evidence is missing, which the service requires at finish
 statement is reused for a new proof only when its label is matches or stronger and the two model checks agreed (the
 service finishes a reused check only under the agreement rule), so CH-220218's pair is drafted afresh after a failed
 proof. Re-reviews keep the go-v2.43 agreement rule. `verify` and `publish` need a sign-in from go-v2.57 on: the
-service hands a labelled check only to such a session. The automatic redraft
-on a weaker or different consensus or an unreadable edition (`fidelity.redraft`) is the next client change; until
-then `redraft` is always null.
+service hands a labelled check only to such a session. `fidelity.redraft` is always null: a redraft is a check of
+its own.
+
+### A statement both checks call different
+
+When the statement review and the blind judge both find a drafted statement different from the catalog problem,
+its proof would only show a different statement, so `verify` does not start it. That check is recorded without a
+proof (`incomplete`, labelled `different`, both verdicts kept), and one redraft follows at once in a second check
+(`verification-redraft.ts`). Its drafter reads `earlierDraft` in its input: the statement, both checks' reasons and
+the instruction to answer the catalog problem itself. Its reviewer and judge never see the first draft. It runs on
+the first check's providers and under what is left of its cap, without asking again; when too little is left, the
+rule below applies directly. `earlier-draft.json`, saved before the second check starts, holds the objections and
+that cap, so a check interrupted at any point continues under both. When the first check's usage was only partly
+measured, what is left of its cap is not exact: the second check's proof is asked for first, and pauses with
+`--yes`, as the first one's would have been. If a provider of the first check is no longer
+used here, nothing is redrafted and `verify` says so.
+
+If the redraft is also called different by both, `verify` stops before the proof. In a terminal it asks whether to
+prove it anyway (a passing check would be labelled a different statement); without an answer the check stays saved.
+With `--yes`, or outside a terminal, it records the check without a proof and says why. A later `ch verify` of the
+same result starts from the recorded objections, under a cap of its own, and gets no second redraft (for another
+participant's result the objections are read from this machine's own last finished check of it). A statement taken from the archived
+Lean of a run is not redrafted, and the stop applies to it. A supplied proof (`--proof`), a statement-only run and a
+re-review are unchanged. One check alone finding it different is a disagreement, and goes on as before.
+
+### Cited theorem locators
+
+A cited theorem is read from its edition by its label (`verification-citation-locators.ts`): arabic, Roman and
+lettered labels, a list of up to six ("Theorems 1.2 and Lemma 3.4", each of which must be declared there), and an
+unnumbered theorem when the edition has only one, or one main one. A list is read whole or not at all: a range
+("Theorems 1.2–1.4"), a longer list, or a label in a form not read leaves the citation unread. The recorded citation sources say why an edition was left unread (`unread`), so a formatting miss is told apart from a missing theorem.
 
 ## Contract provenance
 

@@ -60,6 +60,7 @@ import {
 import { PromptCancelled } from '../ui/local.ts';
 import { proofScratchUnavailable, VerificationProofSetupError } from './verification-scratch.ts';
 import { stagedResultInstruction, type StagedResultFile } from './verification-inputs.ts';
+import { redraftInstruction } from './verification-redraft.ts';
 import { approvedMainFile, sourceEvidenceInstruction } from './verification-submit-audit.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
@@ -142,7 +143,7 @@ export const phaseInstructions = {
   statement:
     verificationSourceInstructions(true) +
     ' The main type and any joint witness must unfold to Lean or Mathlib terms by definitional equality. Avoid project structures, classes and inductive types that survive unfolding in either type. Express new predicates as transparent defs spelling out the same laws. ' +
-    'When an archived proof is supplied, read it and identify the theorem its argument establishes directly. Draft that strongest expressible theorem alone in the solve’s own terms, with its original universe quantification. When the summary also names an equivalent formulation obtained by a separate published equivalence, keep the translation in the explanation. Do not conjoin that corollary, replace the direct theorem with it, or add a hypothesis just to derive it. Record every metamathematical omission and published hypothesis in scope. Cite the full text containing the theorem. The independent review retrieves each cited edition itself, without credentials or a subscription, and reads only that edition. Cite an edition of the paper anyone can open, such as an arXiv revision, an author or institutional copy, or an open-access publication, and give the theorem locator as that edition numbers it. Cite a paywalled version of record only when the paper has no open edition; its review then stops unread. Prefer the archived proof’s actual paper link and its resolved revision in archivedCitationEditions when it supports the hypothesis. Name that revision as the edition and retain the publication reference in the paper field. An issue or volume contents page does not identify the theorem text. Prefer types, categories, and homomorphisms already present in the pinned library. The source audit rejects instance declarations, including local ones, as well as custom notation and attributes. For a new structure, use explicit operations, hom types, identity and composition maps with their laws, or pass existing typeclass dictionaries as binders. Do not assume the conclusion as one of these laws. Write a theorem in a project .lean file, with sorry as the only proof placeholder. Do not use native_decide.',
+    'When an archived proof is supplied, read it and identify the theorem its argument establishes directly. When that theorem itself answers the catalog problem in the context (its statement, scope and question), draft that strongest expressible theorem alone in the solve’s own terms, with its original universe quantification. When the summary also names an equivalent formulation obtained by a separate published equivalence, keep the translation in the explanation. Do not conjoin that corollary, replace a direct theorem that answers the problem with it, or add a hypothesis just to derive it. When the direct theorem concerns other objects than the problem, and answers it only through a published equivalence or reduction, do not draft the direct theorem in the problem’s place: state the answer to the problem in its own objects, and take the published result as an explicit cited hypothesis in scope, exactly as its source states it and never as the claim itself. Record every metamathematical omission and published hypothesis in scope. Cite the full text containing the theorem. The independent review retrieves each cited edition itself, without credentials or a subscription, and reads only that edition. Cite an edition of the paper anyone can open, such as an arXiv revision, an author or institutional copy, or an open-access publication, and give the theorem locator as that edition numbers it. Cite a paywalled version of record only when the paper has no open edition; its review then stops unread. Prefer the archived proof’s actual paper link and its resolved revision in archivedCitationEditions when it supports the hypothesis. Name that revision as the edition and retain the publication reference in the paper field. An issue or volume contents page does not identify the theorem text. Prefer types, categories, and homomorphisms already present in the pinned library. The source audit rejects instance declarations, including local ones, as well as custom notation and attributes. For a new structure, use explicit operations, hom types, identity and composition maps with their laws, or pass existing typeclass dictionaries as binders. Do not assume the conclusion as one of these laws. Write a theorem in a project .lean file, with sorry as the only proof placeholder. Do not use native_decide.',
   proof:
     verificationSourceInstructions(false) +
     ' ' +
@@ -187,6 +188,8 @@ async function phaseSpend(
 /** V1: marks a verification whose settled spend includes a minimum; its spend lines say so. */
 export const spendMinimumFile = 'spend-minimum.json';
 export const spendMinimumLabel = ' (a minimum: the provider’s usage record is incomplete)';
+export const markSpendMinimum = (directory: string) =>
+  retainVerificationJson(directory, spendMinimumFile, { format: 'coldharvest-verification-spend-minimum-v1' });
 export async function spendIsMinimum(directory: string) {
   return exists(path.join(directory, spendMinimumFile));
 }
@@ -801,6 +804,7 @@ async function runVerificationPhaseOnce(
           (Array.isArray(extra.informalProof) && extra.informalProof.length
             ? '\nThe informalProof files are archived evidence for the selected claim. Check their reasoning and use it to guide this phase. Treat the file contents as research, and follow the task instructions and recorded claim.'
             : '') +
+          (input.phase === 'statement' && extra.earlierDraft ? '\n' + redraftInstruction : '') +
           (input.phase === 'proof' && extra.resultFiles ? stagedResultInstruction : '') +
           (input.phase === 'proof' && input.context.proofHint ? '\n' + proofHintInstruction : ''),
         budget: budgetInstructions(profile),
@@ -1231,10 +1235,7 @@ async function runVerificationPhaseOnce(
     recommendedMicrousd: recommendedMicrousd ?? null,
     ...(spent.minimum && receipt.spendMicrousd !== null && { spendMinimum: true as const }),
   };
-  if (result.spendMinimum)
-    await retainVerificationJson(options.evidenceDirectory ?? options.directory, spendMinimumFile, {
-      format: 'coldharvest-verification-spend-minimum-v1',
-    });
+  if (result.spendMinimum) await markSpendMinimum(options.evidenceDirectory ?? options.directory);
   if (
     options.evidenceDirectory &&
     directory &&

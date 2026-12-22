@@ -95,6 +95,7 @@ import {
   phaseInstructions,
   refutationInstruction,
 } from '../src/launch/verification-phase.ts';
+import { stoppedAsDifferent } from '../src/launch/verification-redraft.ts';
 import {
   deriveModuleStatement,
   ModuleStatementFailure,
@@ -10475,6 +10476,8 @@ test('scoped reviews bind the citation source and stop hidden assumptions and ci
       // VF2: the review is then back-translated blind and judged (go-v2.57: whatever it found).
       assert.equal(f.requests.length, 4, f.shown.join('\n'));
       assert.match(f.requests[0]!.system, /Do not conjoin that corollary/);
+      // A direct theorem about other objects is not drafted in the problem's place (Kourovka 16.21, run 77).
+      assert.match(f.requests[0]!.system, /state the answer to the problem in its own objects/);
       assert.match(f.requests[0]!.system, /source audit rejects instance declarations/);
       const reviewRequest = f.requests.find(({ task }) => task.launch.outputRole === 'verify_review')!;
       assert.match(reviewRequest.user, /Proof: take zero/);
@@ -11763,4 +11766,313 @@ test('go-v2.66 (A2): a saved finish of a listed result that now refuses a new ch
   );
   assert.ok(await f.saved('published.json'));
   await assert.rejects(f.saved('closed.json'), { code: 'ENOENT' });
+});
+
+const draftPhases = ['verify_statement', 'verify_review', 'verify_backtranslate', 'verify_backjudge'];
+type DraftRequest = { system: string; user: string };
+const phaseInput = ({ user }: DraftRequest) => JSON.parse(user.split('\n').at(-1)!);
+
+/** A drafted check whose proof is refused before it is sent, so a run that reaches the proof is seen to. */
+let draftToolchain: ReturnType<typeof ensureVerificationToolchain> | undefined;
+async function draftedFixture(t: TestContext, fixtureOptions: FixtureOptions) {
+  // The installation's inventory is read once for these tests.
+  const toolchain = await (draftToolchain ??= ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: new AbortController().signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  }));
+  assert.ok(toolchain);
+  const f = await fixture(t, Object.assign(fixtureOptions, { toolchain }));
+  delete f.options.onStatementCheckpoint;
+  // Each check the service starts has its own ID, as its evidence folder needs.
+  const service = f.options.service;
+  const call = service.call.bind(service);
+  let started = 0;
+  service.call = ((operation: string, ...args: unknown[]) => {
+    if (operation === 'startVerificationCheck') f.state.checkId = fixtureId(200 + started++);
+    return (call as (...all: unknown[]) => unknown)(operation, ...args);
+  }) as typeof service.call;
+  const modelPhases = () => f.phases().filter((phase) => phase !== 'formalize');
+  const proof = new Error('The proof was reached.');
+  f.options.sessionBudget = {
+    remainingMicrousd: 10_000_000,
+    checkRequest(request) {
+      if (request.task.launch.outputRole === 'formalize') throw proof;
+    },
+    async admit() {},
+  };
+  // A run that reached the proof was last seen in its round's folder, inside the check's.
+  const approvedLabel = async () => {
+    const file = path.join(path.dirname(f.state.lastDirectory), 'approval.json');
+    return JSON.parse(await fs.readFile(file, 'utf8')).fidelity.label;
+  };
+  return { f, proof, modelPhases, approvedLabel };
+}
+
+test('a draft both checks call different is redrafted once from their objections, then stops before the proof under --yes', {
+  skip: !toolchainRoot,
+}, async (t) => {
+  const issue = 'It is about the quotient groups, not the groups asked about.';
+  const { f } = await draftedFixture(t, { verdict: 'differs', fidelity: fidelity('different', issue) });
+  f.state.statementSpend = 400_000;
+  f.state.reviewSpend = 100_000;
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
+  // Two checks, each recorded with its label and without a proof; neither statement is approved for one.
+  const finishes = f.state.finishBodies.map((body) => JSON.parse(body));
+  assert.equal(finishes.length, 2);
+  for (const finish of finishes) {
+    assert.equal(finish.status, 'incomplete');
+    assert.equal(finish.fidelity.label, 'different');
+    assert.equal(finish.fidelity.redraft, null);
+    assert.deepEqual(finish.proofExecutions, []);
+    assert.equal(finish.spendMicrousd, 700_000);
+  }
+  assert.doesNotMatch(finishes[0].cause, /redrafted/);
+  assert.match(finishes[1].cause, /redrafted Lean statement different from the catalog problem/);
+  assert.equal(finishes[1].capMicrousd, finishes[0].capMicrousd - 700_000);
+  assert.equal(f.state.checkpointBodies.length, 0);
+  assert.deepEqual(f.prompts, []);
+  // Only the second drafter reads the first draft and the objections to it: both reviews stay blind to them.
+  const drafts = f.requests.map((request) => 'earlierDraft' in phaseInput(request));
+  assert.deepEqual(drafts, [false, false, false, false, true, false, false, false]);
+  assert.doesNotMatch(f.requests[0]!.system, /earlierDraft/);
+  assert.match(f.requests[4]!.system, /Do not resubmit the earlier statement/);
+  const { earlierDraft } = phaseInput(f.requests[4]!);
+  assert.equal(earlierDraft.declaration, 'exactClaim');
+  assert.match(earlierDraft.source, /theorem exactClaim/);
+  assert.deepEqual(earlierDraft.issues.length, 1);
+  assert.ok(earlierDraft.issues[0].endsWith(issue));
+  assert.equal(earlierDraft.backTranslation, 'Synthetic back-translation of the Lean type.');
+  assert.equal(earlierDraft.judge, 'Synthetic judge of the back-translation.');
+  // A later command starts from the recorded objections, its source read back, and drafts once.
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases().slice(8), draftPhases);
+  assert.deepEqual(phaseInput(f.requests[8]!).earlierDraft, earlierDraft);
+});
+
+test('a redraft that matches goes on to its proof, and only two “different” verdicts ask for one', {
+  skip: !toolchainRoot,
+}, async (t) => {
+  const redrafting: FixtureOptions = { verdict: 'differs', fidelity: fidelity('different') };
+  const { f, proof, modelPhases, approvedLabel } = await draftedFixture(t, redrafting);
+  const executor = f.options.executor;
+  f.options.executor = (...args) => {
+    const native = executor(...args);
+    return {
+      ...native,
+      async dispatchLaunch(prepared, ...rest) {
+        // The second draft is reviewed as a match.
+        if (prepared.request.task.launch.outputRole === 'verify_statement' && f.state.finishBodies.length) {
+          f.state.verdict = 'matches';
+          redrafting.fidelity = fidelity();
+        }
+        return native.dispatchLaunch(prepared, ...rest);
+      },
+    };
+  };
+  await assert.rejects(f.run(f.index.attemptId, true), (error) => error === proof);
+  assert.deepEqual(modelPhases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
+  assert.equal(f.state.finishBodies.length, 1);
+  assert.equal(await approvedLabel(), 'matches');
+
+  // One “different” beside a weaker or faithful review is labelled, as before, and proved.
+  for (const [target, label] of [
+    ['weaker', 'different'],
+    ['faithful', 'disputed'],
+  ] as const) {
+    const mixed = await draftedFixture(t, {
+      verdict: target === 'weaker' ? 'weaker' : 'matches',
+      fidelity: fidelity(target),
+      judgeVerdict: 'different',
+    });
+    await assert.rejects(mixed.f.run(mixed.f.index.attemptId, true), (error) => error === mixed.proof);
+    assert.deepEqual(mixed.modelPhases(), draftPhases);
+    assert.equal(await mixed.approvedLabel(), label);
+  }
+});
+
+test('in a terminal, a redraft that is still different asks before its proof, and keeps the check when unanswered', {
+  skip: !toolchainRoot,
+}, async (t) => {
+  const { f, proof, modelPhases, approvedLabel } = await draftedFixture(t, {
+    verdict: 'differs',
+    fidelity: fidelity('different'),
+  });
+  const confirm = f.options.ui.confirm;
+  f.options.ui.confirm = async () => null;
+  f.budgetReplies.push('');
+  assert.equal(await f.run(f.index.attemptId), EXIT.setup, f.shown.join('\n'));
+  // The start is agreed to once, for both checks; the redraft's own question is the only other one.
+  assert.deepEqual(f.prompts, ['Start Lean verification?']);
+  assert.deepEqual(f.phases(), [...draftPhases, ...draftPhases]);
+  assert.equal(f.state.finishBodies.length, 1);
+  await assert.rejects(f.saved('delivery.json'), { code: 'ENOENT' });
+  // Continued, the saved phases are not repeated, and the participant can still have it proved.
+  f.options.ui.confirm = confirm;
+  f.confirmReplies.push(true);
+  await assert.rejects(f.run(f.index.attemptId), (error) => error === proof);
+  assert.match(f.prompts.at(-1)!, /^Prove it anyway\?/);
+  assert.equal(modelPhases().length, 8);
+  assert.equal(await approvedLabel(), 'different');
+
+  // Declined, it is recorded without a proof.
+  const declined = await draftedFixture(t, { verdict: 'differs', fidelity: fidelity('different') });
+  declined.f.budgetReplies.push('');
+  assert.equal(await declined.f.run(declined.f.index.attemptId), EXIT.ok);
+  assert.match(declined.f.prompts.at(-1)!, /^Prove it anyway\?/);
+  assert.equal(declined.f.state.finishBodies.length, 2);
+  assert.equal(JSON.parse(declined.f.state.finishBodies[1]!).fidelity.label, 'different');
+});
+
+test('only a check that drafted its statement holds objections for a redraft', () => {
+  const check = {
+    status: 'incomplete',
+    proofExecutions: [],
+    statement: { origin: { kind: 'written' } },
+    review: { targetVerdict: 'different' },
+    backTranslation: { judge: { verdict: 'different' } },
+  } as unknown as Parameters<typeof stoppedAsDifferent>[0];
+  assert.equal(stoppedAsDifferent(check), true);
+  // A re-review judged an earlier check's statement, and an existing statement was not drafted.
+  assert.equal(stoppedAsDifferent({ ...check, rereviewedFrom: fixtureId(7) }), false);
+  const existing = { ...check.statement!, origin: { kind: 'existing' } } as typeof check.statement;
+  assert.equal(stoppedAsDifferent({ ...check, statement: existing }), false);
+});
+
+test('a redraft whose start is interrupted continues from the same objections under what the first check left', {
+  skip: !toolchainRoot,
+}, async (t) => {
+  const { f } = await draftedFixture(t, { verdict: 'differs', fidelity: fidelity('different') });
+  f.state.statementSpend = 400_000;
+  f.state.reviewSpend = 100_000;
+  const service = f.options.service;
+  const call = service.call.bind(service);
+  let interrupted = false;
+  service.call = ((operation: string, ...args: unknown[]) => {
+    // The second check's journal is written; its start never reaches the service.
+    if (operation === 'startVerificationCheck' && f.state.finishBodies.length === 1 && !interrupted) {
+      interrupted = true;
+      throw new Error('Interrupted before the second start.');
+    }
+    return (call as (...all: unknown[]) => unknown)(operation, ...args);
+  }) as typeof service.call;
+  await assert.rejects(f.run(f.index.attemptId, true), /Interrupted before the second start/);
+  assert.deepEqual(f.phases(), draftPhases);
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
+  assert.equal(phaseInput(f.requests[4]!).earlierDraft.declaration, 'exactClaim');
+  const [first, second] = f.state.finishBodies.map((body) => JSON.parse(body));
+  assert.equal(f.state.finishBodies.length, 2);
+  assert.equal(second.capMicrousd, first.capMicrousd - first.spendMicrousd);
+  assert.match(second.cause, /redrafted/);
+});
+
+test('a redraft keeps the providers its first check was agreed to with', { skip: !toolchainRoot }, async (t) => {
+  const { f } = await draftedFixture(t, {
+    sameProvider: true,
+    verdict: 'differs',
+    fidelity: fidelity('different'),
+  });
+  const only = f.options.routes;
+  assert.equal(only.length, 1);
+  // The first check stops after its draft, and another provider is set up before it is continued.
+  const budget = f.options.sessionBudget!;
+  let stopped = false;
+  f.options.sessionBudget = {
+    ...budget,
+    checkRequest(request) {
+      if (request.task.launch.outputRole === 'verify_review' && !stopped) {
+        stopped = true;
+        throw new Error('Stopped before the review.');
+      }
+    },
+  };
+  await assert.rejects(f.run(f.index.attemptId, true), /Stopped before the review/);
+  const added = only[0]!.provider === 'openai' ? 'anthropic' : 'openai';
+  f.options.routes = [...only, { provider: added, mode: 'subscription' }];
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  // The review stopped before it was sent is asked for again.
+  const [draft, ...rest] = draftPhases;
+  assert.deepEqual(f.phases(), [draft, 'verify_review', ...rest, ...draftPhases], f.shown.join('\n'));
+  assert.equal(f.state.finishBodies.length, 2);
+  const starts = f.startBodies as { routes: unknown }[];
+  assert.equal(starts.length, 2);
+  assert.deepEqual(starts[1]!.routes, starts[0]!.routes);
+});
+
+test('another participant’s result whose redraft was different is drafted once more by a later command, not twice', {
+  skip: !toolchainRoot,
+}, async (t) => {
+  const { f } = await draftedFixture(t, { foreign: true, verdict: 'differs', fidelity: fidelity('different') });
+  assert.equal(await f.run('17', true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
+  // The result has no run index entry here: this machine's own finished check holds the objections.
+  assert.equal(await f.run('17', true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases().slice(8), draftPhases);
+  assert.equal(phaseInput(f.requests[8]!).earlierDraft.declaration, 'exactClaim');
+  assert.equal(f.state.finishBodies.length, 3);
+});
+
+test('a redraft after a check whose usage was only partly measured never starts its proof unasked', {
+  skip: !toolchainRoot,
+}, async (t) => {
+  for (const interrupted of [false, true])
+    await t.test(interrupted ? 'its start interrupted' : 'in one command', async (subtest) => {
+      const redrafting: FixtureOptions = { verdict: 'differs', fidelity: fidelity('different') };
+      const { f, proof, modelPhases } = await draftedFixture(subtest, redrafting);
+      const executor = f.options.executor;
+      f.options.executor = (...args) => {
+        const native = executor(...args);
+        return {
+          ...native,
+          async dispatchLaunch(prepared, ...rest) {
+            const role = prepared.request.task.launch.outputRole;
+            // The second draft is reviewed as a match, so only the missing usage can hold its proof.
+            if (role === 'verify_statement' && f.state.finishBodies.length) {
+              f.state.verdict = 'matches';
+              redrafting.fidelity = fidelity();
+            }
+            const returned = await native.dispatchLaunch(prepared, ...rest);
+            if (role === 'verify_review' && !f.state.finishBodies.length)
+              await writeUsageReport(prepared.directory, {
+                accounting: 'lower_bound',
+                lowerBound: true,
+                reasons: ['attempts_without_usage'],
+                estimateMicrousd: {
+                  ordinaryInput: 100_000,
+                  cacheRead: 0,
+                  cacheWrite: { low: 0, high: 0 },
+                  output: 0,
+                  total: { low: 100_000, high: 100_000 },
+                },
+              });
+            return returned;
+          },
+        };
+      };
+      if (interrupted) {
+        const service = f.options.service;
+        const call = service.call.bind(service);
+        let stopped = false;
+        service.call = ((operation: string, ...args: unknown[]) => {
+          if (operation === 'startVerificationCheck' && f.state.finishBodies.length && !stopped) {
+            stopped = true;
+            throw new Error('Interrupted before the second start.');
+          }
+          return (call as (...all: unknown[]) => unknown)(operation, ...args);
+        }) as typeof service.call;
+        await assert.rejects(f.run(f.index.attemptId, true), /Interrupted before the second start/);
+      }
+      // Under --yes the redraft pauses before its proof; nothing is sent for it.
+      assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
+      assert.deepEqual(f.phases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
+      assert.equal(f.state.finishBodies.length, 1);
+      assert.ok(f.shown.includes('Run verify interactively to start proof attempt 1.'), f.shown.join('\n'));
+      // In a terminal it is asked for, and goes on with a yes.
+      f.confirmReplies.push(true);
+      await assert.rejects(f.run(f.index.attemptId), (error) => error === proof);
+      assert.equal(f.prompts.at(-1), 'Start proof attempt 1?');
+      assert.equal(modelPhases().length, 8);
+    });
 });

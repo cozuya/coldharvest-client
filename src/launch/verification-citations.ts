@@ -6,6 +6,13 @@ import { arxivHistoryRevision, citedPaperHtmlText } from './publish/paper.ts';
 import { citedPaperText } from './publish/paper-pdf.ts';
 
 import { declarationAt, firstBoundary } from './verification-citation-headings.ts';
+import {
+  type CitedLabel,
+  citedLabels,
+  kindBefore,
+  maxCitedLabels,
+  unnumberedDeclarations,
+} from './verification-citation-locators.ts';
 import { citedDefinitions } from './verification-definitions.ts';
 
 type Citation = z.infer<typeof verifyClaimScopeSchema>['hypotheses'][number];
@@ -17,7 +24,8 @@ export const citationSources = z
         .strictObject({
           url: z.string(),
           sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-          excerpts: z.array(z.string()).min(1).max(3),
+          // Up to three occurrences of one label, or the declaration of each label a plural locator names.
+          excerpts: z.array(z.string()).min(1).max(maxCitedLabels),
           documentHeader: z.string().optional(),
           definitions: z
             .array(z.strictObject({ term: z.string(), passage: z.string().nullable() }))
@@ -26,34 +34,41 @@ export const citationSources = z
           unsearchedTerms: z.array(z.string()).optional(),
         })
         .nullable(),
+      /** Why a null source was not read. Absent on evidence saved before the reason was kept. */
+      unread: z.string().optional(),
     })
   )
   .max(8);
 
-// The locator can occur in a cross-reference before the theorem itself. Give the reviewer
-// several occurrences, with enough surrounding text to distinguish the statement from a mention.
-function excerpts(text: string, theorem: string) {
-  const normalized = text.replace(/[^\S\n]+/gu, ' ').replace(/\n+/gu, '\n');
-  // A section or publication year can precede the actual theorem locator.
-  const label = /\b(theorem|thm|lemma|proposition|prop|corollary|cor)\.?\s+((?:[a-z]\.)?\d+(?:\.\d+)*[a-z]?)\b/iu;
-  const bare = /^((?:[a-z]\.)?\d+(?:\.\d+)*[a-z]?)\b/iu;
-  const requested = label.exec(theorem);
-  // All supported abbreviations share the initial of their declaration kind.
-  const requestedKind = requested?.[1]?.[0]?.toLowerCase();
-  const locator = requested?.[2] ?? bare.exec(theorem.trim())?.[1] ?? theorem.trim();
-  const needle = locator.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const matches = normalized.matchAll(new RegExp('(?<![\\p{L}\\p{N}.])' + needle + '(?![\\p{L}\\p{N}]|\\.\\d)', 'giu'));
-  const hits = Array.from(matches, (m) => m.index);
-  const candidates = hits.map((pos) => {
-    const prefix = /(theorem|thm|lemma|proposition|prop|corollary|cor)\.?\s*$/iu.exec(
-      normalized.slice(Math.max(0, pos - 30), pos)
-    );
+type Occurrence = { pos: number; end: number; declaration: boolean; lineStart: boolean };
+
+const passageAt = (text: string, pos: number) => {
+  let start = Math.max(0, pos - 160);
+  let end = pos + 1600;
+  if (start && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) start--;
+  if (text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end++;
+  return text.slice(start, end);
+};
+const statementAt = (text: string, { pos, end }: Occurrence) => {
+  const body = text.slice(end, pos + 1600);
+  return body.slice(0, firstBoundary(body));
+};
+
+/** Every place a label occurs, best first. A named label counts only behind its kind word, in its own case. */
+function occurrences(text: string, { label, kind, named }: CitedLabel): Occurrence[] {
+  const needle = label.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const matches = text.matchAll(
+    new RegExp('(?<![\\p{L}\\p{N}.])' + needle + '(?![\\p{L}\\p{N}]|\\.\\d)', named ? 'gu' : 'giu')
+  );
+  const candidates = Array.from(matches, ({ index: pos }) => {
+    const prefix = kindBefore.exec(text.slice(Math.max(0, pos - 30), pos));
     const start = pos - (prefix?.[0].length ?? 0);
-    const lineStart = /(?:^|\n) ?$/u.test(normalized.slice(Math.max(0, start - 2), start));
-    const declaration = declarationAt(normalized, start, pos + locator.length);
-    const rightKind = !requestedKind || prefix?.[1]?.[0]?.toLowerCase() === requestedKind;
-    return { pos, rightKind, labeled: Boolean(prefix), lineStart, declaration };
-  });
+    const lineStart = /(?:^|\n) ?$/u.test(text.slice(Math.max(0, start - 2), start));
+    const end = pos + label.length;
+    const declaration = declarationAt(text, start, end);
+    const rightKind = !kind || prefix?.[1]?.[0]?.toLowerCase() === kind;
+    return { pos, end, rightKind, labeled: Boolean(prefix), lineStart, declaration };
+  }).filter(({ labeled, rightKind }) => !named || (labeled && rightKind));
   // Labeled declarations outrank any bare numeric match, even for a user-supplied numeric locator.
   candidates.sort(
     (a, b) =>
@@ -62,18 +77,54 @@ function excerpts(text: string, theorem: string) {
       Number(b.declaration) - Number(a.declaration) ||
       Number(b.lineStart) - Number(a.lineStart)
   );
-  const positions = candidates.slice(0, 3).map(({ pos }) => pos);
-  const chosen = candidates.find((c) => c.rightKind && c.declaration && (c.labeled || locator === theorem.trim()));
-  const body = chosen ? normalized.slice(chosen.pos + locator.length, chosen.pos + 1600) : '';
-  const statement = body.slice(0, firstBoundary(body));
-  const passages = positions.map((pos) => {
-    let start = Math.max(0, pos - 160);
-    let end = pos + 1600;
-    if (start && normalized.charCodeAt(start) >= 0xdc00 && normalized.charCodeAt(start) <= 0xdfff) start--;
-    if (normalized.charCodeAt(end) >= 0xdc00 && normalized.charCodeAt(end) <= 0xdfff) end++;
-    return normalized.slice(start, end);
-  });
-  return { statement, passages };
+  return candidates.map(({ pos, end, rightKind, labeled, lineStart, declaration }) => ({
+    pos,
+    end,
+    lineStart,
+    declaration: rightKind && declaration && (labeled || !kind),
+  }));
+}
+
+// The locator can occur in a cross-reference before the theorem itself. Give the reviewer
+// several occurrences, with enough surrounding text to distinguish the statement from a mention.
+function excerpts(text: string, theorem: string): { statement: string; passages: string[]; missing?: string } {
+  const normalized = text.replace(/[^\S\n]+/gu, ' ').replace(/\n+/gu, '\n');
+  const cited = citedLabels(theorem);
+  if (cited === 'unsupported') return { statement: '', passages: [], missing: theorem };
+  const one = (found: Occurrence[]) => {
+    const chosen = found.find(({ declaration }) => declaration);
+    return {
+      statement: chosen ? statementAt(normalized, chosen) : '',
+      passages: found.slice(0, 3).map(({ pos }) => passageAt(normalized, pos)),
+    };
+  };
+  if (cited && cited.labels.length > 1) {
+    // Every result a plural locator names is part of the citation: one that is missing, or only mentioned, leaves it
+    // unread rather than read in part. A declaration opens its line; a sentence can end in “… by Theorem 1.3.”
+    const declared = cited.labels.map((label) =>
+      occurrences(normalized, label).find(({ declaration, lineStart }) => declaration && lineStart)
+    );
+    const missing = cited.labels.filter((_, i) => !declared[i]).map(({ label }) => label);
+    if (missing.length) return { statement: '', passages: [], missing: theorem + ' (' + missing.join(', ') + ')' };
+    return {
+      statement: declared.map((found) => statementAt(normalized, found!)).join('\n'),
+      passages: declared.map((found) => passageAt(normalized, found!.pos)),
+    };
+  }
+  if (cited?.labels.length) return one(occurrences(normalized, cited.labels[0]!));
+  if (cited?.unnumbered) {
+    const found = unnumberedDeclarations(normalized, cited.unnumbered)
+      .filter(
+        ({ start, end }) =>
+          declarationAt(normalized, start, end) && !/\bthe\s*$/iu.test(normalized.slice(0, start).slice(-12))
+      )
+      .map(({ start, end }) => ({ pos: start, end, declaration: true, lineStart: true }));
+    if (found.length === 1) return one(found);
+    // Nothing in the locator says which of several is meant, and a bare “Theorem” is found in every numbered one.
+    if (found.length || !cited.unnumbered.main)
+      return { statement: '', passages: [], missing: theorem + (found.length ? ' (more than one is unnumbered)' : '') };
+  }
+  return one(occurrences(normalized, { label: theorem.trim(), kind: undefined, named: false }));
 }
 
 const arxivHost = (url: URL) => ['arxiv.org', 'www.arxiv.org', 'export.arxiv.org'].includes(url.hostname);
@@ -162,6 +213,8 @@ export async function readCitationSources(
   for (const citation of hypotheses) {
     const { url: citationUrl, theorem } = citation;
     let source: (typeof evidence)[number]['source'] = null;
+    // Why this citation was not read, kept with its evidence for the reviewer and the record.
+    let unread: string | null = null;
     try {
       const url = pinnedCitationUrl(citation);
       if (url) {
@@ -172,7 +225,7 @@ export async function readCitationSources(
         });
         if (!citationEditionMatches(citation, reply.url.href)) {
           unavailable = 'The retrieved source does not identify the cited edition.';
-          evidence.push({ citationUrl, source: null });
+          evidence.push({ citationUrl, source: null, unread: unavailable });
           continue;
         }
         const type = String(reply.headers['content-type'] ?? '')
@@ -193,7 +246,7 @@ export async function readCitationSources(
             : type === 'text/html' || type === 'application/xhtml+xml'
               ? citedPaperHtmlText(reply.body.toString('utf8'))
               : '';
-        const { passages, statement } = excerpts(text, theorem);
+        const { passages, statement, missing } = excerpts(text, theorem);
         if (passages.length)
           source = {
             url: reply.url.href,
@@ -205,9 +258,9 @@ export async function readCitationSources(
               .slice(0, 1400)
               .replace(/[\uD800-\uDBFF]$/u, ''),
           };
-        else unavailable ??= 'The cited edition did not supply a readable statement at ' + theorem + '.';
+        else unread = 'The cited edition did not supply a readable statement at ' + (missing ?? theorem) + '.';
       } else
-        unavailable =
+        unread = unavailable =
           'The citation lacks a usable public locator for the specified edition. An arXiv citation must identify one consistent revision.';
     } catch (error) {
       signal.throwIfAborted();
@@ -219,11 +272,12 @@ export async function readCitationSources(
           ![408, 425, 429].includes(error.status)) ||
           error.message === 'Response exceeded the lookup size limit.')
       ) {
-        unavailable = 'The cited edition was unavailable for independent review. ' + error.message;
+        unread = unavailable = 'The cited edition was unavailable for independent review. ' + error.message;
         if (error.status === 401 || error.status === 403) refusal = unavailable;
       } else transient = true;
     }
-    evidence.push({ citationUrl, source });
+    if (unread) unavailable ??= unread;
+    evidence.push({ citationUrl, source, ...(unread && { unread }) });
   }
   // A publisher refused the reported edition: a new draft can cite an open one.
   return {
