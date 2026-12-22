@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { researchContractRevision, researchErrorStatus } from '@coldharvest/contracts/go-v2';
 import { automaticRetryWords, TransportError, type HttpClient, type HttpReply } from '../src/http.ts';
 import { LaunchService, LaunchServiceError, throttleLimits } from '../src/launch/service.ts';
@@ -140,7 +141,9 @@ test('uploads are retried with the same bytes, and an interrupt during the wait 
   ]);
   await dropped.service.putChunk(request as never, receipt, signal);
   assert.equal(dropped.sent.length, 3);
-  assert(dropped.sent.every((sent) => Buffer.from(sent.body!).equals(body)));
+  // go-v2.73: sent compressed, so each resend is the same compressed body, of the same chunk.
+  for (const sent of dropped.sent) assert.deepEqual(sent.body, dropped.sent[0]!.body);
+  assert(gunzipSync(dropped.sent[0]!.body!).equals(body));
   assert.deepEqual(dropped.waits, [250, 1000]);
   // A reply whose body broke off is not resent (verification chunks are never resent here: verify retries within
   // its own two-minute window).

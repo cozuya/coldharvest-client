@@ -86,8 +86,9 @@ export const coupledServer = () => (loaded ??= loadServer());
 // that compares in the claim's direction).
 // Then to 61c7887, which serves go-v2.72 (go-v2.71's solve-only route as one lane beside another provider's, and
 // go-v2.72's `stronger` label for a statement whose only checklist issue is the hypotheses it drops).
-export const LAUNCH_SERVER_COMMIT = '61c78875f6a7a52297ac96b8854424b0b15a0ca7';
-export const LAUNCH_SERVER_TREE = 'e9d526bf7c72a8bb35677ce119f6aad23a9e20f8';
+// Then to 3a3f69f, which serves go-v2.73 (upload chunks may travel compressed).
+export const LAUNCH_SERVER_COMMIT = '3a3f69fe32de89b304bb72811661c6595bd6741d';
+export const LAUNCH_SERVER_TREE = '3a6a7611348fa51fbe168d142d32a83ba78e209c';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

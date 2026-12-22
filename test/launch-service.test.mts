@@ -3,7 +3,8 @@ import { researchErrorStatus } from '@coldharvest/contracts/go-v2';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { researchOperations, transportLimits } from '@coldharvest/contracts/go-v2';
 import type { HttpClient, HttpReply } from '../src/http.ts';
 import {
@@ -249,6 +250,89 @@ test('authentication and content headers follow the operation', async () => {
     [`http://127.0.0.1:3030/v2/workflows/${workflow.id}`, 'GET', `Bearer ${receipt}`, undefined]
   );
   assert.equal('x-ch-protocol' in sent[0]!.headers, false);
+});
+
+test('go-v2.73: every chunk travels compressed under its own digest, unless that would pass the size of a request', async () => {
+  const authority = {
+    kind: 'dispatch' as const,
+    executionId: randomUUID(),
+    dispatchId: randomUUID(),
+    clientExecutionId: randomUUID(),
+  };
+  const text = Buffer.from(JSON.stringify({ command: 'cat /etc/passwd; ls ../../' }).repeat(200));
+  for (const [body, packed] of [
+    [text, true],
+    [Buffer.from('cat /etc/passwd'), true],
+    [randomBytes(transportLimits.chunkBytes), false],
+  ] as const) {
+    const id = randomUUID(),
+      sha256 = createHash('sha256').update(body).digest('hex');
+    const artifact = {
+      id,
+      sha256,
+      byteLength: body.byteLength,
+      availability: 'upload_pending',
+      receivedBytes: body.byteLength,
+      mediaType: 'text/plain',
+    };
+    const { service: s, sent } = service(() => json(200, { protocol: 'go-v2', artifact }));
+    await s.putChunk(
+      { params: { artifactId: id, offset: '0' }, headers: { sha256 }, authority, body },
+      receipt,
+      signal
+    );
+    await s.putVerificationChunk(
+      { params: { checkId: randomUUID(), artifactId: id, offset: '0' }, headers: { sha256 }, body },
+      receipt,
+      signal
+    );
+    assert.equal(sent.length, 2);
+    for (const { headers, body: wire } of sent) {
+      assert.equal(headers['x-coldharvest-sha256'], sha256, 'the digest is of the chunk, not of what was sent');
+      assert.equal(headers['x-coldharvest-encoding'], packed ? 'gzip' : undefined);
+      assert.ok((packed ? gunzipSync(wire!) : Buffer.from(wire!)).equals(body));
+      if (packed) assert.equal(Buffer.from(wire!).includes('/etc/passwd'), false);
+    }
+  }
+});
+
+test('go-v2.73: a 403 page from in front of the service is said as that, never as the service’s own refusal', async () => {
+  const page = (status: number): HttpReply => ({
+    status,
+    body: Buffer.from('<!DOCTYPE html><title>Blocked</title>'),
+    mediaType: 'text/html',
+    requestIdHeader: null,
+  });
+  const body = Buffer.from('synthetic'),
+    sha256 = createHash('sha256').update(body).digest('hex');
+  const chunk = {
+    params: { artifactId: randomUUID(), offset: '0' },
+    headers: { sha256 },
+    authority: {
+      kind: 'dispatch' as const,
+      executionId: randomUUID(),
+      dispatchId: randomUUID(),
+      clientExecutionId: randomUUID(),
+    },
+    body,
+  };
+  for (const [status, said] of [
+    [403, /firewall or proxy .* may not have reached it\.$/u],
+    [502, null],
+  ] as const) {
+    const { service: s } = service(() => page(status));
+    for (const attempt of [
+      () => s.putChunk(chunk, receipt, signal),
+      () => s.call('getWorkflow', { workflowId: randomUUID() }, undefined, receipt, signal),
+    ])
+      await assert.rejects(attempt, (error: unknown) => {
+        assert.ok(error instanceof LaunchServiceError);
+        assert.equal(error.code, 'INVALID_RESPONSE');
+        if (said) assert.match(serviceWords(error) ?? '', said);
+        else assert.equal(serviceWords(error), null);
+        return true;
+      });
+  }
 });
 
 test('a chunk carries its digest and authority; content replies are bounded by the request', async () => {

@@ -2606,8 +2606,14 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `61c78875f6a7a52297ac96b8854424b0b15a0ca7`, tree
-`e9d526bf7c72a8bb35677ce119f6aad23a9e20f8`, which serves go-v2.72 (`vendor/contracts-source.json`): go-v2.71's
+The current launch coupled pin is `3a3f69fe32de89b304bb72811661c6595bd6741d`, tree
+`3a6a7611348fa51fbe168d142d32a83ba78e209c`, which serves go-v2.73 (`vendor/contracts-source.json`): an upload chunk
+may travel compressed (`x-coldharvest-encoding: gzip`), its digest staying that of the chunk itself. The hosted gateway
+answers 403 to a body whose text looks like an attack, which a solve's own command log can (CH-226489), so the client
+compresses every chunk, unless its compressed body would pass the 4 MiB a request may carry. A server before go-v2.73 refuses such a chunk (its digest does not match), so the
+server is deployed before a client that sends them is released, and is not rolled back past it. Before it was
+`61c78875f6a7a52297ac96b8854424b0b15a0ca7`, tree
+`e9d526bf7c72a8bb35677ce119f6aad23a9e20f8`, which serves go-v2.72 (`vendor/contracts-source-go-v2.72.json`): go-v2.71's
 solve-only route as one lane of a two-lane `go` or `run` beside another provider (Opus 5.6 beside Codex), whose refusal
 ends only that lane; and go-v2.72's `stronger` label for a full statement both model checks call stronger, whose catalog
 claim follows and whose only checklist issue is the hypotheses it leaves out (the client takes the label from the

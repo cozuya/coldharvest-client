@@ -10,6 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { gunzipSync } from 'node:zlib';
 import { test, type TestContext } from 'node:test';
 import {
   canonicalTransportJson,
@@ -29,6 +30,7 @@ import {
   verifyApprovedStatementSchema,
   verificationCheckApproves,
   type VerificationLanes,
+  researchHeaders,
 } from '@coldharvest/contracts/go-v2';
 import { fixtureId, fixtureTime, outputFixtures, profileFixture } from '@coldharvest/contracts/go-v2/fixtures';
 import { PromptCancelled } from '../src/ui/local.ts';
@@ -567,9 +569,14 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
         assert.ok(artifact);
         if (action === 'chunks') {
           assert.ok(request.body instanceof Uint8Array);
-          assert.equal(verificationSha256(request.body), artifact.sha256);
-          artifact.receivedBytes = request.body.byteLength;
-          uploadedBytes.set(id!, Buffer.from(request.body));
+          // go-v2.73: as the service does, a chunk sent compressed is read by its decoded bytes.
+          const chunk =
+            request.headers?.[researchHeaders.encoding] === 'gzip'
+              ? gunzipSync(request.body)
+              : Buffer.from(request.body);
+          assert.equal(verificationSha256(chunk), artifact.sha256);
+          artifact.receivedBytes = chunk.byteLength;
+          uploadedBytes.set(id!, chunk);
         } else {
           assert.equal(action, 'finalize');
           assert.equal(artifact.receivedBytes, artifact.byteLength);

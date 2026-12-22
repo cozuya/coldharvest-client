@@ -2,6 +2,8 @@
 // the server-owned registry; nothing here copies a route or a schema. Remote error text never reaches diagnostics
 // or logs: callers act on a code and a request ID. C2: a refusal's own sentence (the fixed participant-facing words
 // the service writes for a budget, the Terms or maintenance) is shown to the participant only via `serviceWords`.
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { type MaintenanceWindow, parseMaintenanceHeader } from '@coldharvest/contracts/go-v2';
 import { sanitizeTerminalText } from '../text.ts';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -34,6 +36,19 @@ export type LaunchParams<K extends LaunchOperation> = z.input<Registry[K]['param
 type ClientError = 'INVALID_REQUEST' | 'INVALID_RESPONSE' | 'MESSAGE_TOO_LARGE';
 /** Waits, in milliseconds, before each resend of a chunk whose connection failed before any reply (#156 H7). */
 const chunkResends = [250, 1_000, 4_000] as const;
+const deflate = promisify(gzip);
+/**
+ * go-v2.73 (#179, CH-226489): a chunk as it is sent. A gateway in front of the service may refuse a body whose text
+ * looks like an attack, as a solve's own command log can, and the run could then neither finish nor resume. So every
+ * chunk travels compressed, short text that grows included; only one whose compressed body would pass what a request
+ * may carry (4 MiB of bytes that do not compress) goes as it is. Its digest stays that of the chunk itself.
+ */
+async function chunkOnTheWire(body: Uint8Array): Promise<{ body: Uint8Array; headers: Record<string, string> }> {
+  const packed = await deflate(body);
+  return packed.byteLength <= transportLimits.chunkBytes
+    ? { body: packed, headers: { [researchHeaders.encoding]: 'gzip' } }
+    : { body, headers: {} };
+}
 export class LaunchServiceError extends Error {
   readonly code: ResearchErrorCode | ClientError;
   readonly requestId: string | null;
@@ -137,9 +152,22 @@ export const serviceWords = (error: LaunchServiceError): string | null => {
   if (!said || /^(?:Local )?research request failed \([A-Z_]+\)\.?$/iu.test(said)) return null;
   return /[.!?…]$/u.test(said) ? said : `${said}.`;
 };
+const refusedBeforeService =
+  'A firewall or proxy between this computer and ColdHarvest answered instead of the service (HTTP 403), so the request may not have reached it.';
 /** A failed reply, as the registry's error envelope. Anything else is an invalid response. */
 function serviceFailure(reply: HttpReply): LaunchServiceError {
-  if (reply.mediaType !== 'application/json') return new LaunchServiceError('INVALID_RESPONSE');
+  if (reply.mediaType !== 'application/json')
+    // go-v2.73 (#179): the service refuses only in its own envelope, so a 403 page is something in front of it (a
+    // gateway's firewall, a company proxy). Said as that: "INVALID_RESPONSE" alone reads as a fault of the service.
+    return new LaunchServiceError(
+      'INVALID_RESPONSE',
+      null,
+      undefined,
+      null,
+      undefined,
+      null,
+      reply.status === 403 ? refusedBeforeService : null
+    );
   const failure = parseTransportJson(researchErrorSchema, reply.body);
   if (researchErrorStatus[failure.error.code] !== reply.status) return new LaunchServiceError('INVALID_RESPONSE');
   const missing =
@@ -560,12 +588,13 @@ export class LaunchService {
     // #156 (H7): a launch chunk is exact bytes at an aligned offset, and the service answers a repeated identical chunk
     // with the artifact as stored, so a connection that failed before any reply is sent again, a bounded number of times.
     // `verify` sends its chunks through its own two-minute retry window, which this does not extend.
+    const wire = await chunkOnTheWire(body);
     const reply = await this.send(
       name === 'putChunk' ? this.resending() : this.client,
       new URL(pathname, this.origin),
       {
         method: 'PUT',
-        body,
+        body: wire.body,
         maxResponseBytes: operation.maxResponseBytes,
         headers: {
           accept: 'application/json',
@@ -573,6 +602,7 @@ export class LaunchService {
           authorization: `Bearer ${receipt}`,
           ...(authority === undefined ? {} : { [researchHeaders.authority]: authority }),
           [researchHeaders.sha256]: sha256,
+          ...wire.headers,
         },
       },
       signal
