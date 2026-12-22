@@ -3366,8 +3366,8 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       );
       assert.equal((await client.audits()).length, audited);
       // go-v2.52: nor can a sign-in the service would refuse a catalog-claim assessment from; go-v2.57: nor one that
-      // cannot read back a labelled check.
-      for (const revision of ['go-v2.51', 'go-v2.56']) {
+      // cannot read back a labelled check; go-v2.72: nor one it would refuse that rule's `stronger` label from.
+      for (const revision of ['go-v2.51', 'go-v2.56', 'go-v2.71']) {
         for (const entry of stale.accounts) entry.sessionRevision = revision;
         await fs.writeFile(accountFile, JSON.stringify(stale), { mode: 0o600 });
         assert.match(
@@ -3376,7 +3376,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
         );
         assert.equal((await client.audits()).length, audited);
       }
-      // go-v2.57: nor publish through one that cannot read back a labelled check.
+      // go-v2.57: nor publish through one that cannot read back a labelled check (go-v2.72: nor that label).
       assert.match(
         await client.run(['publish'], { code: 3 }),
         /earlier version of \S+, which cannot read back current Lean checks\. Run \S+ login, then \S+ publish again\. Nothing was started\./

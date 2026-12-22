@@ -1,12 +1,12 @@
 {
   "protocol": "go-v2",
-  "revision": "go-v2.70",
-  "sourceCommit": "2231546aaab528ab8f447def1b7ae3bc83e9da0a",
-  "sourceTree": "af94bb4ebb5a94486c55b68f90107695f92851b6",
+  "revision": "go-v2.72",
+  "sourceCommit": "61c78875f6a7a52297ac96b8854424b0b15a0ca7",
+  "sourceTree": "e9d526bf7c72a8bb35677ce119f6aad23a9e20f8",
   "sourceFiles": [
     {
       "path": "docs/launch-research-contract.md",
-      "sha256": "8b00aac8fb8b2fedcfe414b03e58f7b32f3af0674713656c348a09df0538bd7a"
+      "sha256": "632ecb44418af5be75ad93eef3b0a69dff4d3adf736cefff2d6cfd92a0e6a7d4"
     },
     {
       "path": "package.json",
@@ -142,7 +142,7 @@
     },
     {
       "path": "packages/contracts/src/go-v2/primitives.ts",
-      "sha256": "16bca3a352f180d2cf9053eaf40bd02aad6fc4032e2d2395c8ec1d24b6bae2c8"
+      "sha256": "327218e90df996e01656043cb4047d2963da62582abb65f62af0c17386b3aadf"
     },
     {
       "path": "packages/contracts/src/go-v2/prior-attempts.ts",
@@ -166,7 +166,7 @@
     },
     {
       "path": "packages/contracts/src/go-v2/settings.ts",
-      "sha256": "7dac01711de271d4579a804c55c12bf84b2a7fcd0c447eb651d7328663545631"
+      "sha256": "718bd1b327949eb5b22e60ba7b35305c2e0779aab84385953cbddca763e0c0f6"
     },
     {
       "path": "packages/contracts/src/go-v2/sources.ts",
@@ -202,7 +202,7 @@
     },
     {
       "path": "packages/contracts/src/go-v2/verification.ts",
-      "sha256": "d83a3211bc816d73445a87ca04eeb6b2df61efc5192b421d3de12d1056111af4"
+      "sha256": "7176699d021f73c9820331addaff4afb66a25f31dcfd73ff9a7b562c07daf047"
     },
     {
       "path": "packages/contracts/src/go-v2/verify-others.ts",
@@ -237,8 +237,8 @@
     "typescript": "7.0.2",
     "zod": "4.6.7"
   },
-  "inputDigest": "a688446adc09dc25402d831f9e4442082fb2c7ea7f8ab853dc16ad4218b5a690",
-  "artifact": "coldharvest-contracts-go-v2.70.tgz",
-  "artifactSha256": "65b0c042e12252e0b3d49456db8edcba92da78b540106fc3968be335a43081cb",
-  "artifactBytes": 824916
+  "inputDigest": "ea9571f8c7bcceda459b7c3679455e48c1551f475751876587660d2d87118036",
+  "artifact": "coldharvest-contracts-go-v2.72.tgz",
+  "artifactSha256": "6b74edc9952177f2322315e961267012d706db14304da093ebdfaeec6ebba28a",
+  "artifactBytes": 826789
 }

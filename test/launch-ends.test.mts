@@ -59,7 +59,7 @@ test('a research result or a finished collection is complete; every other end sa
 test('#193: a refused solve names the model and the target; Opus 5.6 on cryptanalysis names the fields', () => {
   assert.equal(
     solveRefusedLine('claude-opus-5-6', 'cryptanalysis', 54),
-    "Opus 5.6's safety check refused CH-54: it currently declines some research in number theory, algebraic geometry, combinatorics and theoretical computer science."
+    "Opus 5.6's safety check refused CH-54: it currently declines some research in number theory, complexity theory, cryptography and quantum algorithms."
   );
   // Any other category, or none, falls back to the model's name alone.
   assert.equal(solveRefusedLine('claude-opus-5-6', 'other_label', 54), "Opus 5.6's safety check refused CH-54.");

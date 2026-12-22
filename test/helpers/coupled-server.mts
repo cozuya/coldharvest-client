@@ -84,8 +84,10 @@ export const coupledServer = () => (loaded ??= loadServer());
 // list of recorded known results and a standing admin correction); the contracts are unchanged throughout. #193
 // moves it to 2231546, which serves go-v2.70 (go-v2.69's solve-only route, refusal record and fallback, and the judge
 // that compares in the claim's direction).
-export const LAUNCH_SERVER_COMMIT = '2231546aaab528ab8f447def1b7ae3bc83e9da0a';
-export const LAUNCH_SERVER_TREE = 'af94bb4ebb5a94486c55b68f90107695f92851b6';
+// Then to 61c7887, which serves go-v2.72 (go-v2.71's solve-only route as one lane beside another provider's, and
+// go-v2.72's `stronger` label for a statement whose only checklist issue is the hypotheses it drops).
+export const LAUNCH_SERVER_COMMIT = '61c78875f6a7a52297ac96b8854424b0b15a0ca7';
+export const LAUNCH_SERVER_TREE = 'e9d526bf7c72a8bb35677ce119f6aad23a9e20f8';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

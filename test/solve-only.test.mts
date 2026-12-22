@@ -12,9 +12,11 @@ import {
   fallbackHelp,
   fallbackLine,
   fallbackQuestion,
+  laneDeclinedLine,
   namesSolveOnly,
   ordinaryModelName,
   ordinaryRoutes,
+  solveOnlyLane,
   solveOnlyModel,
   solveOnlyRoutes,
   solveOnlyUnofferedLine,
@@ -42,12 +44,28 @@ test('#193: only a start whose one route is a Claude subscription, on a plan wit
   assert.deepEqual(solveOnlyRoutes([claude], undefined, 'go-v2.70'), [claude]);
   assert.deepEqual(solveOnlyRoutes([claude], [access(solveOnlyModel, 'unavailable')], 'go-v2.70'), [claude]);
   assert.deepEqual(solveOnlyRoutes([claude], [access('claude-mythos-5-2')], 'go-v2.70'), [claude]);
-  // An API-key route, a Codex route, or both providers (go-v2.70 runs Opus 5.6 only alone).
+  // An API-key route or a Codex route alone never names it.
   const key = { provider: 'anthropic', mode: 'api_key' };
   const codex = { provider: 'openai', mode: 'subscription' };
-  assert.deepEqual(solveOnlyRoutes([key], opus, 'go-v2.70'), [key]);
-  assert.deepEqual(solveOnlyRoutes([codex], opus, 'go-v2.70'), [codex]);
+  assert.deepEqual(solveOnlyRoutes([key], opus, 'go-v2.71'), [key]);
+  assert.deepEqual(solveOnlyRoutes([codex], opus, 'go-v2.71'), [codex]);
+  // go-v2.71: beside Codex (either access mode), the Claude subscription lane runs Opus 5.6 for its solve. Before it, a
+  // start with both providers runs Opus 5.6 nowhere; nor does Claude by API key beside Codex.
+  const lanes = [
+    { ...codex, mode: 'api_key' },
+    { ...claude, solveModel: solveOnlyModel },
+  ];
+  assert.deepEqual(solveOnlyRoutes([{ ...codex, mode: 'api_key' }, claude], opus, 'go-v2.71'), lanes);
+  assert.deepEqual(solveOnlyRoutes([claude, codex], opus, 'go-v2.71'), [
+    { ...claude, solveModel: solveOnlyModel },
+    codex,
+  ]);
   assert.deepEqual(solveOnlyRoutes([claude, codex], opus, 'go-v2.70'), [claude, codex]);
+  assert.deepEqual(solveOnlyRoutes([key, codex], opus, 'go-v2.71'), [key, codex]);
+  assert.deepEqual(solveOnlyRoutes([claude, codex], undefined, 'go-v2.71'), [claude, codex]);
+  assert.equal(solveOnlyLane(lanes), true);
+  assert.equal(solveOnlyLane([{ ...claude, solveModel: solveOnlyModel }]), false);
+  assert.equal(solveOnlyLane([claude, codex]), false);
   assert.equal(namesSolveOnly(solveOnlyRoutes([claude], opus, 'go-v2.70')), true);
   assert.equal(namesSolveOnly([claude]), false);
   assert.equal(namesSolveOnly(undefined), false);
@@ -114,6 +132,13 @@ test('#193: the lines name the model the ordinary route runs, the target and the
   );
   assert.match(fallbackFailedLine('unavailable', 4, 'ch run CH-4', 'Fable 5.2'), /can no longer be continued\./);
   assert.equal(
+    laneDeclinedLine(12, 'cryptanalysis', 'Astra 6.3'),
+    'Opus 5.6 declined CH-12 (cryptography-related math) · Astra 6.3 continues'
+  );
+  assert.equal(laneDeclinedLine(null, null, 'Codex'), 'Opus 5.6 declined this problem · Codex continues');
+  // The other lane has already ended: nothing is said to continue.
+  assert.equal(laneDeclinedLine(12, 'cryptanalysis', null), 'Opus 5.6 declined CH-12 (cryptography-related math)');
+  assert.equal(
     solveOnlyUnofferedLine('Mythos 5.2'),
     "Opus 5.6 isn't offered for research right now, so this runs on Mythos 5.2."
   );
@@ -154,4 +179,8 @@ test('#193: `go --json` keeps the declined run’s report beside the run that co
   assert.equal(summary.declined?.headline, declined.declined?.headline);
   assert.equal('continuing' in summary, false);
   assert.equal(finalSummary({}, 0, 'ch login').declined, undefined);
+  // go-v2.71: a run that went on after a lane was declined names that lane.
+  const lane = { provider: 'anthropic', model: solveOnlyModel, category: 'cryptanalysis' };
+  assert.deepEqual(finalSummary({ laneRefusals: [lane] }, 0, 'ch login').laneRefusals, [lane]);
+  assert.equal('laneRefusals' in finalSummary({ laneRefusals: [] }, 0, 'ch login'), false);
 });

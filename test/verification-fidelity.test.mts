@@ -405,6 +405,25 @@ test('panel b1-r2: assessments of another scope do not confirm or fault this sta
   assert.match(fidelityLine('weaker', other, judged('weaker'), [], scoped), /which the review did not assess$/u);
 });
 
+test('go-v2.72: a full statement both checks call stronger, whose one issue is the hypotheses it drops, is stronger', () => {
+  const s = statement(false);
+  const dropped = review({ verdict: 'stronger', target: 'stronger', follows: true, clean: false });
+  assert.equal(verificationFidelityLabel(s, dropped, judged('stronger'), []), 'stronger');
+  assert.equal(
+    fidelityLine('stronger', dropped, judged('stronger'), [], s),
+    'Lean-checked · proves more than asked; the problem’s claim follows from it'
+  );
+  // The agreement rule still refuses the hypotheses issue: a later check drafts the statement afresh.
+  const fidelity = { label: 'stronger', unread: [], redraft: null } as never;
+  assert.equal(verificationStatementReusable(s, dropped, judged('stronger'), fidelity), false);
+  // Only that issue, only both checks, only a full statement whose catalog claim follows.
+  assert.equal(verificationFidelityLabel(s, dropped, judged('faithful'), []), 'disputed');
+  const unfollowed = review({ verdict: 'stronger', target: 'stronger', follows: false, clean: false });
+  assert.equal(verificationFidelityLabel(s, unfollowed, judged('stronger'), []), 'disputed');
+  const scoped = review({ verdict: 'stronger', target: 'stronger', follows: true, clean: false, scoped: 'faithful' });
+  assert.equal(verificationFidelityLabel(statement(true), scoped, judged('stronger'), []), 'disputed');
+});
+
 test('panel b1-r1: a failed check is reused only where the service will finish the reuse (the agreement rule)', () => {
   const s = statement(false);
   const fidelity = (label: string) => ({ label, unread: [], redraft: null }) as never;

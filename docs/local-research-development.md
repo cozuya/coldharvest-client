@@ -2079,18 +2079,18 @@ uncertain, like any other, and is reconciled. The wall clock still bounds the wa
 `max` solve was refused, whatever the instructions, input, schema, tools or problem, and the continuation was
 refused as well; at `xhigh` and `high` none was.
 
-#193 (2026-12-21): Opus 5.6 refuses much research in number theory, algebraic geometry, combinatorics and theoretical
-computer science as `cryptanalysis`, on the first request and before any output. The adapter keeps the provider's
+#193 (2026-12-21): Opus 5.6 refuses some research, most often in number theory, complexity theory, cryptography and
+quantum algorithms, as `cryptanalysis`, on the first request and before any output. The adapter keeps the provider's
 request ID of each refused request (Claude Code's `request_id` on the `model_refusal_no_fallback` notice and the
 refused response's frames, and the response a continuation names) in `launch.refusalRequestIds` on the private
 receipt only; the shape-only evidence never carries it. A solve a model's safety check refused says so when it stops
 (`Opus 5.6's safety check refused it`), and the end card names the target: for Opus 5.6 and `cryptanalysis`, "Opus
-5.6's safety check refused CH-N: it currently declines some research in number theory, algebraic geometry,
-combinatorics and theoretical computer science."; any other refusal names the model alone. With no result, that line
+5.6's safety check refused CH-N: it currently declines some research in number theory, complexity theory,
+cryptography and quantum algorithms."; any other refusal names the model alone. With no result, that line
 is the card's title in place of an end that names no reason. A run the plan refused Opus 5.6 (`model_not_found` before
 any output) records it as unavailable, as a refused Mythos run does, without the `model_unavailable` close.
 
-**Opus 5.6 for the solve (go-v2.69, #193 batch 2).** A `go` or `run` whose only route is a Claude subscription (a
+**Opus 5.6 for the solve (go-v2.69, #193 batch 2a).** A `go` or `run` whose only route is a Claude subscription (a
 Claude-only account, or `--provider anthropic`), on a plan this machine's probe found includes Opus 5.6, sends its route
 with `solveModel: claude-opus-5-6` (`solveOnlyRoutes`, `src/launch/solve-only.ts`): only the solve runs on Opus 5.6,
 every other role on the ordinary route (Mythos 5.2, or Fable 5.2). The session must have been negotiated at go-v2.69 or
@@ -2136,6 +2136,20 @@ A refused continuation (`CONTENT_CONFLICT`: the target or its earlier work chang
 continuing run, with the declined run's own report as `declined`. With the fallback off, or under `resume`, the card keeps
 batch 1's refusal title and adds "Run ch run CH-N to run it on Mythos 5.2, which uses about twice as much usage per
 token." No run ever switches models inside itself.
+
+**Opus 5.6 beside Codex (go-v2.71, #193 batch 2b).** A `go` or `run` with a Claude subscription and Codex (either access
+mode), on a plan this machine's probe found includes Opus 5.6 and a session negotiated at go-v2.71 or later, sends the
+Claude route with `solveModel` beside the Codex route as it is. Opus 5.6 runs only the Claude lane's solve; every other
+Claude role (preparation, critique) runs the ordinary route, so a Codex result is critiqued on Mythos or Fable. A refusal
+in the Opus lane is reported as on a single route and ends only that lane: the command says "Opus 5.6 declined CH-N
+(cryptography-related math) · Astra 6.3 continues" (the other lane's model as it ran; without "· … continues" once that
+lane has ended), the run goes on with Codex and ends as Codex ends it, and nothing continues it (the service refuses
+`continueFrom` on it). Only a lane this command saw beside it counts: an accepted plan that kept no other provider's
+lane is a single route's refusal. A card with a result keeps the run's own title, with the refusal beside it; with no
+result the refusal is its title. `--json` names the declined lane in `laneRefusals` (`{provider, model, category}`),
+however the command ends; a resumed command does not recover one declined before it (#179). The refusal is kept here as on a single route: within 30 days a start
+of the same target version runs the Claude lane on its ordinary route beside Codex, with the same one line. The fallback
+setting applies only when Claude is the only provider.
 
 **Tolerant adapters (#57 R3).** On a go-v2 execution the two subscription adapters stop for what a launch
 depends on and observe the rest:
@@ -2559,12 +2573,17 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `2231546aaab528ab8f447def1b7ae3bc83e9da0a`, tree
-`af94bb4ebb5a94486c55b68f90107695f92851b6`, which serves go-v2.70 (`vendor/contracts-source.json`): go-v2.69's
-solve-only route (Opus 5.6 for the solve of a start whose only route is a Claude subscription), the refusal on a failure
-record with the provider's request IDs and explanation only in its body, and the fallback `startRun` that continues a
-refused run on the ordinary route; and go-v2.70's judge rule, which compares in the claim's direction. Before it was the
-hosted server, `0d047a63e49f39981b89e6c35a66b8e3aa91ef75`, tree
+The current launch coupled pin is `61c78875f6a7a52297ac96b8854424b0b15a0ca7`, tree
+`e9d526bf7c72a8bb35677ce119f6aad23a9e20f8`, which serves go-v2.72 (`vendor/contracts-source.json`): go-v2.71's
+solve-only route as one lane of a two-lane `go` or `run` beside another provider (Opus 5.6 beside Codex), whose refusal
+ends only that lane; and go-v2.72's `stronger` label for a full statement both model checks call stronger, whose catalog
+claim follows and whose only checklist issue is the hypotheses it leaves out (the client takes the label from the
+contract's rule). The service records that label only from a session signed in since go-v2.72, so `verify` and
+`publish` under an older sign-in ask for `login` first, before anything is spent. Before it was `2231546aaab528ab8f447def1b7ae3bc83e9da0a`, tree `af94bb4ebb5a94486c55b68f90107695f92851b6`,
+serving go-v2.70 (its receipt is `vendor/contracts-source-go-v2.70.json`): go-v2.69's solve-only route (Opus 5.6 for
+the solve of a start whose only route is a Claude subscription), the refusal on a failure record with the provider's
+request IDs and explanation only in its body, and the fallback `startRun` that continues a refused run on the ordinary
+route; and go-v2.70's judge rule, which compares in the claim's direction. Before that was the hosted server, `0d047a63e49f39981b89e6c35a66b8e3aa91ef75`, tree
 `f6cb319e2a990e6c9ac706e101de2861dd4b0116` (go-v2.68: the seed's list of recorded known results and a standing admin
 correction; its contracts are unchanged). Before that was the hosted server then, `fa7109982241bfbdd84b54d1b68d0043a50d0551`,
 tree `66f3e531690eab45b4b2404fe6a847fa2732b7b9` (policy v34 and website changes; contracts unchanged). The immutable

@@ -28,9 +28,11 @@ import {
   fallbackHelp,
   fallbackLine,
   fallbackQuestion,
+  laneDeclinedLine,
   namesSolveOnly,
   ordinaryModelName,
   ordinaryRoutes,
+  solveOnlyLane,
   solveOnlyModel,
   solveOnlyOffered,
   solveOnlyRoutes,
@@ -89,6 +91,7 @@ import {
   supportsProofHint,
   supportsVerifyTargetResults,
   supportsBlindStopCause,
+  supportsDroppedHypotheses,
   helperRefreshInterval,
   supportsProviderSubset,
   supportsSessionRevoke,
@@ -167,6 +170,7 @@ import {
   type GoSkipped,
   type RunLane,
   type RunSummaryPart,
+  type LaneRefusal,
 } from './run-summary.ts';
 import { LocalUi, PromptCancelled } from '../ui/local.ts';
 import { exactLine, submittedLines } from '../ui/target.ts';
@@ -3140,7 +3144,12 @@ async function launchAttempt(
       // go-v2.52: nor one that the service would refuse a stronger statement's catalog-claim assessment from, which a
       // review may return only after its provider has run. go-v2.57: nor one that cannot read back the fidelity label
       // every fresh check now carries, which the service hands only a session signed in since then.
-      if (command.kind === 'verify' && !supportsFidelityLabel(currentAccount.sessionRevision ?? null)) {
+      // go-v2.72: nor one the service would refuse a `stronger` label only go-v2.72's rule gives, after the review ran.
+      if (
+        command.kind === 'verify' &&
+        (!supportsFidelityLabel(currentAccount.sessionRevision ?? null) ||
+          !supportsDroppedHypotheses(currentAccount.sessionRevision ?? null))
+      ) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot record current statement reviews. Run ${name} login, then ${name} verify again. Nothing was started.`
         );
@@ -3160,7 +3169,11 @@ async function launchAttempt(
       }
       // go-v2.57: the service hands a labelled Lean check only to a session signed in since then, so publishing one
       // through an older sign-in would read as an out-of-date client. Sign in again first.
-      if (command.kind === 'publish' && !supportsFidelityLabel(currentAccount.sessionRevision ?? null)) {
+      if (
+        command.kind === 'publish' &&
+        (!supportsFidelityLabel(currentAccount.sessionRevision ?? null) ||
+          !supportsDroppedHypotheses(currentAccount.sessionRevision ?? null))
+      ) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot read back current Lean checks. Run ${name} login, then ${name} publish again. Nothing was started.`
         );
@@ -4248,6 +4261,9 @@ async function launchAttempt(
       solveUploadDirectory: () => transfer.store.blobDirectory(),
     });
     const decide = { session, clientVersion: context.version };
+    laneStart = solveOnlyLane(
+      ((await session.entry().catch(() => null))?.startRequest as { routes?: { solveModel?: string }[] } | null)?.routes
+    );
     const helperRoute = async (workflow: LaunchWorkflow) => {
       const plan = await transfer.json(workflow.plan, invocationPlanSchema, signal);
       // #193 (go-v2.69): as the service picks the writer: a solve-only plan pins its solve's model (Opus 5.6) first, and
@@ -5379,6 +5395,12 @@ async function launchAttempt(
   const computationOff = new Set<string>();
   // #193: the solves the model's safety check refused in this command, by task, said on the end card with the target.
   const solveRefusals = new Map<string, { model: string; category: string | null }>();
+  // #193 (go-v2.71): whether this attempt started with Opus 5.6 as one lane beside another provider's, and the lanes
+  // it declined in this command (for the card and `--json`, which reports them however the command ends).
+  let laneStart = false;
+  const laneRefusals: LaneRefusal[] = [];
+  // The model each task of this command ran on, as its events name it (the workflow's task headers name none).
+  const taskModels = new Map<string, { provider: string; modelId: string }>();
   // #193 (go-v2.69): what this machine knows of the account's solve-only route, once the account is settled: the model
   // its ordinary Claude route runs, and whether a run Opus 5.6 declined continues on it.
   let ordinaryName = ordinaryModelName(undefined);
@@ -5457,6 +5479,7 @@ async function launchAttempt(
       );
     const who = `${providerNames[event.task.profile.model.provider] ?? event.task.profile.model.provider} ${roleNames[event.task.profile.role]}`;
     const { role, model } = event.task.profile;
+    taskModels.set(event.task.id, { provider: model.provider, modelId: model.modelId });
     if (event.kind === 'time_limit_final')
       return void say(`${who}: time limit reached, and this attempt has no extensions left.`);
     if (event.kind === 'task') {
@@ -5573,9 +5596,37 @@ async function launchAttempt(
         if (role === 'solve' && result.disposition === 'adopted') {
           solveRefusals.set(event.task.id, { model: model.modelId, category: result.refusal.category });
         }
-        say(
-          `${who}: stopped: ${sanitizeTerminalText(modelDisplayName(model.modelId), { maxLength: 60 })}'s safety check refused it.`
-        );
+        // #193 (go-v2.71): Opus 5.6's lane beside another provider's (one the accepted plan kept): only that lane ends,
+        // and the run goes on. The other lane is said to continue only while it has not ended.
+        const other =
+          laneStart && role === 'solve' && model.modelId === solveOnlyModel && result.disposition === 'adopted'
+            ? result.workflow.tasks.flatMap((task) => {
+                const ran = taskModels.get(task.id);
+                return (task.role === 'solve' || task.role === 'solve_preparation') &&
+                  ran &&
+                  ran.provider !== model.provider
+                  ? [{ task, modelId: ran.modelId }]
+                  : [];
+              })
+            : [];
+        if (other.length) {
+          laneRefusals.push({ provider: model.provider, model: model.modelId, category: result.refusal.category });
+          summary({ laneRefusals: [...laneRefusals] });
+          const solve = other.filter(({ task }) => task.role === 'solve').at(-1);
+          const ended = solve
+            ? solve.task.state === 'returned' || solve.task.state === 'failed' || solve.task.state === 'closed'
+            : other.every(({ task }) => task.state === 'failed' || task.state === 'closed');
+          say(
+            laneDeclinedLine(
+              catalogNumberOf(result.workflow),
+              result.refusal.category,
+              ended ? null : modelDisplayName((solve ?? other.at(-1)!).modelId)
+            )
+          );
+        } else
+          say(
+            `${who}: stopped: ${sanitizeTerminalText(modelDisplayName(model.modelId), { maxLength: 60 })}'s safety check refused it.`
+          );
       } else say(`${who}: stopped (${result.settlement?.cause ?? 'unknown'}).`);
       // R1d: the validation message, as schema paths and rule names only.
       if (result.issues.length) say(`${who}: the output was refused: ${issueText(result.issues)}`);
@@ -7102,6 +7153,16 @@ async function launchAttempt(
           })
         ),
       ];
+      const started = at
+        ? ((await at.session.entry().catch(() => null))?.startRequest as {
+            routes?: { solveModel?: string }[];
+            hint?: unknown;
+            fresh?: boolean;
+          } | null)
+        : null;
+      const startRoutes = started?.routes ?? [];
+      // #193 (go-v2.71): a lane declined beside another provider's ended only itself: a result keeps the run's own
+      // title, with the refusal beside it.
       if (
         refusedLines.length &&
         !workflow.results.length &&
@@ -7120,14 +7181,6 @@ async function launchAttempt(
         })
         .at(-1);
       const declinedNo = resultTarget?.targetNo ?? null;
-      const started = at
-        ? ((await at.session.entry().catch(() => null))?.startRequest as {
-            routes?: unknown[];
-            hint?: unknown;
-            fresh?: boolean;
-          } | null)
-        : null;
-      const startRoutes = started?.routes ?? [];
       if (
         declinedSolve &&
         declinedNo !== null &&
@@ -7202,6 +7255,7 @@ async function launchAttempt(
             pages.flatMap((row) => (typeof row !== 'string' && row.label === 'Public page' ? [row.value] : []))[0] ??
             null,
           resultsFolder: summaryFolder,
+          ...(laneRefusals.length && { laneRefusals: [...laneRefusals] }),
         });
       await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }

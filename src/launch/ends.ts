@@ -75,7 +75,7 @@ export function solveRefusedLine(modelId: string, category: string | null, targe
   return (
     `${sanitizeTerminalText(modelDisplayName(modelId), { maxLength: 60 })}'s safety check refused ${target}` +
     (modelId === 'claude-opus-5-6' && category === 'cryptanalysis'
-      ? ': it currently declines some research in number theory, algebraic geometry, combinatorics and theoretical computer science.'
+      ? ': it currently declines some research in number theory, complexity theory, cryptography and quantum algorithms.'
       : '.')
   );
 }

@@ -4006,6 +4006,100 @@ test('#193: Opus 5.6 declines a Claude-only GO’s solve; the target continues a
   );
 });
 
+test('#193 (go-v2.71): Opus 5.6 is the Claude lane beside Codex; its refusal ends only that lane and nothing continues it', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      c.native.state.scenario = opusRefuses;
+      const invocations = (await c.journal()).invocations.length;
+      const go = await c.run({ kind: 'go', path: null, yes: true, json: true }, {}, { terminal: false });
+      assert.equal(go.code, EXIT.ok, go.output);
+      // One run, on both lanes: Opus 5.6 for the Claude lane's solve, Codex as it is.
+      const started = (await c.journal()).invocations.slice(invocations);
+      assert.equal(started.length, 1, go.output);
+      const sent = started[0]!.startRequest as unknown as StartRoutes;
+      assert.deepEqual(
+        [...sent.routes].sort((a, b) => a.provider.localeCompare(b.provider)),
+        [
+          { provider: 'anthropic', mode: 'subscription', solveModel: 'claude-opus-5-6' },
+          { provider: 'openai', mode: 'subscription' },
+        ]
+      );
+      // The refusal is said as it happens, naming the lane that goes on (unless it has already ended); the run ends as
+      // Codex ended it.
+      const number = Number(
+        /Opus 5\.6 declined CH-(\d+) \(cryptography-related math\)(?: · synthetic-openai continues)?\n/.exec(
+          go.output
+        )?.[1]
+      );
+      assert.ok(Number.isInteger(number), go.output);
+      assert.doesNotMatch(go.output, /Continuing on|which uses about twice as much usage per token/);
+      const done = (await c.latest()).workflow!;
+      assert.deepEqual([done.status, done.closeReason], ['completed', 'research_complete'], go.output);
+      // The card's title is the run's own end; the refusal is beside it.
+      assert.match(go.output, new RegExp(`Opus 5\\.6's safety check refused CH-${number}`));
+      const summary = JSON.parse(go.output.trimEnd().split('\n').at(-1)!);
+      assert.equal(summary.closeReason, 'research_complete');
+      assert.doesNotMatch(summary.headline ?? '', /safety check refused/);
+      assert.deepEqual(summary.laneRefusals, [
+        { provider: 'anthropic', model: 'claude-opus-5-6', category: 'cryptanalysis' },
+      ]);
+      assert.equal(summary.declined, undefined);
+      // The failure went as on a single route, the request ID only in its body.
+      assert.ok(
+        f.exchanges.some(
+          (exchange) =>
+            exchange.method === 'POST' &&
+            exchange.path.endsWith('/failure') &&
+            exchange.status === 200 &&
+            exchange.body?.providerRequestIds?.includes('req_syntheticCoupledOpus')
+        )
+      );
+      // This machine keeps the refusal: a later run of the target runs the Claude lane on its ordinary route, beside
+      // Codex, and says so in one line. It is stopped at its start here.
+      assert.deepEqual(
+        (await c.accounts.active())!.solveRefusals?.map((value) => value.targetNo),
+        [number]
+      );
+      let again = null as StartRoutes | null;
+      const skipped = await c.run(
+        { kind: 'run', target: number, fresh: false, yes: true },
+        {
+          httpClient: {
+            request: async (url, message, signal) => {
+              if (message.method === 'POST' && url.pathname === '/v2/selected-runs') {
+                again = JSON.parse(String(message.body));
+                return refusal(409, 'WORKFLOW_ACTIVE');
+              }
+              return f.http.request(url, message, signal);
+            },
+          },
+        },
+        { terminal: false }
+      );
+      assert.match(
+        skipped.output,
+        new RegExp(`Opus 5\\.6 declined CH-${number} on [A-Z][a-z]{2} \\d{1,2} · running on Fable 5\\.2\\n`)
+      );
+      assert.deepEqual(
+        [...(again?.routes ?? [])].sort((a, b) => a.provider.localeCompare(b.provider)),
+        [
+          { provider: 'anthropic', mode: 'subscription' },
+          { provider: 'openai', mode: 'subscription' },
+        ],
+        skipped.output
+      );
+    },
+    { policyDrafts: solveOnlyPolicy }
+  );
+});
+
 test('#193: with the fallback off a declined GO says how to continue; a later GO hands that problem to the ordinary route', {
   timeout: 600000,
 }, async (t) => {

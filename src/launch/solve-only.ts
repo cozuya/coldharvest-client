@@ -2,9 +2,11 @@
 // on a plan this machine's probe found includes Opus 5.6, names it for the solve (`solveModel`); every other role runs
 // the ordinary route (Mythos 5.2, or Fable 5.2). When Opus 5.6 declines the problem, the same target continues on the
 // ordinary route (the fallback, on unless the participant turned it off in `setup`), and this machine keeps the refusal
-// with the account: a later start of the same target version skips Opus 5.6 for 30 days. A refusal never excludes a
+// with the account: a later start of the same target version skips Opus 5.6 for 30 days. From go-v2.71 a start with a
+// Claude subscription and Codex runs Opus 5.6 as the Claude lane beside Codex: a refusal ends only that lane, the run goes
+// on with Codex, and nothing continues it. A refusal never excludes a
 // problem for good, and someone else's refusal (the public record) never decides this participant's route.
-import { supportsSolveOnlyRoutes, type startRouteSchema } from '@coldharvest/contracts/go-v2';
+import { supportsSolveOnlyLanes, supportsSolveOnlyRoutes, type startRouteSchema } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { probedModelNames, type StoredModelAccess } from './model-access.ts';
 import { sanitizeTerminalText } from '../text.ts';
@@ -46,10 +48,11 @@ const probed = (access: StoredModelAccess | undefined, model: string) =>
 /** Whether this machine's probe found that the account's Claude plan includes the solve-only model. */
 export const solveOnlyOffered = (access: StoredModelAccess | undefined) => probed(access, solveOnlyModel);
 
+type Revision = Parameters<typeof supportsSolveOnlyRoutes>[0];
 /**
- * The routes a `go` or `run` start sends: with `solveModel` only when a Claude subscription is its only route, this
- * machine's probe found the plan includes Opus 5.6, and the session was negotiated at go-v2.69 or later; otherwise as
- * they are. An account with Claude and Codex keeps its two lanes.
+ * The routes a `go` or `run` start sends: the Claude subscription route names `solveModel` when this machine's probe
+ * found the plan includes Opus 5.6 and either it is the start's only route (a session negotiated at go-v2.69 or later)
+ * or (go-v2.71 or later) the start's other route is another provider's (Codex); otherwise they are sent as they are.
  */
 export function solveOnlyRoutes(
   routes: readonly Route[],
@@ -57,17 +60,21 @@ export function solveOnlyRoutes(
   sessionRevision: string | undefined
 ): StartRoute[] {
   const plain = routes.map(({ provider, mode }) => ({ provider, mode }));
-  const only = routes.length === 1 ? routes[0]! : null;
-  if (
-    only?.provider !== 'anthropic' ||
-    only.mode !== 'subscription' ||
-    !solveOnlyOffered(access) ||
-    !sessionRevision ||
-    !supportsSolveOnlyRoutes(sessionRevision as Parameters<typeof supportsSolveOnlyRoutes>[0])
-  )
-    return plain;
-  return [{ provider: only.provider, mode: only.mode, solveModel: solveOnlyModel }];
+  const claude = (route: Route) => route.provider === 'anthropic' && route.mode === 'subscription';
+  const shape =
+    routes.length === 1
+      ? claude(routes[0]!) && supportsSolveOnlyRoutes(sessionRevision as Revision)
+      : routes.length === 2 &&
+        routes.filter(claude).length === 1 &&
+        routes[0]!.provider !== routes[1]!.provider &&
+        supportsSolveOnlyLanes(sessionRevision as Revision);
+  if (!sessionRevision || !shape || !solveOnlyOffered(access)) return plain;
+  return plain.map((route) => (claude(route) ? { ...route, solveModel: solveOnlyModel } : route));
 }
+
+/** Whether a start runs Opus 5.6 as one lane beside another provider's (go-v2.71): its refusal ends only that lane. */
+export const solveOnlyLane = (routes: readonly Partial<StartRoute>[] | undefined) =>
+  (routes ?? []).length === 2 && namesSolveOnly(routes);
 
 /** Whether a start's routes name the solve-only model. */
 export const namesSolveOnly = (routes: readonly Partial<StartRoute>[] | undefined) =>
@@ -163,6 +170,11 @@ export const fallbackHelp =
 /** `check`: the saved answer. */
 export const fallbackCheckLine = (on: boolean) =>
   `If ${solveOnlyName} declines a problem: ${on ? 'continue on Mythos 5.2 or Fable 5.2' : 'stop and say so'} (change it with setup)`;
+/** go-v2.71: Opus 5.6's lane declined the target; the run goes on with the other lane (`model`, its display name). */
+/** Null: the other lane has already ended, so nothing is said to continue. */
+export const laneDeclinedLine = (targetNo: number | null, category: string | null, model: string | null) =>
+  `${solveOnlyName} declined ${target(targetNo)}${categoryText(category)}` +
+  (model === null ? '' : ` · ${sanitizeTerminalText(model, { maxLength: 60 })} continues`);
 /** The service offers no solve-only model now (the policy names none): the start goes on the ordinary route. */
 export const solveOnlyUnofferedLine = (model: string) =>
   `${solveOnlyName} isn't offered for research right now, so this runs on ${model}.`;

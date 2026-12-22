@@ -103,6 +103,19 @@ export interface RunSummary {
    * or Fable 5.2), as its own card reported it. The rest of the summary is the continuing run's. Absent otherwise.
    */
   readonly declined?: DeclinedRunSummary;
+  /**
+   * #193 (go-v2.71): the lanes whose model declined the target in a run that went on with its other lane (Opus 5.6
+   * beside Codex): the provider, the exact model ID and the provider's refusal category (null when it named none).
+   * Absent when no lane was declined.
+   */
+  readonly laneRefusals?: readonly LaneRefusal[];
+}
+
+/** #193 (go-v2.71): one declined lane of a run that went on with its other lane. */
+export interface LaneRefusal {
+  readonly provider: string;
+  readonly model: string;
+  readonly category: string | null;
 }
 
 /** #193: what a declined run reported: the parts of a summary that are one run's own. */
@@ -204,6 +217,7 @@ export function finalSummary(parts: RunSummaryPart, exitCode: number, loginComma
     ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
     ...(parts.restarts ? { restarts: parts.restarts, skipped: parts.skipped ?? [] } : {}),
     ...(parts.declined ? { declined: parts.declined } : {}),
+    ...(parts.laneRefusals?.length ? { laneRefusals: parts.laneRefusals } : {}),
   };
 }
 
