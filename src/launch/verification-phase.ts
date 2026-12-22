@@ -62,6 +62,8 @@ import { proofScratchUnavailable, VerificationProofSetupError } from './verifica
 import { stagedResultInstruction, type StagedResultFile } from './verification-inputs.ts';
 import { redraftInstruction } from './verification-redraft.ts';
 import { approvedMainFile, sourceEvidenceInstruction } from './verification-submit-audit.ts';
+import { providerRefusal } from './refusal.ts';
+import { refusalContinues, refusedStepLine, stepRefusalSchema, type RefusedStep } from './verification-fallback.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
 export interface VerificationSessionBudget {
@@ -121,6 +123,12 @@ type PhaseOptions = {
   spendMinimumLabels?: boolean;
   /** go-v2.43 (VF2): the blind back-translation's input has no context to name the target version. */
   targetVersionId?: string;
+  /**
+   * #193: what a refusal of this call leaves. `record`: its category and private request IDs, in its local receipt.
+   * `continues`: those too, and the step goes on with another model, so a session stopped before it reported its usage
+   * does not make the check's own spend a minimum. Neither under a policy that names no fallback.
+   */
+  refusal?: 'record' | 'continues';
 };
 
 class ProofReplacementRequired extends VerificationProofSetupError {}
@@ -284,6 +292,8 @@ const receiptSchema = z.strictObject({
     .optional(),
   recommendedMicrousd: z.number().int().positive().nullable().optional(),
   spendMinimum: z.literal(true).optional(),
+  /** #193: why the provider declined the call, with its private request IDs. */
+  refusal: stepRefusalSchema.optional(),
 });
 
 const providerStartSchema = z.strictObject({ executionId: z.string().uuid() });
@@ -458,6 +468,20 @@ export async function readVerificationPhaseReceipt(directory: string, phase: Ver
   return (await locateVerificationPhase(directory, phase)).receipt;
 }
 
+/**
+ * The folder of the proof round that ran `executionId`, the check's `position`th receipt (from 1). #193: a round its
+ * model declined keeps its folder and has no receipt of its own, so later rounds' folders are past their position.
+ */
+export async function proofRoundDirectory(directory: string, executionId: string | undefined, position: number) {
+  for (let number = position; executionId; number++) {
+    const round = path.join(directory, 'proof-' + number);
+    if (!(await exists(round))) break;
+    const saved = await readVerificationPhaseReceipt(round, 'proof').catch(() => null);
+    if (saved?.receipt.executionId === executionId) return round;
+  }
+  return path.join(directory, 'proof-' + position);
+}
+
 /** A blocked draft can only reconcile a phase call that may already have run. */
 export async function translationStarted(directory: string, phase: VerificationPhaseInput['phase'], evidence: string) {
   const attempt = await locateVerificationPhase(directory, phase, evidence);
@@ -488,6 +512,17 @@ export async function savedVerificationProgress(directory: string) {
    * unavailable, never nothing.
    */
   const add = async (name: string, at: string, phase: VerificationPhaseInput['phase'], reused = true) => {
+    const found = await addCall(name, at, phase, reused);
+    // #193: a step its first model declined goes on beside it, with a retry of its own.
+    const fallback = fallbackDirectory(at, phase);
+    if (await exists(fallback)) {
+      await addCall(name, fallback, phase, reused);
+      const retry = path.join(fallback, phase + '-operational-retry');
+      if (await exists(retry)) await addCall(name, retry, phase, reused);
+    }
+    return found;
+  };
+  const addCall = async (name: string, at: string, phase: VerificationPhaseInput['phase'], reused: boolean) => {
     let unreadable = false;
     const located = await locateVerificationPhase(at, phase).catch(() => {
       unreadable = true;
@@ -620,11 +655,88 @@ export async function historicalReviewAttempt(directory: string) {
   }
 }
 
+/** #193: where a declined step goes on, beside the declined call, so a continued check finds the choice already made. */
+const fallbackDirectory = (directory: string, phase: VerificationPhaseInput['phase']) =>
+  path.join(directory, phase + '-fallback');
+
+/** #193: a declined call of `phase`, as this machine's records keep it. */
+export function refusedStep(
+  phase: VerificationPhaseInput['phase'],
+  { refusal, receipt }: Pick<z.infer<typeof receiptSchema>, 'refusal' | 'receipt'>,
+  continuedBy: string | null = null
+): RefusedStep {
+  return { phase, refusal: refusal ?? { category: null, beforeOutput: false }, receipt, continuedBy };
+}
+
+/**
+ * One step of a check. #193: with a `fallback` lane, a step its first model declines is done again there, from the same
+ * input, and `refused` keeps the declined call; a fallback that is declined too ends the step as a refusal always has.
+ * The declined call is not an operational failure: the step still has its one retry, unless it was already used.
+ */
 export async function runVerificationPhase(
   input: VerificationPhaseInput,
   lane: VerificationPhaseLane,
   extra: Readonly<Record<string, unknown>>,
-  options: PhaseOptions
+  options: PhaseOptions & { fallback?: VerificationPhaseLane | undefined }
+) {
+  const { fallback, ...own } = options;
+  if (!fallback) return { ...(await runRetriedPhase(input, lane, extra, own)), refused: [] as RefusedStep[] };
+  const { phase } = input;
+  const first = await runRetriedPhase(input, lane, extra, { ...own, refusal: 'continues' });
+  if (first.failure !== 'refusal') return { ...first, refused: [] as RefusedStep[] };
+  const directory = fallbackDirectory(own.directory, phase);
+  const evidenceDirectory = own.evidenceDirectory ?? own.directory;
+  const begun = (await exists(directory)) && (await translationStarted(directory, phase, evidenceDirectory));
+  // A recovery only reconciles a fallback that may have run; it never starts one.
+  if (!refusalContinues(first.receipt) || (own.recoverOnly && !begun)) {
+    if (first.spendMinimum) await markSpendMinimum(evidenceDirectory);
+    return { ...first, refused: [refusedStep(phase, first)] };
+  }
+  own.signal.throwIfAborted();
+  if (!begun) await own.report?.(refusedStepLine(refusedStep(phase, first), fallback));
+  await privateDirectory(directory, true);
+  // The step was admitted under the cap before its first call, and this finishes that step: the next one's admission
+  // counts what the declined call spent.
+  const spent = first.receipt.spendMicrousd ?? 0;
+  const { beforeDispatch, apiRetryRoom } = own;
+  const second = await runRetriedPhase(
+    input,
+    fallback,
+    extra,
+    {
+      ...own,
+      refusal: 'record',
+      directory,
+      evidenceDirectory,
+      remainingMicrousd: Math.max(0, own.remainingMicrousd - spent - (first.earlier?.receipt.spendMicrousd ?? 0)),
+      ...(beforeDispatch && {
+        beforeDispatch: (prepared: string, previousSpend = 0) =>
+          beforeDispatch(prepared, Math.max(previousSpend, spent)),
+      }),
+      ...(apiRetryRoom && {
+        apiRetryRoom: (root: string, priorSpend: number) => apiRetryRoom(root, priorSpend + spent),
+      }),
+    },
+    first.earlier === null
+  );
+  const { executionId } = second.earlier?.receipt ?? second.receipt;
+  return {
+    ...second,
+    earlier: first.earlier ?? second.earlier,
+    refused: [
+      refusedStep(phase, first, executionId),
+      ...(second.failure === 'refusal' ? [refusedStep(phase, second)] : []),
+    ],
+  };
+}
+
+async function runRetriedPhase(
+  input: VerificationPhaseInput,
+  lane: VerificationPhaseLane,
+  extra: Readonly<Record<string, unknown>>,
+  options: PhaseOptions,
+  /** Whether the step may still have its one operational retry. */
+  retries = true
 ) {
   const first = await runVerificationPhaseOnce(input, lane, extra, options);
   const phase = input.phase;
@@ -633,6 +745,7 @@ export async function runVerificationPhase(
   // go-v2.43 (VF2): the back-translation and its judge get the review's single operational retry too.
   if (
     (phase !== 'statement' && phase !== 'review' && phase !== 'backtranslate' && phase !== 'backjudge') ||
+    !retries ||
     !failure ||
     first.interrupted ||
     first.unsent ||
@@ -672,6 +785,16 @@ export async function runVerificationPhase(
     evidenceDirectory: options.evidenceDirectory ?? options.directory,
   });
   return { ...retry, earlier: { phase, failure, receipt: { ...first.receipt, spendMicrousd: spend } } };
+}
+
+/** #193: what a declined call's private receipt keeps, read as a declined solve's is. */
+function stepRefusal(returned: LaunchExecutionOutcome | null) {
+  const launch = returned?.launch;
+  const { record, body } = providerRefusal(
+    returned ? [returned] : [],
+    launch?.submitted === true || !!launch?.submissions?.accepted
+  );
+  return { ...record, ...body };
 }
 
 /** go-v2.66: how the proof formalizer reads the check's `proofHint`. */
@@ -1234,8 +1357,10 @@ async function runVerificationPhaseOnce(
     detail: detail ?? returned?.detail ?? null,
     recommendedMicrousd: recommendedMicrousd ?? null,
     ...(spent.minimum && receipt.spendMicrousd !== null && { spendMinimum: true as const }),
+    ...(safetyStop && options.refusal && { refusal: stepRefusal(returned) }),
   };
-  if (result.spendMinimum) await markSpendMinimum(options.evidenceDirectory ?? options.directory);
+  if (result.spendMinimum && !(safetyStop && options.refusal === 'continues'))
+    await markSpendMinimum(options.evidenceDirectory ?? options.directory);
   if (
     options.evidenceDirectory &&
     directory &&

@@ -25,8 +25,8 @@ import {
 } from '../verification-archive.ts';
 import { verificationProvenanceRecordSchema } from '../verification-delivery.ts';
 import { verificationSha256 } from '../verification-snapshot.ts';
-import path from 'node:path';
-import { savedVerificationInput, readVerificationPhaseReceipt } from '../verification-phase.ts';
+import { withoutRefusals } from '../verification-fallback.ts';
+import { proofRoundDirectory, savedVerificationInput, readVerificationPhaseReceipt } from '../verification-phase.ts';
 import type { VerificationContext } from '../verification-inputs.ts';
 import { sourceUrl } from './links.ts';
 import { publicationScanner, publicationTextCheck, scanPublicationPath } from './privacy.ts';
@@ -267,7 +267,10 @@ export async function publicationProofInventory(origin: ReviewOrigin, options: R
     if (phase?.user === undefined) {
       // A zero spend alone never proves an unsent attempt. Only its matching,
       // explicit local disposition permits advancing to a later dispatched input.
-      const local = await readVerificationPhaseReceipt(path.join(directory, 'proof-' + (i + 1)), 'proof');
+      const local = await readVerificationPhaseReceipt(
+        await proofRoundDirectory(directory, execution.executionId, i + 1),
+        'proof'
+      );
       if (
         local?.unsent === true &&
         local.receipt.spendMicrousd === 0 &&
@@ -286,7 +289,7 @@ export async function publicationProofInventory(origin: ReviewOrigin, options: R
       input.reusedApprovalFrom !== check.reusedApprovalFrom ||
       !approved.success ||
       !exact(statementSurface(approved.data.statement), statementSurface(check.statement)) ||
-      !exact(approved.data.review, check.review) ||
+      !exact(approved.data.review, withoutRefusals(check).review) ||
       // go-v2.57: the label the proof ran under is the published check's.
       !exact(approved.data.fidelity ?? null, check.fidelity ?? null) ||
       !input.projectFiles

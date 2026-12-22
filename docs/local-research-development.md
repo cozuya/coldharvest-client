@@ -2687,6 +2687,17 @@ at medium effort. With both subscriptions enabled, verify, novelty and publish o
 The participant’s default is preselected. Pass `--formalizer anthropic` or `--formalizer openai` to select a subscription directly.
 A saved verification keeps its original routes. A measured operational failure in statement drafting or review can retry once.
 A provider safety stop retains the check and its receipt. After a failed proof phase, interactive verification offers to reuse the approved statement or draft a new one.
+#193 (go-v2.74): a lane may name the model its step falls back to (`refusalFallback`: Opus 5.6's is Fable 5.2). When the
+lane's own model declines a step, only that step is done again, from the same input, on the same lane with that model;
+the finished steps are kept, and a line says so ("Opus 5.6 declined the statement review (cryptography-related math) ·
+continuing on Fable 5.2"). A declined proof round goes on as the next round. A refusal is not a failed step: it uses up no
+retry, and a continued check keeps the fallback it already made (`<phase>-fallback/` beside the declined call). Both
+models declining ends the step as any safety stop does. The declined call's receipt goes on the receipt of the call that
+did its step (`refusedBy`) and into the check's total and cap; usage it never reported counts as 0 and makes the total a
+minimum, without the pause `--yes` otherwise makes there. On an API key such a step does not go on until the amount is
+known. The provider's request IDs and explanation stay in the 0600 receipt and go to the service with the finish alone
+(`refusalDetails`), never into the public record. `src/launch/verification-fallback.ts` holds all of it that touches the
+wire; until the vendored contract has go-v2.74, no lane names a fallback and none of this happens.
 With `--yes`, verification reuses a matching approval and spends its cap on the new proof. The drafting cap is $15 API-equivalent. Existing cap-only policies keep
 the original frontier drafting lane until the owner activates a new revision.
 An already paid draft keeps the model and evidence it was bound to. The recorded

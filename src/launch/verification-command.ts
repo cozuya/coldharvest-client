@@ -204,6 +204,14 @@ import {
   verificationSpend,
   verificationStatementCheckpoint,
 } from './verification-proof.ts';
+import {
+  borrowedRefusals,
+  fallbackLane,
+  type refusalFallbackModel,
+  refusedSpend,
+  type RefusedStep,
+  withoutRefusals,
+} from './verification-fallback.ts';
 import { verificationPinFilesFor, type VerificationLeanPin } from './verification-pins.ts';
 import {
   bothFoundDifferent,
@@ -276,6 +284,8 @@ type Options = {
   targetResults?: boolean;
   /** go-v2.63: the session can start a check with only some of the account's providers. */
   providerSubsets?: boolean;
+  /** #193: how a lane names its fallback model, for tests until the vendored contract parses one (go-v2.74). */
+  refusalFallbackModel?: typeof refusalFallbackModel;
   ui: StageUi &
     Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
     Partial<Pick<LocalUi, 'card' | 'outro' | 'request'>>;
@@ -1150,9 +1160,12 @@ async function backTranslate(
    */
   judgeRoom?: (translationSpend: readonly number[]) => Promise<number | null>,
   /** go-v2.66: the session can record why the blind check gave nothing (`stopped`). */
-  recordStop = false
+  recordStop = false,
+  /** #193: the review lane with its fallback model, on which either call goes on when the lane's own declines it. */
+  reviewFallback?: VerificationLane
 ) {
   const lanes = backTranslationLanes(reviewLane);
+  const fallback = reviewFallback && backTranslationLanes(reviewFallback);
   const provider = providerName(reviewLane.profile.model.provider);
   const options = { ...phase, targetVersionId: context.attempt.problem.targetVersionId };
   const { definitions, complete } = resolved;
@@ -1163,6 +1176,7 @@ async function backTranslate(
       spendMicrousd: 0,
       stopped: backTranslationFailure(resolved),
       earlier: [],
+      refused: [],
       paused: null,
       cause: null,
     };
@@ -1181,6 +1195,7 @@ async function backTranslate(
         {},
         {
           ...options,
+          fallback: fallback?.translate,
           remainingMicrousd,
           reserveFloorMicrousd: reserveFloor,
           // A retry is admitted with the failed call's cost as its reserve.
@@ -1205,6 +1220,9 @@ async function backTranslate(
   const paid = translated.receipt.spendMicrousd;
   // A translation that was retried paid for both calls; both leave the judge's room and set its reserve.
   const failedFirst = translated.earlier?.receipt.spendMicrousd ?? 0;
+  // #193: so did one its first model declined.
+  const refused = [...translated.refused];
+  const declined = refusedSpend(refused);
   let judged: Awaited<ReturnType<typeof runVerificationPhase>> | null = null;
   let stopped: string | null = null;
   // As an interrupted review: only a call that was never sent (and cost nothing) is repeated by a later run; one with
@@ -1223,12 +1241,16 @@ async function backTranslate(
     (!phase.recoverOnly ||
       (await translationStarted(phase.directory, 'backjudge', phase.evidenceDirectory ?? phase.directory)))
   ) {
-    let left = remainingMicrousd - paid - failedFirst;
+    let left = remainingMicrousd - paid - failedFirst - declined;
     // The same reserve as any later phase: the largest observed cost on this route, with the floor.
     const judgeFloor = Math.max(paid, failedFirst, reserveFloor);
     const reserve = Math.max(routeReserveMicrousd, judgeFloor);
     if (left < reserve && judgeRoom) {
-      const raised = await judgeRoom(translated.earlier ? [failedFirst, paid] : [paid]);
+      const raised = await judgeRoom([
+        ...(translated.earlier ? [failedFirst] : []),
+        ...(declined ? [declined] : []),
+        paid,
+      ]);
       if (raised !== null) left = raised;
     }
     if (left < reserve) {
@@ -1245,6 +1267,7 @@ async function backTranslate(
             {},
             {
               ...options,
+              fallback: fallback?.judge,
               remainingMicrousd: left,
               reserveFloorMicrousd: judgeFloor,
               beforeDispatch: (directory, previousSpend) =>
@@ -1266,6 +1289,7 @@ async function backTranslate(
       );
       phase.signal.throwIfAborted();
       if (judged.earlier) earlier.push(judged.earlier);
+      refused.push(...judged.refused);
       if (resumable(judged)) paused = 'The back-translation judge was interrupted.';
       else if (judged.unsent) stopped = 'The back-translation judge was not sent.';
     }
@@ -1290,6 +1314,7 @@ async function backTranslate(
     ]),
     stopped,
     earlier,
+    refused,
     paused,
     cause,
   };
@@ -1514,7 +1539,11 @@ async function continueApproved(
   const supplied = await savedSupplied(directory);
   if (supplied && !options.suppliedProofs) throw new VerificationDraftError(suppliedSession(options.commandName));
   if (!supplied) checkLanes(scope.draft.lanes, options, start.routes, true);
-  const reviewer = scope.draft.lanes.review.profile.model;
+  const { lanes } = scope.draft;
+  // #193: a review its lane's model declined is the fallback's.
+  const declined = approval.refusedSteps?.some(({ phase }) => phase === 'review');
+  const reviewer = ((declined && fallbackLane(lanes.review, options.refusalFallbackModel)) || lanes.review).profile
+    .model;
   const { provider, mode, modelId, effort } = approval.review.route;
   // Independence belongs to the original statement draft and review. Only the proof author changes on reuse.
   if (
@@ -1554,7 +1583,8 @@ async function continueApproved(
     resumed: proofState === 'resumed',
     contextRef: scope.draft.context,
     checkId: scope.draft.id,
-    lane: scope.draft.lanes.proof,
+    lane: lanes.proof,
+    fallback: fallbackLane(lanes.proof, options.refusalFallbackModel),
     ...(archive ? { informalProof: archive.files } : {}),
     ...(resultFiles ? { resultFiles } : {}),
   });
@@ -1655,21 +1685,22 @@ async function checkSuppliedProof(
     ...backTranslationReceipts(approval.backTranslation),
     ...(approval.retriedExecutions ?? []).map(({ receipt }) => receipt),
   ]);
+  const declined = refusedSpend(approval.refusedSteps ?? []);
   // A pass needs known spend within the cap. The review is already paid for, so (as for a proof that passed over its
   // cap) the person may raise the cap to what it spent; otherwise the check stays incomplete.
   let cap = approval.capMicrousd;
   let capCause: string | null = null;
   if (checked.status === 'passed' && spend === null) capCause = 'Statement spend is unavailable.';
-  else if (checked.status === 'passed' && spend !== null && spend > cap) {
+  else if (checked.status === 'passed' && spend !== null && spend + declined > cap) {
     // #179 W8l: on a subscription the cap takes what the passed proof used, unasked; an API key's stop is raised only
     // when asked.
     // A supplied proof spends only its review (#192 W8b).
     if (
       basisPays(spendBasis([approval.review.route.mode])) &&
-      (selection.yes || !(await ui.confirm(raiseStopQuestion(cap, spend, 'keep the passed proof'), signal)))
+      (selection.yes || !(await ui.confirm(raiseStopQuestion(cap, spend + declined, 'keep the passed proof'), signal)))
     )
       capCause = 'The measured spend exceeds the cap.';
-    else cap = spend;
+    else cap = spend + declined;
   }
   const source = supplied.main.bytes;
   const files = checked.files.length
@@ -1690,6 +1721,7 @@ async function checkSuppliedProof(
         (checked.status === 'passed' ? null : (checked.cause ?? 'The supplied proof did not pass the Lean check.')),
       formalizer: null,
       ...(approval.retriedExecutions && { retriedExecutions: approval.retriedExecutions }),
+      ...(approval.refusedSteps && { refusedSteps: approval.refusedSteps }),
       ...(approval.backTranslation && { backTranslation: approval.backTranslation }),
       ...(approval.fidelity && { fidelity: approval.fidelity }),
       estimate: null,
@@ -2455,6 +2487,7 @@ async function prepareStatement(
     false,
     !!supplied
   );
+  const fallbackOf = (lane: VerificationLane) => fallbackLane(lane, options.refusalFallbackModel);
   const reviewerModel = draft.lanes.review.profile.model;
   // go-v2.53 (#162): a new check's usual duration, by its formalizer's model as the service records checks.
   if (!savedScope && !retained && !supplied) {
@@ -2473,7 +2506,10 @@ async function prepareStatement(
     ? [draft.lanes.review]
     : [draft.lanes.estimate, draft.lanes.statement, draft.lanes.review, draft.lanes.proof];
   const priceStop = async (lanes: readonly (typeof draft.lanes)[keyof typeof draft.lanes][]) => {
-    const unpriced = lanes.map((lane) => lane.profile.model).find((model) => !verificationRates(model));
+    const unpriced = lanes
+      .flatMap((lane) => [lane, fallbackOf(lane) ?? lane])
+      .map((lane) => lane.profile.model)
+      .find((model) => !verificationRates(model));
     if (!unpriced) return false;
     await ui.line(
       'Verification cannot ' +
@@ -2564,6 +2600,7 @@ async function prepareStatement(
     if (decided?.use !== false) {
       const location = (await localVerificationApprovalDirectories(root, [prior], signal)).get(prior.id);
       const approval = location && (await readVerificationJson(location, 'approval.json', verificationApproval));
+      const recorded = withoutRefusals(prior);
       if (
         location &&
         approval &&
@@ -2576,8 +2613,8 @@ async function prepareStatement(
         ) &&
         prior.review &&
         prior.statement &&
-        canonicalTransportJson(approval.review) === canonicalTransportJson(prior.review) &&
-        canonicalTransportJson(approval.statementExecution) === canonicalTransportJson(prior.statementExecution) &&
+        canonicalTransportJson(approval.review) === canonicalTransportJson(recorded.review) &&
+        canonicalTransportJson(approval.statementExecution) === canonicalTransportJson(recorded.statementExecution) &&
         canonicalTransportJson({ ...approval.statement, source: prior.statement.source }) ===
           canonicalTransportJson(prior.statement)
       ) {
@@ -2647,9 +2684,15 @@ async function prepareStatement(
                 ', which stopped at the source audit before building: ' +
                 repair.cause
             );
-          const { retriedExecutions: _previousRetries, fidelity: previousFidelity, ...previousApproval } = approval;
+          const {
+            retriedExecutions: _previousRetries,
+            refusedSteps: previousRefusals,
+            fidelity: previousFidelity,
+            ...previousApproval
+          } = approval;
           await retainVerificationJson(directory, 'approval.json', {
             ...previousApproval,
+            ...(previousRefusals && { refusedSteps: borrowedRefusals(previousRefusals) }),
             // A reused statement carries its label and unread citations, never the first check's superseded draft.
             ...(previousFidelity && { fidelity: { ...previousFidelity, redraft: null } }),
             projectDirectory,
@@ -2789,6 +2832,7 @@ async function prepareStatement(
           inputs.extra,
           {
             ...phaseOptions,
+            fallback: fallbackOf(reviewLane),
             remainingMicrousd: cap!,
             beforeDispatch: async (dispatchDirectory, previousSpend = 0) => {
               await options.sessionBudget?.admit(Math.max(routeReserveMicrousd, previousSpend), dispatchDirectory);
@@ -2809,6 +2853,7 @@ async function prepareStatement(
       }
     );
     const retried = reviewed.earlier ? [reviewed.earlier] : [];
+    const refusedSteps = [...reviewed.refused];
     const { provider, mode, modelId, effort } = draft.lanes.proof.profile.model;
     const verdict = verifyReviewStoredOutputSchema.safeParse(reviewed.output);
     let review: NonNullable<VerificationCheck['review']>;
@@ -2860,7 +2905,11 @@ async function prepareStatement(
     let stop: string | null = null;
     let blindCause: BlindCheckCause = null;
     if (reviewApproved) {
-      const paid = [...retried.map(({ receipt }) => receipt.spendMicrousd), review.spendMicrousd];
+      const paid = [
+        ...retried.map(({ receipt }) => receipt.spendMicrousd),
+        refusedSpend(refusedSteps),
+        review.spendMicrousd,
+      ];
       const room = await phaseRoom(directory, 'backtranslate', paid, cap, selection, options, true, rereviewBasis);
       cap = room.cap;
       if (room.remaining === null) stop = 'The cap cannot admit the back-translation.';
@@ -2896,13 +2945,15 @@ async function prepareStatement(
             cap = judge.cap;
             return judge.remaining;
           },
-          !!options.blindStops
+          !!options.blindStops,
+          fallbackOf(reviewLane)
         );
         ({ backTranslation } = translated);
         blindCause = translated.cause;
         stop = translated.stopped;
         // A re-review is offered again rather than paused: its retried calls are recorded with it.
         retried.push(...translated.earlier);
+        refusedSteps.push(...translated.refused);
         if (backTranslation) await showBackTranslation(ui, review, backTranslation, true);
         if (translated.spendMicrousd === null) {
           await ui.line('Verification stopped because provider spend is unavailable.');
@@ -2920,7 +2971,7 @@ async function prepareStatement(
     if (
       stop === null &&
       spendMicrousd !== null &&
-      spendMicrousd > cap &&
+      spendMicrousd + refusedSpend(refusedSteps) > cap &&
       reviewApproved &&
       verificationBackTranslationApproves(statement, review, backTranslation)
     )
@@ -2942,6 +2993,7 @@ async function prepareStatement(
       capMicrousd: cap,
       elapsedMs: Math.max(0, Date.now() - Date.parse(scope.startedAt)),
       ...(retried.length ? { retriedExecutions: retried } : {}),
+      ...(refusedSteps.length ? { refusedSteps } : {}),
       ...(backTranslation && { backTranslation }),
       review,
       checker: null,
@@ -3032,7 +3084,12 @@ async function prepareStatement(
   const formalizerRoute = supplied ? null : { provider, mode, modelId, effort };
   const retriedExecutions: NonNullable<Parameters<typeof stageVerificationDelivery>[1]['retriedExecutions']> = [];
   const retryReceipts = () => retriedExecutions.map(({ receipt }) => receipt);
-  const history = () => (retriedExecutions.length ? { retriedExecutions } : {});
+  // #193: the calls a model declined. The cap counts them; the check's receipts and total take them in when it is sent.
+  const refusedSteps: RefusedStep[] = [];
+  const history = () => ({
+    ...(retriedExecutions.length ? { retriedExecutions } : {}),
+    ...(refusedSteps.length ? { refusedSteps } : {}),
+  });
   const settleEarly = async (
     status: 'failed' | 'incomplete',
     cause: string,
@@ -3209,6 +3266,7 @@ async function prepareStatement(
           { calibration: history.samples, existingLean, ...(archive ? { informalProof } : {}) },
           {
             ...execute,
+            fallback: fallbackOf(estimate),
             remainingMicrousd: verifyDefaultCapMicrousd,
             beforeDispatch: async (directory) => {
               await options.sessionBudget?.admit(routeReserveMicrousd, directory);
@@ -3224,6 +3282,7 @@ async function prepareStatement(
               ? 'Estimate ready · ' + providerName(estimate.profile.model.provider)
               : { text: 'The estimate was not usable', end: 'error' }
     );
+    refusedSteps.push(...planned.refused);
     const range = verifyEstimateOutputSchema.safeParse(planned.output);
     if (!range.success) {
       // #92 B5: the setup notes belong before whatever ends the run.
@@ -3348,7 +3407,7 @@ async function prepareStatement(
     return EXIT.ok;
   }
   if (retained) await clearVerificationCapPause(directory);
-  const spent: (number | null)[] = forecast ? [forecast.spendMicrousd] : [];
+  const spent: (number | null)[] = forecast ? [refusedSpend(refusedSteps), forecast.spendMicrousd] : [];
   // #192 W8b: a supplied proof has no statement phase; its review is admitted below.
   const statementRoom = supplied
     ? { cap: capMicrousd, remaining: capMicrousd }
@@ -3409,6 +3468,7 @@ async function prepareStatement(
           { existingLean, ...(archive ? { informalProof } : {}), ...(redrafts && { earlierDraft: redrafts }) },
           {
             ...execute,
+            fallback: fallbackOf(statementLane),
             statementCheck: { toolchain: installation, sources: previousSources },
             remainingMicrousd,
             ...(informalProof.length && {
@@ -3436,6 +3496,8 @@ async function prepareStatement(
       retriedExecutions.push(drafted.earlier);
       spent.push(drafted.earlier.receipt.spendMicrousd);
     }
+    refusedSteps.push(...drafted.refused);
+    spent.push(refusedSpend(drafted.refused));
     statementExecution = drafted.receipt;
     displayRepair = drafted.statementDisplayRepair;
     spent.push(drafted.receipt.spendMicrousd);
@@ -3514,7 +3576,8 @@ async function prepareStatement(
   // A statement-only run stops after local freezing. It needs settled spend within
   // the approved cap, including equality, and never admits a reviewer dispatch.
   const draftSpend = verificationSpend([...retryReceipts(), forecast, statementExecution]);
-  if (options.onFrozenStatement && (draftSpend === null || draftSpend > capMicrousd)) {
+  const draftTotal = (draftSpend ?? 0) + refusedSpend(refusedSteps);
+  if (options.onFrozenStatement && (draftSpend === null || draftTotal > capMicrousd)) {
     await ui.line(
       draftSpend === null
         ? 'Statement spend is unavailable.'
@@ -3524,7 +3587,7 @@ async function prepareStatement(
     return EXIT.setup;
   }
   const reviewRoom = options.onFrozenStatement
-    ? { cap: capMicrousd, remaining: capMicrousd - (draftSpend ?? 0) }
+    ? { cap: capMicrousd, remaining: capMicrousd - draftTotal }
     : await phaseRoom(directory, 'review', spent, capMicrousd, selection, options, retained !== undefined, basis);
   capMicrousd = reviewRoom.cap;
   if (reviewRoom.remaining === null)
@@ -3884,8 +3947,9 @@ async function prepareStatement(
     options.onFrozenStatement(checkpoint, context);
     return EXIT.ok;
   }
-  const spentBeforeReview = verificationSpend([...retryReceipts(), checkpoint.estimate, statementExecution]);
-  if (spentBeforeReview === null) return EXIT.setup;
+  const receiptsBeforeReview = verificationSpend([...retryReceipts(), checkpoint.estimate, statementExecution]);
+  if (receiptsBeforeReview === null) return EXIT.setup;
+  const spentBeforeReview = receiptsBeforeReview + refusedSpend(refusedSteps);
   if (upgraded) await fs.mkdir(reviewRoot, { recursive: true, mode: 0o700 });
   const historicalCap =
     historicalAttempt && historicalAttempt.directory !== directory
@@ -3982,6 +4046,7 @@ async function prepareStatement(
         },
         {
           ...execute,
+          fallback: fallbackOf(reviewLane),
           directory: reviewAttempt.directory,
           recoverOnly: !!previousReview || unsendable,
           ...(reviewer.mode === 'api_key' && {
@@ -4032,6 +4097,7 @@ async function prepareStatement(
   );
   capMicrousd = reviewCap;
   if (reviewed.earlier) retriedExecutions.push(reviewed.earlier);
+  refusedSteps.push(...reviewed.refused);
   const verdict = verifyReviewStoredOutputSchema.safeParse(reviewed.output);
   // #92 B5: the reviewed Lean statement on screen, up to 15 lines; the checkpoint file holds all of it.
   // go-v2.57: every completed review goes on to the proof, so its statement is shown whatever the review found.
@@ -4157,9 +4223,12 @@ async function prepareStatement(
     !retireReview &&
     (!restatementIssue || (await translationStarted(reviewAttempt.directory, 'backtranslate', directory)))
   ) {
-    const paid = [...retryReceipts(), checkpoint.estimate, statementExecution, review].flatMap((receipt) =>
-      receipt ? [receipt.spendMicrousd] : []
-    );
+    const paid = [
+      refusedSpend(refusedSteps),
+      ...[...retryReceipts(), checkpoint.estimate, statementExecution, review].flatMap((receipt) =>
+        receipt ? [receipt.spendMicrousd] : []
+      ),
+    ];
     const room = await phaseRoom(
       reviewAttempt.directory,
       'backtranslate',
@@ -4216,12 +4285,14 @@ async function prepareStatement(
           capMicrousd = judge.cap;
           return judge.remaining;
         },
-        !!options.blindStops
+        !!options.blindStops,
+        fallbackOf(reviewLane)
       );
       ({ backTranslation } = translated);
       blindCause = restatementIssue ? null : translated.cause;
       backTranslationStop = restatementIssue ?? translated.stopped;
       retriedExecutions.push(...translated.earlier);
+      refusedSteps.push(...translated.refused);
       if (backTranslation && !translated.paused) await showBackTranslation(ui, review, backTranslation);
       if (translated.spendMicrousd === null) {
         await ui.line('Verification stopped because provider spend is unavailable.');
@@ -4274,12 +4345,15 @@ async function prepareStatement(
   let declinedDifferent = false;
   if (different) {
     const billed = [
-      ...retryReceipts(),
-      checkpoint.estimate,
-      statementExecution,
-      review,
-      ...backTranslationReceipts(backTranslation),
-    ].flatMap((item) => (item ? [item.spendMicrousd] : []));
+      refusedSpend(refusedSteps),
+      ...[
+        ...retryReceipts(),
+        checkpoint.estimate,
+        statementExecution,
+        review,
+        ...backTranslationReceipts(backTranslation),
+      ].flatMap((item) => (item ? [item.spendMicrousd] : [])),
+    ];
     const left =
       !redrafts && statement.origin.kind === 'written'
         ? await remainingVerificationSpend(billed, capMicrousd, ui, basis, true)

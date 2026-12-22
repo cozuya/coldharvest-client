@@ -57,7 +57,8 @@ import {
   verificationJournalStartSchema,
   verificationProvenanceRecordSchema,
 } from '../verification-delivery.ts';
-import { readVerificationJson } from '../verification-phase.ts';
+import { withoutRefusals } from '../verification-fallback.ts';
+import { proofRoundDirectory, readVerificationJson } from '../verification-phase.ts';
 import {
   convertedApprovalInventory,
   checkerLimitsRecheck,
@@ -541,13 +542,14 @@ async function retainedApproval(
     const scope = await readVerificationJson(directory, 'scope.json', verificationLocalScopeSchema);
     if (!approval || !start || !scope || !provenance)
       throw new PublicationLineageUnavailable('The retained verification approval or scope is missing.');
+    const recorded = withoutRefusals(check);
     if (
       !verificationApprovalMatches(approval, check) ||
       !check.statement ||
       canonicalTransportJson(statementSurface(approval.statement)) !==
         canonicalTransportJson(statementSurface(check.statement)) ||
-      canonicalTransportJson(approval.review) !== canonicalTransportJson(check.review) ||
-      canonicalTransportJson(approval.statementExecution) !== canonicalTransportJson(check.statementExecution) ||
+      canonicalTransportJson(approval.review) !== canonicalTransportJson(recorded.review) ||
+      canonicalTransportJson(approval.statementExecution) !== canonicalTransportJson(recorded.statementExecution) ||
       approval.reusedApprovalFrom !== check.reusedApprovalFrom
     )
       throw new Error('The retained Lean approval differs from the recorded check.');
@@ -1013,7 +1015,7 @@ export async function publicationEvidence(options: EvidenceOptions) {
   const roundExecutionId = suppliedOrigin ? retainedScope.draft.id : finalExecution?.executionId;
   const finalRound = suppliedOrigin
     ? path.join(journalDirectory, suppliedCheckRound)
-    : path.join(journalDirectory, 'proof-' + check.proofExecutions.length);
+    : await proofRoundDirectory(journalDirectory, finalExecution?.executionId, check.proofExecutions.length);
   const actualSha256 = verificationSha256(canonicalTransportJson(verificationInventory(actual)));
   const bound = (directory: string) => readBoundRound(directory, roundExecutionId!, actualSha256).catch(() => null);
   // V3: a round checked again against the module-form table keeps its passing verdict beside the first, and so does a

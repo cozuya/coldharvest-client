@@ -23,6 +23,13 @@ import {
   jsonArtifactRefSchema,
 } from '@coldharvest/contracts/go-v2';
 import { backTranslationReceipts } from './verification-backtranslation.ts';
+import {
+  recordedFinish,
+  refusalDetails,
+  type RefusedStep,
+  refusedStepSchema,
+  withRefusedBy,
+} from './verification-fallback.ts';
 import { passedFidelity, verificationStatementStands } from './verification-fidelity.ts';
 import { publishImmutable, settlePublishedFile, syncDirectory } from '../persistence/atomic-file.ts';
 import { EXIT } from '../exit-codes.ts';
@@ -53,6 +60,8 @@ export type VerificationFileIdentity = Omit<VerificationCheckedFile, 'bytes'> & 
 type FileIdentity = VerificationFileIdentity;
 type Pending = Omit<Result, 'manifest' | 'checker'> & {
   unapprovedReview?: true | undefined;
+  /** #193: the steps a model declined; kept on this machine. */
+  refusedSteps?: RefusedStep[] | undefined;
   checker: VerificationLocalResult['checker'] | null;
   /** go-v2.42 (VF): the recorded checker of the earlier passing check an inherited proof carries. */
   inheritedChecker?: Result['checker'] | undefined;
@@ -187,6 +196,8 @@ const pendingSchema = z.strictObject({
   /** go-v2.57: the statement's fidelity label, from the recorded review and judge verdicts. */
   fidelity: verificationResultSchema.shape.fidelity,
   unapprovedReview: z.literal(true).optional(),
+  /** #193: the steps a model declined, with the provider's private request IDs; the wire is `withRefusedBy`. */
+  refusedSteps: z.array(refusedStepSchema).optional(),
   status: verificationResultSchema.shape.status,
   cause: verificationResultSchema.shape.cause,
   formalizer: verificationResultSchema.shape.formalizer,
@@ -401,44 +412,40 @@ export async function stageVerificationDelivery(
 
 const proofPhasePath = (executionId: string) => 'evidence/phase-' + executionId + '.json';
 
+type Billed = Pick<
+  Pending,
+  | 'estimate'
+  | 'statementExecution'
+  | 'review'
+  | 'backTranslation'
+  | 'retriedExecutions'
+  | 'proofExecutions'
+  | 'reusedApprovalFrom'
+  | 'rereviewedFrom'
+  | 'inheritedProof'
+>;
+/** The receipts a check pays for: all of them, but an earlier check's that it borrows. */
+export function billedReceipts(result: Billed) {
+  if (result.reusedApprovalFrom) return result.proofExecutions;
+  const reviewed = [
+    result.review,
+    ...backTranslationReceipts(result.backTranslation),
+    ...(result.retriedExecutions ?? []).map(({ receipt }) => receipt),
+  ];
+  return result.rereviewedFrom
+    ? [...reviewed, ...(result.inheritedProof ? [] : result.proofExecutions)]
+    : [result.estimate, result.statementExecution, ...reviewed, ...result.proofExecutions];
+}
+
 /**
  * go-v2.28: a check's known spend is a minimum exactly when a billed receipt's is (all receipts, or only the proof
  * rounds when the approval is reused), as `verificationResultSchema` requires of the finish body.
  */
-export function withSpendMinimum<
-  T extends Pick<
-    Pending,
-    | 'estimate'
-    | 'statementExecution'
-    | 'review'
-    | 'backTranslation'
-    | 'retriedExecutions'
-    | 'proofExecutions'
-    | 'reusedApprovalFrom'
-    | 'rereviewedFrom'
-    | 'inheritedProof'
-    | 'spendMicrousd'
-  >,
->(result: T): T & { spendMinimum?: true } {
-  const billed = result.reusedApprovalFrom
-    ? result.proofExecutions
-    : result.rereviewedFrom
-      ? [
-          result.review,
-          ...backTranslationReceipts(result.backTranslation),
-          ...(result.retriedExecutions ?? []).map(({ receipt }) => receipt),
-          ...(result.inheritedProof ? [] : result.proofExecutions),
-        ]
-      : [
-          result.estimate,
-          result.statementExecution,
-          result.review,
-          ...backTranslationReceipts(result.backTranslation),
-          ...(result.retriedExecutions ?? []).map(({ receipt }) => receipt),
-          ...result.proofExecutions,
-        ];
+export function withSpendMinimum<T extends Billed & Pick<Pending, 'spendMicrousd'>>(
+  result: T
+): T & { spendMinimum?: true } {
   const { spendMinimum: _earlier, ...rest } = result as T & { spendMinimum?: true };
-  return result.spendMicrousd !== null && billed.some((receipt) => receipt?.spendMinimum === true)
+  return result.spendMicrousd !== null && billedReceipts(result).some((receipt) => receipt?.spendMinimum === true)
     ? { ...(rest as T), spendMinimum: true as const }
     : (rest as T);
 }
@@ -747,8 +754,8 @@ async function publishVerificationResult(
   options: DeliveryOptions
 ): Promise<number> {
   const { service, receipt, signal, ui } = options;
-  const { files, checker: localChecker, inheritedChecker, unapprovedReview, ...unlabelled } = pending;
-  const result = withSpendMinimum(unlabelled);
+  const { files, checker: localChecker, inheritedChecker, unapprovedReview, refusedSteps, ...unlabelled } = pending;
+  const result = withRefusedBy(withSpendMinimum(unlabelled), refusedSteps, billedReceipts(unlabelled));
   // Keep a readable, immutable copy of the exact published project beside the active Lean sources.
   // A new check has its own directory, so it cannot overwrite an earlier result's logs.
   let current = await readVerificationRenewal(directory, initial, start.idempotencyKey, signal);
@@ -913,6 +920,7 @@ async function publishVerificationResult(
         }
         const request = await researchOperations.finishVerificationCheck.body.parseAsync({
           ...result,
+          ...refusalDetails(result, refusedSteps),
           statement,
           manifest,
           checker,
@@ -945,7 +953,7 @@ async function publishVerificationResult(
     const parsed = await verificationCheckSchema.safeParseAsync(body);
     if (!parsed.success) throw new LaunchServiceError('INVALID_RESPONSE', null, 'finishVerificationCheck');
     const check = parsed.data;
-    const { idempotencyKey: _key, protocol: _protocol, ...proposal } = expected;
+    const { idempotencyKey: _key, protocol: _protocol, ...proposal } = recordedFinish(expected);
     const recorded = Object.fromEntries(Object.keys(proposal).map((field) => [field, check[field as keyof Result]]));
     if (
       check.id !== checkId ||

@@ -80,6 +80,7 @@ import {
   retainVerificationJson,
   runVerificationPhase,
   type VerificationPhaseExecutor,
+  refusedStep,
   savedVerificationProgress,
   restoredPhase,
   type VerificationSessionBudget,
@@ -87,6 +88,14 @@ import {
   savedVerificationInput,
   executionLeftEvidence,
 } from './verification-phase.ts';
+import {
+  refusalContinues,
+  refusedSpend,
+  refusedStepLine,
+  refusedStepSchema,
+  type RefusedStep,
+  withoutRefusals,
+} from './verification-fallback.ts';
 import { verificationPinFilesFor } from './verification-pins.ts';
 import { buildLimitCause, verificationUnavailableReason } from './verification-runner.ts';
 import {
@@ -203,6 +212,8 @@ export const verificationApproval = verificationStatementCheckpoint.extend({
   backTranslation: verifyBackTranslationSchema.optional(),
   /** go-v2.57: the statement's fidelity label; with it, Lean alone gates the proof. Older approvals carry none. */
   fidelity: verifyFidelitySchema.optional(),
+  /** #193: the calls before the proof that a model declined, and what did their steps instead. Local only. */
+  refusedSteps: z.array(refusedStepSchema).optional(),
   sameProvider: z.boolean(),
 });
 
@@ -226,7 +237,8 @@ export function verificationApprovalMatches(
     approval.statement.source.byteLength === statement.source.byteLength &&
     approval.review.executionId === review.executionId &&
     approval.review.typeSha256 === review.typeSha256 &&
-    canonicalTransportJson(approval.backTranslation ?? null) === canonicalTransportJson(backTranslation ?? null) &&
+    canonicalTransportJson(approval.backTranslation ?? null) ===
+      canonicalTransportJson(withoutRefusals({ backTranslation }).backTranslation ?? null) &&
     canonicalTransportJson(approval.fidelity ?? null) === canonicalTransportJson(check.fidelity ?? null) &&
     // Each check under the rule it was approved by: a pass from before go-v2.42 or go-v2.43 is still published, and
     // from go-v2.57 a statement stands on its fidelity record, Lean being the gate.
@@ -282,6 +294,8 @@ type ProofOptions = {
   leanPath: string;
   startedAt: string;
   lane: VerificationLane;
+  /** #193: the same lane with the model the proof goes on with when `lane`'s declines it. */
+  fallback?: VerificationLane | undefined;
   installation: VerificationToolchain;
   informalProof?: InformalProof;
   /** #179 W8i: the result's own files, staged in each proof round's workspace and listed in its input. */
@@ -1182,6 +1196,14 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
   let finalCause: string | null = null;
   let capPause: string | null = null;
   const { provider, mode, modelId, effort } = lane.profile.model;
+  // #193: the rounds go on with `fallback` from the first one `lane`'s model declines. That is read from the saved
+  // rounds, so a continued check goes on with the same model. A declined round is not a failure: the next round carries
+  // it, and it is a round of its own only when none ran.
+  const { fallback } = options;
+  let active = lane;
+  let declinedRound: RefusedStep | null = null;
+  const refused: RefusedStep[] = [];
+  const refusedBefore = approval.refusedSteps ?? [];
   let showRetainedBudget = options.resumed === true;
   const receipts = () =>
     approval.reusedApprovalFrom
@@ -1194,6 +1216,15 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
           ...(approval.retriedExecutions ?? []).map(({ receipt }) => receipt),
           ...rounds,
         ];
+  // #193: the cap also counts what this check's declined calls spent (a reused approval's were the earlier check's).
+  const spentSoFar = () => {
+    const spend = verificationSpend(receipts());
+    return spend === null
+      ? null
+      : spend +
+          refusedSpend(approval.reusedApprovalFrom ? refused : [...refusedBefore, ...refused]) +
+          (declinedRound?.receipt.spendMicrousd ?? 0);
+  };
   for (let number = 1; number <= 128; number++) {
     const round = path.join(directory, 'proof-' + number);
     await fs.mkdir(round, { recursive: true, mode: 0o700 });
@@ -1209,9 +1240,12 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
       if (next === 'pause') return reportModuleStatementStop(options, statement as ModuleStatementFailure);
     }
     const admission = await readVerificationJson(round, 'admission.json', proofCap);
-    const total = verificationSpend(receipts());
+    const total = spentSoFar();
     if (total === null) return reportSaved(options, 'Provider spend is unavailable.');
-    const reserve = Math.max(routeReserveMicrousd, ...receipts().map((receipt) => receipt?.spendMicrousd ?? 0));
+    const reserve = Math.max(
+      routeReserveMicrousd,
+      ...[...receipts(), declinedRound?.receipt].map((receipt) => receipt?.spendMicrousd ?? 0)
+    );
     if (admission) {
       cap = admission.capMicrousd;
     } else {
@@ -1293,7 +1327,7 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
             },
             capMicrousd: cap,
           },
-          lane,
+          active,
           {
             projectFiles: verificationInventory(sources),
             previousCheck: checked
@@ -1318,6 +1352,9 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
           },
           {
             ...options,
+            // A declined round goes on as the next round, from the files it left, rather than inside this one.
+            fallback: undefined,
+            ...(fallback && { refusal: active === lane ? ('continues' as const) : ('record' as const) }),
             directory: round,
             evidenceDirectory: directory,
             sources,
@@ -1358,6 +1395,8 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         const by = ' · ' + providerName(lane.profile.model.provider);
         if (value.unsent) return { text: 'Proof attempt ' + number + ' not sent' + by, end: 'cancel' };
         if (value.interrupted) return { text: 'Proof attempt ' + number + ' interrupted' + by, end: 'cancel' };
+        if (value.failure === 'refusal' && fallback && active === lane && refusalContinues(value.receipt))
+          return { text: 'Proof attempt ' + number + ' declined' + by, end: 'cancel' };
         if (value.failure) return { text: 'Proof attempt ' + number + ' stopped: ' + value.failure + by, end: 'error' };
         return 'Proof attempt ' + number + ' returned' + by;
       }
@@ -1374,8 +1413,23 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
     }
     if (phase instanceof VerificationProofSetupError) return reportSaved(options, phase.message);
     if (!phase) return reportSaved(options, 'Interrupted. Run verify again to continue.');
+    if (declinedRound) refused.push({ ...declinedRound, continuedBy: phase.receipt.executionId });
+    declinedRound = null;
+    if (phase.failure === 'refusal' && fallback) {
+      const declined = refusedStep('proof', phase);
+      if (active === lane && refusalContinues(phase.receipt)) {
+        declinedRound = declined;
+        active = fallback;
+        // The next round does this one again, from the same Lean files: publication ties a check's first recorded
+        // round to the approved project, so what a declined round wrote stays in its own folder.
+        if (!(await laterRoundBegun(directory, number))) await ui.line(refusedStepLine(declined, fallback));
+        if (signal.aborted) return reportSaved(options, 'Interrupted. Run verify again to continue.');
+        continue;
+      }
+      refused.push(declined);
+    }
     rounds.push(phase.receipt);
-    const spend = verificationSpend(receipts());
+    const spend = spentSoFar();
     if (phase.failure === 'refusal') {
       finalCause =
         providerName(provider) +
@@ -1648,12 +1702,19 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
           return { relativePath, bytes: body, sha256: verificationSha256(body) };
         }),
       ];
+  // #193: the check stopped before the fallback's first round, so the declined one is recorded as its own.
+  if (declinedRound) {
+    rounds.push(declinedRound.receipt);
+    refused.push(declinedRound);
+  }
+  const refusedSteps = [...refusedBefore, ...refused];
   const pending = await stageVerificationDelivery(
     directory,
     {
       status,
       cause: status === 'passed' ? null : cause,
       formalizer: { provider, mode, modelId, effort },
+      ...(refusedSteps.length && { refusedSteps }),
       ...(approval.retriedExecutions && { retriedExecutions: approval.retriedExecutions }),
       ...(approval.reusedApprovalFrom && { reusedApprovalFrom: approval.reusedApprovalFrom }),
       ...(approval.backTranslation && { backTranslation: approval.backTranslation }),

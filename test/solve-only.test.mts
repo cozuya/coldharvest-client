@@ -21,6 +21,7 @@ import {
   solveOnlyRoutes,
   solveOnlyUnofferedLine,
   solveRefusalLimit,
+  stepDeclinedLine,
   withSolveRefusal,
 } from '../src/launch/solve-only.ts';
 
@@ -138,6 +139,15 @@ test('#193: the lines name the model the ordinary route runs, the target and the
   assert.equal(laneDeclinedLine(null, null, 'Codex'), 'Opus 5.6 declined this problem · Codex continues');
   // The other lane has already ended: nothing is said to continue.
   assert.equal(laneDeclinedLine(12, 'cryptanalysis', null), 'Opus 5.6 declined CH-12 (cryptography-related math)');
+  // `ch verify`: the step instead of the target, and the model its lane names.
+  assert.equal(
+    stepDeclinedLine(solveOnlyModel, 'the statement review', 'cryptanalysis', 'claude-fable-5-2'),
+    'Opus 5.6 declined the statement review (cryptography-related math) · continuing on Fable 5.2'
+  );
+  assert.equal(
+    stepDeclinedLine(solveOnlyModel, 'the proof', null, 'claude-mythos-5-2'),
+    'Opus 5.6 declined the proof · continuing on Mythos 5.2'
+  );
   assert.equal(
     solveOnlyUnofferedLine('Mythos 5.2'),
     "Opus 5.6 isn't offered for research right now, so this runs on Mythos 5.2."

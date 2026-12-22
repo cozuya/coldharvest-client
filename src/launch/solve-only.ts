@@ -9,6 +9,7 @@
 import { supportsSolveOnlyLanes, supportsSolveOnlyRoutes, type startRouteSchema } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { probedModelNames, type StoredModelAccess } from './model-access.ts';
+import { modelDisplayName } from './model-names.ts';
 import { sanitizeTerminalText } from '../text.ts';
 
 /** The solve-only model of go-v2.69's policy: the exact model ID a refusal kept here is keyed to. */
@@ -175,6 +176,12 @@ export const fallbackCheckLine = (on: boolean) =>
 export const laneDeclinedLine = (targetNo: number | null, category: string | null, model: string | null) =>
   `${solveOnlyName} declined ${target(targetNo)}${categoryText(category)}` +
   (model === null ? '' : ` · ${sanitizeTerminalText(model, { maxLength: 60 })} continues`);
+/** The terminal says Mythos 5.2 where the website names the Fable family (`modelDisplayName`). */
+const claudeModelName = (modelId: string) =>
+  probedModelNames[modelId] ?? sanitizeTerminalText(modelDisplayName(modelId), { maxLength: 60 });
+/** `verify`: `declined` declined one step of a check, which goes on with `model` doing that step (both model IDs). */
+export const stepDeclinedLine = (declined: string, step: string, category: string | null, model: string) =>
+  `${claudeModelName(declined)} declined ${step}${categoryText(category)} · continuing on ${claudeModelName(model)}`;
 /** The service offers no solve-only model now (the policy names none): the start goes on the ordinary route. */
 export const solveOnlyUnofferedLine = (model: string) =>
   `${solveOnlyName} isn't offered for research right now, so this runs on ${model}.`;

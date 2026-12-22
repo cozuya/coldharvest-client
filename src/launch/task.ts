@@ -34,7 +34,6 @@ import { privateCredentialCheck } from '../providers/credential-fingerprint.ts';
 import { sendExecutionTelemetry, type TelemetrySession } from './telemetry.ts';
 import { recoverCaptures } from '../providers/receipt.ts';
 import {
-  launchRefusalLimit,
   launchRequestSchema,
   ProviderError,
   type LaunchRefusal,
@@ -46,6 +45,7 @@ import {
   type LaunchPrepared,
   type ProviderEvent,
 } from '../providers/types.ts';
+import { providerRefusal } from './refusal.ts';
 import { reconcilePreAttempt, type PreAttemptReason, type RatingCheckpoint } from './checkpoint.ts';
 import {
   leadRepairNeedsRetrieval,
@@ -1301,25 +1301,7 @@ async function deliver(
       observation.control?.terminal?.harness === 'codex'
     )
       return null;
-    const sessions = [...earlier.map((value) => value.outcome), outcome];
-    const last = outcome.launch?.refusals?.at(-1);
-    const requestIds = [...new Set(sessions.flatMap((value) => value.launch?.refusalRequestIds ?? []))].slice(
-      0,
-      launchRefusalLimit
-    );
-    return {
-      record: {
-        category: last && !last.continued ? last.category : null,
-        beforeOutput:
-          earlier.length === 0 &&
-          outcome.launch?.refusedBeforeOutput === true &&
-          observation.submissions.accepted === 0,
-      },
-      body: {
-        ...(requestIds.length && { providerRequestIds: requestIds }),
-        ...(last?.explanation && { providerExplanation: last.explanation }),
-      },
-    };
+    return providerRefusal([...earlier.map((value) => value.outcome), outcome], observation.submissions.accepted !== 0);
   };
   const fail = async (settlement: Settlement) => {
     const refusal = refusalReport(settlement);

@@ -2883,6 +2883,117 @@ test('#179 (CH-5741): a fresh review whose judge the provider stops again says s
 });
 
 /**
+ * #193 (go-v2.74): `modelId` declines the steps `roles` name, and each lane it runs names Fable 5.2 as its fallback. The
+ * lanes name it here through the test option, since the vendored contract does not parse a fallback yet.
+ */
+function declines(
+  f: Awaited<ReturnType<typeof fixture>>,
+  modelId: string,
+  roles: string[],
+  then: () => void = () => {}
+) {
+  const create = f.options.executor;
+  f.options.refusalFallbackModel = (lane) =>
+    (lane as VerificationLane).profile.model.modelId === modelId ? 'claude-fable-5-2' : null;
+  f.options.executor = (...args) => {
+    const native = create(...args);
+    return {
+      ...native,
+      async dispatchLaunch(prepared, ...rest) {
+        const result = await native.dispatchLaunch(prepared, ...rest);
+        const { launch, model } = prepared.request.task;
+        if (model.modelId !== modelId || !roles.includes(launch.outputRole)) return result;
+        then();
+        return {
+          ...result,
+          state: 'unknown',
+          failure: 'refusal',
+          research: null,
+          launch: {
+            refusals: [{ category: 'cryptanalysis', explanation: null, continued: false }],
+            refusalRequestIds: ['req_synthetic'],
+            refusedBeforeOutput: true,
+          },
+        } as never as typeof result;
+      },
+    };
+  };
+}
+
+test('#193: a fresh review and judge Opus 5.6 declines are done by the fallback, and the check goes on', async (t) => {
+  const f = await fixture(t);
+  f.lanes.review.profile.model.modelId = 'claude-opus-5-6';
+  f.state.reviewSpend = 100;
+  const { prior } = await judgeUnavailablePass(f);
+  declines(f, 'claude-opus-5-6', ['verify_review', 'verify_backjudge']);
+  f.budgetReplies.push('');
+  // The vendored contract (go-v2.73) has no `refusedBy`, so this body is not sent under it; the saved delivery is whole.
+  await assert.rejects(f.run(f.index.attemptId), { name: 'ZodError' });
+  assert.deepEqual(
+    f.requests.map(({ task }) => [task.launch.outputRole, task.model.modelId]),
+    [
+      ['verify_review', 'claude-opus-5-6'],
+      ['verify_review', 'claude-fable-5-2'],
+      ['verify_backtranslate', 'claude-opus-5-6'],
+      ['verify_backjudge', 'claude-opus-5-6'],
+      ['verify_backjudge', 'claude-fable-5-2'],
+    ]
+  );
+  for (const step of ['the statement review', 'the back-translation check'])
+    assert.equal(
+      f.shown.filter(
+        (line) => line === `Opus 5.6 declined ${step} (cryptography-related math) · continuing on Fable 5.2`
+      ).length,
+      1,
+      f.shown.join('\n')
+    );
+  assert.ok(!f.shown.some((line) => /unavailable \(provider refusal\)/u.test(line)), f.shown.join('\n'));
+  // The last call ran in the judge step's fallback folder, inside the check's own.
+  const delivery = await f.saved('../delivery.json');
+  assert.equal(delivery.status, 'passed', delivery.cause);
+  assert.equal(delivery.rereviewedFrom, prior.id);
+  assert.equal(delivery.review.route.modelId, 'claude-fable-5-2');
+  assert.equal(delivery.backTranslation.translation.route.modelId, 'claude-opus-5-6');
+  assert.equal(delivery.backTranslation.judge.route.modelId, 'claude-fable-5-2');
+  assert.equal(delivery.backTranslation.judge.stopped, undefined);
+  // A refusal is not a retry.
+  assert.equal(delivery.retriedExecutions, undefined);
+  assert.deepEqual(
+    delivery.refusedSteps.map(({ phase, continuedBy }: { phase: string; continuedBy: string }) => [phase, continuedBy]),
+    [
+      ['review', delivery.review.executionId],
+      ['backjudge', delivery.backTranslation.judge.executionId],
+    ]
+  );
+});
+
+test('#193: a check interrupted after Opus 5.6 declined its estimate goes on with the fallback, without asking Opus again', async (t) => {
+  // A check saved under go-v2.6 still runs its estimate, the one step of a full check that needs no Lean around it.
+  const f = await legacyFixture(t, { formalizer: 'anthropic' });
+  for (const phase of ['estimate', 'statement', 'proof'] as const)
+    f.lanes[phase].profile.model.modelId = 'claude-opus-5-6';
+  f.state.estimateSpend = 100;
+  const stop = new AbortController();
+  declines(f, 'claude-opus-5-6', ['verify_estimate'], () => stop.abort());
+  f.options.signal = AbortSignal.any([t.signal, stop.signal]);
+  await assert.rejects(f.run('CH-40'), { name: 'AbortError' });
+  const models = () => f.requests.map(({ task }) => task.model.modelId);
+  assert.deepEqual(models(), ['claude-opus-5-6']);
+  f.options.signal = t.signal;
+  f.budgetReplies.push(null, null);
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(models(), ['claude-opus-5-6', 'claude-fable-5-2'], f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_estimate', 'verify_estimate']);
+  assert.match(
+    f.shown.join('\n'),
+    /Opus 5\.6 declined the planning estimate \(cryptography-related math\) · continuing/u
+  );
+  // Continued once more, it keeps the fallback's estimate.
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.equal(models().length, 2, f.shown.join('\n'));
+});
+
+/**
  * The disproof-judge fix: a labelled pass whose review approved it and whose judge disagreed. Its judge's published phase
  * file holds `system` (none is published when null), and names `phaseExecutionId`.
  */
