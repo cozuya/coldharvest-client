@@ -457,6 +457,41 @@ test('#192: help documents non-interactive use; nothing offers --accept-terms as
     }
 });
 
+test('#179: verify --again redoes one named result, with the options any check takes', () => {
+  assert.deepEqual(command(['verify', 'ch-40', '--again']), {
+    kind: 'verify',
+    selector: 'CH-40',
+    yes: false,
+    again: true,
+  });
+  assert.deepEqual(
+    command([
+      'verify',
+      'abcdef01',
+      '--again',
+      '--proof=Main.lean',
+      '--proof=Verification.lean',
+      '--provider',
+      'anthropic',
+      '--yes',
+    ]),
+    {
+      kind: 'verify',
+      selector: 'abcdef01',
+      yes: true,
+      providers: ['anthropic'],
+      proof: ['Main.lean', 'Verification.lean'],
+      again: true,
+    }
+  );
+  assert.ok(!('again' in command(['verify', 'CH-40'])));
+  const usage = /^Usage: verify <CH-number or attempt ID> --again$/;
+  assert.match(usageError(['verify', '--again']), usage);
+  assert.match(usageError(['verify', 'CH-40', '--again', '--again']), /accepts --again only once/);
+  for (const other of [['novelty', 'CH-40'], ['run', 'CH-40'], ['go']])
+    assert.match(usageError([...other, '--again']), /Unknown option/);
+});
+
 test('#192 W8b: verify --proof takes the main file and its Verification.lean for one named result', () => {
   assert.deepEqual(
     command(['verify', 'ch-40', '--proof', 'work/Kourovka1478.lean', '--proof=work/Verification.lean', '--yes']),

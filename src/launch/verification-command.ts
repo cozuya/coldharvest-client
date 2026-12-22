@@ -250,11 +250,14 @@ type Selection = {
    * check of it says how to go on, as with `--yes`.
    */
   unattended?: boolean;
+  /** #179: `--again`: a full new check of the one attempt named, though its latest check passed. */
+  again?: boolean;
 };
 type Route = { provider: string; mode: string };
 const retainedDeliveryGone =
   'The saved verification is no longer waiting to be published, and its results folder is on a Windows drive. Nothing was started.';
-type Candidate = ReturnType<typeof verificationCandidates>[number];
+/** `again`: its latest check passed and `--again` redoes it, as a new check and never a re-review. */
+type Candidate = ReturnType<typeof verificationCandidates>[number] & { again?: true };
 type PublicResults = Pick<z.infer<typeof verifyTargetResultsResponseSchema>, 'results' | 'more'>;
 type PublicResult = PublicResults['results'][number];
 /** go-v2.66 (A2): a listed result offered for a check, or for delivering this verifier's saved finish of one. */
@@ -307,6 +310,8 @@ type Options = {
   privateTexts?: readonly string[];
   checkPublicEvidence?: (value: string) => void;
   attemptSelector?: () => Promise<string>;
+  /** #179: this check is a redo `--again` started, so the command that continues it names the option too. */
+  redo?: boolean;
   host?: Pick<NodeJS.Process, 'platform' | 'arch'>;
   toolchain?: typeof ensureVerificationToolchain;
   // Source runner callback for the separately authorized statement checkpoint gate.
@@ -352,22 +357,45 @@ type ForeignVerification = {
   deliveryOnly?: true;
 };
 
-function candidateDetail({ attempt, lastCheck, directionRereview }: Candidate) {
+/** `--again`, kept in a command to type again. */
+const againOption = ({ again }: Pick<Selection, 'again'>) => (again ? ' --again' : '');
+
+/** Whether a saved check stands on an earlier one's statement (a re-review, a reused approval): never a full new check. */
+const inheritsEarlier = (start: z.infer<typeof verificationJournalStartSchema> | undefined) =>
+  !!(start?.rereviewCandidate || start?.reuseCandidate);
+
+/** The other options a command was typed with, to type again. `--yes` is the caller's: it starts and spends unasked. */
+function typedOptions(selection: Selection, { providersNamed }: Pick<Options, 'providersNamed'>, yes = false) {
+  return (
+    (selection.proof
+      ? suppliedArguments(selection.proof)
+      : selection.formalizer
+        ? ' --formalizer ' + selection.formalizer
+        : '') +
+    (providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
+    (yes ? ' --yes' : '') +
+    (selection.hint ? ' with the same --hint/--hint-file options' : '')
+  );
+}
+
+function candidateDetail({ attempt, lastCheck, directionRereview, again }: Candidate) {
   const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
   return (
     outcomeWords(supported.outcome, !!attempt.problem.refutation) +
     (lastCheck ? ' · Last check ' + lastCheck.status : '') +
-    (lastCheck?.status === 'passed' && needsNativeVerificationInventory(lastCheck.checker)
-      ? ' · Recheck needed for publication'
-      : lastCheck && needsFidelityRereview(lastCheck, attempt.published)
-        ? ' · Fidelity review needed'
-        : lastCheck && needsJudgeRereview(lastCheck, attempt.published)
-          ? (disputedByUnavailable(lastCheck) === 'translation'
-              ? ' · Back-translation unavailable'
-              : ' · Judge unavailable') + ': re-review offered'
-          : directionRereview
-            ? ' · Judged without the claim’s direction: re-review offered'
-            : '')
+    (again
+      ? ' · New check (--again)'
+      : lastCheck?.status === 'passed' && needsNativeVerificationInventory(lastCheck.checker)
+        ? ' · Recheck needed for publication'
+        : lastCheck && needsFidelityRereview(lastCheck, attempt.published)
+          ? ' · Fidelity review needed'
+          : lastCheck && needsJudgeRereview(lastCheck, attempt.published)
+            ? (disputedByUnavailable(lastCheck) === 'translation'
+                ? ' · Back-translation unavailable'
+                : ' · Judge unavailable') + ': re-review offered'
+            : directionRereview
+              ? ' · Judged without the claim’s direction: re-review offered'
+              : '')
   );
 }
 
@@ -411,7 +439,7 @@ async function attemptsDirectionDisputes(entries: readonly NoveltyIndexEntry[], 
 /**
  * Whether a pass whose judge ran without the claim's direction can be offered its re-review: only when a person
  * chooses it (never under `--yes` or unattended, since only they can tell a disproof from a proof), and never for a
- * hinted, supplied or another participant's check, which is never a re-review.
+ * hinted, supplied or another participant's check, which is never a re-review. (Nor is a redo: `prepareStatement`.)
  */
 function directionOfferable(selection: Selection, options: Options) {
   return (
@@ -428,13 +456,23 @@ async function candidatesForVerification(
   entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
   selector: string | null,
   options: Options,
-  directionOffer: boolean
-) {
+  directionOffer: boolean,
+  /** `--again`: the named attempt's latest check is redone though it passed. */
+  again = false
+): Promise<Candidate[]> {
   const disputes = async (from: readonly NoveltyIndexEntry[]) =>
     directionOffer ? await attemptsDirectionDisputes(from, options) : noDirectionDisputes;
   if (!selector) return verificationCandidates(entries, undefined, await disputes(entries));
   const byId = entries.filter((entry) => entry.attemptId === selector);
   const selected = byId.length ? byId : attemptsForTarget(entries, selector).entries;
+  // A redo is a new check, never a re-review: it inherits no proof, so it may also follow a pass that inherited its own.
+  if (again)
+    return selected.flatMap((entry) => {
+      const last = entry.verified?.findLast((check) => check.resultRevisionId === entry.eligibleResultId);
+      return last?.status === 'passed'
+        ? verificationCandidates([entry], last.id).map((candidate) => ({ ...candidate, again: true as const }))
+        : verificationCandidates([entry]);
+    });
   const withoutDirection = await disputes(selected);
   const checks = selected.flatMap((entry) => {
     const check = entry.verified?.at(-1);
@@ -484,11 +522,12 @@ async function candidatesForVerification(
  * delivery card names it, and publish is suggested only where the card would suggest it.
  */
 async function alreadyCheckedLine(
-  { selector }: Selection,
+  selection: Selection,
   entries: readonly NoveltyIndexEntry[],
   named: ReadonlySet<string> | undefined,
-  options: Pick<Options, 'commandName'>
+  options: Pick<Options, 'commandName' | 'root' | 'providersNamed'>
 ) {
+  const { selector } = selection;
   if (!selector) return null;
   const passed = entries.flatMap((entry) => {
     const check = entry.verified?.at(-1);
@@ -511,6 +550,14 @@ async function alreadyCheckedLine(
   const next = verifiedNextStep(entry);
   const name = verificationHintSelector(entry, entries);
   const subject = name === entry.problem.target ? name : entry.problem.target + ' (' + name + ')';
+  const redo = options.commandName + ' verify ' + name + ' --again';
+  // What was typed is kept (a supplied proof above all, or a model would draft one), except --yes: a redo nobody asked
+  // for yet is started by a person who sees what it costs.
+  const typed = typedOptions(selection, options);
+  // A redo that has not finished is continued only by the same option: say it is waiting (never a saved re-review, nor
+  // a retry that reuses an earlier approval, which a redo does not continue).
+  const saved = (await pendingVerification(options.root)).get(entry.attemptId)?.start;
+  const waiting = saved?.resultRevisionId === entry.eligibleResultId && !inheritsEarlier(saved);
   return (
     subject +
     ' is already Lean-checked (' +
@@ -518,8 +565,50 @@ async function alreadyCheckedLine(
     ').' +
     (next === 'novelty'
       ? ' Run ' + options.commandName + ' novelty ' + name + ' to search for earlier work on it.'
-      : '')
+      : '') +
+    (waiting
+      ? ' A new check of it was started and has not finished. To continue it, run ' +
+        redo +
+        (typed ? '. To set it aside for one with the options given, run ' + redo + typed : '')
+      : ' To run a full new check anyway, run ' + redo + typed)
   );
+}
+
+/** #179: `--again` on a CH number two or more own attempts are on: the command for each one whose check passed. */
+function againAmbiguousLines(
+  selection: Selection,
+  attempts: readonly NoveltyIndexEntry[],
+  options: Pick<Options, 'commandName' | 'providersNamed'>
+) {
+  const { selector } = selection;
+  const { commandName } = options;
+  const rest = ' --again' + typedOptions(selection, options, selection.yes);
+  const passed = attempts.flatMap((entry) => {
+    const check = entry.verified?.findLast(({ resultRevisionId }) => resultRevisionId === entry.eligibleResultId);
+    return check?.status === 'passed' ? [{ entry, check }] : [];
+  });
+  return [
+    selector +
+      ' names ' +
+      attempts.length +
+      ' of your attempts, and --again redoes one. Nothing was started. ' +
+      (passed.length
+        ? 'Name it by its attempt ID:'
+        : 'None of them has a passed Lean check, so leave --again out: run ' +
+          commandName +
+          ' verify ' +
+          selector +
+          typedOptions(selection, options, selection.yes)),
+    ...passed.map(
+      ({ entry, check }) =>
+        '  ' +
+        commandName +
+        ' verify ' +
+        entry.attemptId +
+        rest +
+        (check.checkedAt ? ' · passed ' + check.checkedAt.slice(0, 10) : '')
+    ),
+  ];
 }
 
 /**
@@ -527,17 +616,22 @@ async function alreadyCheckedLine(
  * it against the problem as stated (or one that implies it); an attempt with such a result is already Lean-checked.
  */
 function nothingToVerifyLine(
-  { selector }: Selection,
+  selection: Selection,
   entries: readonly NoveltyIndexEntry[],
-  named: ReadonlySet<string> | undefined
+  named: ReadonlySet<string> | undefined,
+  options: Pick<Options, 'commandName' | 'providersNamed'>
 ) {
+  const { selector } = selection;
   const mine = selector ? entries.filter((entry) => entry.attemptId === selector || named?.has(entry.attemptId)) : [];
   if (!mine.length) return 'Nothing to verify';
   const subject = named?.size ? selector! : 'This attempt';
   return verificationCandidates(mine.map((entry) => ({ ...entry, verified: [] }))).length
     ? 'Nothing to verify. Every supported solve of ' +
         (named?.size ? 'yours on ' + selector : 'this attempt') +
-        ' is already Lean-checked.'
+        ' is already Lean-checked. To run a full new check of one anyway, run ' +
+        options.commandName +
+        ' verify <attempt ID> --again' +
+        typedOptions(selection, options)
     : 'Nothing to verify. ' +
         subject +
         ' has no result that review supported against the problem as stated, so there is no proof to check.';
@@ -562,7 +656,8 @@ async function chooseCandidate(
   );
   if (matches.length === 0 && !offered.length) {
     await ui.line(
-      (await alreadyCheckedLine(selection, entries, named, options)) ?? nothingToVerifyLine(selection, entries, named)
+      (await alreadyCheckedLine(selection, entries, named, options)) ??
+        nothingToVerifyLine(selection, entries, named, options)
     );
     return { code: EXIT.ok };
   }
@@ -704,14 +799,8 @@ function unattendedLine(selection: Selection, options: Options, chosen: Candidat
     options.commandName +
     ' verify ' +
     (selection.selector ?? chosen.attempt.attemptId) +
-    (selection.proof
-      ? suppliedArguments(selection.proof)
-      : selection.formalizer
-        ? ' --formalizer ' + selection.formalizer
-        : '') +
-    (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
-    ' --yes' +
-    (selection.hint ? ' with the same --hint/--hint-file options' : '')
+    againOption(selection) +
+    typedOptions(selection, options, true)
   );
 }
 
@@ -2005,10 +2094,13 @@ async function prepareStatement(
     last?.status === 'incomplete' && last.rereviewedFrom
       ? latest.verified?.find((check) => check.id === last.rereviewedFrom)
       : last;
+  // #179: `--again` redoes a pass, which is then never re-reviewed; after any other check verify goes on as without it.
+  const redo = !!selection.again && last?.status === 'passed' && last.resultRevisionId === chosen.resultRevisionId;
   // The disproof-judge fix: a pass whose judge disagreed before it was told the claim's direction.
   const withoutDirection =
     !retained &&
     !supplied &&
+    !redo &&
     directionOfferable(selection, options) &&
     rereviewBase?.resultRevisionId === chosen.resultRevisionId
       ? await directionDisputes(rereviewBase, latest.published, options)
@@ -2017,6 +2109,7 @@ async function prepareStatement(
   let rereviewCandidate =
     !retained &&
     !supplied &&
+    !redo &&
     !selection.hint &&
     !options.foreign &&
     !options.verificationStatementSpike &&
@@ -2105,6 +2198,7 @@ async function prepareStatement(
         commandName +
         ' verify ' +
         (selection.selector ?? chosen.attempt.attemptId) +
+        againOption(selection) +
         (installed.length
           ? installed.map((provider) => ' --provider ' + provider).join('')
           : ' --provider <provider>') +
@@ -2211,13 +2305,16 @@ async function prepareStatement(
     routes: [...options.routes],
     ...(formalizer && { formalizer }),
     ...(supplied && { supplied: true as const }),
+    ...(redo && { again: true as const }),
     ...(selection.hint && { hint: selection.hint }),
   };
+  options = { ...options, redo: redo || !!localStart.again };
   const {
     planning,
     reuseCandidate: priorId,
     rereviewCandidate: rereviewId,
     supplied: _supplied,
+    again: _again,
     ...request
   } = localStart;
   const savedScope = retained && (await readVerificationJson(retained.directory, 'scope.json', scopeSchema));
@@ -2244,7 +2341,14 @@ async function prepareStatement(
   }
   const [current] = options.foreign
     ? [chosen]
-    : await candidatesForVerification([latest], selection.selector, options, directionOfferable(selection, options));
+    : await candidatesForVerification(
+        [latest],
+        // `--again` redoes the attempt chosen, whatever its number is now.
+        selection.again ? attemptId : selection.selector,
+        options,
+        directionOfferable(selection, options),
+        selection.again
+      );
   if (!current || current.resultRevisionId !== request.resultRevisionId) {
     await ui.line(
       'The selected result changed or has a passing check. Run ' + commandName + ' verify to select again.'
@@ -3637,6 +3741,7 @@ async function prepareStatement(
               commandName +
               ' verify ' +
               ((await options.attemptSelector?.()) ?? chosen.attempt.attemptId) +
+              (options.redo ? ' --again' : '') +
               ' to draft a new statement.'
           );
       }
@@ -4347,6 +4452,13 @@ async function findOthersResult(
     if (run ? String(target.runNumber) !== selector : target.resultRevisionId !== selector)
       throw new LaunchServiceError('INVALID_RESPONSE', null, 'findVerificationTarget');
     if (target.own) return target;
+    // #179: refused whether or not the result could be checked now, so nobody waits for a lease to end.
+    if (selection.again) {
+      await ui.line(
+        '--again redoes a check of one of your own results: name it by its CH number or attempt ID. Nothing was started.'
+      );
+      return EXIT.usage;
+    }
     const named = 'Run ' + target.runNumber + ' (CH-' + target.targetNo + ')';
     if (target.available) return target;
     // A finish this verifier saved (its reply lost) is delivered even when the result now refuses a new check.
@@ -4566,8 +4678,8 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   // read again. A selector that names none of the indexed attempts reads it once, as `sync` does, before anything is
   // said about it. A run number is looked up on the service anyway: the attempt it turns out to be is read then.
   let refreshed = false;
-  const refreshFor = async (selector: string | null) => {
-    if (refreshed || !selector || !namesNoAttempt(entries, selector)) return;
+  const refreshFor = async (selector: string | null, always = false) => {
+    if (refreshed || !selector || (!always && !namesNoAttempt(entries, selector))) return;
     refreshed = true;
     const paths = await options.localPaths();
     entries = await options.index.refresh(paths, signal, reading);
@@ -4598,7 +4710,12 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     (!verifyTargetQuerySchema.safeParse({ run: selection.selector }).success ||
       isVerificationPrefix(selection.selector))
   )
-    await refreshFor(selection.selector);
+    // #179: a redo is of the one attempt named, so one made on another machine counts before a number or a prefix
+    // names just one here.
+    await refreshFor(
+      selection.selector,
+      selection.again && !entries.some(({ attemptId }) => attemptId === selection.selector)
+    );
   const others = await findOthersResult(selection, entries, options);
   if (typeof others === 'number') return others;
   if (others?.own) {
@@ -4629,15 +4746,27 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     selection.selector && !entries.some(({ attemptId }) => attemptId === selection.selector)
       ? attemptsForTarget(entries, selection.selector)
       : null;
-  const moved = numbered && targetSelectorLine(selection.selector!, numbered, options.commandName + ' verify');
+  const moved =
+    numbered &&
+    targetSelectorLine(
+      selection.selector!,
+      numbered,
+      options.commandName + ' verify',
+      selection.again ? againOption(selection) + typedOptions(selection, options, selection.yes) : ''
+    );
   if (moved) {
     await ui.line(moved);
     return EXIT.usage;
   }
+  // #179: a redo is of exactly one attempt, so a number two of them are on names neither.
+  if (selection.again && numbered && numbered.entries.length > 1) {
+    for (const line of againAmbiguousLines(selection, numbered.entries, options)) await ui.line(line);
+    return EXIT.usage;
+  }
   // go-v2.66 (A2): `verify CH-N` lists the problem's public results with the Lean on record for each, and offers
-  // another participant's that can be checked now. A supplied proof is checked only for the account's own results.
+  // another participant's that can be checked now. A supplied proof, and a redo, are only of the account's own results.
   const listed =
-    numbered && /^CH-/u.test(selection.selector!) && !selection.proof
+    numbered && /^CH-/u.test(selection.selector!) && !selection.proof && !selection.again
       ? await publicResults(selection.selector!, options)
       : null;
   if (listed?.results.length) for (const line of publicResultLines(selection, listed, options)) await ui.line(line);
@@ -4675,7 +4804,8 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     entries,
     selection.selector,
     options,
-    directionOfferable(selection, options)
+    directionOfferable(selection, options),
+    selection.again
   );
   let deliveryKey: string | undefined;
   for (const attempt of entries) {
@@ -4889,31 +5019,77 @@ async function runChosen(
       await ui.line(retainedDeliveryGone);
       return EXIT.setup;
     }
+    // #179: a pass that can be re-reviewed is chosen without `--again` too. An unfinished redo of it is then continued
+    // only when a person says so: `--yes` would pay for the new check nobody asked this command for.
+    const redone =
+      !!retained?.start.again &&
+      chosen.lastCheck?.status === 'passed' &&
+      retained.start.resultRevisionId === chosen.resultRevisionId;
+    if (
+      redone &&
+      !selection.again &&
+      (selection.yes || selection.unattended) &&
+      !(await verificationFinishedLocally(retained.directory)) &&
+      !(await retainedVerificationDelivery(retained.directory).catch(() => null))
+    ) {
+      const command = options.commandName + ' verify ' + (selection.selector ?? attempt.attemptId);
+      await ui.line(
+        'A new check of ' +
+          attempt.problem.target +
+          ' that --again started has not finished. Nothing was started. To continue it, run ' +
+          command +
+          ' --again. To set it aside, run ' +
+          command +
+          typedOptions(selection, options) +
+          ' in an interactive terminal, without --yes.'
+      );
+      return EXIT.setup;
+    }
     let setAside: string | undefined;
     // #192 W8b: continuing a saved check would leave the supplied files unused, so a saved check of anything else is
     // continued or set aside first. go-v2.66: so would a saved check started with another hint (or none) leave the
     // hint given now unused; the service never resumes another hint's draft.
-    const replacing = selection.supplied ? 'proof' : selection.hint ? 'hint' : null;
+    // #179: and a saved re-review, or a retry that reuses an earlier approval, would answer `--again`, which asked for a
+    // new check, with the earlier proof or statement.
+    const replacing = selection.supplied
+      ? 'proof'
+      : selection.hint
+        ? 'hint'
+        : chosen.again && inheritsEarlier(retained?.start)
+          ? 'again'
+          : null;
     if (
       replacing &&
       retained?.start.resultRevisionId === chosen.resultRevisionId &&
       !(await verificationFinishedLocally(retained.directory)) &&
-      !(selection.supplied
-        ? await sameSuppliedProof(retained.directory, selection.supplied)
-        : sameHint(retained.start.hint, selection.hint))
+      (replacing === 'again' ||
+        !(selection.supplied
+          ? await sameSuppliedProof(retained.directory, selection.supplied)
+          : sameHint(retained.start.hint, selection.hint)))
     ) {
-      const instead = replacing === 'proof' ? 'check the supplied proof' : 'start a new check with this hint';
-      const option =
+      const instead =
         replacing === 'proof'
-          ? '--proof'
-          : selection.hint?.text
-            ? selection.hint.file
-              ? '--hint and --hint-file'
-              : '--hint'
-            : '--hint-file';
+          ? 'check the supplied proof'
+          : replacing === 'hint'
+            ? 'start a new check with this hint'
+            : 'start a new check';
+      const option =
+        replacing === 'again'
+          ? '--again'
+          : replacing === 'proof'
+            ? '--proof'
+            : selection.hint?.text
+              ? selection.hint.file
+                ? '--hint and --hint-file'
+                : '--hint'
+              : '--hint-file';
       // #192 W8c: asked, the saved check is set aside and the supplied proof checked in its place; never with --yes, and
       // never one that is ready to send, or one this folder can only send.
       const command = options.commandName + ' verify ' + (selection.selector ?? chosen.attempt.attemptId);
+      // A saved redo is continued with `--again` too; a saved re-review or retry only without it, and only while the
+      // attempt's latest check still leaves something to verify.
+      const saved = command + (inheritsEarlier(retained.start) ? '' : againOption(selection));
+      const continues = replacing !== 'again' || verificationCandidates([attempt]).length > 0;
       const named = (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('');
       if (
         options.retainedOnly ||
@@ -4924,7 +5100,7 @@ async function runChosen(
           'A saved check of ' +
             chosen.attempt.problem.target +
             ' is ready to send. Nothing was started. Run ' +
-            command +
+            saved +
             ' without ' +
             option +
             ' to send it' +
@@ -4957,19 +5133,20 @@ async function runChosen(
       if (choice !== 'aside') {
         await ui.line(
           unfinished +
-            ' Nothing was started. To continue it, run ' +
-            command +
-            ' without ' +
-            option +
-            '. To set it aside and ' +
+            ' Nothing was started. ' +
+            (continues ? 'To continue it, run ' + saved + ' without ' + option + '. ' : '') +
+            'To set it aside and ' +
             instead +
             ', run ' +
             command +
-            (replacing === 'hint'
-              ? ' with the same hint'
-              : selection.proof
-                ? suppliedArguments(selection.proof)
-                : ' with the same --proof files') +
+            againOption(selection) +
+            (replacing === 'again'
+              ? ''
+              : replacing === 'hint'
+                ? ' with the same hint'
+                : selection.proof
+                  ? suppliedArguments(selection.proof)
+                  : ' with the same --proof files') +
             named +
             ' in an interactive terminal, without --yes.'
         );
@@ -5001,7 +5178,7 @@ async function runChosen(
         (route) => !includesRoute(options.routes, route)
       );
       if (missing.length) {
-        const selector = selection.selector ?? chosen.attempt.attemptId;
+        const selector = (selection.selector ?? chosen.attempt.attemptId) + againOption(selection);
         const { why, resume } = savedRoutesStop(retained.start.routes, missing, options, selector);
         const used = options.routes.length ? ' with ' + providersText(options.routes) : '';
         const stop =
@@ -5013,7 +5190,7 @@ async function runChosen(
             : ', or run ' +
               options.commandName +
               ' verify ' +
-              (selection.selector ?? chosen.attempt.attemptId) +
+              selector +
               (selection.proof ? suppliedArguments(selection.proof) : '') +
               (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('') +
               ' in an interactive terminal, without --yes, to set it aside and start a new check' +
@@ -5075,6 +5252,8 @@ async function runChosen(
               ? 'Continuing sends the saved check to ColdHarvest without more provider work.'
               : 'Continuing keeps the original providers' + (saved ? ' · ' + saved : '.')
           );
+          if (redone && !delivery)
+            rows.push('It is a full new check that --again started; the check that passed stays as it is.');
           if (ui.card)
             await ui.card({
               compact: true,
@@ -5105,7 +5284,7 @@ async function runChosen(
               signal
             );
         if (resume === null) {
-          await ui.line(unattendedLine(selection, options, chosen));
+          await ui.line(unattendedLine({ ...selection, again: selection.again || redone }, options, chosen));
           return EXIT.usage;
         }
         if (resume === 'cancel') return EXIT.ok;

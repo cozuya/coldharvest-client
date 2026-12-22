@@ -288,6 +288,8 @@ type ProofOptions = {
   resultFiles?: StagedResultFiles;
   commandName?: string;
   attemptSelector?: () => Promise<string>;
+  /** #179: `--again` started this check, so the command that continues it names the option too. */
+  redo?: boolean;
 };
 export const verificationInventory = (files: readonly VerificationSource[]) =>
   files.map(({ relativePath, sha256 }) => ({ relativePath, sha256 }));
@@ -506,6 +508,7 @@ async function reportApprovalWarnings(options: ProofOptions, failure: ModuleStat
       (options.commandName ?? 'coldharvest') +
       ' verify ' +
       ((await options.attemptSelector?.()) ?? options.context.attempt.attemptId) +
+      (options.redo ? ' --again' : '') +
       ' to start a new check; it does not reuse this approval.'
   );
 }
@@ -1024,7 +1027,14 @@ export const verificationCapPauseMessage =
 export const resumedBudgetMessage = (cap: number, basis = 'API-equivalent') =>
   basisPays(basis) ? 'Resuming verification · ' + stopsAtLine(cap, basis) : 'Resuming verification.';
 
-async function reportSaved(options: ProofOptions, cause: string) {
+/** How a check that stopped with its work saved ends: on a card, or in lines where there is none. */
+export async function reportSaved(
+  options: Pick<
+    ProofOptions,
+    'ui' | 'signal' | 'directory' | 'startedAt' | 'commandName' | 'attemptSelector' | 'redo' | 'context'
+  >,
+  cause: string
+) {
   const time = elapsedText(Date.now() - Date.parse(options.startedAt));
   // #92 B5: an incomplete verification ends on a card that says where it stopped, what finished, how long it took
   // and how to continue.
@@ -1044,7 +1054,8 @@ async function reportSaved(options: ProofOptions, cause: string) {
           value:
             (options.commandName ?? 'coldharvest') +
             ' verify ' +
-            ((await options.attemptSelector?.()) ?? options.context.attempt.attemptId),
+            ((await options.attemptSelector?.()) ?? options.context.attempt.attemptId) +
+            (options.redo ? ' --again' : ''),
           exact: true,
         },
       ],

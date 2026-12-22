@@ -101,6 +101,7 @@ import { stoppedAsDifferent } from '../src/launch/verification-redraft.ts';
 import {
   deriveModuleStatement,
   ModuleStatementFailure,
+  reportSaved,
   runVerificationProof,
   verificationApproval,
   verificationInventory,
@@ -1317,7 +1318,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   // Approved before go-v2.57: no recorded label; the review's stronger-with-claim-following rule names it.
   assert.equal(
     f.shown.at(-1),
-    'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked). Run ch novelty CH-40 to search for earlier work on it.'
+    'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked). Run ch novelty CH-40 to search for earlier work on it. To run a full new check anyway, run ch verify CH-40 --again'
   );
   // A go-v2.57 label is said as recorded.
   f.index.verified = [{ ...passed, fidelity: { label: 'matches', unread: [] } } as unknown as typeof passed];
@@ -1336,7 +1337,10 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   f.index.verified = [{ ...passed, inheritedProof: { checkId: fixtureId(91) } } as unknown as typeof passed];
   f.index.noveltyCheck = [{ id: fixtureId(92), verdict: 'inconclusive' }] as unknown as typeof f.index.noveltyCheck;
   assert.equal(await f.run('CH-40', true), EXIT.ok);
-  assert.equal(f.shown.at(-1), 'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked).');
+  assert.equal(
+    f.shown.at(-1),
+    'CH-40 is already Lean-checked (passed 2026-12-15, proves more than asked). To run a full new check anyway, run ch verify CH-40 --again'
+  );
   f.index.noveltyCheck = [];
   // #192 W8f: a supplied formalization's pass leads on as a drafted one does (here, to the novelty check first).
   f.index.verified = [
@@ -1349,7 +1353,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   assert.equal(await f.run('CH-40', true), EXIT.ok);
   assert.equal(
     f.shown.at(-1),
-    'CH-40 is already Lean-checked (passed 2026-12-15, matches the problem as stated). Run ch novelty CH-40 to search for earlier work on it.'
+    'CH-40 is already Lean-checked (passed 2026-12-15, matches the problem as stated). Run ch novelty CH-40 to search for earlier work on it. To run a full new check anyway, run ch verify CH-40 --again'
   );
   // A second attempt on CH-40: the hint names this attempt, never the number another attempt shares.
   f.index.verified = [passed];
@@ -1357,7 +1361,7 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   assert.equal(await f.run(f.index.attemptId, true), EXIT.ok);
   assert.match(
     f.shown.at(-1)!,
-    /^CH-40 \([0-9a-f]{8,}\) is already Lean-checked .* Run ch novelty [0-9a-f]{8,} to search/u
+    /^CH-40 \([0-9a-f]{8,}\) is already Lean-checked .* Run ch novelty [0-9a-f]{8,} to search .* run ch verify [0-9a-f]{8,} --again$/u
   );
   f.entries.pop();
   // Without a selector, and for a check that did not pass, nothing changes.
@@ -1370,6 +1374,376 @@ test('CH-55532: a named result whose current check passed says so, with its labe
   assert.ok(!f.shown.slice(before).some((line) => /already Lean-checked/.test(line)), f.shown.join('\n'));
   assert.equal(f.startBodies.length, 0);
   assert.equal(f.requests.length, 0);
+});
+
+/** A complete pass of the fixture's result: named as already checked, and never offered. */
+function completePass(f: Awaited<ReturnType<typeof fixture>>, extra: object = {}) {
+  const passed = {
+    id: fixtureId(90),
+    checkedAt: '2026-12-15T05:19:36.045Z',
+    status: 'passed',
+    cause: null,
+    resultRevisionId: f.index.eligibleResultId,
+    attemptId: f.index.attemptId,
+    manifest: null,
+    review: { targetVerdict: 'matches', catalogClaim: null },
+    fidelity: { label: 'matches', unread: [], redraft: null },
+    formalizer: verifyExecutionRoute(f.lanes.proof),
+    spendMicrousd: 1,
+    elapsedMs: 1,
+    proofExecutions: [],
+    checker: null,
+    leanPath: null,
+    ...extra,
+  } as unknown as NonNullable<NoveltyIndexEntry['verified']>[number];
+  f.index.verified = [passed];
+  // A new check stops at the toolchain question, before any provider work.
+  f.options.toolchain = async () => null;
+  return passed;
+}
+const savedChecks = async (f: Awaited<ReturnType<typeof fixture>>) =>
+  (await fs.readdir(f.root).catch(() => [])).filter((name) => name.startsWith('verify-'));
+
+test('#179: only --again redoes a passed check, as a full new check that leaves the earlier one as it was', async (t) => {
+  // A re-reviewed pass, whose proof an earlier check holds, is redone too: the new check inherits nothing.
+  for (const extra of [{}, { rereviewedFrom: fixtureId(89), inheritedProof: true }]) {
+    const f = await fixture(t);
+    const passed = completePass(f, extra);
+    const before = JSON.stringify(passed);
+    // Without it, the pass is neither offered nor started, whether it is named or not.
+    assert.equal(await f.run(), EXIT.ok);
+    assert.equal(await f.run('CH-40'), EXIT.ok);
+    assert.equal(await f.run('CH-40', true), EXIT.ok);
+    assert.equal(
+      f.shown.at(-1),
+      'CH-40 is already Lean-checked (passed 2026-12-15, matches the problem as stated). Run ch novelty CH-40 to search for earlier work on it. To run a full new check anyway, run ch verify CH-40 --again'
+    );
+    assert.deepEqual([f.startBodies, f.picks, await savedChecks(f)], [[], [], []]);
+    const again = (yes: boolean) => runVerificationCommand({ selector: 'CH-40', yes, again: true }, f.options);
+    assert.equal(await again(true), EXIT.ok, f.shown.join('\n'));
+    assert.ok(
+      f.shown.some((line) => line.endsWith(' · Last check passed · New check (--again)')),
+      f.shown.join('\n')
+    );
+    assert.equal(f.startBodies.length, 1);
+    const start = await f.saved('start.json');
+    assert.equal(start.resultRevisionId, f.index.eligibleResultId);
+    for (const kept of ['rereviewCandidate', 'reuseCandidate', 'supplied']) assert.ok(!(kept in start), kept);
+    // Its mark is this machine's own: the service is sent the ordinary start.
+    assert.equal(start.again, true);
+    assert.ok(!/again/u.test(JSON.stringify(f.startBodies[0])), JSON.stringify(f.startBodies[0]));
+    assert.equal(JSON.stringify(f.index.verified), '[' + before + ']');
+    // Stopped here (at the toolchain question), it is one saved check: named without --again, continued only with it.
+    assert.equal(await f.run('CH-40', true), EXIT.ok);
+    assert.match(
+      f.shown.at(-1)!,
+      / A new check of it was started and has not finished\. To continue it, run ch verify CH-40 --again$/u
+    );
+    assert.equal(
+      await runVerificationCommand({ selector: 'CH-40', yes: true }, { ...f.options, providersNamed: ['openai'] }),
+      EXIT.ok
+    );
+    assert.ok(
+      f.shown
+        .at(-1)!
+        .endsWith(
+          ' To continue it, run ch verify CH-40 --again. To set it aside for one with the options given, run ch verify CH-40 --again --provider openai'
+        ),
+      f.shown.at(-1)
+    );
+    assert.equal(f.startBodies.length, 1);
+    assert.equal(await again(true), EXIT.ok, f.shown.join('\n'));
+    assert.equal((await savedChecks(f)).length, 1);
+    assert.equal((await f.saved('start.json')).idempotencyKey, start.idempotencyKey);
+    assert.deepEqual(f.phases(), []);
+  }
+});
+
+test('#179: --again never re-reviews: a pass a re-review is offered for gets a new check, and a saved re-review is set aside only when asked', async (t) => {
+  // Its judge gave no verdict (re-reviewed even under --yes), or disagreed without the claim's direction (never then).
+  for (const dispute of ['unavailable', 'direction'] as const) {
+    const f = await fixture(t);
+    if (dispute === 'unavailable') await judgeUnavailablePass(f);
+    else await judgeDisputedPass(f, 'Redo lane.\n' + judgeInstructionBeforeDirection);
+    f.options.toolchain = async () => null;
+    const code = await runVerificationCommand({ selector: f.index.attemptId, yes: true, again: true }, f.options);
+    assert.equal(code, EXIT.ok, f.shown.join('\n'));
+    assert.ok(!('rereviewCandidate' in (await f.saved('start.json'))), dispute);
+    assert.ok(!f.picks.flat().some((choice) => choice.value === 'rereview'), JSON.stringify(f.picks));
+    assert.deepEqual([f.phases(), f.state.finishBodies], [[], []], dispute);
+  }
+  const f = await fixture(t);
+  const { prior } = await judgeUnavailablePass(f);
+  f.options.toolchain = async () => null;
+  f.state.failStartOnce = true;
+  await assert.rejects(f.run('CH-40', true), /lost start acknowledgment/u);
+  assert.equal((await f.saved('start.json')).rereviewCandidate, prior.id);
+  const rereview = f.state.lastDirectory;
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, again: true }, f.options),
+    EXIT.setup,
+    f.shown.join('\n')
+  );
+  assert.equal(
+    f.shown.at(-1),
+    'A saved verification of CH-40 has not finished. Nothing was started. To continue it, run ch verify CH-40 without --again. To set it aside and start a new check, run ch verify CH-40 --again in an interactive terminal, without --yes.'
+  );
+  assert.equal(f.startBodies.length, 1);
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false, again: true }, f.options), EXIT.ok);
+  assert.equal(f.startBodies.length, 2, f.shown.join('\n'));
+  assert.notEqual(f.state.lastDirectory, rereview);
+  assert.ok(!('rereviewCandidate' in (await f.saved('start.json'))));
+  await fs.access(path.join(rereview, 'closed.json'));
+  assert.deepEqual(f.phases(), []);
+});
+
+test('#179: --again is for exactly one own attempt; one whose last check did not pass is verified as without it', async (t) => {
+  const f = await fixture(t);
+  completePass(f);
+  // Two attempts on the number: neither is chosen, and the command for the one that passed is given.
+  f.entries.push({ ...f.index, attemptId: fixtureId(13), verified: [] });
+  const again = (selector: string) => runVerificationCommand({ selector, yes: true, again: true }, f.options);
+  assert.equal(await again('CH-40'), EXIT.usage);
+  assert.deepEqual(f.shown.slice(-2), [
+    'CH-40 names 2 of your attempts, and --again redoes one. Nothing was started. Name it by its attempt ID:',
+    `  ch verify ${f.index.attemptId} --again --yes · passed 2026-12-15`,
+  ]);
+  assert.deepEqual(f.startBodies, []);
+  assert.equal(await again(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 1);
+  // Another participant's result, by its run number or its ID.
+  for (const selector of ['17', fixtureId(5)]) {
+    const other = await fixture(t, { foreign: true });
+    assert.equal(
+      await runVerificationCommand({ selector, yes: true, again: true }, other.options),
+      EXIT.usage,
+      other.shown.join('\n')
+    );
+    assert.equal(
+      other.shown.at(-1),
+      '--again redoes a check of one of your own results: name it by its CH number or attempt ID. Nothing was started.'
+    );
+    assert.deepEqual([other.startBodies, other.lease.heartbeats, other.phases()], [[], [], []]);
+  }
+  // Nor one that cannot be checked now: no wait would make the option work.
+  for (const refusal of ['lean_full', 'leased'] as const) {
+    const other = await fixture(t, { foreign: true });
+    other.lease.target = { ...other.lease.target, available: false, refusal } as typeof other.lease.target;
+    assert.equal(await runVerificationCommand({ selector: '17', yes: true, again: true }, other.options), EXIT.usage);
+    assert.match(other.shown.at(-1)!, /^--again redoes a check of one of your own results/u, refusal);
+  }
+  // Nothing passed: the option changes nothing, and a result review did not support still has nothing to check.
+  const failed = await fixture(t);
+  completePass(failed, { status: 'failed' });
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, again: true }, failed.options),
+    EXIT.ok,
+    failed.shown.join('\n')
+  );
+  assert.equal(failed.startBodies.length, 1);
+  assert.ok(!failed.shown.some((line) => line.includes('New check (--again)')), failed.shown.join('\n'));
+  const unsupported = await fixture(t);
+  completePass(unsupported);
+  unsupported.entries[0] = { ...unsupported.index, eligibleResultId: null };
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, again: true }, unsupported.options),
+    EXIT.ok
+  );
+  assert.match(unsupported.shown.at(-1)!, /^Nothing to verify\. CH-40 has no result that review supported/u);
+  assert.deepEqual(unsupported.startBodies, []);
+});
+
+test('#179: --again takes a supplied proof and named providers, and stays in the command to type again', async (t) => {
+  const f = await fixture(t);
+  f.options.suppliedProofs = true;
+  completePass(f);
+  const proof = await suppliedFiles(f, suppliedMain, suppliedRestatement + suppliedWitness);
+  const files = `--proof ${proof.main} --proof ${proof.verification}`;
+  // Without it, supplied files redo nothing, and the line says what would.
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, proof }, f.options), EXIT.ok);
+  // It keeps the files and providers typed, or a model would draft what was supplied; --yes is typed again knowingly.
+  assert.match(f.shown.at(-1)!, /^CH-40 is already Lean-checked /u);
+  assert.ok(f.shown.at(-1)!.endsWith(` run ch verify CH-40 --again ${files}`), f.shown.at(-1));
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true, hint: { text: 'Try induction.', file: null } } as never,
+      { ...f.options, providersNamed: ['openai'] }
+    ),
+    EXIT.ok
+  );
+  assert.ok(
+    f.shown.at(-1)!.endsWith(' run ch verify CH-40 --again --provider openai with the same --hint/--hint-file options'),
+    f.shown.at(-1)
+  );
+  // With it, the supplied proof goes on to its local Lean check (here to the toolchain question), before any start.
+  const selection = { selector: 'CH-40', yes: true, proof, again: true };
+  assert.equal(await runVerificationCommand(selection, f.options), EXIT.ok, f.shown.join('\n'));
+  assert.ok(f.shown.includes('Lean toolchain installation skipped.'), f.shown.join('\n'));
+  assert.equal(
+    await runVerificationCommand(selection, { ...f.options, installedHarnesses: async () => ['openai'] }),
+    EXIT.setup
+  );
+  assert.ok(f.shown.at(-1)!.endsWith(`: ch verify CH-40 --again --provider openai ${files} --yes`), f.shown.at(-1));
+  // Without a terminal or --yes nothing starts, and the command given keeps the option.
+  f.options.ui.choose = async () => null;
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: false, again: true },
+      { ...f.options, providersNamed: ['anthropic'] }
+    ),
+    EXIT.usage
+  );
+  assert.equal(f.shown.at(-1), 'Use an interactive terminal or ch verify CH-40 --again --provider anthropic --yes');
+  assert.deepEqual([f.startBodies, f.phases()], [[], []]);
+});
+
+test('#179: --yes continues an unfinished redo only with --again, where a re-review is offered without it', async (t) => {
+  const f = await fixture(t);
+  await judgeUnavailablePass(f);
+  f.options.toolchain = async () => null;
+  const redo = { selector: 'CH-40', yes: true, again: true };
+  assert.equal(await runVerificationCommand(redo, f.options), EXIT.ok, f.shown.join('\n'));
+  const { idempotencyKey } = await f.saved('start.json');
+  assert.equal(f.startBodies.length, 1);
+  // The pass can be re-reviewed, so it is a candidate here too: the redo is named, and nothing of it runs.
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.equal(
+    f.shown.at(-1),
+    'A new check of CH-40 that --again started has not finished. Nothing was started. To continue it, run ch verify CH-40 --again. To set it aside, run ch verify CH-40 in an interactive terminal, without --yes.'
+  );
+  // What else was typed stays on the way to replace it, never on the way to continue it.
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true }, { ...f.options, providersNamed: ['openai'] }),
+    EXIT.setup
+  );
+  assert.ok(
+    f.shown
+      .at(-1)!
+      .endsWith(
+        'run ch verify CH-40 --again. To set it aside, run ch verify CH-40 --provider openai in an interactive terminal, without --yes.'
+      ),
+    f.shown.at(-1)
+  );
+  // A person is asked, and told what it is.
+  f.chooseReplies.push('cancel');
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.ok(f.shown.includes('It is a full new check that --again started; the check that passed stays as it is.'));
+  assert.deepEqual([f.startBodies.length, f.phases(), (await savedChecks(f)).length], [1, [], 1]);
+  assert.equal(await runVerificationCommand(redo, f.options), EXIT.ok, f.shown.join('\n'));
+  assert.equal((await f.saved('start.json')).idempotencyKey, idempotencyKey);
+  // Set aside by that person, it leaves the re-review it was in the way of.
+  f.chooseReplies.push('aside', 'rereview');
+  assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 2);
+  const start = await f.saved('start.json');
+  assert.ok(start.rereviewCandidate && !('again' in start), JSON.stringify(start));
+});
+
+test('#179: --again reads the account’s attempts before a number or prefix names just one of them', async (t) => {
+  const f = await fixture(t);
+  const passed = completePass(f);
+  // Indexed here: one attempt on CH-40. Another machine made a second.
+  f.remote.push({ ...f.index, attemptId: fixtureId(13), verified: [passed] });
+  const again = (selector: string) => runVerificationCommand({ selector, yes: true, again: true }, f.options);
+  assert.equal(await again('CH-40'), EXIT.usage, f.shown.join('\n'));
+  assert.equal(f.refreshes(), 1);
+  assert.match(f.shown.at(-3)!, /^CH-40 names 2 of your attempts, and --again redoes one\. Nothing was started\./u);
+  assert.deepEqual([f.startBodies, await savedChecks(f)], [[], []]);
+  // None of them passed: the command without the option keeps what was typed.
+  const none = await fixture(t);
+  completePass(none, { status: 'failed' });
+  none.entries.push({ ...none.index, attemptId: fixtureId(13) });
+  assert.equal(
+    await runVerificationCommand(
+      { selector: 'CH-40', yes: true, again: true },
+      { ...none.options, providersNamed: ['openai'] }
+    ),
+    EXIT.usage
+  );
+  assert.match(none.shown.at(-1)!, / so leave --again out: run ch verify CH-40 --provider openai --yes$/u);
+  // A full attempt ID names one whatever else exists: nothing more is read.
+  assert.equal(await again(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual([f.refreshes(), f.startBodies.length], [1, 1]);
+});
+
+test('#179: --again after a re-review that gave no verdict retries the review, as without it', async (t) => {
+  const f = await fixture(t);
+  const { prior } = await judgeUnavailablePass(f);
+  f.index.verified = [
+    prior,
+    {
+      ...prior,
+      id: fixtureId(88),
+      checkedAt: '2026-12-16T00:00:00.000Z',
+      status: 'incomplete',
+      cause: 'The back-translation returned no usable statement.',
+      rereviewedFrom: prior.id,
+      proofExecutions: [],
+      checker: null,
+    } as typeof prior,
+  ];
+  f.options.toolchain = async () => null;
+  assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: true, again: true }, f.options), EXIT.ok);
+  const start = await f.saved('start.json');
+  assert.equal(start.rereviewCandidate, prior.id, JSON.stringify(start));
+  assert.ok(!('again' in start));
+});
+
+test('#179: --again never continues a saved retry that reuses an earlier approval', async (t) => {
+  const f = await fixture(t);
+  const passed = completePass(f);
+  const again = (yes: boolean) => runVerificationCommand({ selector: 'CH-40', yes, again: true }, f.options);
+  assert.equal(await again(true), EXIT.ok, f.shown.join('\n'));
+  // As a retry saved here before another machine's check of the same result passed.
+  const retry = f.state.lastDirectory;
+  const { again: _again, ...start } = await f.saved('start.json');
+  await fs.writeFile(path.join(retry, 'start.json'), JSON.stringify({ ...start, reuseCandidate: fixtureId(88) }));
+  assert.equal(await again(true), EXIT.setup, f.shown.join('\n'));
+  // The pass needs nothing, so no command continues the retry: only the way to set it aside is given.
+  assert.equal(
+    f.shown.at(-1),
+    'A saved verification of CH-40 has not finished. Nothing was started. To set it aside and start a new check, run ch verify CH-40 --again in an interactive terminal, without --yes.'
+  );
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.match(f.shown.at(-1)!, / To run a full new check anyway, run ch verify CH-40 --again$/u);
+  assert.equal(f.startBodies.length, 1);
+  assert.equal(await again(false), EXIT.ok, f.shown.join('\n'));
+  await fs.access(path.join(retry, 'closed.json'));
+  const fresh = await f.saved('start.json');
+  assert.ok(fresh.again && !('reuseCandidate' in fresh), JSON.stringify(fresh));
+  assert.deepEqual([f.startBodies.length, f.index.verified], [2, [passed]]);
+});
+
+test('#179: a redo that stops in its proof rounds is continued by the command on its card', async (t) => {
+  const f = await fixture(t);
+  completePass(f);
+  assert.equal(
+    await runVerificationCommand({ selector: 'CH-40', yes: true, again: true }, f.options),
+    EXIT.ok,
+    f.shown.join('\n')
+  );
+  const next = async (redo: boolean) => {
+    const rows: unknown[] = [];
+    const ui = { ...f.options.ui, card: async (card: { rows: readonly unknown[] }) => void rows.push(...card.rows) };
+    const { code } = await reportSaved(
+      {
+        ui: ui as typeof f.options.ui,
+        signal: t.signal,
+        directory: f.state.lastDirectory,
+        startedAt: fixtureTime,
+        commandName: 'ch',
+        attemptSelector: async () => 'CH-40',
+        redo,
+        context: f.context,
+      },
+      'Lean checking paused.'
+    );
+    assert.equal(code, EXIT.setup);
+    return (rows.at(-1) as { label: string; value: string }).value;
+  };
+  // Without the option that command would only name the pass, and the paid work would wait unseen.
+  assert.equal(await next(true), 'ch verify CH-40 --again');
+  assert.equal(await next(false), 'ch verify CH-40');
 });
 
 test('#156: verify selects a renumbered target by its current number; a former one names the new number', async (t) => {

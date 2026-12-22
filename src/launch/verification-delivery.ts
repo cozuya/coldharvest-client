@@ -101,6 +101,8 @@ export const verificationJournalStartSchema = researchOperations.startVerificati
   planning: z.literal('observations-v1').optional(),
   /** #192 W8b: the check is of a supplied proof (saved beside it), never one a model drafts. */
   supplied: z.literal(true).optional(),
+  /** #179: `--again` started it over a passing check, so `--yes` continues it only with that option. */
+  again: z.literal(true).optional(),
 });
 
 export const verificationLocalScopeSchema = z.strictObject({

@@ -325,6 +325,8 @@ export type LaunchCommand =
       declaration?: string;
       /** go-v2.66: `verify --hint` / `--hint-file`, for the check's proof rounds; public. */
       hint?: { text: string | null; file: string | null };
+      /** #179: `verify --again`: a full new check of the one attempt named, though its last one passed. */
+      again?: true;
     }
   | {
       kind: 'go';
@@ -1298,6 +1300,7 @@ async function launchAttempt(
         return [
           command.kind,
           command.selector,
+          command.again && '--again',
           command.doi && '--doi ' + command.doi,
           command.formalizer && '--formalizer ' + command.formalizer,
           // #192 W8b: a supplied proof is named again by its files (as typed), or the same words would start a check

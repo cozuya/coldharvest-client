@@ -81,6 +81,8 @@ export type Command =
       readonly declaration?: string;
       /** go-v2.66: `verify --hint` / `--hint-file`: a public hint the proof rounds read (text, a file path, or both). */
       readonly hint?: { readonly text: string | null; readonly file: string | null };
+      /** #179: `verify <one own attempt> --again`: a full new check even though the last one passed. */
+      readonly again?: true;
     }
   | {
       readonly kind: 'publish';
@@ -157,6 +159,7 @@ interface Operands {
   readonly hintFile: string | null;
   readonly proof: readonly string[];
   readonly declaration: string | null;
+  readonly again: boolean;
 }
 /** The most keys one selection may name, and a key's longest length, in the research contract. */
 const SELECTION_KEYS = 100;
@@ -199,6 +202,7 @@ function operands(
   let hintFile: string | null = null;
   const proof: string[] = [];
   let declaration: string | null = null;
+  let again = false;
   let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
@@ -275,6 +279,9 @@ function operands(
       if (!value || value.length > 500 || !/^[^\s\-/\\][^\s/\\]*$/u.test(value))
         return 'verify --declaration needs the Lean name of the supplied main theorem.';
       declaration = value;
+    } else if (command === 'verify' && arg === '--again') {
+      if (again) return 'The verify command accepts --again only once.';
+      again = true;
     } else if (command === 'go' && arg === '--choose') {
       if (choose) return 'The go command accepts --choose only once.';
       choose = true;
@@ -377,6 +384,7 @@ function operands(
     hintFile,
     proof,
     declaration,
+    again,
   } satisfies Operands;
 }
 
@@ -455,6 +463,7 @@ function commandFor(
     hintFile,
     proof,
     declaration,
+    again,
   }: Operands
 ): ParseResult {
   if (emptyPath(path)) return fail(`\`${first} --path\` needs a non-empty directory.`);
@@ -559,6 +568,8 @@ function commandFor(
               : ' [CH-number, attempt ID or prefix] [--yes].')
         );
       if (first === 'verify' && yes && !selector) return fail('Usage: verify <CH-number or attempt ID> --yes');
+      // #179: a pass is redone only for the one result named, never picked from a list.
+      if (again && !selector) return fail('Usage: verify <CH-number or attempt ID> --again');
       // go-v2.63: the formalizer is one of the providers this check uses.
       if (formalizer && providers.length && !providers.includes(formalizer))
         return fail('A verify --formalizer is one of the providers named with --provider.');
@@ -591,6 +602,7 @@ function commandFor(
         ...(proof.length ? { proof } : {}),
         ...(declaration !== null && { declaration }),
         ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
+        ...(again && { again: true as const }),
       });
     }
     case 'seed': {

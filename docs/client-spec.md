@@ -193,6 +193,23 @@ go-v2.66 session, whether the problem has a public result that can be checked no
 selector that names attempts with nothing to check says which: none has a result review supported against the
 problem as stated, or every one is already Lean-checked.
 
+#179: `verify <CH-number or attempt ID> --again` runs a full new check of one of the account's own attempts whose
+latest check passed. It is the only way to redo a pass whose evidence is complete, and it is never offered: the line
+that says an attempt is already Lean-checked names the option, with the other options typed but never `--yes`. It needs
+a selector naming exactly one attempt, on the service as well as here: the attempt list is read again before a number
+or prefix is taken to name one (two on the same CH number stop, listing each command). It is refused for another
+participant's result. The new check is never a re-review and inherits nothing, so it also redoes a pass that is itself
+a re-review; the judge-direction re-review stays a person's choice, never reachable through `--yes`. The earlier check
+is not touched, and the public pages keep showing a pass whatever a later check finds; publishing reads the latest
+check, so a redo that does not pass holds it back until one does. With `--again` and a last check that did not pass,
+verify goes on as without it, a re-review that gave no verdict included.
+
+An unfinished redo is saved like any check, marked as a redo on this machine only, and its card continues it with
+`--again`. Without the option, a pass that needs nothing is still only named as checked, and that line says the redo is
+waiting; where the pass can be re-reviewed, `--yes` starts nothing and names both ways on, and a person is asked,
+having been told what the saved check is. A saved re-review is set aside for a redo only when the person says so, never
+with `--yes`.
+
 #157 (launch decision): the solver seed is always on and setup no longer asks. Historically `ch setup`
 asked whether solves should use the solver seed (preselected yes), stored an explicit on/off intent and
 synced it at the next start (C06); never-answered stayed off. `go` does not prompt. The

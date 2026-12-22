@@ -46,7 +46,9 @@ export function attemptsForTarget<T extends Numbered>(
 export function targetSelectorLine(
   selector: string,
   numbered: ReturnType<typeof attemptsForTarget>,
-  command: string
+  command: string,
+  /** Options that follow the new number in the command given. */
+  rest = ''
 ): string | null {
   if (numbered.entries.length) return null;
   if (numbered.uncertain)
@@ -55,7 +57,7 @@ export function targetSelectorLine(
       ' may now be another problem’s number: not every target’s number could be read from the service. Use the attempt ID, or try again.'
     );
   return numbered.renumbered
-    ? selector + ' is now ' + numbered.renumbered + '. Run ' + command + ' ' + numbered.renumbered
+    ? selector + ' is now ' + numbered.renumbered + '. Run ' + command + ' ' + numbered.renumbered + rest
     : null;
 }
 
