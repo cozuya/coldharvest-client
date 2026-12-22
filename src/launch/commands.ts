@@ -18,6 +18,24 @@ import {
   type ProbedModel,
 } from './model-access.ts';
 import { modelDisplayName } from './model-names.ts';
+import {
+  anyDeclined,
+  declinedEarlier,
+  declinedLine,
+  declinedRunLine,
+  fallbackCheckLine,
+  fallbackFailedLine,
+  fallbackHelp,
+  fallbackLine,
+  fallbackQuestion,
+  namesSolveOnly,
+  ordinaryModelName,
+  ordinaryRoutes,
+  solveOnlyModel,
+  solveOnlyOffered,
+  solveOnlyRoutes,
+  solveOnlyUnofferedLine,
+} from './solve-only.ts';
 
 /** How long the end card waits, in all, to name the solvers of its results: the names are only a label. */
 const solverNameBoundMs = 10_000;
@@ -143,6 +161,7 @@ import { anonymousNotice, LAUNCH_CONTRIBUTION_NOTICE } from './anonymous.ts';
 import {
   finalSummary,
   restartedParts,
+  continuedParts,
   startedParts,
   workflowOutcome,
   type GoSkipped,
@@ -254,7 +273,7 @@ import {
   selectionRefusal,
 } from './registries.ts';
 import { launchMutation, LaunchService, LaunchServiceError, serviceWords } from './service.ts';
-import { LaunchSession, settlingRefusals, type LaunchWorkflow } from './session.ts';
+import { LaunchSession, settlingRefusals, switchReasons, type LaunchWorkflow } from './session.ts';
 import { repairExecutionId } from './repair.ts';
 import {
   findInCaptureFromEnd,
@@ -804,9 +823,14 @@ export async function launchCommand(
         { ...context, stdout: progress },
         {
           ...options,
-          // 0.1.25: a restarted `go` names the GOs it moved on from, and the next GO reports the rest anew.
+          // 0.1.25: a restarted `go` names the GOs it moved on from, and the next GO reports the rest anew. #193: so does
+          // a run that continues one Opus 5.6 declined, which keeps the declined run's report beside it.
           summary: (part) => {
-            parts = part.skipped ? restartedParts(parts, part.skipped) : Object.assign(parts, part);
+            parts = part.skipped
+              ? restartedParts(parts, part.skipped)
+              : part.continuing
+                ? continuedParts(parts)
+                : Object.assign(parts, part);
           },
         }
       );
@@ -819,11 +843,63 @@ export async function launchCommand(
   }
   // 0.1.25: a GO that ended on a known result is followed, in the same command, by a new GO with the same options
   // (a new scout; the settled target is no longer offered), at most twice. An interrupt starts none.
+  // #193: a `run` too, whose declined run the command may continue: its card's Usage and Time cover both.
   const span: GoSpan | undefined =
-    command.kind === 'go'
+    command.kind === 'go' || command.kind === 'run'
       ? { startedAt: performance.now(), left: maxGoRestarts, skipped: [], spent: new Map() }
       : undefined;
   let next: Handoff = span ? { span } : {};
+  // #193 (go-v2.69): a run Opus 5.6 declined (a start whose only route was a Claude subscription) continues the same
+  // target at once on the ordinary route, in the same command: a run with no scout and no screen, continuing from the
+  // declined one, with the same providers. An interrupt, another account or a sign-out starts none.
+  const continueDeclined = async (code: number): Promise<number> => {
+    const declined = next.declined;
+    if (!declined || code !== EXIT.ok) return code;
+    delete next.declined;
+    const ui = new LocalUi(context).continued();
+    if (options.signal?.aborted) {
+      options.summary?.({ next: declined.run });
+      await ui.line(
+        `Interrupted: CH-${declined.targetNo} did not continue on ${declined.model}. Run ${declined.run} to start it.`
+      );
+      return EXIT.interrupted;
+    }
+    const active = await (options.accounts ?? new LaunchAccounts(launchAccountFile(context.env, context.profile)))
+      .active()
+      .catch(() => null);
+    if (active?.accountId !== declined.accountId) {
+      const line = active
+        ? `Another account is now signed in on this machine, so CH-${declined.targetNo} did not continue on ${declined.model}. Run ${declined.run} to start it as that account.`
+        : `This machine was signed out while the command ran, so CH-${declined.targetNo} did not continue on ${declined.model}. Run ${context.commandName} login, then ${declined.run} to start it.`;
+      options.summary?.({ message: line, next: declined.run });
+      await ui.line(line);
+      return EXIT.setup;
+    }
+    options.summary?.({ continuing: true });
+    const named =
+      (command.kind === 'go' || command.kind === 'run') && command.providers?.length ? command.providers : null;
+    return launchOnce(
+      {
+        kind: 'run',
+        target: declined.targetNo,
+        fresh: false,
+        ...(declined.slot !== undefined && { slot: declined.slot }),
+        ...(named && { providers: named }),
+      },
+      context,
+      options,
+      {},
+      {
+        run: declined.targetNo,
+        accountId: declined.accountId,
+        fallback: declined,
+        ...(span && { span }),
+        ...(next.interaction && { interaction: next.interaction }),
+        ...(next.outdatedTold && { outdatedTold: true }),
+        ...(next.maintenanceTold && { maintenanceTold: true }),
+      }
+    );
+  };
   let code = await launchOnce(command, context, options, next);
   while (span?.settled && code === EXIT.ok) {
     const { settled } = span;
@@ -862,12 +938,13 @@ export async function launchCommand(
       span,
       ...(next.outdatedTold && { outdatedTold: true }),
       ...(next.maintenanceTold && { maintenanceTold: true }),
+      ...(next.ordinaryOnly && { ordinaryOnly: next.ordinaryOnly }),
     };
     code = await launchOnce(command, context, options, next);
   }
   // #157: a GO whose participant chose another ranked candidate is closed, and an attempt starts on that one, for
   // the same account and into the results folder the GO was given.
-  if (next.run === undefined || code !== EXIT.ok) return code;
+  if (next.run === undefined || code !== EXIT.ok) return continueDeclined(code);
   // #192 (W5): the GO is closed; until the run reports its own end, the next step is that run.
   // go-v2.63: the providers named for the GO are named for its run too.
   const named = command.kind === 'go' && command.providers?.length ? command.providers : null;
@@ -877,12 +954,14 @@ export async function launchCommand(
     await new LocalUi(context).line(`Interrupted: CH-${next.run} was not started. Run ${runCommand} to start it.`);
     return EXIT.interrupted;
   }
-  return launchOnce(
-    { kind: 'run', target: next.run, fresh: false, ...(named && { providers: named }) },
-    context,
-    options,
-    {},
-    next
+  return continueDeclined(
+    await launchOnce(
+      { kind: 'run', target: next.run, fresh: false, ...(named && { providers: named }) },
+      context,
+      options,
+      {},
+      next
+    )
   );
 }
 
@@ -964,6 +1043,31 @@ interface Handoff {
   interaction?: 'terminal' | 'non_interactive';
   /** 0.1.25: the `go` command this GO, or the run it hands off to, is part of. */
   span?: GoSpan;
+  /**
+   * #193 (go-v2.69): the service refused a start naming the solve-only model (it offers none now; nothing was recorded),
+   * so the command starts once more without it (`retryOrdinary`), and every later start of the command goes without it
+   * (`ordinaryOnly`). Each names the account the refused start ran as: no start runs as another.
+   */
+  retryOrdinary?: string;
+  ordinaryOnly?: string;
+  /** #193: a run Opus 5.6 declined, which the command continues at once on the ordinary route (set by its end card). */
+  declined?: DeclinedRun;
+  /** #193: this run continues a declined one on the ordinary route (go-v2.69 `continueFrom`, fallback). */
+  fallback?: DeclinedRun;
+  /** #193: a GO handed its candidate to this run because Opus 5.6 declined it here earlier: it runs on the ordinary route. */
+  declinedSkip?: true;
+}
+
+/** #193: a run Opus 5.6 declined: its workflow, its target, and the model its ordinary route runs. */
+interface DeclinedRun {
+  readonly workflowId: string;
+  readonly targetNo: number;
+  readonly model: string;
+  /** The `run` to type for the same target on the ordinary route (with the attempt's `--provider` options and slot). */
+  readonly run: string;
+  readonly accountId: string;
+  /** The declined run's numbered slot, which its continuation runs in. */
+  readonly slot?: number;
 }
 
 /**
@@ -983,8 +1087,8 @@ export function accountChangedLine(
 }
 
 /**
- * 0.1.25: one `go` command across the GOs it starts and the run it may hand off to. Its end card's Time and Usage
- * rows cover all of it.
+ * 0.1.25: one `go` command across the GOs it starts and the run it may hand off to (#193: or a `run` and the run
+ * continuing it). Its end card's Time and Usage rows cover all of it.
  */
 interface GoSpan {
   readonly startedAt: number;
@@ -1025,6 +1129,22 @@ interface GoSpan {
 }
 
 async function launchOnce(
+  command: LaunchCommand,
+  context: CliContext,
+  options: LaunchOptions,
+  next: Handoff,
+  handoff?: Handoff
+): Promise<number> {
+  const code = await launchAttempt(command, context, options, next, handoff);
+  // #193: a start the service refused for its solve-only model recorded nothing: the command starts once more without it.
+  const notices = handoff ?? next;
+  const accountId = notices.retryOrdinary;
+  if (!accountId) return code;
+  delete notices.retryOrdinary;
+  notices.ordinaryOnly = accountId;
+  return launchAttempt(command, context, options, next, handoff);
+}
+async function launchAttempt(
   command: LaunchCommand,
   context: CliContext,
   options: LaunchOptions,
@@ -2133,6 +2253,15 @@ async function launchOnce(
     if (handoff && account?.accountId !== handoff.accountId) {
       await ui.line(
         `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${ownProviders()} to start it.`
+      );
+      return EXIT.setup;
+    }
+    // #193: a start once more without the solve-only model runs as the account the refused start did, or not at all.
+    if (!handoff && notices.ordinaryOnly !== undefined && account?.accountId !== notices.ordinaryOnly) {
+      await ui.line(
+        account
+          ? `Another account is now signed in on this machine, so nothing was started. Run ${name} ${retry()} to start it as that account.`
+          : `This machine was signed out while the command ran, so nothing was started. Run ${name} login, then ${name} ${retry()} to start it.`
       );
       return EXIT.setup;
     }
@@ -3434,6 +3563,7 @@ async function launchOnce(
           `No attempt has been started from this machine, so the routes to check are not known yet. Start with ${name} go: the check is offered there before any model works.`
         );
         await probeModelAccess(account, service, signal, 0, null, true);
+        await fallbackChecked(account.accountId);
         return EXIT.ok;
       }
       const store = invocationEvidence(known.localAccountId, known.invocationId);
@@ -3463,8 +3593,11 @@ async function launchOnce(
         null,
         true
       );
+      await fallbackChecked(account.accountId);
       return checked === 'passed' ? EXIT.ok : EXIT.setup;
     }
+    ordinaryName = ordinaryModelName(account.modelAccess);
+    fallbackOn = account.refusalFallback !== false;
     if (command.kind === 'resume') {
       // `resume` continues the account's latest invocation, and only the service says which one that is.
       // It never starts anything: a start of this machine is replayed only when the service names that very
@@ -3576,17 +3709,53 @@ async function launchOnce(
         );
         return EXIT.setup;
       }
+      // #193 (go-v2.69): a `go` or `run` whose only route is a Claude subscription names Opus 5.6 for its solve when
+      // this machine's probe found the plan has it. A run that continues a declined one never does; nor does a start the
+      // service said it offers no such model for, or a start of a target Opus 5.6 declined for this account here within
+      // 30 days (this machine's own record, never the public one).
+      let sentRoutes =
+        (command.kind === 'go' || command.kind === 'run') &&
+        !notices.ordinaryOnly &&
+        !handoff?.fallback &&
+        !handoff?.declinedSkip
+          ? solveOnlyRoutes(routes, account.modelAccess, account.sessionRevision)
+          : ordinaryRoutes(routes);
+      if (command.kind === 'run' && namesSolveOnly(sentRoutes) && anyDeclined(account.solveRefusals)) {
+        // A target that cannot be read is tried on Opus 5.6: a refusal kept here never stops a start on its own.
+        const versionId = await service
+          .call('getTarget', { targetRef: String(command.target) }, undefined, receipt, signal)
+          .then(({ target }) => readArtifactJson(service, receipt, target, targetCardSchema, signal))
+          .then(
+            (card) => card.versionId,
+            (error) => {
+              if (signal.aborted) throw error;
+              return null;
+            }
+          );
+        const earlier = declinedEarlier(account.solveRefusals, versionId);
+        if (earlier) {
+          sentRoutes = ordinaryRoutes(sentRoutes);
+          await ui.line(
+            declinedLine(
+              earlier,
+              typeof command.target === 'number' ? command.target : null,
+              ordinaryModelName(account.modelAccess)
+            )
+          );
+        }
+      }
       // HW1 (go-v2.39): `ch run` reads what it would repeat before anything is allocated (no workflow, lease or
       // selection), so the participant can decline. The service owns the warning's words. A `go --choose` handoff
       // already showed its candidate's prior attempts and is not asked again.
       // RC1 (go-v2.50): a `go --choose` handoff's candidate can have gained a warning since the list was shown (the
       // service no longer refuses its start for one): the preview is read, and any warning is said and asked about.
-      if (command.kind === 'run' && handoff) {
+      // #193: a run continuing a declined one asks nothing: the participant's setup chose that it continues.
+      if (command.kind === 'run' && handoff && !handoff.fallback) {
         const warned = await service
           .call(
             'previewRun',
             { targetRef: String(command.target) },
-            { protocol: 'go-v2', client, routes },
+            { protocol: 'go-v2', client, routes: sentRoutes },
             receipt,
             signal
           )
@@ -3599,6 +3768,10 @@ async function launchOnce(
           );
         if (warned?.warnings?.length) {
           await ui.line(warned.text ?? runPreviewText(warned) ?? '', Number.MAX_SAFE_INTEGER, true);
+        }
+        // #193: a candidate the GO handed over because Opus 5.6 declined it here was not the participant's choice: its
+        // warnings are said, and it starts as the GO would have started it.
+        if (warned?.warnings?.length && !handoff.declinedSkip) {
           const answer = prompts.runAnyway
             ? await prompts.runAnyway(signal)
             : ui.interactive()
@@ -3639,57 +3812,68 @@ async function launchOnce(
           runHint = optionHint;
         }
         let preview;
-        try {
-          ({ preview } = await ui.request('Checking earlier attempts on this target…', 'Target checked.', () =>
-            service.call(
-              'previewRun',
-              { targetRef: String(command.target) },
-              {
-                protocol: 'go-v2',
-                client,
-                routes,
-                // go-v2.55: the preview names the model the start would pin.
-                ...modelAccessBody(account.modelAccess, account.sessionRevision),
-              },
-              receipt,
-              signal
-            )
-          ));
-        } catch (error) {
-          if (!(error instanceof LaunchServiceError)) throw error;
-          const said = serviceWords(error);
-          // go-v2.54 (#164): no run starts before or during a maintenance window.
-          const down = maintenanceRefusal(error);
-          if (down) {
-            await ui.line(`${down} Nothing was started.`);
-            return EXIT.connectivity;
+        for (;;)
+          try {
+            ({ preview } = await ui.request('Checking earlier attempts on this target…', 'Target checked.', () =>
+              service.call(
+                'previewRun',
+                { targetRef: String(command.target) },
+                {
+                  protocol: 'go-v2',
+                  client,
+                  routes: sentRoutes,
+                  // go-v2.55: the preview names the model the start would pin.
+                  ...modelAccessBody(account.modelAccess, account.sessionRevision),
+                },
+                receipt,
+                signal
+              )
+            ));
+            break;
+          } catch (error) {
+            if (!(error instanceof LaunchServiceError)) throw error;
+            // #193: the policy names no solve-only model now (nothing is read or kept): the preview and the start go
+            // without it, once.
+            if (error.code === 'POLICY_UNAVAILABLE' && namesSolveOnly(sentRoutes)) {
+              sentRoutes = ordinaryRoutes(sentRoutes);
+              await ui.line(solveOnlyUnofferedLine(ordinaryModelName(account.modelAccess)));
+              continue;
+            }
+            const said = serviceWords(error);
+            // go-v2.54 (#164): no run starts before or during a maintenance window.
+            const down = maintenanceRefusal(error);
+            if (down) {
+              await ui.line(`${down} Nothing was started.`);
+              return EXIT.connectivity;
+            }
+            // RC1 (go-v2.50): every numbered catalog problem can be run; NOT_FOUND is a number with no problem, or one whose
+            // entry cannot become a target (removed by its source, or its question held by two targets).
+            if (error.code === 'NOT_FOUND') {
+              await ui.line(
+                `${typeof command.target === 'number' ? `CH-${command.target} is not a catalog problem that can be run.` : 'No catalog problem with that ID can be run.'} Nothing was started.`
+              );
+              return EXIT.usage;
+            }
+            if (error.code === 'POLICY_UNAVAILABLE' || error.code === 'CAPABILITY_UNAVAILABLE') {
+              await ui.line(
+                `${said ?? 'One of your providers or routes is not offered for research right now.'} Nothing was started. Run ${name} setup to choose again.`
+              );
+              return EXIT.setup;
+            }
+            if (error.code === 'RATE_LIMITED') {
+              await ui.line(
+                `${said ?? 'The ColdHarvest service is limiting requests from this client.'} Nothing was started. Try again in ${waitWords(error.retryAfterSeconds ?? 60)}.`
+              );
+              return EXIT.connectivity;
+            }
+            if (['AUTH_EXPIRED', 'AUTH_REVOKED', 'AUTH_REQUIRED'].includes(error.code)) {
+              await ui.line(
+                `Your session has ended, so nothing was started. Run ${name} login, then ${runAgain} again.`
+              );
+              return EXIT.setup;
+            }
+            throw error;
           }
-          // RC1 (go-v2.50): every numbered catalog problem can be run; NOT_FOUND is a number with no problem, or one whose
-          // entry cannot become a target (removed by its source, or its question held by two targets).
-          if (error.code === 'NOT_FOUND') {
-            await ui.line(
-              `${typeof command.target === 'number' ? `CH-${command.target} is not a catalog problem that can be run.` : 'No catalog problem with that ID can be run.'} Nothing was started.`
-            );
-            return EXIT.usage;
-          }
-          if (error.code === 'POLICY_UNAVAILABLE' || error.code === 'CAPABILITY_UNAVAILABLE') {
-            await ui.line(
-              `${said ?? 'One of your providers or routes is not offered for research right now.'} Nothing was started. Run ${name} setup to choose again.`
-            );
-            return EXIT.setup;
-          }
-          if (error.code === 'RATE_LIMITED') {
-            await ui.line(
-              `${said ?? 'The ColdHarvest service is limiting requests from this client.'} Nothing was started. Try again in ${waitWords(error.retryAfterSeconds ?? 60)}.`
-            );
-            return EXIT.connectivity;
-          }
-          if (['AUTH_EXPIRED', 'AUTH_REVOKED', 'AUTH_REQUIRED'].includes(error.code)) {
-            await ui.line(`Your session has ended, so nothing was started. Run ${name} login, then ${runAgain} again.`);
-            return EXIT.setup;
-          }
-          throw error;
-        }
         // RC1 (go-v2.50): a catalog entry whose question a target already holds runs as that target, which may have
         // another number: the number it runs under is said first.
         if (typeof command.target === 'number' && preview.targetNo !== command.target)
@@ -3936,7 +4120,7 @@ async function launchOnce(
         invocationId: entry.invocationId,
         workerId: entry.workerId,
         settings: { baseRevision: settingsRevision, change: null },
-        routes,
+        routes: sentRoutes,
         // go-v2.55: what this machine's probe found, so the service stages Mythos 5.2 only for a plan that has it.
         ...modelAccessBody(account.modelAccess, account.sessionRevision),
         // go-v2.61 (#192): journaled with the start, so a replay says what the first send said.
@@ -3959,6 +4143,10 @@ async function launchOnce(
                     ...(slot !== undefined && { slot }),
                     screenProvider: null,
                     ...(runHint && { hint: runHint }),
+                    // #193 (go-v2.69): the same target, continued from the declined run on the ordinary route.
+                    ...(handoff?.fallback && {
+                      continueFrom: { workflowId: handoff.fallback.workflowId, fallback: true as const },
+                    }),
                   }
                 : { ...base, text: text!, screenProvider: null }
       ) as LaunchInvocation['startRequest'];
@@ -4062,7 +4250,12 @@ async function launchOnce(
     const decide = { session, clientVersion: context.version };
     const helperRoute = async (workflow: LaunchWorkflow) => {
       const plan = await transfer.json(workflow.plan, invocationPlanSchema, signal);
-      const route = plan.models[0];
+      // #193 (go-v2.69): as the service picks the writer: a solve-only plan pins its solve's model (Opus 5.6) first, and
+      // the helper writes on that provider's ordinary route, the one its preparation runs.
+      const pinned = plan.models[0];
+      const route =
+        plan.roleProfiles.find((p) => p.role === 'solve_preparation' && p.model.provider === pinned?.provider)?.model ??
+        pinned;
       return !supportsSubfieldHelpers(plan.contractRevision) ||
         (plan.hint && !sharesRunHistory(plan.contractRevision)) ||
         route?.mode !== 'subscription'
@@ -4128,7 +4321,10 @@ async function launchOnce(
     // solve, is warned once, as the service words it, before anything else is asked. A warning only: the attempt goes
     // on without another question. HW1: a `ch run` the participant started from its preview was warned there (by the
     // current models' configuration, which is what the owner asks about); only a `go --choose` handoff is warned here.
-    if (command.kind === 'run' && handoff && startedWorkflow && !endedWithoutResearch(startedWorkflow))
+    // #193: a run continuing a declined one is not warned of that run, or of anything else again.
+    if (handoff?.fallback) {
+      // Nothing is said.
+    } else if (command.kind === 'run' && handoff && startedWorkflow && !endedWithoutResearch(startedWorkflow))
       for (const text of warningTexts(startedWorkflow)) await ui.line(text, Number.MAX_SAFE_INTEGER, true);
     // A 5-star rating recorded between the preview and the start was not in the preview: it is still said.
     else if (
@@ -4138,7 +4334,12 @@ async function launchOnce(
       !endedWithoutResearch(startedWorkflow)
     )
       await ui.line(startedWorkflow.difficultyWarning.text, Number.MAX_SAFE_INTEGER, true);
-    if ((command.kind === 'go' || command.kind === 'run' || command.kind === 'target') && !endedAtStart) {
+    // #193: a run continuing a declined one asks nothing, the route check included.
+    if (
+      (command.kind === 'go' || command.kind === 'run' || command.kind === 'target') &&
+      !endedAtStart &&
+      !handoff?.fallback
+    ) {
       const outcome = await offerRouteCheck(session, transfer, account.accountId, signal);
       if (outcome === 'failed' || outcome === 'stopped') {
         // Only the default slot can repeat its check as a standalone command.
@@ -4275,6 +4476,30 @@ async function launchOnce(
               (event.result.settlement?.cause === 'model_unavailable' || event.result.modelRefused)
                 ? probedModelOf(event.task.profile)
                 : null;
+            // #193: Opus 5.6's refusal of a solve is kept for this account on this machine, by target version and dated
+            // when the provider refused it, so a later start of the same version runs on the ordinary route for 30 days.
+            // One that cannot be saved only means Opus 5.6 is tried again.
+            if (
+              event.kind === 'delivered' &&
+              event.result.refusal &&
+              event.result.disposition === 'adopted' &&
+              event.task.profile.role === 'solve' &&
+              event.task.profile.model.modelId === solveOnlyModel &&
+              event.result.workflow.selection?.targetVersionId
+            )
+              accessRecords.push(
+                accounts
+                  .recordSolveRefusal(account.accountId, {
+                    model: solveOnlyModel,
+                    targetVersionId: event.result.workflow.selection.targetVersionId,
+                    targetNo: catalogNumberOf(event.result.workflow),
+                    refusedAt: event.result.settlement?.settledAt || new Date().toISOString(),
+                  })
+                  .then(
+                    () => null,
+                    () => null
+                  )
+              );
             if (refused)
               accessRecords.push(
                 accounts
@@ -4321,11 +4546,30 @@ async function launchOnce(
                 // question, which it does not change. Another candidate chosen is warned when its run starts.
                 const tried = workflow.candidateTitles?.find((entry) => entry.rank === next.rank)?.priorAttempts;
                 if (asks && tried) await ui.line(tried.text, Number.MAX_SAFE_INTEGER, true);
+                // #193: Opus 5.6 declined the candidate put next for this account here within 30 days, and this GO's
+                // solve would run on it: Start hands the candidate to a run on the ordinary route instead, said in one line.
+                const nextNo = rows.find((row) => row.rank === next.rank)?.targetNo ?? null;
+                const startedOn = (await session.entry().catch(() => null))?.startRequest as {
+                  routes?: { solveModel?: string }[];
+                } | null;
+                const declined =
+                  nextNo !== null && namesSolveOnly(startedOn?.routes)
+                    ? declinedEarlier(
+                        account.solveRefusals,
+                        workflow.ranked?.candidates.find((candidate) => candidate.rank === next.rank)?.targetVersionId
+                      )
+                    : undefined;
+                const started = async () => {
+                  if (!declined) return 'start' as const;
+                  await ui.line(declinedLine(declined, nextNo, ordinaryName));
+                  declinedSwitch = nextNo;
+                  return nextNo!;
+                };
                 if (!asks) {
                   await ui.line(nextLine(rows.find((row) => row.rank === next.rank)!), Number.MAX_SAFE_INTEGER);
                   // Start taken without a terminal to ask in answers the question as well (#156 B4).
                   if (command.kind === 'resume' || command.choose) await session.note({ asksNext: undefined });
-                  return 'start';
+                  return started();
                 }
                 try {
                   const answer = options.nextCandidate
@@ -4335,7 +4579,7 @@ async function launchOnce(
                   show(() => progress.answered(answer === 'start'));
                   // #156 (B4): answered: a later `resume` does not ask again.
                   if (answer === 'start') await session.note({ asksNext: undefined });
-                  return answer;
+                  return answer === 'start' ? started() : answer;
                 } catch (error) {
                   if (error instanceof PromptCancelled) return 'interrupt';
                   // #164: a lease that lapsed while the question was open left it unanswered: a drive that takes the
@@ -4861,6 +5105,22 @@ async function launchOnce(
         narrowed ?? (namedProviders && new Set(namedProviders)),
         command.kind === 'setup' && command.recheck === true
       );
+      // #193: with a plan that includes Opus 5.6 (as the probe just found or kept), whether a run it declines continues
+      // on the ordinary route. On until answered; `--yes` and a caller that cannot ask keep it (on).
+      const probed = await accounts.active().catch(() => null);
+      if (probed?.accountId === saved.accountId && solveOnlyOffered(probed.modelAccess)) {
+        const initial = probed.refusalFallback !== false;
+        const model = ordinaryModelName(probed.modelAccess);
+        if (ask.refusalFallback) {
+          const answer = await ask.refusalFallback(fallbackQuestion(model), fallbackHelp, initial);
+          if (answer !== probed.refusalFallback)
+            await accounts.update(saved.accountId, { refusalFallback: answer }).catch(async (error: unknown) => {
+              if (!(error instanceof PrivateStoreError)) throw error;
+              await ui.line(`That answer could not be saved (${error.reason}); the last one stands.`);
+            });
+        } else if (ask === yesSetup && probed.refusalFallback === undefined)
+          await stateDefault(`If Opus 5.6 declines a problem, it continues on ${model}.`);
+      }
       if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
       return EXIT.ok;
     } catch (error) {
@@ -4960,6 +5220,30 @@ async function launchOnce(
       await session.journal.update(session.accountId, session.invocationId, (value) => {
         value.startRejected = true;
       });
+      // #193: the policy names no solve-only model now. The refusal recorded nothing, so the command starts once more
+      // without it (`launchOnce`).
+      if (
+        error.code === 'POLICY_UNAVAILABLE' &&
+        namesSolveOnly((request as { routes?: { solveModel?: string }[] }).routes) &&
+        !notices.ordinaryOnly
+      ) {
+        notices.retryOrdinary = session.accountId;
+        await ui.line(solveOnlyUnofferedLine(ordinaryName));
+        return EXIT.ok;
+      }
+      // #193 (go-v2.69): the declined run cannot be continued: its target or earlier work changed since, or it is no
+      // longer one that may be (the 24-hour window passed, or it was continued already). Nothing was started.
+      if (handoff?.fallback && (error.code === 'CONTENT_CONFLICT' || error.code === 'INVALID_TRANSITION')) {
+        const line = fallbackFailedLine(
+          error.code === 'CONTENT_CONFLICT' ? 'changed' : 'unavailable',
+          handoff.fallback.targetNo,
+          handoff.fallback.run,
+          handoff.fallback.model
+        );
+        summary({ outcome: 'refused', refusal: { code: error.code, message: line }, next: handoff.fallback.run });
+        await ui.line(line);
+        return EXIT.connectivity;
+      }
       const startSlot = 'slot' in request ? request.slot : undefined;
       const startSlotOption = startSlot === undefined ? '' : ` --slot ${startSlot}`;
       const again = `${name} ${retry()}`;
@@ -5095,6 +5379,21 @@ async function launchOnce(
   const computationOff = new Set<string>();
   // #193: the solves the model's safety check refused in this command, by task, said on the end card with the target.
   const solveRefusals = new Map<string, { model: string; category: string | null }>();
+  // #193 (go-v2.69): what this machine knows of the account's solve-only route, once the account is settled: the model
+  // its ordinary Claude route runs, and whether a run Opus 5.6 declined continues on it.
+  let ordinaryName = ordinaryModelName(undefined);
+  let fallbackOn = true;
+  // #193: the candidate a GO hands to a run on the ordinary route, because Opus 5.6 declined it here earlier.
+  let declinedSwitch: number | null = null;
+  /** #193: the catalog number of a workflow's target: as its GO ranked it, or as the run named it. */
+  const catalogNumberOf = (workflow: LaunchWorkflow): number | null => {
+    const versionId = workflow.selection?.targetVersionId;
+    const rank = versionId
+      ? workflow.ranked?.candidates.find((candidate) => candidate.targetVersionId === versionId)?.rank
+      : undefined;
+    const titled = rank === undefined ? undefined : workflow.candidateTitles?.find((t) => t.rank === rank)?.targetNo;
+    return titled ?? (command.kind === 'run' && typeof command.target === 'number' ? command.target : null);
+  };
   const progress = new GoProgress(ui);
   // go-v2.53 (#162): each part's usual duration, said once as its step opens (the reader is set once the session is
   // known; a screen shown in the candidates' list opens no step and says nothing). A role every enabled provider runs
@@ -5271,8 +5570,9 @@ async function launchOnce(
         );
     } else {
       if (result.refusal) {
-        if (role === 'solve' && result.disposition === 'adopted')
+        if (role === 'solve' && result.disposition === 'adopted') {
           solveRefusals.set(event.task.id, { model: model.modelId, category: result.refusal.category });
+        }
         say(
           `${who}: stopped: ${sanitizeTerminalText(modelDisplayName(model.modelId), { maxLength: 60 })}'s safety check refused it.`
         );
@@ -5370,7 +5670,7 @@ async function launchOnce(
               (operation) =>
                 operation.operation === 'closeAttempt' &&
                 operation.state === 'acknowledged' &&
-                (operation.body as { reason?: string }).reason === 'participant_chose_another_candidate'
+                switchReasons.includes((operation.body as { reason?: string }).reason ?? '')
             )
               ? value.switchTo
               : undefined,
@@ -5526,6 +5826,8 @@ async function launchOnce(
         }
         // #156 (B4): the choice is saved before the close is sent: had its reply been lost, `resume` still names it.
         let target = await decide.session.claimSwitch(stop.targetNo);
+        // #193: a candidate Opus 5.6 declined here earlier goes to a run on the ordinary route, not the participant's choice.
+        const declinedHere = declinedSwitch === stop.targetNo && target === stop.targetNo;
         // The close names the screen as undispatched: had another worker dispatched it since the lease was given
         // back, the service refuses the close and that work is not abandoned.
         let closed: LaunchWorkflow;
@@ -5533,7 +5835,7 @@ async function launchOnce(
           ({ workflow: closed } = await decisions.closeAttempt(
             decide,
             { id: screen.id, execution: null },
-            'participant_chose_another_candidate',
+            declinedHere ? 'solve_model_declined' : 'participant_chose_another_candidate',
             signal
           ));
         } catch (error) {
@@ -5568,7 +5870,11 @@ async function launchOnce(
           );
           return signal.aborted ? EXIT.interrupted : EXIT.ok;
         }
-        await ui.line(`Closed this attempt before any work on its candidate. Starting CH-${target} instead.`);
+        await ui.line(
+          declinedHere
+            ? `Closed this attempt before any work on its candidate. Starting CH-${target} on ${ordinaryName} instead.`
+            : `Closed this attempt before any work on its candidate. Starting CH-${target} instead.`
+        );
         // An interrupt after the close starts nothing new; the handoff is published only once it is complete.
         if (signal.aborted) {
           await ui.line(
@@ -5576,7 +5882,12 @@ async function launchOnce(
           );
           return EXIT.interrupted;
         }
-        Object.assign(next, { run: target, accountId: decide.session.accountId, destination });
+        Object.assign(next, {
+          run: target,
+          accountId: decide.session.accountId,
+          destination,
+          ...(declinedHere && { declinedSkip: true }),
+        });
         return EXIT.ok;
       }
       case 'decision':
@@ -6078,6 +6389,12 @@ async function launchOnce(
           `${spend}.`
       );
     }
+  };
+  /** #193: `check` says the saved answer about a run Opus 5.6 declines, when the plan includes Opus 5.6. */
+  const fallbackChecked = async (accountId: string) => {
+    const checked = await accounts.active().catch(() => null);
+    if (checked?.accountId === accountId && solveOnlyOffered(checked.modelAccess))
+      await ui.line(fallbackCheckLine(checked.refusalFallback !== false));
   };
   /**
    * At a start: says what changed since the last passing check and offers to run it. `failed` only when the
@@ -6793,6 +7110,75 @@ async function launchOnce(
         title = refusedLines.join(' ');
         tone = 'warning';
       } else rows.unshift(...refusedLines);
+      // #193 (go-v2.69): a run Opus 5.6 declined, on a start whose only route was a Claude subscription. With the
+      // fallback on, a `go` or `run` that finished on it continues the same target at once on the ordinary route (the
+      // command's next run); otherwise its card says how to.
+      const declinedSolve = workflow.tasks
+        .flatMap((task) => {
+          const refusal = task.role === 'solve' ? solveRefusals.get(task.id) : undefined;
+          return refusal?.model === solveOnlyModel ? [refusal] : [];
+        })
+        .at(-1);
+      const declinedNo = resultTarget?.targetNo ?? null;
+      const started = at
+        ? ((await at.session.entry().catch(() => null))?.startRequest as {
+            routes?: unknown[];
+            hint?: unknown;
+            fresh?: boolean;
+          } | null)
+        : null;
+      const startRoutes = started?.routes ?? [];
+      if (
+        declinedSolve &&
+        declinedNo !== null &&
+        workflow.closeReason === 'provider_refusal' &&
+        startRoutes.length === 1
+      ) {
+        // An explicit run's own options (its slot, `--fresh`, a hint); otherwise the providers the attempt ran on.
+        const declinedRun =
+          command.kind === 'run'
+            ? `${name} ${attemptRetry(command)}`
+            : `${name} run CH-${declinedNo}${keepProviders('run', await attemptNarrowedTo(workflow, at))}${slotOption}`;
+        // A continuation inherits the declined run's work, with no hint: a run that excluded earlier research or gave a
+        // hint (as an option or typed when asked) is not continued on its own, nor one given a results path (the
+        // declined run's folder holds it), nor one whose folder could not be written (`sync` would find the new run).
+        const continuing =
+          ending === 'finished' &&
+          gathered &&
+          (!workflow.runId || folderWritten) &&
+          fallbackOn &&
+          (command.kind === 'go' || command.kind === 'run') &&
+          (workflow.command === 'go' || workflow.command === 'run') &&
+          !(command.kind === 'run' && (command.fresh || command.hint)) &&
+          started?.fresh !== true &&
+          started?.hint === undefined &&
+          !(command.kind === 'go' && command.path !== null) &&
+          !handoff?.destination &&
+          !handoff?.fallback &&
+          !!at &&
+          !at.signal.aborted;
+        if (continuing) {
+          notices.declined = {
+            workflowId: workflow.id,
+            targetNo: declinedNo,
+            model: ordinaryName,
+            run: declinedRun,
+            accountId: at!.session.accountId,
+            ...(slot !== undefined && { slot }),
+          };
+          title = fallbackLine(declinedNo, declinedSolve.category, ordinaryName);
+        } else rows.push(declinedRunLine(declinedRun, ordinaryName));
+      }
+      // #193 (go-v2.69, server #147): a fallback the service accepted but could not admit is spent; a new run is next.
+      if (handoff?.fallback && workflow.closeReason === 'reservation_lost') {
+        title = fallbackFailedLine(
+          'not_admitted',
+          handoff.fallback.targetNo,
+          handoff.fallback.run,
+          handoff.fallback.model
+        );
+        tone = 'warning';
+      }
       const subject = resultTarget ? targetSubject(resultTarget) : '';
       const pages = resultTarget ? publicPageRows(context.profile, resultTarget.targetNo) : [];
       locations.push(...pages);
@@ -6819,8 +7205,9 @@ async function launchOnce(
         });
       await ui.card({ tone, title, compact: true, subject, rows: [...rows, ...locations] });
     }
-    // 0.1.25: a GO followed by a new one names no next step; the new GO is it.
-    if (runless(workflow.command) || span?.settled) return null;
+    // 0.1.25: a GO followed by a new one names no next step; the new GO is it. #193: nor does a run the command
+    // continues on the ordinary route.
+    if (runless(workflow.command) || span?.settled || notices.declined) return null;
     const next = action ? action.read : await nextAction();
     summary({ next: next?.command ?? null });
     return next;

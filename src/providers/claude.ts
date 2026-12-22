@@ -720,6 +720,9 @@ export async function dispatchClaude(
       return;
     }
     recordRefusal(category, explanation);
+    if (messageId !== null) refusedResponses.add(messageId);
+    // #193: a response that completed before this one is output; one the provider refused is not.
+    run.launch!.refusedBeforeOutput = [...responses].every((id) => refusedResponses.has(id));
     refused = { messageId, noticed: notice };
     if (stopOnSafetyRefusal(launch)) stop('refusal', undefined, false);
   };
@@ -743,6 +746,9 @@ export async function dispatchClaude(
    * is named by the synthetic user frame (`refused_message_id`), so the last response's request ID is held until then.
    */
   let lastResponse: { messageId: string; requestId: unknown } | null = null;
+  /** #193: every response of the session so far, and those the provider refused, by message ID. */
+  const responses = new Set<string>(),
+    refusedResponses = new Set<string>();
   const noteRefusedRequest = (requestId: unknown) => {
     if (!run.launch || !providerRequestIdSchema.safeParse(requestId).success) return;
     const ids = (run.launch.refusalRequestIds ??= []);
@@ -1020,7 +1026,11 @@ export async function dispatchClaude(
         }
         const assistant = record(message.message);
         // #193: the response a later refusal notice or synthetic user frame may name, and a refused one's request.
-        if (typeof assistant.id === 'string') lastResponse = { messageId: assistant.id, requestId: message.request_id };
+        if (typeof assistant.id === 'string') {
+          lastResponse = { messageId: assistant.id, requestId: message.request_id };
+          responses.add(assistant.id);
+          if (assistant.stop_reason === 'refusal') refusedResponses.add(assistant.id);
+        }
         if (assistant.stop_reason === 'refusal' || (refused !== null && refused.messageId === assistant.id))
           noteRefusedRequest(message.request_id);
         // A usage cutoff can stop processing this frame. Retain complete research
@@ -1167,6 +1177,8 @@ export async function dispatchClaude(
         const user = record(message.message);
         if (user.role !== 'user') throw new ProviderError('invalid_output');
         // #193: the response the harness names as refused, whether or not it continues after it.
+        if (message.isSynthetic === true && typeof message.refused_message_id === 'string')
+          refusedResponses.add(message.refused_message_id);
         if (
           message.isSynthetic === true &&
           typeof message.refused_message_id === 'string' &&
@@ -1337,6 +1349,7 @@ export async function dispatchClaude(
         const event = record(message.event);
         if (event.type === 'message_start' && event.message?.model) observeModel(event.message.model);
         if (event.type === 'message_start') {
+          // A started response is no output yet: its assistant frame or its refusal names it (go-v2.69 `beforeOutput`).
           streamMessage = typeof event.message?.id === 'string' ? event.message.id : null;
           observeMessageUsage(streamMessage, event.message?.usage);
         } else if (event.type === 'message_delta') observeMessageUsage(streamMessage, event.usage);

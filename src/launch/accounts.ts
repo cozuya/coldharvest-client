@@ -1,6 +1,7 @@
 // The go-v2 local account: the development receipt, the settings the service last acknowledged and the
 // provider keys. A separate file from the go-v1 account store, which stays readable and is never rewritten.
 import { type ModelAccessEntry, storedModelAccessSchema, withModelAccess } from './model-access.ts';
+import { storedSolveRefusalsSchema, withSolveRefusal, type SolveRefusalEntry } from './solve-only.ts';
 import { LOCAL_DEVELOPMENT, releaseStateFolder, type BuildProfile } from '../profile.ts';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -45,6 +46,13 @@ export const launchAccountSchema = z.strictObject({
   sessionRevision: z.string().min(1).max(200).optional(),
   /** go-v2.55: what this machine's probes found about the preferred models of its plan (Mythos 5.2), with when. */
   modelAccess: storedModelAccessSchema.optional(),
+  /** #193 (go-v2.69): the solve-only model's refusals this machine saw for the account, by target version. Private. */
+  solveRefusals: storedSolveRefusalsSchema.optional(),
+  /**
+   * #193: whether a run Opus 5.6 declines continues at once on the ordinary route (Mythos 5.2 or Fable 5.2), as chosen
+   * in `setup` on this machine. Absent until chosen: on.
+   */
+  refusalFallback: z.boolean().optional(),
 });
 export type LaunchAccount = z.infer<typeof launchAccountSchema>;
 // The identity a login was sent with. The revision is stored as text, not as the current contract's literal:
@@ -152,6 +160,8 @@ function applyLoginReply(
     ...(prior?.claimedGuests ? { claimedGuests: prior.claimedGuests } : {}),
     ...(prior?.claimedIndexPending ? { claimedIndexPending: true } : {}),
     ...(prior?.modelAccess ? { modelAccess: prior.modelAccess } : {}),
+    ...(prior?.solveRefusals ? { solveRefusals: prior.solveRefusals } : {}),
+    ...(prior?.refusalFallback !== undefined ? { refusalFallback: prior.refusalFallback } : {}),
     sessionRevision,
   };
   state.accounts = [...state.accounts.filter((value) => value.accountId !== account.accountId), account];
@@ -533,10 +543,23 @@ export class LaunchAccounts {
       account.modelAccess = withModelAccess(account.modelAccess, entry);
     });
   }
+  /**
+   * #193: keeps a refusal of the solve-only model for one target version, in place of an earlier one for it. Nothing
+   * else of the account changes; an account that is gone or claimed keeps nothing.
+   */
+  async recordSolveRefusal(accountId: string, entry: SolveRefusalEntry): Promise<void> {
+    await this.change((state) => {
+      const account = state.accounts.find((value) => value.accountId === accountId);
+      if (!account || claimed(state, accountId)) throw new PrivateStoreError('conflict');
+      account.solveRefusals = withSolveRefusal(account.solveRefusals, entry);
+    });
+  }
   /** What `setup` changed for one account. A mutation's reply never moves settings to an older revision. */
   async update(
     accountId: string,
-    change: Partial<Pick<LaunchAccount, 'settings' | 'keys' | 'disclosures' | 'validUntil' | 'targetSource'>>,
+    change: Partial<
+      Pick<LaunchAccount, 'settings' | 'keys' | 'disclosures' | 'validUntil' | 'targetSource' | 'refusalFallback'>
+    >,
     /** #156 B1 #2: only while the account still holds this exact receipt (a consent given to that session). */
     receipt?: LaunchAccount['receipt']
   ): Promise<LaunchAccount> {
@@ -556,6 +579,7 @@ export class LaunchAccounts {
       if (change.keys) account.keys = change.keys;
       if (change.disclosures) account.disclosures = change.disclosures;
       if (change.targetSource) account.targetSource = change.targetSource;
+      if (change.refusalFallback !== undefined) account.refusalFallback = change.refusalFallback;
       if (change.validUntil !== undefined) account.validUntil = change.validUntil;
       updated = structuredClone(account);
     });

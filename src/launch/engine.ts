@@ -20,6 +20,7 @@ import {
   supportsKnownResult,
   supportsScoutTriage,
   supportsComputationOff,
+  supportsSolveOnlyRoutes,
   budgetInstructions,
   executionObservationSchema,
   executionProfileSchema,
@@ -532,6 +533,9 @@ export async function launchRequest(
         ...(computationOff ? { computationOff } : {}),
         ...(computationOff && bindings.contractRevision && supportsComputationOff(bindings.contractRevision)
           ? { reportComputationOff: true as const }
+          : {}),
+        ...(bindings.contractRevision && supportsSolveOnlyRoutes(bindings.contractRevision)
+          ? { reportRefusal: true as const }
           : {}),
         ...(!submit ? { request: firstRequest(profile) } : {}),
       },

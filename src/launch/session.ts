@@ -72,6 +72,11 @@ export const settlingRefusals: readonly LaunchServiceError['code'][] = [
 ];
 /** Another request already on record does what this one would: the caller reads the journal again. */
 export class MutationClaimed extends Error {}
+/**
+ * The reasons a GO is closed for the run that replaces it (`switchTo`): the participant chose another candidate (#157),
+ * or (#193) Opus 5.6 declined the one put next for this account here earlier, so it runs on the ordinary route instead.
+ */
+export const switchReasons: readonly string[] = ['participant_chose_another_candidate', 'solve_model_declined'];
 export class LaunchSession {
   private queue: Promise<unknown> = Promise.resolve();
   private readQueue: Promise<unknown> = Promise.resolve();
@@ -134,7 +139,7 @@ export class LaunchSession {
         (operation) =>
           operation.operation === 'closeAttempt' &&
           operation.state !== 'rejected' &&
-          (operation.body as { reason?: string }).reason === 'participant_chose_another_candidate'
+          switchReasons.includes((operation.body as { reason?: string }).reason ?? '')
       );
       if (closing && entry.switchTo !== undefined) chosen = entry.switchTo;
       else entry.switchTo = targetNo;

@@ -132,7 +132,9 @@ is no longer offered), at most twice per command. Such a card ends `Nothing was 
 one interrupted, one whose results folder could not be written, or one given a results path, which the settled run's folder now holds) names the `go` to type. A GO it starts on its own is never started as another account: if one signed in on this machine meanwhile, the command stops and says so.
 `--choose` shows the picker for each GO. A `go`'s Usage and Time rows cover the whole command: every GO it started and
 the run it handed off to. `go --json` reports the last GO, with `restarts` and `skipped` (`{number, reason}` for each
-earlier GO, `reason` being `known_result`). Screen refusals are not restarts: they move on inside the GO, and the
+earlier GO, `reason` being `known_result`). #193: a `go` or `run` whose solve Opus 5.6 declined continues the same target on the
+ordinary route in a new run (`ch setup` can turn that off); `--json` reports that run, with the declined one's report as
+`declined`. Screen refusals are not restarts: they move on inside the GO, and the
 question after its search cycles is never answered for the participant. An
 explicit `run` is told on one line, with the same citation, and goes on without a question; its end card has a Known
 result row saying what its preparation reported (the service may keep it only as evidence, as when the target already

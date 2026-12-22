@@ -36,6 +36,12 @@ export interface SetupPrompts {
    * that leaves it out gets no harness check.
    */
   harness?: HarnessPrompts;
+  /**
+   * #193: whether a run Opus 5.6 declines continues on the ordinary route (`question`, with `help` below it), asked only
+   * when the plan includes Opus 5.6; `initial` is the saved answer (on until chosen). A caller that leaves it out keeps
+   * the saved answer, or the default, on.
+   */
+  refusalFallback?(question: string, help: string, initial: boolean): Promise<boolean>;
 }
 export async function configure(accounts: Accounts, account: LocalAccount, prompts: SetupPrompts): Promise<boolean> {
   const disclosures = { ...account.disclosures };

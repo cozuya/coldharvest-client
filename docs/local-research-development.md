@@ -486,8 +486,9 @@ claim in its context: for a claim that disproves the catalog assertion or gives 
 is the assertion's negation under the same hypotheses and scope. Exactly that negation, or a witness that meets every
 hypothesis and violates the conclusion, is `faithful`; a refutation of only a stronger variant, or a witness outside
 the domain or missing a hypothesis, is `weaker`; the assertion for a disproof, or its negation for a proof, is
-`different`. The contract's output rules still say "the catalog problem as stated"; the instruction tells the judge to
-read that as the expected statement. Released clients up to 0.1.24 did not give the direction, so their judge compared a
+`different`. The expected statement is never narrowed to the part the claim settles: a statement of only a special case
+or under an added hypothesis is `weaker`. From go-v2.70 the contract's output rules say the same; before it they said
+"the catalog problem as stated". Released clients up to 0.1.24 did not give the direction, so their judge compared a
 disproof with the assertion it refutes (`judgeInstructionBeforeDirection`, the exact earlier instruction).
 The check records `backTranslation` (each call's receipt,
 billed with the review; a failed call keeps its receipt with null fields) in the checkpoint and the finish, and
@@ -2089,6 +2090,53 @@ combinatorics and theoretical computer science."; any other refusal names the mo
 is the card's title in place of an end that names no reason. A run the plan refused Opus 5.6 (`model_not_found` before
 any output) records it as unavailable, as a refused Mythos run does, without the `model_unavailable` close.
 
+**Opus 5.6 for the solve (go-v2.69, #193 batch 2).** A `go` or `run` whose only route is a Claude subscription (a
+Claude-only account, or `--provider anthropic`), on a plan this machine's probe found includes Opus 5.6, sends its route
+with `solveModel: claude-opus-5-6` (`solveOnlyRoutes`, `src/launch/solve-only.ts`): only the solve runs on Opus 5.6,
+every other role on the ordinary route (Mythos 5.2, or Fable 5.2). The session must have been negotiated at go-v2.69 or
+later. Nothing is said up front. A service whose policy names no such model refuses the start (or a run's preview) as
+`POLICY_UNAVAILABLE` before anything is recorded: the command says "Opus 5.6 isn't offered for research right now, so
+this runs on Fable 5.2." and starts once more without it (a new invocation; the refused one is `startRejected`), once,
+as the same account; every later start of the command, a GO restarted after a known result included, goes without it.
+
+A refused execution on a go-v2.69 plan (`launch.reportRefusal` on its prepared request) states the refusal on its
+failure record: `refusal: {category, beforeOutput}`, the category of the refusal that stood (null when the harness
+continued past it, or the provider named none) and whether no response completed before it, with nothing submitted and
+no earlier session (the adapter's `launch.refusedBeforeOutput`: every response before the refused one was refused too;
+thinking on the refused response is not output). The record's observation then names no request ID, at the top or in
+its control terminal; the provider's request IDs (all sessions', up to 8) and its explanation go only in the failure
+body, which the service keeps privately. The public evidence keeps each refusal's category and whether the harness
+continued, without the explanation. A Codex terminal must name its request, so a Codex refusal is not reported this way.
+
+The service closes a run whose solve Opus 5.6 refused as `provider_refusal` (no failed attempt). This machine keeps the
+refusal with the account (`solveRefusals`: the exact model ID, target version, catalog number and when the provider refused it), never the public
+record: a later `go` or `run` of the same target version within 30 days runs on the ordinary route and says so in one
+line ("Opus 5.6 declined CH-N on Dec 21 · running on Mythos 5.2"). Only the GO's first candidate put next is checked:
+one it moves on to after a screen is tried on Opus 5.6 again (#179). A `run` reads the target's card for its version only
+when the account has an unexpired refusal; a target that cannot be read is tried on Opus 5.6. A GO whose next candidate
+is such a target hands it to a run on the ordinary route when Start is taken: it says the line, closes the GO with the reason
+`solve_model_declined` (like a participant's switch, which `resume` also honors) and starts `run CH-N` without the
+solve-only model. A new Opus model ID, a new version of the problem, or 30 days later tries Opus 5.6 again.
+
+With the fallback on (the default; `setup` asks "If Opus 5.6 declines a problem, continue on Mythos 5.2 (or Fable
+5.2)?", with "Applies when Claude is your only provider. Mythos and Fable use about twice as much usage per token.",
+only when the probe found Opus 5.6; `--yes` and a caller that cannot ask keep it on, and `check` shows the answer), a
+`go` or `run` that finished on such a close continues at once: its card's title is "Opus 5.6 declined CH-N
+(cryptography-related math). Continuing on Mythos 5.2…", and the command starts a run of the same target with
+`continueFrom: {workflowId, fallback: true}`, `fresh: false`, no hint, the same providers and the declined run's slot.
+A `run --fresh` or a hinted run (by option or typed when asked) is not continued on its own (a continuation inherits the
+declined run's work and has no hint), nor one given a results path, by `go` or handed on from it (the declined run's
+folder holds it), nor one whose results folder could not be written (`sync` would find the new run): the card names the
+run to type, with its options. The service admits it at
+`preparing` with no scout or screen; a solve refused part way keeps its evidence, and the new run inherits that work. It
+asks nothing (not the route check either) and warns of nothing again; Usage and Time cover the whole command. An interrupt, another account or a sign-out starts none and names `ch run CH-N`.
+A refused continuation (`CONTENT_CONFLICT`: the target or its earlier work changed; `INVALID_TRANSITION`: past its
+24-hour window, or continued already) and one the service accepted but could not admit (`reservation_lost`, server
+#147: the continuation is spent) end with one line naming `ch run CH-N` on the ordinary route. `go --json` reports the
+continuing run, with the declined run's own report as `declined`. With the fallback off, or under `resume`, the card keeps
+batch 1's refusal title and adds "Run ch run CH-N to run it on Mythos 5.2, which uses about twice as much usage per
+token." No run ever switches models inside itself.
+
 **Tolerant adapters (#57 R3).** On a go-v2 execution the two subscription adapters stop for what a launch
 depends on and observe the rest:
 
@@ -2511,15 +2559,20 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is the hosted server, `0d047a63e49f39981b89e6c35a66b8e3aa91ef75`, tree
+The current launch coupled pin is `2231546aaab528ab8f447def1b7ae3bc83e9da0a`, tree
+`af94bb4ebb5a94486c55b68f90107695f92851b6`, which serves go-v2.70 (`vendor/contracts-source.json`): go-v2.69's
+solve-only route (Opus 5.6 for the solve of a start whose only route is a Claude subscription), the refusal on a failure
+record with the provider's request IDs and explanation only in its body, and the fallback `startRun` that continues a
+refused run on the ordinary route; and go-v2.70's judge rule, which compares in the claim's direction. Before it was the
+hosted server, `0d047a63e49f39981b89e6c35a66b8e3aa91ef75`, tree
 `f6cb319e2a990e6c9ac706e101de2861dd4b0116` (go-v2.68: the seed's list of recorded known results and a standing admin
-correction; its contracts are unchanged). Before it was the hosted server then, `fa7109982241bfbdd84b54d1b68d0043a50d0551`,
+correction; its contracts are unchanged). Before that was the hosted server then, `fa7109982241bfbdd84b54d1b68d0043a50d0551`,
 tree `66f3e531690eab45b4b2404fe6a847fa2732b7b9` (policy v34 and website changes; contracts unchanged). The immutable
-go-v2.68 artifact comes from the pin before those, the deploy target
+go-v2.68 artifact came from the pin before those, the deploy target
 `ee24186da413fd23287b1eddd3d5bbc81fe66f98`, tree `2611ffe92c8664d09ddced03145aeeaf3335001f` (go-v2.68: the server
 marks the inherited findings and results of runs that had human input `assisted: true`, and the client's header above
 inherited research says it is leads, not facts, and what the mark means; an older plan keeps the earlier header; it
-still accepts go-v2.65 sessions; `vendor/contracts-source.json`). The pin before that was the deploy target
+still accepts go-v2.65 sessions; its receipt is `vendor/contracts-source-go-v2.68.json`). The pin before that was the deploy target
 `fdf6b519425cae5f8785fa06880ac21e49603f5b`, tree `08fad6c00832608fdfe939124d72d0e8e8bb89cb` (go-v2.67: the verify
 hint, the blind check's stop cause and the helper A/B test's lesson report), with the go-v2.67 artifact from
 `d33845f32b8e5484b8d0baca2844fef3ced79b25`. Before that the pin was `106b64872eed1b0e7502727f35f7bcc3e735a156`, tree

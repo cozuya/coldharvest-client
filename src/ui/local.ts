@@ -543,6 +543,8 @@ export class LocalUi {
       },
       acknowledgeByok: async () =>
         result(await p.confirm({ ...opts, message: 'Acknowledge this advisory?', initialValue: false })),
+      refusalFallback: async (question, help, initial) =>
+        result(await p.confirm({ ...opts, message: `${question}\n${help}`, initialValue: initial })),
       // #157: provider access is one row per provider and mode, at most one per provider, and needs one. Fields are
       // an "All fields" checkbox over the list. A work type is one choice.
       select: async (question, options, initial) => {

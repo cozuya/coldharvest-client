@@ -942,6 +942,8 @@ export interface NativeRun extends NativeControl {
     refusals?: LaunchRefusal[];
     /** #193: the request IDs of the refused requests, each once (private; never uploaded). */
     refusalRequestIds?: string[];
+    /** #193: whether no response completed before the last refused one (thinking on the refused one included). */
+    refusedBeforeOutput?: boolean;
     /** U1c: when the usage window the provider last reported exhausted resets (private; never uploaded). */
     usageResetsAt?: string;
   };

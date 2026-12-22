@@ -3820,6 +3820,326 @@ test('0.1.25: a GO settled by a known result is followed by another in the same 
   });
 });
 
+/** #193 (go-v2.69): the disposable policy offers Opus 5.6 as the Claude subscription's solve-only model. */
+const solveOnlyPolicy = (_server: unknown, drafts: any[]) => {
+  const models = drafts.find(({ kind }) => kind === 'models')!;
+  const ordinary = models.content.frontier.find(
+    ({ model }: { model: { provider: string; mode: string } }) =>
+      model.provider === 'anthropic' && model.mode === 'subscription'
+  );
+  models.content.solveOnlyFrontier = [
+    { ...structuredClone(ordinary), model: { ...structuredClone(ordinary.model), modelId: 'claude-opus-5-6' } },
+  ];
+  return drafts;
+};
+/** #193: this machine's probe found the plan has Opus 5.6 and not Mythos 5.2, so the ordinary route is Fable 5.2. */
+async function opusProbed(c: Awaited<ReturnType<typeof client>>) {
+  const { accountId } = (await c.accounts.active())!;
+  const probedAt = new Date(Date.now() + 1000).toISOString();
+  for (const [model, access] of [
+    ['claude-opus-5-6', 'available'],
+    ['claude-mythos-5-2', 'unavailable'],
+  ] as const)
+    await c.accounts.recordModelAccess(accountId, {
+      provider: 'anthropic',
+      mode: 'subscription',
+      model,
+      access,
+      probedAt,
+    });
+}
+/** #193: Opus 5.6's safety check refuses every solve it runs; every other task is answered as usual. */
+const opusRefuses = (task: LaunchTask) =>
+  task.profile.role === 'solve' && task.profile.model.modelId === 'claude-opus-5-6'
+    ? { mode: 'refusal', refusalCategory: 'cryptanalysis', refusalRequestId: 'req_syntheticCoupledOpus' }
+    : roleScenario(task);
+type StartRoutes = { routes: { provider: string; mode: string; solveModel?: string }[] };
+
+test('#193: Opus 5.6 declines a Claude-only GO’s solve; the target continues at once on the ordinary route', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      // The account may run attempts in two numbered slots (a run declined in one continues there).
+      f.store.access = {
+        prelaunch: false,
+        signupsPaused: false,
+        parallelRunOwner: { participantId: f.account.participant.id, maxSlots: 2 },
+      };
+      await f.restart();
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      c.native.state.scenario = opusRefuses;
+      const invocations = (await c.journal()).invocations.length;
+      const go = await c.run(
+        { kind: 'go', path: null, yes: true, json: true, providers: ['anthropic'] },
+        {},
+        { terminal: false }
+      );
+      assert.equal(go.code, EXIT.ok, go.output);
+      const [declined, continued] = (await c.journal()).invocations.slice(invocations);
+      assert.ok(declined?.workflow && continued?.workflow, go.output);
+      // The GO named Opus 5.6 for its solve on its one route; the run continuing it names the ordinary route.
+      assert.deepEqual((declined.startRequest as unknown as StartRoutes).routes, [
+        { provider: 'anthropic', mode: 'subscription', solveModel: 'claude-opus-5-6' },
+      ]);
+      const sent = continued.startRequest as unknown as StartRoutes & Record<string, unknown>;
+      assert.deepEqual(sent.routes, [{ provider: 'anthropic', mode: 'subscription' }]);
+      assert.deepEqual(sent.continueFrom, { workflowId: declined.workflow.id, fallback: true });
+      assert.equal(sent.fresh, false);
+      assert.equal(sent.hint, undefined);
+      const number = Number(
+        /Opus 5\.6 declined CH-(\d+) \(cryptography-related math\)\. Continuing on Fable 5\.2…/.exec(go.output)?.[1]
+      );
+      assert.ok(Number.isInteger(number), go.output);
+      assert.equal(sent.target, number);
+      // The refused solve's request ID went only in its failure body; the refusal closed the GO.
+      const failures = f.exchanges.filter(
+        (exchange) => exchange.method === 'POST' && exchange.path.endsWith('/failure') && exchange.status === 200
+      );
+      assert.ok(
+        failures.some((exchange) => exchange.body?.providerRequestIds?.includes('req_syntheticCoupledOpus')),
+        JSON.stringify(failures.map((exchange) => exchange.body))
+      );
+      const refused = await f.collection('workflows').findOne({ _id: declined.workflow.id });
+      assert.equal(refused?.closeReason, 'provider_refusal');
+      // The continuing run is the same target's, with no scout or screen of its own, and it finished.
+      const done = (await c.latest()).workflow!;
+      assert.equal(done.id, continued.workflow.id);
+      assert.deepEqual([done.status, done.closeReason], ['completed', 'research_complete'], go.output);
+      assert.equal(done.selection?.targetVersionId, declined.workflow.selection?.targetVersionId);
+      assert.ok(!done.tasks.some((task) => task.role === 'scout' || task.role === 'quick_screen'));
+      // `--json`: the continuing run's report, with the declined run's beside it.
+      const summary = JSON.parse(go.output.trimEnd().split('\n').at(-1)!);
+      assert.equal(summary.closeReason, 'research_complete', go.output);
+      assert.equal(summary.declined?.closeReason, 'provider_refusal');
+      assert.match(summary.declined?.headline ?? '', /^Opus 5\.6 declined CH-\d+/);
+      // This machine keeps the refusal for the account, by target version.
+      const account = (await c.accounts.active())!;
+      assert.deepEqual(
+        account.solveRefusals?.map((value) => [value.model, value.targetVersionId, value.targetNo]),
+        [['claude-opus-5-6', declined.workflow.selection?.targetVersionId, number]]
+      );
+
+      // A later run of the same target skips Opus 5.6, saying why; it is stopped at its start here.
+      let started = null as StartRoutes | null;
+      const again = await c.run(
+        { kind: 'run', target: number, fresh: false, providers: ['anthropic'] },
+        {
+          httpClient: {
+            request: async (url, message, signal) => {
+              if (message.method === 'POST' && url.pathname === '/v2/selected-runs') {
+                started = JSON.parse(String(message.body));
+                return refusal(409, 'WORKFLOW_ACTIVE');
+              }
+              return f.http.request(url, message, signal);
+            },
+          },
+        }
+      );
+      assert.match(
+        again.output,
+        new RegExp(`Opus 5\\.6 declined CH-${number} on [A-Z][a-z]{2} \\d{1,2} · running on Fable 5\\.2\\n`)
+      );
+      assert.deepEqual(started?.routes, [{ provider: 'anthropic', mode: 'subscription' }], again.output);
+
+      // Forgotten here, the target is tried on Opus 5.6 again. A run in a numbered slot it declines continues in that
+      // slot, with the same providers.
+      const forget = () => {
+        const state = JSON.parse(readFileSync(c.accountFile, 'utf8'));
+        for (const value of state.accounts) delete value.solveRefusals;
+        writeFileSync(c.accountFile, JSON.stringify(state));
+      };
+      forget();
+      const slotBefore = (await c.journal()).invocations.length;
+      const slotted = await c.run(
+        { kind: 'run', target: number, fresh: false, yes: true, slot: 2, providers: ['anthropic'] },
+        {},
+        { terminal: false }
+      );
+      assert.equal(slotted.code, EXIT.ok, slotted.output);
+      const [declinedSlot, continuedSlot] = (await c.journal()).invocations
+        .slice(slotBefore)
+        .map((entry) => ({ ...entry, sent: entry.startRequest as unknown as StartRoutes & Record<string, unknown> }));
+      assert.ok(declinedSlot?.workflow && continuedSlot?.workflow, slotted.output);
+      assert.deepEqual([declinedSlot.sent.slot, continuedSlot.sent.slot], [2, 2]);
+      assert.deepEqual(continuedSlot.sent.continueFrom, { workflowId: declinedSlot.workflow.id, fallback: true });
+      assert.deepEqual(continuedSlot.sent.routes, [{ provider: 'anthropic', mode: 'subscription' }]);
+
+      // A `--fresh` run excluded earlier research, which a continuation would inherit: it is not continued, and the run
+      // to type keeps its options.
+      forget();
+      const freshBefore = (await c.journal()).invocations.length;
+      const fresh = await c.run(
+        { kind: 'run', target: number, fresh: true, yes: true, providers: ['anthropic'] },
+        {},
+        { terminal: false }
+      );
+      assert.equal(fresh.code, EXIT.ok, fresh.output);
+      assert.equal((await c.journal()).invocations.length, freshBefore + 1, fresh.output);
+      assert.doesNotMatch(fresh.output, /Continuing on/);
+      assert.match(
+        fresh.output,
+        /Run ch run (CH-)?\d+ --fresh --yes --provider anthropic to run it on Fable 5\.2, which uses about twice as much usage per token\./
+      );
+
+      // Nor is a run given a hint typed when asked: a continuation would go without it.
+      forget();
+      const idea = path.join(f.scratch, 'typed-hint.md');
+      await fs.writeFile(idea, 'Try a synthetic idea.\n');
+      const typedBefore = (await c.journal()).invocations.length;
+      const typed = await c.run(
+        { kind: 'run', target: number, fresh: false, yes: true, providers: ['anthropic'] },
+        { prompts: { ...later, runHint: async () => idea } }
+      );
+      assert.equal(typed.code, EXIT.ok, typed.output);
+      const typedStarts = (await c.journal()).invocations.slice(typedBefore);
+      assert.equal(typedStarts.length, 1, typed.output);
+      assert.ok((typedStarts[0]!.startRequest as { hint?: unknown }).hint, typed.output);
+      assert.doesNotMatch(typed.output, /Continuing on/);
+      assert.match(typed.output, /to run it on Fable 5\.2, which uses about twice as much usage per token\./);
+    },
+    { policyDrafts: solveOnlyPolicy }
+  );
+});
+
+test('#193: with the fallback off a declined GO says how to continue; a later GO hands that problem to the ordinary route', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      await c.accounts.update((await c.accounts.active())!.accountId, { refusalFallback: false });
+      c.native.state.scenario = opusRefuses;
+      const invocations = (await c.journal()).invocations.length;
+      const go = await c.run({ kind: 'go', path: null, providers: ['anthropic'] });
+      assert.equal(go.code, EXIT.ok, go.output);
+      assert.equal((await c.journal()).invocations.length, invocations + 1, go.output);
+      const number = Number(/Opus 5\.6's safety check refused CH-(\d+)/.exec(go.output)?.[1]);
+      assert.ok(Number.isInteger(number), go.output);
+      assert.match(
+        go.output,
+        new RegExp(
+          `Run ch run CH-${number} --provider anthropic to run it on Fable 5\\.2, which uses about twice as much usage per token\\.`
+        )
+      );
+      assert.doesNotMatch(go.output, /Continuing on/);
+
+      // The next GO puts the same problem next: Opus 5.6 declined it here, so it goes to a run on the ordinary route.
+      const before = (await c.journal()).invocations.length;
+      const next = await c.run({ kind: 'go', path: null, providers: ['anthropic'] });
+      assert.equal(next.code, EXIT.ok, next.output);
+      assert.match(
+        next.output,
+        new RegExp(`Opus 5\\.6 declined CH-${number} on [A-Z][a-z]{2} \\d{1,2} · running on Fable 5\\.2\\n`)
+      );
+      assert.match(
+        next.output,
+        new RegExp(
+          `Closed this attempt before any work on its candidate\\. Starting CH-${number} on Fable 5\\.2 instead\\.`
+        )
+      );
+      const [handed, run] = (await c.journal()).invocations.slice(before);
+      assert.ok(handed?.workflow && run?.workflow, next.output);
+      // The GO was closed before any work on its candidate, for that reason.
+      const closed = await f.collection('workflows').findOne({ _id: handed.workflow.id });
+      assert.equal(closed?.closeReason, 'attempt_closed');
+      assert.deepEqual(
+        handed.operations
+          .filter((operation) => operation.operation === 'closeAttempt' && operation.state !== 'rejected')
+          .map((operation) => (operation.body as { reason?: string }).reason),
+        ['solve_model_declined']
+      );
+      assert.deepEqual((run.startRequest as unknown as StartRoutes).routes, [
+        { provider: 'anthropic', mode: 'subscription' },
+      ]);
+      const done = (await c.latest()).workflow!;
+      assert.deepEqual([done.status, done.closeReason], ['completed', 'research_complete'], next.output);
+    },
+    { policyDrafts: solveOnlyPolicy, inventory: 1 }
+  );
+});
+
+test('#193: setup asks whether a run Opus 5.6 declines continues, keeps the answer, and check shows it', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    const asked: [string, string, boolean][] = [];
+    const answering = (answer: boolean) => ({
+      setupPrompts: {
+        ...setupAnswers,
+        refusalFallback: async (question: string, help: string, initial: boolean) => {
+          asked.push([question, help, initial]);
+          return answer;
+        },
+      },
+    });
+    // This policy has no novelty lanes, so setup cannot check the plan; an earlier check found Opus 5.6. On until answered.
+    await c.run({ kind: 'setup' });
+    await opusProbed(c);
+    assert.equal((await c.run({ kind: 'setup' }, answering(false))).code, EXIT.ok);
+    assert.equal(asked.length, 1);
+    assert.match(
+      asked[0]![0],
+      /^If Opus 5\.6 declines a problem, continue on (Mythos 5\.2 \(or Fable 5\.2\)|Fable 5\.2)\?$/
+    );
+    assert.equal(
+      asked[0]![1],
+      'Applies when Claude is your only provider. Mythos and Fable use about twice as much usage per token.'
+    );
+    assert.equal(asked[0]![2], true);
+    assert.equal((await c.accounts.active())!.refusalFallback, false);
+    // Asked again, the saved answer is the one offered.
+    await c.run({ kind: 'setup' }, answering(true));
+    assert.equal(asked[1]![2], false);
+    assert.equal((await c.accounts.active())!.refusalFallback, true);
+    await c.run({ kind: 'setup' }, answering(false));
+    const checked = await c.run({ kind: 'check' });
+    assert.match(
+      checked.output,
+      /\nIf Opus 5\.6 declines a problem: stop and say so \(change it with setup\)\n/,
+      checked.output
+    );
+  });
+});
+
+test('#193: a start naming Opus 5.6 that the policy does not offer starts once more on the ordinary route', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const c = await client(f);
+    await c.run({ kind: 'login' });
+    await c.run({ kind: 'setup' });
+    await opusProbed(c);
+    c.native.state.scenario = roleScenario;
+    const invocations = (await c.journal()).invocations.length;
+    const go = await c.run({ kind: 'go', path: null, providers: ['anthropic'] });
+    assert.equal(go.code, EXIT.ok, go.output);
+    assert.equal(
+      (go.output.match(/Opus 5\.6 isn't offered for research right now, so this runs on Fable 5\.2\./g) ?? []).length,
+      1,
+      go.output
+    );
+    const [refused, started] = (await c.journal()).invocations.slice(invocations);
+    assert.equal(refused?.startRejected, true, go.output);
+    assert.equal((refused!.startRequest as unknown as StartRoutes).routes[0]?.solveModel, 'claude-opus-5-6');
+    assert.deepEqual((started!.startRequest as unknown as StartRoutes).routes, [
+      { provider: 'anthropic', mode: 'subscription' },
+    ]);
+    const done = (await c.latest()).workflow!;
+    assert.deepEqual([done.status, done.closeReason], ['completed', 'research_complete'], go.output);
+  });
+});
+
 test('go-v2.64: a known result ends a GO unsolved and is cited; a run is told of one and goes on', {
   timeout: 600000,
 }, async (t) => {

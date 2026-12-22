@@ -81,9 +81,11 @@ export const coupledServer = () => (loaded ??= loadServer());
 // hint, the blind check's stop cause and the helper A/B test), then the deploy target ee24186, which serves go-v2.68
 // (assisted runs marked by the server) and still accepts go-v2.65 sessions. 0.1.25 moved it to fa71099, the hosted
 // server then (ee24186 with policy v34 and website changes), and then to 0d047a6, the next hosted deploy (the seed's
-// list of recorded known results and a standing admin correction); the contracts are unchanged throughout.
-export const LAUNCH_SERVER_COMMIT = '0d047a63e49f39981b89e6c35a66b8e3aa91ef75';
-export const LAUNCH_SERVER_TREE = 'f6cb319e2a990e6c9ac706e101de2861dd4b0116';
+// list of recorded known results and a standing admin correction); the contracts are unchanged throughout. #193
+// moves it to 2231546, which serves go-v2.70 (go-v2.69's solve-only route, refusal record and fallback, and the judge
+// that compares in the claim's direction).
+export const LAUNCH_SERVER_COMMIT = '2231546aaab528ab8f447def1b7ae3bc83e9da0a';
+export const LAUNCH_SERVER_TREE = 'af94bb4ebb5a94486c55b68f90107695f92851b6';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

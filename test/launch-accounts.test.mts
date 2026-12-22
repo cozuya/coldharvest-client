@@ -252,6 +252,21 @@ test('guest attachment moves a guest key into an empty account slot and deletes 
   const stale = await store.refreshed(accountId, before.settings, '2000-01-01T00:00:00.000Z', before.receipt);
   assert.notEqual(stale.receipt, before.receipt);
   assert.equal(stale.validUntil, '2100-01-01T00:00:00.000Z');
+  // #193: a sign-in again keeps this machine's record of Opus 5.6's refusals and the answer about continuing after one.
+  await store.recordSolveRefusal(accountId, {
+    model: 'claude-opus-5-6',
+    targetVersionId: 'synthetic-version',
+    targetNo: 7,
+    refusedAt: new Date().toISOString(),
+  });
+  await store.update(accountId, { refusalFallback: false });
+  await store.loggedIn(reply((await store.loginAttempt(client('1.0.0'))).idempotencyKey, accountId, 'account'));
+  const signedInAgain = (await store.active())!;
+  assert.equal(signedInAgain.refusalFallback, false);
+  assert.deepEqual(
+    signedInAgain.solveRefusals?.map((value) => value.targetVersionId),
+    ['synthetic-version']
+  );
   // #156 B1 #2: a change bound to a session's receipt is refused once another sign-in has replaced it.
   await assert.rejects(store.update(accountId, { disclosures: before.disclosures }, before.receipt), /conflict/);
   const accountKey = 'fixture-account-openai-' + randomUUID();

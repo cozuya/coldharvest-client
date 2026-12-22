@@ -98,7 +98,18 @@ export interface RunSummary {
    */
   readonly restarts?: number;
   readonly skipped?: readonly GoSkipped[];
+  /**
+   * #193 (go-v2.69): the run Opus 5.6 declined, which this command continued at once on the ordinary route (Mythos 5.2
+   * or Fable 5.2), as its own card reported it. The rest of the summary is the continuing run's. Absent otherwise.
+   */
+  readonly declined?: DeclinedRunSummary;
 }
+
+/** #193: what a declined run reported: the parts of a summary that are one run's own. */
+export type DeclinedRunSummary = Pick<
+  RunSummary,
+  'outcome' | 'closeReason' | 'headline' | 'target' | 'stages' | 'lanes' | 'results' | 'targetUrl' | 'resultsFolder'
+>;
 
 /** 0.1.25: a GO the command moved on from: its target's catalog number (null without one), and why. */
 export interface GoSkipped {
@@ -106,7 +117,34 @@ export interface GoSkipped {
   readonly reason: 'known_result';
 }
 
-export type RunSummaryPart = Partial<Omit<RunSummary, 'format' | 'exitCode'>>;
+export type RunSummaryPart = Partial<Omit<RunSummary, 'format' | 'exitCode'>> & {
+  /** #193: the command goes on to continue the run reported so far (see `continuedParts`). */
+  readonly continuing?: true;
+};
+
+/**
+ * #193: the summary parts a run that continues a declined one keeps: what holds for the whole command, and the declined
+ * run's own report. The rest is the continuing run's to report.
+ */
+export function continuedParts(parts: RunSummaryPart): RunSummaryPart {
+  return {
+    ...(parts.identity !== undefined ? { identity: parts.identity } : {}),
+    ...(parts.setupDefaults ? { setupDefaults: parts.setupDefaults } : {}),
+    ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
+    ...(parts.restarts ? { restarts: parts.restarts, skipped: parts.skipped ?? [] } : {}),
+    declined: {
+      outcome: parts.outcome ?? 'ended',
+      closeReason: parts.closeReason ?? null,
+      headline: parts.headline ?? null,
+      target: parts.target ?? null,
+      stages: parts.stages ?? [],
+      lanes: parts.lanes ?? [],
+      results: parts.results ?? [],
+      targetUrl: parts.targetUrl ?? null,
+      resultsFolder: parts.resultsFolder ?? null,
+    },
+  };
+}
 
 /**
  * 0.1.25: the summary parts a restarted `go` keeps: what holds for the whole command (who it ran as, the setup answers
@@ -165,6 +203,7 @@ export function finalSummary(parts: RunSummaryPart, exitCode: number, loginComma
     ...(parts.setupDefaults?.length ? { setupDefaults: parts.setupDefaults } : {}),
     ...(parts.providerSubset ? { providerSubset: parts.providerSubset } : {}),
     ...(parts.restarts ? { restarts: parts.restarts, skipped: parts.skipped ?? [] } : {}),
+    ...(parts.declined ? { declined: parts.declined } : {}),
   };
 }
 

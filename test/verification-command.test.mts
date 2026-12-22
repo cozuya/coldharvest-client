@@ -2557,7 +2557,12 @@ test('disproof judge: the judge reads the claim’s direction, and the label rul
   );
   assert.match(judge, /witness falls outside the assertion’s domain or misses one of its hypotheses, is weaker\./u);
   assert.match(judge, /of its negation when the claim proves it, is different\./u);
-  assert.match(judge, /read the catalog problem in the output rules as that expected statement/u);
+  // go-v2.70: the expected statement is never narrowed to the part a claim settles, as the contract's rule says.
+  assert.match(
+    judge,
+    /The claim sets only that direction: the expected statement is the whole assertion or its whole negation, never narrowed to the part the claim settles, so a statement of only a special case or under an added hypothesis is weaker\./u
+  );
+  assert.ok(!judge.includes('output rules'));
   assert.ok(!judge.includes(judgeInstructionBeforeDirection));
   // The label rule is unchanged: with an approving review, only a judge that agrees gives `matches`. A witness outside
   // the domain (weaker) or a proof judged against a negation (different) stays disputed.

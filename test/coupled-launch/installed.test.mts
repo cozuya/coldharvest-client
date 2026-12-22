@@ -167,9 +167,23 @@ async function installed(
       child.stdin.write('\r');
     }
   };
+  // #193: once a policy has novelty lanes, the synthetic probe finds Opus 5.6 in the plan and setup asks whether a run it
+  // declines continues on the ordinary route. A case that does not script that question keeps its default.
+  let fallbackScan = 0;
+  const fallbackOffers = () => {
+    for (;;) {
+      const at = output.indexOf('◆  If Opus 5.6 declines a problem', fallbackScan);
+      if (at < 0) return;
+      fallbackScan = at + 1;
+      child.stdin.write('\r');
+    }
+  };
   const receive = (bytes: Buffer) => {
     output += String(bytes);
-    if (interactive) harnessOffers();
+    if (interactive) {
+      harnessOffers();
+      fallbackOffers();
+    }
     const expected = answers[stage];
     if (expected && output.slice(offset).includes(expected[0])) {
       offset = output.length;
@@ -397,6 +411,13 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
       // #157: with two active work types setup asks for one, starting from the stored one (listed by label).
       const refuteOnly = await setup('\x1b[B\r');
       assert.match(refuteOnly, /Refute an accepted claim/);
+      // #193: the policy now has novelty lanes, so setup checked the plan, found Opus 5.6, and asked (kept: on).
+      assert.match(
+        refuteOnly,
+        /If Opus 5\.6 declines a problem, continue on (Mythos 5\.2 \(or Fable 5\.2\)|Fable 5\.2)\?/
+      );
+      assert.match(refuteOnly, /Applies when Claude is your only provider\./);
+      assert.notEqual((await new LaunchAccounts(launchAccountFile(client.env)).active())!.refusalFallback, false);
       assert.deepEqual((await participant()).workTypes, [refuteClaimWorkType]);
       await setup('\r');
       const kept = await participant();

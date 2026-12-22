@@ -691,7 +691,7 @@ test('the harness is left to end a session it says it will not continue, as a li
  * value here is synthetic. `thinking`: the refused response first streamed thinking (its own request), which the
  * harness's continuation names; otherwise the first request was refused before any frame.
  */
-async function opusRefusal(thinking: boolean) {
+async function opusRefusal(thinking: boolean, answeredBefore = false, startedBefore = false) {
   const f = await nativeFixture(roots, 'anthropic');
   f.scenario.research = { ...launchOutput('novelty'), targetVersionId: fixtureId(2) };
   const bind = { session: f.request.executionId, model: f.profile.model.modelId, effort: f.profile.model.effort };
@@ -703,6 +703,36 @@ async function opusRefusal(thinking: boolean) {
   const label = 'A synthetic refusal label.';
   const frames = [
     init,
+    // A response that started streaming and broke off before it completed; the harness retried its request.
+    ...(startedBefore
+      ? [
+          {
+            ...common,
+            type: 'stream_event',
+            parent_tool_use_id: null,
+            event: { type: 'message_start', message: { id: 'msg_started', model: bind.model, role: 'assistant' } },
+          },
+          { ...common, type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, error: 'synthetic' },
+        ]
+      : []),
+    // A response that completed before the refused one (a model's text, then its next request).
+    ...(answeredBefore
+      ? [
+          {
+            ...common,
+            type: 'assistant',
+            parent_tool_use_id: null,
+            request_id: 'req_syntheticEarlier',
+            message: {
+              id: 'msg_answered',
+              model: bind.model,
+              role: 'assistant',
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: 'synthetic' }],
+            },
+          },
+        ]
+      : []),
     ...(thinking
       ? [
           {
@@ -786,6 +816,17 @@ test('#193: an Opus 5.6 refusal settles provider_refusal and keeps each refused 
   const after = await opusRefusal(true);
   assert.deepEqual([after.state, after.failure], ['interrupted', 'refusal']);
   assert.deepEqual(after.launch?.refusalRequestIds, ['req_syntheticFirst', 'req_syntheticRetry']);
+  // go-v2.69: neither came after a response that completed; thinking on the refused response is not output.
+  assert.equal(before.launch?.refusedBeforeOutput, true);
+  assert.equal(after.launch?.refusedBeforeOutput, true);
+  // A refusal after a response that completed is not before output.
+  const answered = await opusRefusal(true, true);
+  assert.deepEqual([answered.state, answered.failure], ['interrupted', 'refusal']);
+  assert.equal(answered.launch?.refusedBeforeOutput, false);
+  // A response that only started (its stream broke off and the request was retried) is no output.
+  const started = await opusRefusal(true, false, true);
+  assert.deepEqual([started.state, started.failure], ['interrupted', 'refusal']);
+  assert.equal(started.launch?.refusedBeforeOutput, true);
 });
 
 test('a refusal whose details have a shape the adapter does not know is still a refusal, without them (H01)', async () => {

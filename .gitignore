@@ -74,3 +74,4 @@ release-pack/
 !vendor/coldharvest-contracts-go-v2.65.tgz
 !vendor/coldharvest-contracts-go-v2.67.tgz
 !vendor/coldharvest-contracts-go-v2.68.tgz
+!vendor/coldharvest-contracts-go-v2.70.tgz

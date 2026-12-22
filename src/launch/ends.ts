@@ -41,6 +41,8 @@ const ends: Readonly<Record<string, string>> = {
   attempt_closed: 'you closed it; its evidence is kept and nothing was repeated',
   target_withdrawn: 'you withdrew the target request before a target was confirmed',
   participant_chose_another_candidate: 'you chose another ranked candidate before any work on this one',
+  solve_model_declined:
+    'Opus 5.6 declined this problem for you earlier, so it was handed to a run on the ordinary route before any work',
 };
 /**
  * A screen that failed definitely, after its one re-screen where another provider could take it, ends the

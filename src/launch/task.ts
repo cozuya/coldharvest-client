@@ -34,8 +34,10 @@ import { privateCredentialCheck } from '../providers/credential-fingerprint.ts';
 import { sendExecutionTelemetry, type TelemetrySession } from './telemetry.ts';
 import { recoverCaptures } from '../providers/receipt.ts';
 import {
+  launchRefusalLimit,
   launchRequestSchema,
   ProviderError,
+  type LaunchRefusal,
   providerLimits,
   type LaunchExecutionOutcome,
   type CapacityStop,
@@ -1138,6 +1140,12 @@ async function deliver(
       ),
       { requests: issued, repairs: registered.filter((request) => request.kind === 'repair').length }
     );
+  // go-v2.69 (#193): the provider's explanation of a refusal goes only in the failure body, kept privately; the public
+  // evidence keeps each refusal's category and whether the harness continued.
+  const publicRefusals = (refusals: readonly LaunchRefusal[]) =>
+    prepared.request.task.launch?.reportRefusal
+      ? refusals.map(({ category, continued }) => ({ category, continued }))
+      : refusals;
   const captures = (await recoverCaptures(options.executionsRoot, prepared)) ?? [];
   // The first session's requests start at 1; each repair is one request after all of those.
   const repairBase = await firstRepairIndex(session, id);
@@ -1150,7 +1158,7 @@ async function deliver(
       outputCaptured: value.outcome.launch?.outputCaptured ?? false,
       validationIssues: value.outcome.launch?.issues ?? [],
       // #67 H01: a refusal of a session a repair turn followed stays on the record.
-      ...(value.outcome.launch?.refusals ? { refusals: value.outcome.launch.refusals } : {}),
+      ...(value.outcome.launch?.refusals ? { refusals: publicRefusals(value.outcome.launch.refusals) } : {}),
       captures: (await recoverCaptures(options.executionsRoot, value.prepared)) ?? [],
     }))
   );
@@ -1176,7 +1184,7 @@ async function deliver(
         ...(outcome.launch?.transportRetries ? { transportRetries: outcome.launch.transportRetries } : {}),
         // #67 H01: each response the provider's safeguards stopped: its category and explanation, and whether
         // the harness continued. The provider's fixed labels only, never refused content.
-        ...(outcome.launch?.refusals ? { refusals: outcome.launch.refusals } : {}),
+        ...(outcome.launch?.refusals ? { refusals: publicRefusals(outcome.launch.refusals) } : {}),
         captures,
         // The sessions a repair turn followed, by shape: what each ended with and what was wrong.
         ...(before.length ? { earlier: before } : {}),
@@ -1279,7 +1287,42 @@ async function deliver(
       uploadedEvidence = error.evidenceArtifactIds;
     }
   const evidenceArtifactIds = [evidence.id, ...(capture?.evidenceArtifactIds ?? uploadedEvidence)];
+  /**
+   * go-v2.69 (#193): a refused execution's failure states the refusal on its public record: the category of the refusal
+   * that stood and whether no response completed before it (no earlier session, nothing submitted). The provider's
+   * request IDs and explanation travel only in the failure body, which the service keeps privately, so the record's
+   * observation names no request ID. A Codex terminal must name its request, so a Codex refusal is not reported this way.
+   */
+  const refusalReport = (settlement: Settlement) => {
+    if (
+      !prepared.request.task.launch?.reportRefusal ||
+      settlement.state !== 'failed' ||
+      settlement.cause !== 'provider_refusal' ||
+      observation.control?.terminal?.harness === 'codex'
+    )
+      return null;
+    const sessions = [...earlier.map((value) => value.outcome), outcome];
+    const last = outcome.launch?.refusals?.at(-1);
+    const requestIds = [...new Set(sessions.flatMap((value) => value.launch?.refusalRequestIds ?? []))].slice(
+      0,
+      launchRefusalLimit
+    );
+    return {
+      record: {
+        category: last && !last.continued ? last.category : null,
+        beforeOutput:
+          earlier.length === 0 &&
+          outcome.launch?.refusedBeforeOutput === true &&
+          observation.submissions.accepted === 0,
+      },
+      body: {
+        ...(requestIds.length && { providerRequestIds: requestIds }),
+        ...(last?.explanation && { providerExplanation: last.explanation }),
+      },
+    };
+  };
   const fail = async (settlement: Settlement) => {
+    const refusal = refusalReport(settlement);
     const record = await transfer.uploadJson(
       {
         label: `record:${id}:failure`,
@@ -1290,13 +1333,31 @@ async function deliver(
           ...binding,
           settlement,
           // A failure never states an output source: nothing was accepted as the output.
-          observation: { ...observation, outputSource: null },
+          observation: {
+            ...observation,
+            outputSource: null,
+            // go-v2.69: a refusal's request IDs are named only in the failure body.
+            ...(refusal && {
+              providerRequestId: null,
+              control: observation.control && {
+                ...observation.control,
+                terminal: observation.control.terminal && { ...observation.control.terminal, providerRequestId: null },
+              },
+            }),
+          },
           evidenceArtifactIds,
+          ...(refusal && { refusal: refusal.record }),
         }),
       },
       scope
     );
-    const response = await session.mutate(`failure:${id}`, 'failure', { taskId }, (key) => request(key, record), scope);
+    const response = await session.mutate(
+      `failure:${id}`,
+      'failure',
+      { taskId },
+      (key) => ({ ...request(key, record), ...refusal?.body }),
+      scope
+    );
     return done('failure', response, settlement, settlement.validationIssues);
   };
   // R2c: an answer that arrived is delivered. A limit that was crossed as the harness finished stays on the

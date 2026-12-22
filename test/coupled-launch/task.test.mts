@@ -396,6 +396,17 @@ test('#193: a refused task keeps its request ID in the private receipt; its uplo
       // Nothing uploaded (public evidence, the failure record) names the request.
       for (const upload of uploads)
         assert(!(await transfer.download(upload.artifact!, f.signal)).toString().includes(requestId), upload.label);
+      // go-v2.69: the failure record states the refusal (before any output) and names no request; the provider's
+      // request IDs and explanation go only in the failure body, which the service keeps privately.
+      const record = uploads.findLast((upload) => upload.label.endsWith(':failure'))!;
+      const failure = await transfer.json(record.artifact!, failureRecordSchema, f.signal);
+      assert.deepEqual(failure.refusal, { category: 'cryptanalysis', beforeOutput: true });
+      assert.equal(failure.observation.providerRequestId, null);
+      const body = f.exchanges.findLast(
+        (exchange) => exchange.method === 'POST' && exchange.path === `/v2/tasks/${scout.id}/failure`
+      )?.body;
+      assert.deepEqual(body?.providerRequestIds, [requestId]);
+      assert.equal(typeof body?.providerExplanation, 'string');
       // The private receipt on this machine keeps it.
       const receipts = (await fs.readdir(options.executionsRoot, { recursive: true })).filter(
         (name) => path.basename(name) === 'outcome.json'

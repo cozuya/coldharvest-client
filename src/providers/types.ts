@@ -156,6 +156,11 @@ export const launchBlockSchema = z.strictObject({
    */
   reportComputationOff: z.literal(true).optional(),
   /**
+   * go-v2.69 (#193): the plan's revision lets a refused execution's failure say so (`refusal` on its record, the
+   * provider's request IDs and explanation only in its body). Absent for an older plan, which reports neither.
+   */
+  reportRefusal: z.literal(true).optional(),
+  /**
    * Present on a CH repair turn (R1c): the index of this request among the execution's requests (2 or more).
    * A repair session has no tools; it is given the refused output and what was wrong with it.
    */
@@ -976,6 +981,11 @@ export const launchOutcomeSchema = z.strictObject({
    * it stays in this receipt and is never uploaded with the public evidence.
    */
   refusalRequestIds: z.array(providerRequestIdSchema).min(1).max(launchRefusalLimit).optional(),
+  /**
+   * #193 (go-v2.69): whether no response of the session completed before the refused response that stood last: every
+   * response before it was refused too. Thinking on the refused response itself is not output. Present with `refusals`.
+   */
+  refusedBeforeOutput: z.boolean().optional(),
   /**
    * U1c (go-v2.32): when the usage window the provider reported exhausted resets, from its own rate-limit report.
    * Private account telemetry: it stays in this receipt and the local journal and is never uploaded.
