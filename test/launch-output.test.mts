@@ -191,6 +191,7 @@ test("the local grammar projection is the contract's own, for every role, provid
     solveBeforeHeadlineSchema,
     solveHeadlineGrammarSchema,
     solveLessonsGrammarSchema,
+    verifyBackjudgeBeforeClaimDirectionSchema,
     verifyReviewBeforeFidelitySchema,
     verifyReviewCatalogClaimOutputSchema,
     noveltyBeforeKnownResultSchema,
@@ -220,7 +221,10 @@ test("the local grammar projection is the contract's own, for every role, provid
                   ? noveltyBeforeKnownResultSchema
                   : role === 'solve_preparation'
                     ? preparationBeforeKnownResultSchema
-                    : outputSchemas[role]
+                    : // go-v2.70: an earlier revision's back-translation judge compares with the problem as stated.
+                      role === 'verify_backjudge'
+                      ? verifyBackjudgeBeforeClaimDirectionSchema
+                      : outputSchemas[role]
         );
         // Client-go S: from go-v2.25 the scout's model grammar is the concise one (validation is unchanged).
         const current =
