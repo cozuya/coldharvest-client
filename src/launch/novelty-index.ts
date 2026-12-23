@@ -219,8 +219,7 @@ export function needsFidelityRereview(
 /**
  * #179 (CH-5741, run 73): a labelled pass whose statement review approved it, labelled disputed only because the blind
  * judge (or the translation it reads) gave no verdict. Its frozen statement can be reviewed afresh as a go-v2.42
- * re-review: the proof stands if both reviews approve it, and the check keeps its record and label either way. As for
- * `needsFidelityRereview`, only a published pass: a re-reviewed check has no local approval to publish from.
+ * re-review: the proof stands if both reviews approve it, and the check keeps its record and label either way.
  */
 export function needsJudgeRereview(
   check: Pick<
@@ -234,12 +233,10 @@ export function needsJudgeRereview(
     | 'proofExecutions'
     | 'backTranslation'
     | 'fidelity'
-  >,
-  published: NoveltyIndexEntry['published']
+  >
 ): boolean {
   return (
     check.status === 'passed' &&
-    !!published?.some((record) => record.verifyCheckId === check.id) &&
     !!check.manifest &&
     !!check.review &&
     check.proofExecutions.length > 0 &&
@@ -251,7 +248,7 @@ export function needsJudgeRereview(
 }
 
 /**
- * A published pass labelled disputed because its blind judge disagreed with the statement review that approved it, or
+ * A pass labelled disputed because its blind judge disagreed with the statement review that approved it, or
  * `different` when that judge's verdict alone made it so (a scoped review approves with `weaker`). It is re-reviewable only when that judge ran before it was told the claim's direction (`needsDirectionRereview`): a
  * dispute from a judge that knew the direction is a finding. A check that is itself a re-review is never offered
  * again, so the two reviews get one more try, not repeated ones.
@@ -269,15 +266,13 @@ export function judgeDisagreed(
     | 'backTranslation'
     | 'fidelity'
     | 'rereviewedFrom'
-  >,
-  published: NoveltyIndexEntry['published']
+  >
 ): boolean {
   const { statement, review, backTranslation } = check;
   const verdict = backTranslation?.judge?.verdict;
   return (
     check.status === 'passed' &&
     !check.rereviewedFrom &&
-    !!published?.some((record) => record.verifyCheckId === check.id) &&
     !!check.manifest &&
     !!statement &&
     !!review &&
@@ -302,34 +297,41 @@ export const noDirectionDisputes: ReadonlySet<string> = new Set();
  */
 export function needsDirectionRereview(
   check: Parameters<typeof judgeDisagreed>[0],
-  published: NoveltyIndexEntry['published'],
   withoutDirection: ReadonlySet<string>
 ) {
-  return withoutDirection.has(check.id) && judgeDisagreed(check, published);
+  return withoutDirection.has(check.id) && judgeDisagreed(check);
 }
+
+/** Whether this very check's proof was published. */
+export const checkPublished = (check: Pick<VerificationCheck, 'id'>, published: NoveltyIndexEntry['published']) =>
+  !!published?.some((record) => record.verifyCheckId === check.id);
 
 /**
  * A pass whose statement can be re-reviewed with its proof kept: approved before the fidelity review, its judge was
- * unavailable, or its judge disagreed without the claim's direction.
+ * unavailable, or its judge disagreed without the claim's direction. A re-reviewed check has no local approval to publish
+ * from, so a pass never published is one only for those last two, and only when a person is asked (`asks`), who is told.
  */
 export function statementRereviewable(
   check: Parameters<typeof needsFidelityRereview>[0] &
     Parameters<typeof needsJudgeRereview>[0] &
     Parameters<typeof judgeDisagreed>[0],
   published: NoveltyIndexEntry['published'],
-  withoutDirection: ReadonlySet<string> = noDirectionDisputes
+  withoutDirection: ReadonlySet<string> = noDirectionDisputes,
+  asks = false
 ) {
   return (
     needsFidelityRereview(check, published) ||
-    needsJudgeRereview(check, published) ||
-    needsDirectionRereview(check, published, withoutDirection)
+    ((asks || checkPublished(check, published)) &&
+      (needsJudgeRereview(check) || needsDirectionRereview(check, withoutDirection)))
   );
 }
 
 export function verificationCandidates(
   entries: readonly NoveltyIndexEntry[],
   exactRecheckId?: string,
-  withoutDirection: ReadonlySet<string> = noDirectionDisputes
+  withoutDirection: ReadonlySet<string> = noDirectionDisputes,
+  /** A person is asked before a re-review starts, so a pass that was never published is offered one too. */
+  asks = false
 ) {
   return entries.flatMap((attempt) => {
     const resultRevisionId = attempt.eligibleResultId;
@@ -345,11 +347,21 @@ export function verificationCandidates(
       attempt.verified.at(-1)?.id === lastCheck.id &&
       lastCheck.id !== exactRecheckId &&
       !needsNativeVerificationInventory(lastCheck.checker) &&
-      !statementRereviewable(lastCheck, attempt.published, withoutDirection)
+      !statementRereviewable(lastCheck, attempt.published, withoutDirection, asks)
     )
       return [];
-    const directionRereview = !!lastCheck && needsDirectionRereview(lastCheck, attempt.published, withoutDirection);
-    return [{ attempt, resultRevisionId, lastCheck, ...(directionRereview && { directionRereview }) }];
+    const offered = !!lastCheck && (asks || checkPublished(lastCheck, attempt.published));
+    const judgeRereview = offered && needsJudgeRereview(lastCheck);
+    const directionRereview = offered && needsDirectionRereview(lastCheck, withoutDirection);
+    return [
+      {
+        attempt,
+        resultRevisionId,
+        lastCheck,
+        ...(judgeRereview && { judgeRereview }),
+        ...(directionRereview && { directionRereview }),
+      },
+    ];
   });
 }
 

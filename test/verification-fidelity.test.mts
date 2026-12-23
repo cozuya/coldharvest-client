@@ -491,8 +491,7 @@ test('panel b1-r3: scope prose reads as checked only for a pass the reviews conf
   assert.equal(scopeConfirmed({ status: 'failed', fidelity: { label: 'matches' } } as never), false);
 });
 
-test('disproof judge: a pass its judge alone made disputed or different is the one eligible; an agreeing judge, a re-review or an unpublished pass is not', () => {
-  const published = [{ verifyCheckId: 'c' }] as never;
+test('disproof judge: a pass its judge alone made disputed or different is the one eligible; an agreeing judge or a re-review is not', () => {
   const check = (scoped: boolean, judge: string, extra: object = {}) => {
     const approved = scoped
       ? review({ verdict: 'matches_scoped', target: 'weaker', scoped: 'faithful' })
@@ -517,11 +516,10 @@ test('disproof judge: a pass its judge alone made disputed or different is the o
   };
   // A scoped approval's judge that said `different` makes the label `different`, not `disputed`.
   assert.equal(check(true, 'different').label, 'different');
-  assert.equal(judgeDisagreed(check(true, 'different').check, published), true);
+  assert.equal(judgeDisagreed(check(true, 'different').check), true);
   assert.equal(check(false, 'different').label, 'disputed');
-  assert.equal(judgeDisagreed(check(false, 'different').check, published), true);
+  assert.equal(judgeDisagreed(check(false, 'different').check), true);
   assert.equal(check(true, 'weaker').label, 'matches');
-  assert.equal(judgeDisagreed(check(true, 'weaker').check, published), false);
-  assert.equal(judgeDisagreed(check(false, 'different', { rereviewedFrom: 'b' }).check, published), false);
-  assert.equal(judgeDisagreed(check(false, 'different').check, [] as never), false);
+  assert.equal(judgeDisagreed(check(true, 'weaker').check), false);
+  assert.equal(judgeDisagreed(check(false, 'different', { rereviewedFrom: 'b' }).check), false);
 });

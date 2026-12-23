@@ -511,7 +511,7 @@ service neither checkpoints nor accepts a proof of it); the next check drafts af
 
 An approval without the fidelity review and the back-translation is never reused. A published pass approved before
 go-v2.43 is offered again ("Fidelity review needed") as a re-review (an unpublished one is published first, since a
-re-reviewed check has no local approval to publish from). #179: so is a published pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a session the provider stopped before the judge submitted its verdict is never taken as one (a verdict `submit` accepted before the stop stands: see the provider safety stop below). So is a published pass the statement review approved
+re-reviewed check has no local approval to publish from). #179: so is a pass the statement review approved whose label is disputed only because the blind judge, or the translation it reads, gave no verdict ("Judge unavailable: re-review offered"); such a label reads "judge unavailable" (the run that saw the stop adds "(provider refusal)" to its stage line, its fidelity line before the proof and an incomplete check's cause; a record carries no cause until go-v2.66), never "fidelity disputed", and a session the provider stopped before the judge submitted its verdict is never taken as one (a verdict `submit` accepted before the stop stands: see the provider safety stop below). So is a pass the statement review approved
 whose label is disputed because its judge disagreed (or `different` when that judge's verdict alone made it so, as for
 a scoped review approved with `weaker`), when that judge ran before it was told the claim's direction ("Judged without
 the claim’s direction: re-review offered"). The check records no client version, so the client reads the judge's
@@ -519,7 +519,9 @@ published phase file: it must name that judge's execution and hold `judgeInstruc
 `refutationInstruction` (a refutation target's judge was told the direction). A missing or unreadable file gives no
 offer and holds up nothing else. Only a person can tell a disproof from a proof, so the offer asks and says which claims
 it concerns: it is never taken under `--yes` or unattended, nor for a hinted, supplied or another participant's check.
-A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
+Either of those last two is offered of a pass never published too, but then only where a person is asked, and the
+question says that publishing needs a full check first after a re-review; under `--yes` or unattended such a pass is
+never re-reviewed. A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
 dispute gets one fresh review rather than repeated ones. The re-review: the check starts with no estimate and no re-draft, reads the earlier
 check's review input (type representation, cited sources, informal proof) and files back from the service, and
 reviews the same frozen statement with `rereviewedFrom`, then back-translates it. The archived review input must

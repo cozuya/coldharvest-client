@@ -87,6 +87,7 @@ import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
 import {
   attemptsForTarget,
   targetSelectorLine,
+  checkPublished,
   judgeDisagreed,
   needsFidelityRereview,
   needsJudgeRereview,
@@ -288,6 +289,8 @@ type Options = {
     Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
     Partial<Pick<LocalUi, 'card' | 'outro' | 'request'>>;
   service: Pick<LaunchService, 'call' | 'getContent' | 'putVerificationChunk'>;
+  /** The service's origin, which also serves a public run's files. */
+  origin?: string;
   receipt: string;
   index: Pick<NoveltyIndex, 'file' | 'readForVerification' | 'refresh' | 'upsert'> &
     Partial<Pick<NoveltyIndex, 'read'>>;
@@ -386,7 +389,7 @@ function typedOptions(selection: Selection, { providersNamed }: Pick<Options, 'p
   );
 }
 
-function candidateDetail({ attempt, lastCheck, directionRereview, again }: Candidate) {
+function candidateDetail({ attempt, lastCheck, judgeRereview, directionRereview, again }: Candidate) {
   const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
   return (
     outcomeWords(supported.outcome, !!attempt.problem.refutation) +
@@ -397,7 +400,7 @@ function candidateDetail({ attempt, lastCheck, directionRereview, again }: Candi
         ? ' · Recheck needed for publication'
         : lastCheck && needsFidelityRereview(lastCheck, attempt.published)
           ? ' · Fidelity review needed'
-          : lastCheck && needsJudgeRereview(lastCheck, attempt.published)
+          : lastCheck && judgeRereview
             ? (disputedByUnavailable(lastCheck) === 'translation'
                 ? ' · Back-translation unavailable'
                 : ' · Judge unavailable') + ': re-review offered'
@@ -421,10 +424,9 @@ function candidateLabel({ attempt }: Candidate, maxLength = 120) {
  */
 async function directionDisputes(
   check: NonNullable<NoveltyIndexEntry['verified']>[number] | undefined,
-  published: NoveltyIndexEntry['published'],
   { service, receipt, signal }: Pick<Options, 'service' | 'receipt' | 'signal'>
 ): Promise<ReadonlySet<string>> {
-  return check && judgeDisagreed(check, published) && (await judgedWithoutDirection(service, receipt, check, signal))
+  return check && judgeDisagreed(check) && (await judgedWithoutDirection(service, receipt, check, signal))
     ? new Set([check.id])
     : noDirectionDisputes;
 }
@@ -434,22 +436,19 @@ async function attemptsDirectionDisputes(entries: readonly NoveltyIndexEntry[], 
   const found = await Promise.all(
     entries.map((entry) => {
       const check = entry.verified?.at(-1);
-      return directionDisputes(
-        check?.resultRevisionId === entry.eligibleResultId ? check : undefined,
-        entry.published,
-        options
-      );
+      return directionDisputes(check?.resultRevisionId === entry.eligibleResultId ? check : undefined, options);
     })
   );
   return new Set(found.flatMap((ids) => [...ids]));
 }
 
 /**
- * Whether a pass whose judge ran without the claim's direction can be offered its re-review: only when a person
- * chooses it (never under `--yes` or unattended, since only they can tell a disproof from a proof), and never for a
- * hinted, supplied or another participant's check, which is never a re-review. (Nor is a redo: `prepareStatement`.)
+ * Whether a person is asked before a re-review starts, and so can be offered one that only they can decide on: of a pass
+ * whose judge ran without the claim's direction (only they can tell a disproof from a proof), or of one never published
+ * (a re-reviewed check cannot be). Never under `--yes` or unattended, nor for a hinted, supplied or another participant's
+ * check, which is never a re-review. (Nor is a redo: `prepareStatement`.)
  */
-function directionOfferable(selection: Selection, options: Options) {
+function rereviewAsked(selection: Selection, options: Options) {
   return (
     !selection.yes &&
     !selection.unattended &&
@@ -464,13 +463,13 @@ async function candidatesForVerification(
   entries: Awaited<ReturnType<NoveltyIndex['readForVerification']>>,
   selector: string | null,
   options: Options,
-  directionOffer: boolean,
+  asks: boolean,
   /** `--again`: the named attempt's latest check is redone though it passed. */
   again = false
 ): Promise<Candidate[]> {
   const disputes = async (from: readonly NoveltyIndexEntry[]) =>
-    directionOffer ? await attemptsDirectionDisputes(from, options) : noDirectionDisputes;
-  if (!selector) return verificationCandidates(entries, undefined, await disputes(entries));
+    asks ? await attemptsDirectionDisputes(from, options) : noDirectionDisputes;
+  if (!selector) return verificationCandidates(entries, undefined, await disputes(entries), asks);
   const byId = entries.filter((entry) => entry.attemptId === selector);
   const selected = byId.length ? byId : attemptsForTarget(entries, selector).entries;
   // A redo is a new check, never a re-review: it inherits no proof, so it may also follow a pass that inherited its own.
@@ -490,7 +489,7 @@ async function candidatesForVerification(
   return (
     await Promise.all(
       selected.map(async (entry) => {
-        const current = verificationCandidates([entry], undefined, withoutDirection);
+        const current = verificationCandidates([entry], undefined, withoutDirection, asks);
         const check = entry.verified?.at(-1);
         if (
           current.length ||
@@ -498,7 +497,10 @@ async function candidatesForVerification(
           !check.manifest ||
           check.resultRevisionId !== entry.eligibleResultId ||
           // VF: a re-reviewed pass keeps its inherited proof; it has no local approval and is never offered a paid recheck.
-          check.inheritedProof
+          check.inheritedProof ||
+          // #192 W8b: nor is a supplied proof's pass, from any machine: a model would write a new proof in its place. The
+          // line that names it as checked says how to check its own files again.
+          check.statement?.origin.kind === 'supplied'
         )
           return current;
         // An explicit recheck can replace a pass whose old manifest or local files lack publication evidence.
@@ -517,23 +519,67 @@ async function candidatesForVerification(
           // publishable lineage. Offer the same explicit recheck; nothing is deleted.
           !(await publicationLineageAvailable(options.root, check, manifest, options))
         )
-          return verificationCandidates([entry], check.id, withoutDirection);
+          return verificationCandidates([entry], check.id, withoutDirection, asks);
         return current;
       })
     )
   ).flat();
 }
 
+type AgainOptions = Pick<Options, 'commandName' | 'service' | 'origin' | 'receipt' | 'signal' | 'providersNamed'>;
+
+/**
+ * How to check a supplied proof again: its two files, by the links its public run serves them at, and the command that
+ * names them. `--again` alone would have a model write a new proof. Null when the run or the files cannot be read.
+ */
+async function suppliedAgain(
+  { statement, manifest, resultRevisionId }: NonNullable<NoveltyIndexEntry['verified']>[number],
+  { service, origin, receipt, signal, commandName, providersNamed }: AgainOptions
+) {
+  if (statement?.origin.kind !== 'supplied' || !manifest || !origin) return null;
+  try {
+    const { target } = await service.call('findVerificationTarget', {}, undefined, receipt, signal, {
+      result: resultRevisionId,
+    });
+    if (!target.own || target.resultRevisionId !== resultRevisionId) return null;
+    const { files } = await readArtifactJson(service, receipt, manifest, verifyManifestSchema, signal);
+    const names = [statement.relativePath, 'Verification.lean'];
+    const ids = names.map((name) => files.find(({ relativePath }) => relativePath === name)?.artifact.id);
+    if (ids.some((id) => id === undefined)) return null;
+    const api = new URL('/api/research/v1/runs/' + target.runNumber + '/files/', origin).href;
+    return [
+      'Its proof was supplied, not written by a model. To check the same proof again, download its two files:',
+      ...names.map((name, i) => '  curl -fsSo ' + shellWord(name) + ' ' + api + ids[i]),
+      'Then, in the same folder, run:',
+      '  ' +
+        commandName +
+        ' verify ' +
+        target.runNumber +
+        ' --again' +
+        names.map((name) => ' --proof ' + shellWord(name)).join('') +
+        ' --declaration ' +
+        shellWord(statement.origin.declaration) +
+        // Of what was typed, only the providers go with a supplied proof: it has no formalizer.
+        (providersNamed ?? []).map((provider) => ' --provider ' + provider).join(''),
+      'It builds Lean on this computer and has the statement reviewed afresh. No model writes a new proof.',
+    ].join('\n');
+  } catch (error) {
+    if (error instanceof LaunchServiceError) return null;
+    throw error;
+  }
+}
+
 /**
  * A named result whose current check passed is not offered again: say so, with its label and the next command, instead
  * of "Nothing to verify" (CH-55532). Null when the selector names no single such result. The attempt is named as the
- * delivery card names it, and publish is suggested only where the card would suggest it.
+ * delivery card names it, and publish is suggested only where the card would suggest it. `again`: how to check a supplied
+ * proof again, shown as it is typed.
  */
-async function alreadyCheckedLine(
+async function alreadyChecked(
   selection: Selection,
   entries: readonly NoveltyIndexEntry[],
   named: ReadonlySet<string> | undefined,
-  options: Pick<Options, 'commandName' | 'root' | 'providersNamed'>
+  options: AgainOptions & Pick<Options, 'root'>
 ) {
   const { selector } = selection;
   if (!selector) return null;
@@ -566,7 +612,8 @@ async function alreadyCheckedLine(
   // a retry that reuses an earlier approval, which a redo does not continue).
   const saved = (await pendingVerification(options.root)).get(entry.attemptId)?.start;
   const waiting = saved?.resultRevisionId === entry.eligibleResultId && !inheritsEarlier(saved);
-  return (
+  const again = waiting || selection.proof ? null : await suppliedAgain(check, options);
+  const line =
     subject +
     ' is already Lean-checked (' +
     ['passed' + (check.checkedAt ? ' ' + check.checkedAt.slice(0, 10) : ''), ...(label ? [label] : [])].join(', ') +
@@ -578,8 +625,10 @@ async function alreadyCheckedLine(
       ? ' A new check of it was started and has not finished. To continue it, run ' +
         redo +
         (typed ? '. To set it aside for one with the options given, run ' + redo + typed : '')
-      : ' To run a full new check anyway, run ' + redo + typed)
-  );
+      : again
+        ? ''
+        : ' To run a full new check anyway, run ' + redo + typed);
+  return { line, again };
 }
 
 /** #179: `--again` on a CH number two or more own attempts are on: the command for each one whose check passed. */
@@ -663,10 +712,9 @@ async function chooseCandidate(
     ({ attempt }) => !selector || selector === attempt.attemptId || !!named?.has(attempt.attemptId)
   );
   if (matches.length === 0 && !offered.length) {
-    await ui.line(
-      (await alreadyCheckedLine(selection, entries, named, options)) ??
-        nothingToVerifyLine(selection, entries, named, options)
-    );
+    const checked = await alreadyChecked(selection, entries, named, options);
+    await ui.line(checked?.line ?? nothingToVerifyLine(selection, entries, named, options));
+    if (checked?.again) await ui.exact(checked.again);
     return { code: EXIT.ok };
   }
   // With --yes the account's one attempt named is checked, as before; another participant's is named by its run.
@@ -2129,13 +2177,10 @@ async function prepareStatement(
   // #179: `--again` redoes a pass, which is then never re-reviewed; after any other check verify goes on as without it.
   const redo = !!selection.again && last?.status === 'passed' && last.resultRevisionId === chosen.resultRevisionId;
   // The disproof-judge fix: a pass whose judge disagreed before it was told the claim's direction.
+  const asked = rereviewAsked(selection, options);
   const withoutDirection =
-    !retained &&
-    !supplied &&
-    !redo &&
-    directionOfferable(selection, options) &&
-    rereviewBase?.resultRevisionId === chosen.resultRevisionId
-      ? await directionDisputes(rereviewBase, latest.published, options)
+    !retained && !supplied && !redo && asked && rereviewBase?.resultRevisionId === chosen.resultRevisionId
+      ? await directionDisputes(rereviewBase, options)
       : noDirectionDisputes;
   // go-v2.66: nor a hinted one: a re-review's proof stands unchanged, so the hint would be published unread.
   let rereviewCandidate =
@@ -2147,12 +2192,12 @@ async function prepareStatement(
     !options.verificationStatementSpike &&
     rereviewBase &&
     rereviewBase.resultRevisionId === chosen.resultRevisionId &&
-    statementRereviewable(rereviewBase, latest.published, withoutDirection)
+    statementRereviewable(rereviewBase, latest.published, withoutDirection, asked)
       ? rereviewBase.id
       : undefined;
   if (rereviewCandidate && rereviewBase && !selection.yes) {
     // #179 (CH-5741): a pass whose judge gave no verdict is labelled disputed for that alone; a fresh review keeps it.
-    const unavailable = needsJudgeRereview(rereviewBase, latest.published) ? disputedByUnavailable(rereviewBase) : null;
+    const unavailable = needsJudgeRereview(rereviewBase) ? disputedByUnavailable(rereviewBase) : null;
     const direction = withoutDirection.has(rereviewBase.id);
     const choice = await ui.choose(
       'Check ' +
@@ -2163,7 +2208,10 @@ async function prepareStatement(
             ' gave no verdict, so its statement match is unconfirmed. Review the same statement afresh?'
           : direction
             ? ' passed Lean, but its independent judge disputed it before judges were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that judge compared it with the assertion it refutes. Review the same statement afresh?'
-            : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?'),
+            : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?') +
+        (checkPublished(rereviewBase, latest.published)
+          ? ''
+          : ' This pass was never published, and publishing needs a full check first after a re-review.'),
       [
         {
           value: 'rereview',
@@ -2378,7 +2426,7 @@ async function prepareStatement(
         // `--again` redoes the attempt chosen, whatever its number is now.
         selection.again ? attemptId : selection.selector,
         options,
-        directionOfferable(selection, options),
+        rereviewAsked(selection, options),
         selection.again
       );
   if (!current || current.resultRevisionId !== request.resultRevisionId) {
@@ -2720,7 +2768,8 @@ async function prepareStatement(
     if (decided?.use !== false) {
       if (
         !prior ||
-        !statementRereviewable(prior, latest.published, await directionDisputes(prior, latest.published, options))
+        // Agreed to when it was started.
+        !statementRereviewable(prior, latest.published, await directionDisputes(prior, options), true)
       )
         throw new VerificationDraftError(
           'The earlier passing check is unavailable. Sync the attempt before continuing.'
@@ -4564,10 +4613,9 @@ async function findOthersResult(
       );
       // #156: a bare number is a run number; the participant's own attempt on that catalog number is `CH-N`.
       const targeted = run ? attemptsForTarget(entries, 'CH-' + selector).entries : [];
-      const withoutDirection = directionOfferable(selection, options)
-        ? await attemptsDirectionDisputes(targeted, options)
-        : noDirectionDisputes;
-      if (run && verificationCandidates(targeted, undefined, withoutDirection).length)
+      const asks = rereviewAsked(selection, options);
+      const withoutDirection = asks ? await attemptsDirectionDisputes(targeted, options) : noDirectionDisputes;
+      if (run && verificationCandidates(targeted, undefined, withoutDirection, asks).length)
         await ui.line('To verify your attempt on CH-' + selector + ', run ' + commandName + ' verify CH-' + selector);
       return EXIT.usage;
     }
@@ -4878,7 +4926,7 @@ export async function runVerificationCommand(selection: Selection, options: Opti
     entries,
     selection.selector,
     options,
-    directionOfferable(selection, options),
+    rereviewAsked(selection, options),
     selection.again
   );
   let deliveryKey: string | undefined;
@@ -5163,7 +5211,9 @@ async function runChosen(
       // A saved redo is continued with `--again` too; a saved re-review or retry only without it, and only while the
       // attempt's latest check still leaves something to verify.
       const saved = command + (inheritsEarlier(retained.start) ? '' : againOption(selection));
-      const continues = replacing !== 'again' || verificationCandidates([attempt]).length > 0;
+      const continues =
+        replacing !== 'again' ||
+        verificationCandidates([attempt], undefined, noDirectionDisputes, rereviewAsked(selection, options)).length > 0;
       const named = (options.providersNamed ?? []).map((provider) => ' --provider ' + provider).join('');
       if (
         options.retainedOnly ||

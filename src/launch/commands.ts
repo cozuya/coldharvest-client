@@ -3470,6 +3470,7 @@ async function launchAttempt(
               }),
           };
           return await runVerificationCommand(verifySelection, {
+            origin: context.profile.backendOrigin,
             installedHarnesses: (providers, probeSignal) =>
               installedHarnesses(
                 providers.filter(
