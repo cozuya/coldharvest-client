@@ -48,9 +48,14 @@ export type RefusedStep = z.infer<typeof refusedStepSchema>;
 export const refusalContinues = ({ route, spendMicrousd }: RefusedStep['receipt']) =>
   spendMicrousd !== null || route.mode === 'subscription';
 
-/** What the declined calls spent beside the check's own receipts. An amount the provider never reported counts as 0. */
+/**
+ * What each declined call spent beside the check's own receipts, one by one: the next call's room is the largest single
+ * one. An amount the provider never reported counts as 0.
+ */
+export const refusedSpends = (steps: readonly RefusedStep[]) =>
+  steps.flatMap((step) => (step.continuedBy === null ? [] : [step.receipt.spendMicrousd ?? 0]));
 export const refusedSpend = (steps: readonly RefusedStep[]) =>
-  steps.reduce((sum, step) => sum + (step.continuedBy === null ? 0 : (step.receipt.spendMicrousd ?? 0)), 0);
+  refusedSpends(steps).reduce((sum, amount) => sum + amount, 0);
 
 /** An earlier check's declined calls, for one that borrows its receipts: their private details were sent with it. */
 export const borrowedRefusals = (steps: readonly RefusedStep[]): RefusedStep[] =>

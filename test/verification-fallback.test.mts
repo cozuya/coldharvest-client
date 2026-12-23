@@ -33,6 +33,7 @@ import {
   recordedFinish,
   refusalDetails,
   refusedSpend,
+  refusedSpends,
   type RefusedStep,
   withoutRefusals,
   withSpendMinimum,
@@ -368,6 +369,7 @@ async function step(
     repair,
     remaining = 10_000_000,
     editions,
+    checked = false,
   }: {
     mode?: Mode;
     fallback?: boolean;
@@ -375,6 +377,8 @@ async function step(
     codex?: boolean;
     /** The check's own directory, when the step is part of one. */
     within?: string;
+    /** The statement is checked by Lean before it is submitted, as in a real check. */
+    checked?: boolean;
     /** What the check's stop leaves the step. */
     remaining?: number;
     editions?: () => Promise<{ linkedUrl: string; edition: string; url: string }[]>;
@@ -423,11 +427,13 @@ async function step(
       recoverOnly,
       ...(declines && { fallback: declines }),
       ...(editions && { archivedCitationEditions: editions }),
-      ...(repair && {
+      ...((repair || checked) && {
         statementCheck: {
           sources: [],
           toolchain: { directory, bin: directory, packages: directory, evidence: toolchainEvidence },
         },
+      }),
+      ...(repair && {
         beforeDispatch: (prepared: string) =>
           fs.writeFile(
             path.join(prepared, 'statement-display-repair.json'),
@@ -700,6 +706,15 @@ test('#193: a declined step goes on only within an API key’s stop; a subscript
     assert.equal(f.lines.includes(line), !goesOn);
     assert.equal(result.refused[0]!.continuedBy === null, !goesOn);
   }
+  // An earlier failed call's cost counts as the declined one's does.
+  const failed = await step(
+    t,
+    'review',
+    [{ failure: 'rate_limited', spend: 6_000_000 }, { refused: 'before', spend: 1_000_000 }, {}],
+    { mode: 'api_key', remaining: 12_000_000 }
+  );
+  assert.equal((await failed.again()).failure, 'refusal');
+  assert.deepEqual(failed.models, [opus, opus]);
   const owned = await step(t, 'review', script(), { remaining: 6_000_000 });
   assert.equal((await owned.again()).failure, null);
   assert.deepEqual(owned.models, [opus, fable]);
@@ -707,7 +722,8 @@ test('#193: a declined step goes on only within an API key’s stop; a subscript
 
 test('#193: the fallback reads the citation editions the declined draft was given', async (t) => {
   let looked = 0;
-  const f = await step(t, 'statement', [{ refused: 'before' }, {}], {
+  const stop = new AbortController();
+  const f = await step(t, 'statement', [{ refused: 'before', then: () => stop.abort() }, {}], {
     editions: async () => [
       {
         linkedUrl: 'https://arxiv.org/abs/2611.00001',
@@ -716,12 +732,34 @@ test('#193: the fallback reads the citation editions the declined draft was give
       },
     ],
   });
+  // Also when the check was interrupted between the two.
+  await assert.rejects(f.again(stop.signal), { name: 'AbortError' });
+  assert.deepEqual(f.models, [opus]);
   await f.again();
   assert.deepEqual(f.models, [opus, fable]);
+  assert.equal(looked, 1);
   assert.deepEqual(
     f.requests.map((request) => proofInput(request).archivedCitationEditions[0].edition),
     ['v1', 'v1']
   );
+});
+
+test('#193: a declined statement draft leaves its phase file though its usage was never reported', async (t) => {
+  const f = await step(t, 'statement', [{ refused: 'partway', spend: null }, {}], { checked: true });
+  const result = await f.again();
+  assert.deepEqual(f.models, [opus, fable]);
+  const names = await files(f.directory);
+  for (const { executionId } of [result.refused[0]!.receipt, result.receipt])
+    assert.equal(names.filter((name) => name.startsWith('phase-' + executionId)).length, 1, names.join(' '));
+});
+
+test('#193: each declined call is one amount, so the next call’s room is the largest of them, not their sum', () => {
+  const call = (spendMicrousd: number | null, continuedBy: string | null = fixtureId(50)) =>
+    ({ continuedBy, receipt: { spendMicrousd } }) as RefusedStep;
+  // The one that is its step's own receipt is counted there.
+  const steps = [call(3_000_000), call(4_000_000), call(null), call(5_000_000, null)];
+  assert.deepEqual(refusedSpends(steps), [3_000_000, 4_000_000, 0]);
+  assert.equal(refusedSpend(steps), 7_000_000);
 });
 
 test('go-v2.74: a lane’s fallback is the same lane with only its model replaced, and names none itself', () => {

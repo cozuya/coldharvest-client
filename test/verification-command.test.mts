@@ -2917,7 +2917,9 @@ function declines(
   f: Awaited<ReturnType<typeof fixture>>,
   modelId: string,
   roles: string[],
-  then: () => void = () => {}
+  then: () => void = () => {},
+  /** The fallback's own call is refused before it runs. */
+  unsent = false
 ) {
   const create = f.options.executor;
   for (const lane of Object.values(f.lanes))
@@ -2929,6 +2931,8 @@ function declines(
       async dispatchLaunch(prepared, ...rest) {
         const result = await native.dispatchLaunch(prepared, ...rest);
         const { launch, model } = prepared.request.task;
+        if (unsent && model.modelId === 'claude-fable-5-2')
+          return { ...result, state: 'rejected_before_execution', failure: 'unsupported_capability', research: null };
         if (model.modelId !== modelId || !roles.includes(launch.outputRole)) return result;
         then();
         return {
@@ -3108,6 +3112,26 @@ test('#193: a check interrupted after Opus 5.6 declined its estimate goes on wit
   // Continued once more, it keeps the fallback's estimate.
   assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
   assert.equal(models().length, 2, f.shown.join('\n'));
+});
+
+test('#193: a check whose fallback was never sent still records the call Opus 5.6 declined', async (t) => {
+  const f = await legacyFixture(t, { formalizer: 'anthropic' });
+  for (const phase of ['estimate', 'statement', 'proof'] as const)
+    f.lanes[phase].profile.model.modelId = 'claude-opus-5-6';
+  f.state.estimateSpend = 100;
+  declines(f, 'claude-opus-5-6', ['verify_estimate'], undefined, true);
+  await f.run('CH-40');
+  assert.deepEqual(
+    f.requests.map(({ task }) => task.model.modelId),
+    ['claude-opus-5-6', 'claude-fable-5-2'],
+    f.shown.join('\n')
+  );
+  const [declined, unsent] = f.requests.map(({ executionId }) => executionId);
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  assert.deepEqual([finish.status, finish.spendMicrousd], ['incomplete', 100]);
+  assert.deepEqual([finish.estimate.executionId, finish.estimate.refusedBy.executionId], [unsent, declined]);
+  assert.deepEqual(finish.refusalDetails, [{ executionId: declined, providerRequestIds: ['req_synthetic'] }]);
+  assert.ok((await publishedPaths(f)).includes('evidence/phase-' + declined + '.json'));
 });
 
 /**

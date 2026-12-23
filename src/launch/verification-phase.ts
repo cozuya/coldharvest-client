@@ -349,6 +349,9 @@ export function savedVerificationInput(user: string) {
           typeRepresentation: z.string().optional(),
           typeRepresentationFormat: z.string().optional(),
           informalProof: z.array(z.unknown()).optional(),
+          archivedCitationEditions: z
+            .array(z.object({ linkedUrl: z.string(), edition: z.string(), url: z.string() }))
+            .optional(),
           resultFiles: z.unknown().optional(),
         })
         .parse(JSON.parse(match[1]!));
@@ -676,6 +679,13 @@ export function refusedStep(
   return { phase, refusal: refusal ?? { category: null, beforeOutput: false }, receipt, continuedBy };
 }
 
+/** The citation editions the first call of `phase` was given, from its saved request. */
+async function givenCitationEditions(options: PhaseOptions, phase: VerificationPhaseInput['phase']) {
+  const { directory } = await locateVerificationPhase(options.directory, phase, options.evidenceDirectory);
+  const saved = await readPhaseDispatch(directory, phase, true);
+  return saved && savedVerificationInput(saved.request.user).archivedCitationEditions;
+}
+
 /**
  * One step of a check. #193: with a `fallback` lane, a step its first model declines is done again there, from the same
  * input, and `refused` keeps the declined call; a fallback that is declined too ends the step as a refusal always has.
@@ -687,15 +697,7 @@ export async function runVerificationPhase(
   extra: Readonly<Record<string, unknown>>,
   options: PhaseOptions & { fallback?: VerificationPhaseLane | undefined }
 ) {
-  const { fallback, archivedCitationEditions, ...rest } = options;
-  // Looked up once for the step, so a call that repeats it is given the same editions.
-  let editions: ReturnType<NonNullable<typeof archivedCitationEditions>> | undefined;
-  const own: PhaseOptions = {
-    ...rest,
-    ...(archivedCitationEditions && {
-      archivedCitationEditions: () => (editions ??= archivedCitationEditions()),
-    }),
-  };
+  const { fallback, ...own } = options;
   if (!fallback) return { ...(await runRetriedPhase(input, lane, extra, own)), refused: [] as RefusedStep[] };
   const { phase } = input;
   const first = await runRetriedPhase(input, lane, extra, { ...own, refusal: 'continues' });
@@ -704,13 +706,13 @@ export async function runVerificationPhase(
   const evidenceDirectory = own.evidenceDirectory ?? own.directory;
   const begun = (await exists(directory)) && (await translationStarted(directory, phase, evidenceDirectory));
   const spent = first.receipt.spendMicrousd ?? 0;
-  const left = own.remainingMicrousd - spent - (first.earlier?.receipt.spendMicrousd ?? 0);
+  const earlier = first.earlier?.receipt.spendMicrousd ?? 0;
+  const left = own.remainingMicrousd - spent - earlier;
+  const reserveFloorMicrousd = Math.max(spent, earlier, own.reserveFloorMicrousd ?? 0);
   // An API key's stop is real money, so a fallback starts there only with the room a retry needs. (A subscription's step
   // was admitted before its first call, and the fallback finishes it.)
   const room =
-    begun ||
-    lane.profile.model.mode !== 'api_key' ||
-    left >= Math.max(spent, routeReserveMicrousd, own.reserveFloorMicrousd ?? 0);
+    begun || lane.profile.model.mode !== 'api_key' || left >= Math.max(reserveFloorMicrousd, routeReserveMicrousd);
   // A recovery only reconciles a fallback that may have run; it never starts one.
   const continues = refusalContinues(first.receipt);
   if (!continues || !room || (own.recoverOnly && !begun)) {
@@ -724,6 +726,8 @@ export async function runVerificationPhase(
   // The step was admitted under the cap before its first call, and this finishes that step: the next one's admission
   // counts what the declined call spent.
   const { beforeDispatch, apiRetryRoom } = own;
+  // The citation editions the declined call was given: another lookup could find others.
+  const given = own.archivedCitationEditions && (await givenCitationEditions(own, phase));
   const second = await runRetriedPhase(
     input,
     fallback,
@@ -734,6 +738,8 @@ export async function runVerificationPhase(
       directory,
       evidenceDirectory,
       remainingMicrousd: Math.max(0, left),
+      reserveFloorMicrousd,
+      ...(given && { archivedCitationEditions: async () => given }),
       ...(beforeDispatch && {
         beforeDispatch: (prepared: string, previousSpend = 0) =>
           beforeDispatch(prepared, Math.max(previousSpend, spent)),
@@ -1410,7 +1416,8 @@ async function runVerificationPhaseOnce(
     directory &&
     !unsent &&
     returned?.state !== 'rejected_before_execution' &&
-    (!statementCheck || receipt.spendMicrousd !== null)
+    // A draft whose spend is unknown may still be reconciled, and its output with it; a declined one is over.
+    (!statementCheck || receipt.spendMicrousd !== null || (safetyStop && !!options.refusal))
   ) {
     // These are the model-facing research messages before native runtime controls are added.
     // Never read prepared adapter state, credentials, or the wire transcript into public evidence.

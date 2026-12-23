@@ -208,6 +208,7 @@ import {
   borrowedRefusals,
   fallbackLane,
   refusedSpend,
+  refusedSpends,
   type RefusedStep,
   withoutRefusals,
 } from './verification-fallback.ts';
@@ -1248,11 +1249,7 @@ async function backTranslate(
     );
     const reserve = Math.max(routeReserveMicrousd, judgeFloor);
     if (left < reserve && judgeRoom) {
-      const raised = await judgeRoom([
-        ...(translated.earlier ? [failedFirst] : []),
-        ...(declined ? [declined] : []),
-        paid,
-      ]);
+      const raised = await judgeRoom([...(translated.earlier ? [failedFirst] : []), ...refusedSpends(refused), paid]);
       if (raised !== null) left = raised;
     }
     if (left < reserve) {
@@ -2909,7 +2906,7 @@ async function prepareStatement(
     if (reviewApproved) {
       const paid = [
         ...retried.map(({ receipt }) => receipt.spendMicrousd),
-        refusedSpend(refusedSteps),
+        ...refusedSpends(refusedSteps),
         review.spendMicrousd,
       ];
       const room = await phaseRoom(directory, 'backtranslate', paid, cap, selection, options, true, rereviewBasis);
@@ -3123,7 +3120,8 @@ async function prepareStatement(
       return EXIT.setup;
     }
     if (spendMicrousd === null) return null;
-    if (!pauseForCap && !files.length && spendMicrousd === 0) {
+    // #193: a declined call was made, so there is something to record even when its fallback was never sent.
+    if (!pauseForCap && !files.length && spendMicrousd === 0 && !refusedSteps.length) {
       const receipts = [partial.estimate, partial.statementExecution, partial.review];
       const research = await Promise.all(
         receipts.map((receipt) => receipt && readVerificationPhaseResearch(directory, receipt))
@@ -3409,7 +3407,7 @@ async function prepareStatement(
     return EXIT.ok;
   }
   if (retained) await clearVerificationCapPause(directory);
-  const spent: (number | null)[] = forecast ? [refusedSpend(refusedSteps), forecast.spendMicrousd] : [];
+  const spent: (number | null)[] = forecast ? [...refusedSpends(refusedSteps), forecast.spendMicrousd] : [];
   // #192 W8b: a supplied proof has no statement phase; its review is admitted below.
   const statementRoom = supplied
     ? { cap: capMicrousd, remaining: capMicrousd }
@@ -3499,7 +3497,7 @@ async function prepareStatement(
       spent.push(drafted.earlier.receipt.spendMicrousd);
     }
     refusedSteps.push(...drafted.refused);
-    spent.push(refusedSpend(drafted.refused));
+    spent.push(...refusedSpends(drafted.refused));
     statementExecution = drafted.receipt;
     displayRepair = drafted.statementDisplayRepair;
     spent.push(drafted.receipt.spendMicrousd);
@@ -4226,7 +4224,7 @@ async function prepareStatement(
     (!restatementIssue || (await translationStarted(reviewAttempt.directory, 'backtranslate', directory)))
   ) {
     const paid = [
-      refusedSpend(refusedSteps),
+      ...refusedSpends(refusedSteps),
       ...[...retryReceipts(), checkpoint.estimate, statementExecution, review].flatMap((receipt) =>
         receipt ? [receipt.spendMicrousd] : []
       ),
@@ -4347,7 +4345,7 @@ async function prepareStatement(
   let declinedDifferent = false;
   if (different) {
     const billed = [
-      refusedSpend(refusedSteps),
+      ...refusedSpends(refusedSteps),
       ...[
         ...retryReceipts(),
         checkpoint.estimate,
