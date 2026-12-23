@@ -112,6 +112,9 @@ export function sentPapers(lookupInput: LookupInput, rows: readonly unknown[]): 
   }
   return lookupInput;
 }
+/** 0.1.31: said before any provider work by a check whose sign-in is too old to record the papers it would read. */
+export const papersNeedSignInLine = (count: number, commandName: string) =>
+  `${count === 1 ? '1 open paper' : `${count} open papers`} won't be read: this sign-in was made by an earlier version of ${commandName}. Run ${commandName} login, then run this check again to read ${count === 1 ? 'it' : 'them'}.`;
 type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
 type Route = { provider: string; mode: string };
 type Options = {
@@ -119,7 +122,8 @@ type Options = {
   lookupReader?: LookupReader;
   /**
    * HB32 (go-v2.76): set where the check reads open PDFs, for a session whose start freezes each paper's public record
-   * into the lookup input (the sandboxed reader unless a test supplies one).
+   * into the lookup input (the sandboxed reader unless a test supplies one). Absent for a sign-in made before go-v2.76,
+   * which a check with papers to read then says.
    */
   papers?: { readonly extractor?: PdfExtractor };
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
@@ -957,7 +961,9 @@ async function runCheck(
     );
     // The owner's PDF batch: the open PDFs of what an earlier check could not read, then of the material leads. Their
     // texts stay in this checker's private state; only their records may be published.
-    const candidates = options.papers ? paperCandidates(earlierUnread, lookupContext.screeningLeads) : [];
+    const open = paperCandidates(earlierUnread, lookupContext.screeningLeads);
+    if (!options.papers && open.length) await ui.line(papersNeedSignInLine(open.length, options.commandName));
+    const candidates = options.papers ? open : [];
     const records = candidates.length
       ? (
           await runStage(ui, 'Reading open papers…', () =>

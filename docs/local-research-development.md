@@ -1381,7 +1381,9 @@ its record, in the row's words: `download_failed` (a refused or failed fetch, or
 410), `no_text` (a scan with no text layer, or given pages that hold none), `extract_failed` (an extraction that
 failed, or a text that could not be kept here) and `time_limit` (the reading's 90 seconds ran out, during a download or
 an extraction). An unreadable PDF and an encrypted one are not told
-apart, so `encrypted` is not sent.
+apart, so `encrypted` is not sent. A sign-in made before go-v2.76 cannot send these records, so its check reads no
+paper: when it has addresses to try, it says how many before any provider starts, with `ch login` as the way to have
+them read, and goes on without them.
 
 Another author's text is never published. A paper's public record, one row of the start's `lookupInput.papers` per
 address tried (at most six, three of them read), holds the address as named (`url`), the PDF's address as requested

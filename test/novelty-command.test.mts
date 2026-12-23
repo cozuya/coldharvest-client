@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fixtureId, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures';
+import { noveltyContextSchema } from '@coldharvest/contracts/go-v2';
+import { fixtureId, fixtureTime, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures';
 import { parseArguments } from '../src/args.ts';
 import { outputIssues } from '../src/launch/output.ts';
 import { noveltyDelivery } from '../src/launch/novelty-pending.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
 import {
   leanCheckedRevision,
+  papersNeedSignInLine,
   runNoveltyCommand,
   selectNoveltyAttempt,
   sentPapers,
 } from '../src/launch/novelty-command.ts';
+import { LookupUnavailable } from '../src/launch/novelty-http.ts';
 import type { NoveltyIndexEntry } from '../src/launch/novelty-index.ts';
 import { PromptCancelled } from '../src/ui/local.ts';
 import { verificationHintSelector } from '../src/launch/verification-selector.ts';
@@ -948,6 +952,139 @@ test('HB32: a paper row the contract refuses is not sent alone, and rows that do
   // No room at all: nothing is sent.
   const over = { lookups: [...lookups, row('x'.repeat(room + 1))], lean: [] };
   assert.deepEqual(sentPapers(over, [read]), over);
+});
+
+test('0.1.31: a check with open papers to read says so when its sign-in is too old to record them, and starts', async () => {
+  const blocked = 'https://papers.example.org/article/1.pdf';
+  const lead = 'https://papers.example.org/lead.pdf';
+  const run = async ({ papers, unread, leads }: { papers: boolean; unread: boolean; leads: boolean }) => {
+    const shown: string[] = [];
+    let sent: { papers?: unknown } | undefined;
+    const output = {
+      ...outputFixtures().novelty_check,
+      sources: [],
+      coverage: [{ url: blocked, kind: 'unavailable', material: true, detail: 'The paper could not be opened.' }],
+    };
+    const attempt = {
+      ...early,
+      noveltyCheck: unread
+        ? [
+            {
+              checkedAt: '2026-01-04T00:00:00Z',
+              input: { problem: early.problem },
+              providers: [{ delivery: { provider: 'openai', output } }],
+            },
+          ]
+        : [],
+    } as unknown as NoveltyIndexEntry;
+    const context = Buffer.from(
+      JSON.stringify(
+        noveltyContextSchema.parse({
+          attempt: {
+            attemptId: early.attemptId,
+            completedAt: fixtureTime,
+            problem: early.problem,
+            result: 'partial',
+            eligibleResultId: early.eligibleResultId,
+            solves: early.solves,
+          },
+          claim: {
+            resultRevisionId: early.eligibleResultId,
+            outcome: 'partial',
+            statement: 'A synthetic claim.',
+            scope: { coverage: 'partial', description: 'Synthetic.', assumptions: [] },
+          },
+          priorLean: [],
+          priorLeanLinks: [],
+          ...(leads && {
+            screeningLeads: [
+              {
+                source: { url: lead, role: 'prior_art', title: 'A lead', locator: null },
+                locator: null,
+                kind: 'material_lead',
+              },
+            ],
+          }),
+        })
+      )
+    );
+    const root = await mkdtemp(path.join(os.tmpdir(), 'ch-novelty-papers-'));
+    try {
+      await assert.rejects(
+        runNoveltyCommand({ selector: early.attemptId, yes: true }, {
+          commandName: 'ch',
+          signal,
+          root,
+          receipt: 'receipt',
+          localPaths: async () => new Map(),
+          routes: [{ provider: 'openai', mode: 'subscription' }],
+          ui: { ...silent, line: async (message: string) => void shown.push(message) },
+          index: { readNumbered: async () => [attempt] },
+          resultsPathAllowed: async () => true,
+          lookupReader: async () => {
+            throw new LookupUnavailable('timeout');
+          },
+          ...(papers && {
+            papers: {
+              extractor: {
+                name: 'fake',
+                missing: async () => null,
+                version: async () => '1',
+                extract: async () => assert.fail('no PDF is reached'),
+              },
+            },
+          }),
+          service: {
+            getContent: async ({ query }: { query: { offset: string; bytes: string } }) =>
+              context.subarray(Number(query.offset), Number(query.offset) + Number(query.bytes)),
+            call: async (operation: string, _params: unknown, body: { lookupInput: { papers?: unknown } }) => {
+              if (operation === 'readNoveltyContext')
+                return {
+                  context: {
+                    id: fixtureId(95),
+                    sha256: createHash('sha256').update(context).digest('hex'),
+                    byteLength: context.byteLength,
+                  },
+                };
+              if (operation === 'listNoveltyLanes')
+                return {
+                  lanes: [{ profile: { model: { provider: 'openai', mode: 'subscription', modelId: 'gpt-6-luna' } } }],
+                };
+              assert.equal(operation, 'startNoveltyCheck');
+              shown.push('started');
+              sent = body.lookupInput;
+              throw new LaunchServiceError('FORBIDDEN');
+            },
+          },
+        } as unknown as Parameters<typeof runNoveltyCommand>[1]),
+        (error: unknown) => error instanceof LaunchServiceError && error.code === 'FORBIDDEN'
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+    return { shown, sent };
+  };
+  const said = (shown: string[]) => shown.filter((line) => /won't be read/.test(line));
+  // Both an earlier check's unread source and a material lead count; the check then starts without papers.
+  const old = await run({ papers: false, unread: true, leads: true });
+  assert.deepEqual(said(old.shown), [
+    "2 open papers won't be read: this sign-in was made by an earlier version of ch. Run ch login, then run this check again to read them.",
+  ]);
+  assert.ok(old.shown.indexOf(said(old.shown)[0]!) < old.shown.indexOf('started'));
+  assert.equal(old.sent!.papers, undefined);
+  assert.deepEqual(said((await run({ papers: false, unread: true, leads: false })).shown), [
+    papersNeedSignInLine(1, 'ch'),
+  ]);
+  // A material lead alone counts too, as for another participant’s result.
+  assert.deepEqual(said((await run({ papers: false, unread: false, leads: true })).shown), [
+    papersNeedSignInLine(1, 'ch'),
+  ]);
+  assert.match(papersNeedSignInLine(1, 'ch'), /^1 open paper won't be read: .* to read it\.$/);
+  // Nothing to read, or a sign-in that records what it reads: nothing is said.
+  assert.deepEqual(said((await run({ papers: false, unread: false, leads: false })).shown), []);
+  const current = await run({ papers: true, unread: true, leads: false });
+  assert.deepEqual(said(current.shown), []);
+  assert.equal((current.sent!.papers as unknown[]).length, 1);
 });
 
 test('novelty CH-N reads a result of its own made on another machine by its ID, not the whole account', async () => {
