@@ -33,6 +33,7 @@ import {
   fidelityTitle,
   type BlindCheckCause,
   recordedBlindCause,
+  refusedPremises,
   unreadCitations,
   verificationFidelityLabel,
   type Fidelity,
@@ -134,6 +135,7 @@ import {
   type SuppliedProof,
   type SuppliedSources,
 } from './verification-supplied.ts';
+import { citationsFile } from './verification-supplied-citations.ts';
 import {
   estimateVerificationSources,
   existingStatementProposal,
@@ -566,8 +568,11 @@ async function suppliedAgain(
     const ids = names.map((name) => files.find(({ relativePath }) => relativePath === name)?.artifact.id);
     if (ids.some((id) => id === undefined)) return null;
     const api = new URL('/api/research/v1/runs/' + target.runNumber + '/files/', origin).href;
+    // The citations are in the published statement, not in a file of their own.
+    const cited = statement.scope?.hypotheses.length ? 'citations.json' : null;
     return [
       ...names.map((file, i) => 'curl -fsSo ' + shellWord(file) + ' ' + api + ids[i] + ' &&'),
+      ...(cited ? ["printf '%s\\n' " + shellWord(citationsFile(statement.scope!)) + ' > ' + cited + ' &&'] : []),
       commandName +
         ' verify ' +
         name +
@@ -575,6 +580,7 @@ async function suppliedAgain(
         names.map((file) => ' --proof ' + shellWord(file)).join('') +
         ' --declaration ' +
         shellWord(statement.origin.declaration) +
+        (cited ? ' --citations ' + cited : '') +
         // Of what was typed, only the providers go with a supplied proof: it has no formalizer.
         (providersNamed ?? []).map((provider) => ' --provider ' + provider).join(''),
     ].join('\n');
@@ -610,7 +616,10 @@ async function alreadyChecked(
   const { entry, check } = passed[0]!;
   const scope = check.statement?.scope;
   const label = check.fidelity
-    ? fidelityTitle(check.fidelity.label, disputedByUnavailable(check)).replace(/^Lean-checked · /u, '')
+    ? fidelityTitle(check.fidelity.label, disputedByUnavailable(check), check.statement).replace(
+        /^Lean-checked · /u,
+        ''
+      )
     : scope
       ? scopedPassLabel(scope).replace(/^Lean-checked /u, '')
       : provesMoreThanAsked(check)
@@ -1712,6 +1721,7 @@ async function checkSuppliedProof(
           macBinding,
           toolchain,
           signal,
+          citedBinders: approval.statement.scope?.hypotheses.map((item) => item.binders),
         },
         approval.frozen
       ).finally(async () => {
@@ -1816,7 +1826,8 @@ function suppliedArguments(proof: SuppliedProof) {
     shellWord(proof.main) +
     ' --proof ' +
     shellWord(proof.verification) +
-    (proof.declaration ? ' --declaration ' + shellWord(proof.declaration) : '')
+    (proof.declaration ? ' --declaration ' + shellWord(proof.declaration) : '') +
+    (proof.citations ? ' --citations ' + shellWord(proof.citations) : '')
   );
 }
 
@@ -2542,7 +2553,10 @@ async function prepareStatement(
   const redraftCap = savedRedraft?.capMicrousd ?? null;
   if (redrafts) options.checkPublicEvidence?.(JSON.stringify(redrafts));
   const directory = retained?.directory ?? (await fs.mkdtemp(path.join(root, 'verify-')));
-  if (supplied && !retained) await retainSuppliedProof(directory, supplied);
+  // `--citations`, bound to the statement by the local check, or saved with the check they started.
+  const citedScope = supplied?.scope ?? preflight?.scope;
+  if (supplied && !retained)
+    await retainSuppliedProof(directory, { ...supplied, ...(citedScope && { scope: citedScope }) });
   if (savedRedraft && !retained) await retainVerificationJson(directory, earlierDraftFile, savedRedraft);
   // V1: what the first check left of its cap is not exact after a minimum, so this check's proof waits for the
   // participant's word as the first one's would have.
@@ -3558,6 +3572,7 @@ async function prepareStatement(
       declaration: supplied.declaration,
       relativePath: supplied.main.relativePath,
       bytes: supplied.main.bytes,
+      ...(citedScope && { scope: citedScope }),
     };
   } else if (origin.kind === 'existing' && existing) {
     proposal = await existingStatementProposal(existing, origin.lead.declaration, installation);
@@ -4342,12 +4357,14 @@ async function prepareStatement(
   let backTranslation: VerifyBackTranslation | undefined;
   // An older client may already have paid for review or translation. Recover that evidence,
   // but never admit another provider call on a statement Lean cannot restate.
-  let backTranslationStop: string | null = restatementIssue ?? null;
+  const premiseStop = reviewApproved ? refusedPremises(statement, review) : null;
+  let backTranslationStop: string | null = restatementIssue ?? premiseStop;
   // #179: why the blind check gave no verdict in this run, where it was seen.
   let blindCause: BlindCheckCause = null;
   if (
     reviewApproved &&
     !retireReview &&
+    !premiseStop &&
     (!restatementIssue || (await translationStarted(reviewAttempt.directory, 'backtranslate', directory)))
   ) {
     const paid = [
@@ -4578,6 +4595,12 @@ async function prepareStatement(
       reviewedStatementFiles(source, sources, installation.pin, suppliedFiles)
     );
     const code = await deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+    if (premiseStop && !retireReview && code === EXIT.ok)
+      await ui.line(
+        'To go on, state that premise as its source does, or prove it, and run ' +
+          options.commandName +
+          ' verify again with the changed files.'
+      );
     if (declinedDifferent && selection.yes && code === EXIT.ok)
       await ui.line(
         'Nothing was proved: --yes never proves a statement both model checks call different from the problem. To go on, run ' +

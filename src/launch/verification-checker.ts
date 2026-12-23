@@ -928,7 +928,7 @@ function retainedMain(checked: VerificationLocalResult) {
 
 export const restatementRefusal = 'The Mathlib-level restatement is missing or has a different theorem type.';
 // A witness refused for using project definitions had already matched its type, so the current audit refuses it too.
-const witnessRefusal = /^The Lean hypotheses have no checked joint witness\./u;
+export const missingWitness = 'The Lean hypotheses have no checked joint witness.';
 
 /**
  * CH-55532: a round whose main theorem matched the frozen type, refused by the 0.1.0–0.1.4 audit for its restatement or
@@ -941,7 +941,7 @@ export function refusedByEarlierTypeMatch(
   frozen: Pick<FrozenVerificationType, 'typeSha256'>
 ): boolean {
   if (checked.status !== 'failed' || checked.checker.mainTypeSha256 !== frozen.typeSha256) return false;
-  if (checked.cause !== restatementRefusal && !witnessRefusal.test(checked.cause ?? '')) return false;
+  if (checked.cause !== restatementRefusal && !checked.cause?.startsWith(missingWitness)) return false;
   const driver = checked.files.find(({ relativePath }) => relativePath === 'evidence/checker.lean')?.sha256;
   return driver === restatementSmartUnfoldingAuditDriver;
 }
@@ -1292,7 +1292,8 @@ export async function checkVerificationProject(
         );
       }
       return fail(
-        'The Lean hypotheses have no checked joint witness. In Verification.lean, use one nested existential for each leading parameter and hypothesis in order, ending in True. ' +
+        missingWitness +
+          ' In Verification.lean, use one nested existential for each leading parameter and hypothesis in order, ending in True. ' +
           requirement +
           (options.citedBinders?.length ? ' Prefix the witness with the reviewed citation premises in order.' : '')
       );

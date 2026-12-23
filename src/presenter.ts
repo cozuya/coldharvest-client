@@ -147,6 +147,8 @@ export function presentHelp(context: CliContext): void {
     '                       Check a formalization you supply: your main Lean file with its proof, and a',
     '                       Verification.lean restating its main theorem (with a witness that its hypotheses',
     '                       can hold). It is checked locally first; only the statement review is paid for.',
+    '                       --citations FILE.json names the published theorem a premise comes from, when it',
+    '                       has no Lean proof. The result then says that it rests on that theorem.',
     '  verify <run number or result ID> [--formalizer openai|anthropic] [--yes]',
     '                       Lean-check another participant’s public candidate proof. One verifier',
     '                       at a time holds it, and the run page credits you.',

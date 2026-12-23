@@ -330,6 +330,8 @@ export type LaunchCommand =
       proof?: readonly string[];
       /** #192 W8b: the supplied main declaration, when not the main file's last top-level theorem. */
       declaration?: string;
+      /** `verify --citations`: a JSON file naming the published theorem each cited premise of a supplied proof is from. */
+      citations?: string;
       /** go-v2.66: `verify --hint` / `--hint-file`, for the check's proof rounds; public. */
       hint?: { text: string | null; file: string | null };
       /** #179: `verify --again`: a full new check of the one attempt named, though its last one passed. */
@@ -1332,6 +1334,7 @@ async function launchAttempt(
             ? [
                 ...command.proof.map((file) => '--proof ' + shellWord(file)),
                 command.declaration && '--declaration ' + shellWord(command.declaration),
+                command.citations && '--citations ' + shellWord(command.citations),
               ]
             : []),
           command.yes ? '--yes' : null,
@@ -3432,22 +3435,25 @@ async function launchAttempt(
           // go-v2.63: a check that uses only some of the saved providers, none of them the default, names its
           // formalizer among them, so the service never pins the default's lane.
           // #192 W8b: the supplied files are read where the command was typed.
-          const proofFiles = (command.proof ?? []).map((file) =>
+          const typedFile = (file: string) =>
             path.isAbsolute(file)
               ? file
               : context.invocationCwd === null
                 ? null
-                : path.resolve(context.invocationCwd, file)
-          );
-          if (proofFiles.includes(null)) {
+                : path.resolve(context.invocationCwd, file);
+          const proofFiles = (command.proof ?? []).map(typedFile);
+          const citations = command.citations === undefined ? undefined : typedFile(command.citations);
+          if (proofFiles.includes(null) || citations === null) {
             await ui.line(
-              'The current directory no longer exists. Change directory or give the --proof files as absolute paths.'
+              'The current directory no longer exists. Change directory or give the --proof ' +
+                (citations === null ? 'and --citations ' : '') +
+                'files as absolute paths.'
             );
             return EXIT.usage;
           }
           const [verificationFile] = proofFiles.filter((file) => path.basename(file!) === 'Verification.lean');
           const [mainFile] = proofFiles.filter((file) => path.basename(file!) !== 'Verification.lean');
-          const { proof: _typed, declaration, hint: hintOptions, ...selection } = command;
+          const { proof: _typed, declaration, citations: _citations, hint: hintOptions, ...selection } = command;
           // go-v2.66: `verify --hint`, read where the command was typed and screened as a run's hint is: it is public.
           let verifyHint: RunHint | null = null;
           if (hintOptions) {
@@ -3475,7 +3481,12 @@ async function launchAttempt(
           }
           const proof =
             mainFile && verificationFile
-              ? { main: mainFile, verification: verificationFile, ...(declaration && { declaration }) }
+              ? {
+                  main: mainFile,
+                  verification: verificationFile,
+                  ...(declaration && { declaration }),
+                  ...(citations && { citations }),
+                }
               : undefined;
           // Never a check whose statement a model drafts in place of the files named.
           if (command.proof?.length && !proof) {

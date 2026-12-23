@@ -76,9 +76,11 @@ export function verificationOutcome(
   if (status === 'passed' && fidelity && statement) {
     // #179: a label disputed only by a missing blind verdict says so; it is not a disagreement.
     const unavailable = disputedByUnavailable(check);
+    // Resting on cited theorems, even a match is no full proof.
+    const cited = scope?.hypotheses.length ? scopedPassLabel(scope) : null;
     const limitation = {
-      matches: null,
-      stronger: null,
+      matches: cited,
+      stronger: cited,
       weaker: 'Weaker than the original claim',
       different: 'Different from the original claim',
       disputed: unavailable

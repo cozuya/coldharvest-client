@@ -178,6 +178,28 @@ model for it. A supplied pass keeps its Lean round in the saved check (under its
 its compiled tree or proof export as for a proof round; a supplied pass checked before 0.1.21 has none and is replayed
 in full, which needs Linux.
 
+`verify … --proof … --citations FILE.json` lets a premise of the supplied main theorem be a published theorem that has
+no Lean proof. The file holds `checked` (what is proved, given the cited theorems) and `premises`, one entry per cited
+theorem: `premise` (the premise's name in the theorem's statement, its position counted from 1, or a list of them when
+one theorem supplies several), `paper`, `theorem`, `edition`, `url` and `statement`, with the contract's own limits. It
+passes the privacy check and is read before anything runs: a link must name one edition the review can fetch (for arXiv
+one version), and the whole must fit a review answer, which repeats it (32 KiB). Once the local check has frozen the
+type, each name is bound to its position there, through `let`s and definitions without arguments (a premise behind any
+other definition is cited by position). Cited premises that give the claim at once stop the command: each part of the
+claim is a premise, a part of one, or one use of it under the theorem's own hypotheses. So does a premise that mentions
+a parameter its entry does not name, since the witness takes each entry's premises on their own: it is stated for every
+value, as its source does, or the entry lists that parameter too; a parameter belongs to one entry only. The bound citations become the statement's
+`scope`, exactly as a drafted statement's cited hypotheses: the witness assumes them, one implication per entry in
+order (`conditional_witness`), the review reads each cited edition and assesses it, and the result rests on them. A
+premise without a citation still needs a Lean proof that it can hold. The file itself is not published: the statement
+carries its content, from which the `--again` block for a supplied pass writes it back. The citations are saved with the
+check, so a resumed check keeps them, and other citations are another proof. Where a drafted statement would only be
+labelled weaker, a supplied one whose cited premise the review finds to be the claim itself, impossible, or more than its
+source says is refused: the check ends incomplete after the review, with no back-translation and no proof checked. A
+premise the review could not match to its source, or whose source it could not read, goes on, labelled weaker. For every
+check, supplied or drafted, a `matches` label under cited hypotheses is shown as "weaker than asked: it rests on …",
+never as matching the problem as stated; the recorded label is unchanged.
+
 #179 W8g: a machine's run index holds the attempts made on it, and others only after `sync` (or a backfill) reads the
 service's attempt list. So when a `CH-N`, attempt ID or prefix given to `verify`, `novelty` or `publish` names none of
 the indexed attempts (a number that moved, or one that cannot be trusted yet, names something and says so), the
@@ -212,8 +234,8 @@ problem as stated, or every one is already Lean-checked.
 latest check passed. It is the only way to redo a pass whose evidence is complete, and it is never offered: the line
 that says an attempt is already Lean-checked names the option, with the other options typed but never `--yes`. For a
 pass of a supplied proof that line instead gives one block to paste in a new empty folder: its two files' links on the
-public run and the whole `verify <CH-number or attempt ID> --again --proof … --proof Verification.lean --declaration
-…` command, since `--again` alone would have a model write a new proof; if the run or its files cannot be read, the
+public run (and its citations written back to a file, when it rests on any) and the whole `verify <CH-number or attempt ID>
+--again --proof … --proof Verification.lean --declaration …` command, since `--again` alone would have a model write a new proof; if the run or its files cannot be read, the
 general command stands. It needs a selector naming exactly one attempt, on the service as well as here: the attempt
 list is read again before a number or prefix is taken to name one (two on the same CH number stop, listing each
 command). It is refused for another participant's result. The new check is never a re-review and inherits nothing, so

@@ -11,6 +11,7 @@ import {
   fidelityTitle,
   passedFidelity,
   recordedBlindCause,
+  refusedPremises,
   unreadCitations,
   verificationFidelityLabel,
   verificationStatementReusable,
@@ -78,15 +79,24 @@ test('terminal results separate local proof checking from the model’s judgment
       backTranslation: judged('faithful'),
       fidelity: { label, unread: [], redraft: null },
     });
-    assert.equal(result.tone, checked ? 'success' : 'warning');
-    assert.match(result.title, checked ? /Lean checked the proof locally/ : /Weaker|Different|disputed/);
-    if (!checked) assert.deepEqual(result.rows[0], { label: 'Proof', value: 'Passed local Lean check' });
+    // It rests on a cited theorem, so no label makes it read as a full proof.
+    assert.equal(result.tone, 'warning');
+    assert.match(result.title, checked ? /^Lean-checked under cited hypotheses$/ : /Weaker|Different|disputed/);
+    assert.deepEqual(result.rows[0], { label: 'Proof', value: 'Passed local Lean check' });
     const lines = result.rows.map((row) => (typeof row === 'string' ? row : row.label + ' ' + row.value)).join('\n');
     assert.match(lines, /Statement Model review · /);
     assert.match(lines, checked ? /Checked conclusion/ : /Proposed conclusion/);
     assert.match(lines, checked ? /Assuming The published statement/ : /Proposed hypothesis The published statement/);
     if (!checked) assert.doesNotMatch(lines, /Checked conclusion|Assuming /);
   }
+  const whole = verificationOutcome({
+    status: 'passed',
+    statement: statement(false),
+    review: review({ verdict: 'matches', target: 'faithful' }),
+    backTranslation: judged('faithful'),
+    fidelity: { label: 'matches', unread: [], redraft: null },
+  });
+  assert.deepEqual([whole.tone, whole.title], ['success', 'Lean checked the proof locally']);
   const failed = verificationOutcome({
     status: 'failed',
     statement: statement(true),
@@ -184,7 +194,22 @@ test('a confirmed citation keeps matches; an unread or unconfirmed one is weaker
   const confirmed = review({ verdict: 'matches_scoped', target: 'weaker', scoped: 'faithful' });
   assert.equal(verificationFidelityLabel(scoped, confirmed, judged('weaker'), []), 'matches');
   const rests = fidelityLine('matches', confirmed, judged('weaker'), [], scoped);
-  assert.match(rests, /^Lean-checked · matches the problem as stated; it rests on Theorem 3\.2 \(Ghebleh/u);
+  assert.equal(
+    rests,
+    'Lean-checked · weaker than asked: it rests on Theorem 3.2 (Ghebleh, Bruhat order on A(n,2)), which the review confirmed'
+  );
+  // Nowhere does it read as a full proof: neither the report's heading nor the card.
+  const passed = {
+    status: 'passed',
+    statement: scoped,
+    review: confirmed,
+    backTranslation: judged('weaker'),
+    fidelity: { label: 'matches', unread: [], redraft: null },
+  } as never;
+  assert.equal(passedFidelity(passed)?.title, 'Lean-checked · weaker than asked, under cited hypotheses');
+  const card = verificationOutcome(passed);
+  assert.deepEqual([card.tone, card.title], ['warning', 'Lean-checked under cited hypotheses']);
+  assert.ok(!JSON.stringify([card, passedFidelity(passed)]).includes('as stated'));
   // A scoped statement whose review assessed no citation rests on unconfirmed ones.
   assert.equal(
     verificationFidelityLabel(scoped, review({ verdict: 'matches', target: 'faithful' }), judged('faithful'), []),
@@ -200,6 +225,53 @@ test('a confirmed citation keeps matches; an unread or unconfirmed one is weaker
     'Lean-checked · weaker than asked: it rests on Theorem 3.2 at https://arxiv.org/abs/2401.15431v1, which the review could not read'
   );
   assert.deepEqual(unreadCitations(scoped, [{ citationUrl: citation.url, source: { url: citation.url } }]), []);
+});
+
+test('a supplied proof is refused for a premise that is the claim, cannot hold or says more than its source', () => {
+  const of = (
+    kind: string,
+    verdicts: string[],
+    reason = 'It is the conclusion.',
+    listed = (items: (typeof citation)[]) => items
+  ) => {
+    const hypotheses = verdicts.map((_, i) => ({ ...citation, binders: [i + 1], paper: 'Paper ' + (i + 1) }));
+    return refusedPremises(
+      { ...(statement(true) as object), origin: { kind }, scope: { ...scope, hypotheses } } as never,
+      {
+        scopeReview: {
+          scope: { ...scope, hypotheses: listed(hypotheses) },
+          assessments: verdicts.map((verdict) => ({ verdict, reason })),
+        },
+      } as never
+    );
+  };
+  assert.equal(
+    of('supplied', ['faithful', 'restates_claim']),
+    'The statement review refused a cited premise, so no proof was checked. Theorem 3.2 (Paper 2) is the claim itself: It is the conclusion.'
+  );
+  // An assessment is of the citation the review repeats beside it: listed in another order, it is still of that one; of
+  // a citation the statement does not have, it refuses nothing.
+  assert.match(
+    of('supplied', ['faithful', 'vacuous'], 'It is false.', (items) => [...items].reverse())!,
+    /Theorem 3\.2 \(Paper 1\) cannot hold: It is false\.$/u
+  );
+  for (const other of [{ theorem: 'Lemma 9' }, { url: citation.url + '2' }, { binders: [2] }])
+    assert.equal(
+      of('supplied', ['vacuous'], 'It is false.', (items) => items.map((item) => ({ ...item, ...other }))),
+      null
+    );
+  assert.match(of('supplied', ['vacuous'])!, /cannot hold: /u);
+  assert.match(of('supplied', ['overstrong'])!, /says more than its source: /u);
+  // One the review could not match to its source goes on, labelled weaker; and a drafted statement is only labelled.
+  assert.equal(of('supplied', ['faithful', 'unmatched']), null);
+  assert.equal(of('written', ['restates_claim']), null);
+  assert.equal(
+    refusedPremises({ ...(statement(false) as object), origin: { kind: 'supplied' } } as never, {} as never),
+    null
+  );
+  // The recorded cause keeps to the receipt's limit without cutting a character in two.
+  const long = of('supplied', ['vacuous', 'vacuous'], '𝒢'.repeat(990))!;
+  assert.ok(long.length <= 2000 && long.isWellFormed(), String(long.length));
 });
 
 test('panel b1-r1: one unread theorem cited for two binder groups is named once', () => {

@@ -525,6 +525,20 @@ test('#192 W8b: verify --proof takes the main file and its Verification.lean for
       declaration: 'Formation.main',
     }
   );
+  const files = ['--proof', 'Main.lean', '--proof', 'Verification.lean'];
+  assert.deepEqual(command(['verify', 'CH-40', ...files, '--citations', 'work/citations.json']), {
+    kind: 'verify',
+    selector: 'CH-40',
+    yes: false,
+    proof: ['Main.lean', 'Verification.lean'],
+    citations: 'work/citations.json',
+  });
+  assert.match(usageError(['verify', 'CH-40', '--citations', 'c.json']), /verify --citations goes with --proof/);
+  assert.match(usageError(['verify', 'CH-40', ...files, '--citations', 'c.txt']), /--citations needs a JSON file/);
+  assert.match(
+    usageError(['verify', 'CH-40', ...files, '--citations=a.json', '--citations=b.json']),
+    /--citations only once/
+  );
   const twoFiles = /verify --proof takes two files: the main Lean file with the proof, and its Verification\.lean/;
   assert.match(usageError(['verify', 'CH-40', '--proof', 'Main.lean']), twoFiles);
   assert.match(usageError(['verify', 'CH-40', '--proof', 'Main.lean', '--proof', 'Other.lean']), twoFiles);

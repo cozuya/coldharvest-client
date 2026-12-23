@@ -471,6 +471,11 @@ test('#192 W8b: the local check passes a complete supplied proof and stops one L
   assert.match(lines[0]!, /prove a witness that they can all hold\. Nothing was started or recorded/);
   assert.match(lines[0]!, new RegExp(`pinned Lean ${toolchain.evidence.lean.replaceAll('.', '\\.')}`));
 
+  assert.match(
+    lines[1]!,
+    /^When a hypothesis of Demo\.good_succ is a published theorem .* give --citations FILE\.json/
+  );
+
   // A restatement over the main file's own definition is not one: the stop says the type must match once unfolded.
   await fs.writeFile(
     verification,
@@ -486,4 +491,85 @@ test('#192 W8b: the local check passes a complete supplied proof and stops one L
     unrestated[1]!,
     /^Lean must find the restatement's type definitionally equal to the type of Demo\.good_succ/
   );
+});
+
+test('a premise cited with --citations needs no proof that it holds; the claim itself is still refused', {
+  skip: !toolchainRoot,
+  timeout: 10 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the pinned fixture.'),
+  });
+  assert.ok(toolchain);
+  const directory = await folder(t);
+  const root = path.join(directory, 'private');
+  await fs.mkdir(root);
+  const at = (name: string) => path.join(directory, name);
+  const proof = { main: at('Main.lean'), verification: at('Verification.lean'), citations: at('citations.json') };
+  const cite = (premise: unknown) =>
+    fs.writeFile(
+      proof.citations,
+      JSON.stringify({
+        checked: 'Zero is a left identity, given that addition commutes.',
+        premises: [
+          {
+            premise,
+            paper: 'A. Author, On addition',
+            theorem: 'Theorem 1',
+            edition: 'Second edition',
+            url: 'https://example.org/addition.txt',
+            statement: 'Addition of natural numbers commutes.',
+          },
+        ],
+      })
+    );
+  const check = async () => suppliedPreflight(await readSuppliedProof(proof), { root, toolchain, signal: t.signal });
+  await fs.writeFile(
+    proof.main,
+    'module\n\npublic import Mathlib.Data.Nat.Basic\n\n@[expose] public section\n\n' +
+      'def Commutes : Prop := ∀ a b : Nat, a + b = b + a\n' +
+      'theorem zero_left (n : Nat) (hComm : Commutes) : 0 + n = n := (hComm 0 n).trans rfl\n'
+  );
+  const commutes = '∀ a b : Nat, a + b = b + a';
+  const restatement =
+    'module\n\npublic import Main\n\n' +
+    `theorem restated (n : Nat) (hComm : ${commutes}) : 0 + n = n := zero_left n hComm\n`;
+  await fs.writeFile(
+    proof.verification,
+    restatement +
+      `theorem witness : (∃ _h : (${commutes}), True) → ∃ _n : Nat, ∃ _h : (${commutes}), True :=\n` +
+      '  fun ⟨h, _⟩ => ⟨0, h, trivial⟩\n'
+  );
+  await cite('hComm');
+  const passed = await check();
+  assert.equal(passed.checked.status, 'passed', passed.checked.cause ?? undefined);
+  // It is recorded as resting on the premise, never as an unconditional or witnessed proof.
+  assert.equal(passed.checked.checker.nonvacuity, 'conditional_witness');
+  assert.deepEqual(passed.scope?.hypotheses[0]?.binders, [2]);
+
+  // The witness must assume exactly the cited premise.
+  await fs.writeFile(proof.verification, restatement);
+  const unwitnessed = await stopped(check());
+  assert.match(unwitnessed[0]!, /^The supplied proof does not pass the Lean check: .*no checked joint witness/);
+  assert.match(
+    unwitnessed[1]!,
+    /^With --citations, the witness assumes that each cited theorem holds: .*by position: 2\)/
+  );
+
+  // A name the theorem does not have, and a premise that is the conclusion, stop once the statement is read.
+  await cite('hCommutes');
+  assert.match(
+    (await stopped(check()))[0]!,
+    /^The citations cannot be used: the file names the premise hCommutes, which is not a parameter of zero_left \(its parameters: n, hComm\)/
+  );
+  await fs.writeFile(
+    proof.main,
+    'module\n\npublic import Mathlib.Data.Nat.Basic\n\n' +
+      'public theorem zero_left (n : Nat) (hComm : 0 + n = n) : 0 + n = n := hComm\n'
+  );
+  await cite('hComm');
+  assert.match((await stopped(check()))[0]!, /cites a premise that is the claim of zero_left itself/);
+  assert.deepEqual(await fs.readdir(path.join(root, 'supplied-preflight')), []);
 });

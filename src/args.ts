@@ -79,6 +79,8 @@ export type Command =
       readonly proof?: readonly string[];
       /** #192 W8b: the main declaration of a supplied proof, when not its main file's last top-level theorem. */
       readonly declaration?: string;
+      /** `verify --citations FILE.json`: the published theorems a supplied proof assumes, by the premises they supply. */
+      readonly citations?: string;
       /** go-v2.66: `verify --hint` / `--hint-file`: a public hint the proof rounds read (text, a file path, or both). */
       readonly hint?: { readonly text: string | null; readonly file: string | null };
       /** #179: `verify <one own attempt> --again`: a full new check even though the last one passed. */
@@ -159,6 +161,7 @@ interface Operands {
   readonly hintFile: string | null;
   readonly proof: readonly string[];
   readonly declaration: string | null;
+  readonly citations: string | null;
   readonly again: boolean;
 }
 /** The most keys one selection may name, and a key's longest length, in the research contract. */
@@ -202,6 +205,7 @@ function operands(
   let hintFile: string | null = null;
   const proof: string[] = [];
   let declaration: string | null = null;
+  let citations: string | null = null;
   let again = false;
   let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
@@ -279,6 +283,12 @@ function operands(
       if (!value || value.length > 500 || !/^[^\s\-/\\][^\s/\\]*$/u.test(value))
         return 'verify --declaration needs the Lean name of the supplied main theorem.';
       declaration = value;
+    } else if (command === 'verify' && (arg === '--citations' || arg.startsWith('--citations='))) {
+      if (citations !== null) return 'The verify command accepts --citations only once.';
+      const value = arg === '--citations' ? args[++i] : arg.slice('--citations='.length);
+      if (!value || value.startsWith('-') || !value.endsWith('.json'))
+        return 'verify --citations needs a JSON file (FILE.json) naming the published theorem each cited premise comes from.';
+      citations = value;
     } else if (command === 'verify' && arg === '--again') {
       if (again) return 'The verify command accepts --again only once.';
       again = true;
@@ -384,6 +394,7 @@ function operands(
     hintFile,
     proof,
     declaration,
+    citations,
     again,
   } satisfies Operands;
 }
@@ -463,6 +474,7 @@ function commandFor(
     hintFile,
     proof,
     declaration,
+    citations,
     again,
   }: Operands
 ): ParseResult {
@@ -566,6 +578,7 @@ function commandFor(
         return fail('A verify --formalizer is one of the providers named with --provider.');
       // #192 W8b: a supplied proof is checked for one named result, written by no model of ColdHarvest's.
       if (declaration !== null && !proof.length) return fail('verify --declaration goes with --proof.');
+      if (citations !== null && !proof.length) return fail('verify --citations goes with --proof.');
       // go-v2.66: a hint is for the proof rounds, and a supplied proof has none.
       if (proof.length && (hint !== null || hintFile !== null))
         return fail(
@@ -592,6 +605,7 @@ function commandFor(
         ...(providers.length ? { providers } : {}),
         ...(proof.length ? { proof } : {}),
         ...(declaration !== null && { declaration }),
+        ...(citations !== null && { citations }),
         ...((hint !== null || hintFile !== null) && { hint: { text: hint, file: hintFile } }),
         ...(again && { again: true as const }),
       });

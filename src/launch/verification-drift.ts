@@ -29,6 +29,22 @@ const children: Record<string, readonly number[]> = {
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
+export type ExpressionTable = z.infer<typeof table>;
+
+/** A frozen type's expression table, with every child node checked to come before its parent. Throws otherwise. */
+export function expressionTable(text: string): ExpressionTable {
+  const parsed = table.parse(JSON.parse(text));
+  parsed.nodes.forEach((item, index) => {
+    for (const at of children[String(item[0])] ?? []) {
+      const child = item[at];
+      if (typeof child !== 'number' || !Number.isInteger(child) || child < 0 || child >= index)
+        throw new Error('malformed expression table');
+    }
+  });
+  if (!parsed.nodes[parsed.theorem[1]]) throw new Error('malformed expression table');
+  return parsed;
+}
+
 /** Every node's digest. */
 function digests(nodes: readonly (readonly unknown[])[]): string[] {
   const named: string[] = [];

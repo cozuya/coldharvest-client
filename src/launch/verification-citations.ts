@@ -186,7 +186,8 @@ export async function archivedCitationEditions(
   return editions;
 }
 
-function pinnedCitationUrl(citation: Pick<Citation, 'url' | 'edition'>) {
+/** The one edition a citation names, as a public address the review can fetch; null when it names none. */
+export function pinnedCitationUrl(citation: Pick<Citation, 'url' | 'edition'>) {
   const url = publicReference(citation.url);
   if (!url || !arxivHost(url)) return url;
   const id = arxivId(url);

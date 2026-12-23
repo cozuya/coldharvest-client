@@ -119,6 +119,27 @@ its research is public.
   main file with its proof (its last theorem is the main one), and a Verification.lean that imports it, restates that
   theorem using only Lean and Mathlib definitions, and, when it has hypotheses, proves they can all hold. It is checked
   locally with the pinned Lean and Mathlib before anything is started or spent; only the statement review is paid for.
+  When a hypothesis is a published theorem with no Lean proof, add `--citations citations.json` to name where it comes
+  from. The review reads the cited edition, and the result says that it rests on that theorem, never that it is a full
+  proof. The file, with one entry per cited theorem (`premise` is the hypothesis's name in your main theorem; state it
+  for every value, as its source does, not about a parameter of your theorem):
+
+  ```json
+  {
+    "checked": "What is proved, given the cited theorem.",
+    "premises": [
+      {
+        "premise": "hGrowth",
+        "paper": "A. Author, Title, Journal 12 (1998), 1-9",
+        "theorem": "Theorem 1.1",
+        "edition": "arXiv v1",
+        "url": "https://arxiv.org/pdf/math/9800001v1",
+        "statement": "What the cited theorem says."
+      }
+    ]
+  }
+  ```
+
 - `coldharvest verify CH-123 --hint "…"` (or `--hint-file <path>`, one text file) gives the check's proof rounds a
   hint. It is published with the check. The statement is drafted and reviewed without it, and a supplied `--proof`
   takes none.

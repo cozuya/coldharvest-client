@@ -84,6 +84,7 @@ import {
   verificationWarning,
   ownWorkspaceRoute,
 } from '../src/launch/verification-command.ts';
+import { parseSuppliedCitations } from '../src/launch/verification-supplied-citations.ts';
 import { selectExistingVerificationOrigin, type VerificationContext } from '../src/launch/verification-inputs.ts';
 import { proofMainSource } from '../src/launch/verification-main-file.ts';
 import { auxiliaryProofDifference, definitionDrift } from '../src/launch/verification-drift.ts';
@@ -2999,6 +3000,28 @@ test('#192 W8b: a passed check of a supplied proof says how to check its own fil
     /\nch verify CH-40 --again --proof Main\.lean --proof Verification\.lean --declaration exactClaim --provider openai$/u
   );
   delete f.options.providersNamed;
+  // Its citations are in the published statement, so the block writes them back to a file first.
+  const cited = {
+    checked: 'The author’s claim, given the cited theorem.',
+    omissions: [],
+    hypotheses: [{ ...citedCommutes, binders: [1], paper: "O'Brien, On addition" }],
+  };
+  f.index.verified = [{ ...check, statement: { ...check.statement!, scope: cited } } as typeof check];
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  const lines = f.shown.at(-1)!.split('\n');
+  assert.equal(
+    lines.at(-1),
+    'ch verify CH-40 --again --proof Main.lean --proof Verification.lean --declaration exactClaim --citations citations.json'
+  );
+  const repeated = parseArguments(lines.at(-1)!.split(' ').slice(1));
+  assert.ok(repeated.ok, JSON.stringify(repeated));
+  const folder = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'again-'));
+  assert.match(lines.at(-2)!, / > citations\.json &&$/u);
+  assert.equal(spawnSync('bash', ['-c', lines.at(-2)!.replace(/&&$/u, '')], { cwd: folder }).status, 0);
+  const written = parseSuppliedCitations(await fs.readFile(path.join(folder, 'citations.json'), 'utf8'));
+  assert.deepEqual(written.premises, [{ ...citedCommutes, premise: [1], paper: "O'Brien, On addition" }]);
+  assert.equal(written.checked, cited.checked);
+  f.index.verified = [check];
   // Without its public run, or a connection to read it over, the general command is given as before.
   const general = /To run a full new check anyway, run ch verify CH-40 --again$/u;
   own = false;
@@ -11969,6 +11992,105 @@ const suppliedMain =
   'module\n\npublic import Mathlib.Data.Nat.Basic\n\npublic theorem exactClaim (n : Nat) : n = n := rfl\n';
 const suppliedRestatement = 'module\n\npublic import Main\n\ntheorem restatement (n : Nat) : n = n := exactClaim n\n';
 const suppliedWitness = 'theorem nonvacuity : ∃ _n : Nat, True := ⟨0, trivial⟩\n';
+const citedCommutes = {
+  paper: 'A. Author, On addition',
+  theorem: 'Theorem 3.14',
+  edition: 'Second edition',
+  url: 'https://example.org/addition.txt',
+  statement: 'Addition of natural numbers commutes.',
+};
+
+test('--citations: a supplied proof rests on a published theorem the review reads, and says so', {
+  skip: !toolchainRoot,
+  timeout: 15 * 60_000,
+}, async (t) => {
+  const toolchain = await ensureVerificationToolchain({
+    root: toolchainRoot!,
+    signal: t.signal,
+    confirm: async () => assert.fail('Use the verified fixture installation.'),
+  });
+  assert.ok(toolchain);
+  const commutes = '∀ a b : Nat, a + b = b + a';
+  const main =
+    'module\n\npublic import Mathlib.Data.Nat.Basic\n\n' +
+    `public theorem exactClaim (hComm : ${commutes}) (n : Nat) : 0 + n = n := (hComm 0 n).trans rfl\n`;
+  const verification =
+    'module\n\npublic import Main\n\n' +
+    `theorem restatement (hComm : ${commutes}) (n : Nat) : 0 + n = n := exactClaim hComm n\n` +
+    `theorem witness : (∃ _h : (${commutes}), True) → ∃ _h : (${commutes}), ∃ _n : Nat, True :=\n` +
+    '  fun ⟨h, _⟩ => ⟨h, 0, trivial⟩\n';
+  const scope = {
+    checked: 'Zero is a left identity, given that addition commutes.',
+    omissions: [],
+    hypotheses: [{ binders: [1], ...citedCommutes }],
+  };
+  for (const verdict of ['faithful', 'restates_claim'] as const)
+    await t.test(verdict, async (subtest) => {
+      const f = await fixture(subtest, {
+        toolchain,
+        verdict: verdict === 'faithful' ? 'matches_scoped' : 'differs',
+        scopeReview: { scope, assessments: [{ verdict, reason: 'Compared with the cited text.' }] },
+      });
+      delete f.options.onStatementCheckpoint;
+      f.options.suppliedProofs = true;
+      f.options.lookup = async (url) => ({
+        url,
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+        body: Buffer.from('Theorem 3.14. Addition of natural numbers commutes. Proof: by induction.'),
+      });
+      const proof = {
+        ...(await suppliedFiles(f, main, verification)),
+        citations: path.join(path.dirname(f.resultsPath), 'supplied', 'citations.json'),
+      };
+      await fs.writeFile(
+        proof.citations,
+        JSON.stringify({ checked: scope.checked, premises: [{ premise: 'hComm', ...citedCommutes }] })
+      );
+      // Interrupted at the review, the check goes on with the citations it was started with, without the files.
+      const controller = new AbortController();
+      f.state.interruptReview = controller;
+      await assert.rejects(
+        runVerificationCommand(
+          { selector: 'CH-40', yes: true, proof },
+          { ...f.options, signal: AbortSignal.any([f.options.signal, controller.signal]) }
+        ),
+        { name: 'AbortError' }
+      );
+      assert.equal(f.state.finishBodies.length, 0);
+      await fs.rm(path.dirname(proof.citations), { recursive: true });
+      assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
+      const review = f.requests.find(({ task }) => task.launch.outputRole === 'verify_review')!;
+      assert.match(review.user, /Proof: by induction/u);
+      assert.match(review.system, /a faithful assessment of every citation/u);
+      const finish = JSON.parse(f.state.finishBodies.at(-1)!);
+      assert.deepEqual(finish.statement.scope, scope);
+      assert.equal(finish.statement.origin.kind, 'supplied');
+      const shown = f.shown.join('\n');
+      assert.doesNotMatch(shown, /matches the problem as stated/u);
+      if (verdict === 'faithful') {
+        assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+        assert.equal(finish.status, 'passed', finish.cause);
+        assert.equal(finish.checker.nonvacuity, 'conditional_witness');
+        assert.match(
+          shown,
+          /Statement fidelity · weaker than asked: it rests on Theorem 3\.14 \(A\. Author, On addition\), which the review confirmed/u
+        );
+        const checked = JSON.parse(f.deliveredCheck()!.bytes.toString('utf8'));
+        assert.equal((await verificationCheckSchema.safeParseAsync(checked)).success, true);
+      } else {
+        // Refused on the review alone: nothing more is paid for, and nothing is proved.
+        assert.deepEqual(f.phases(), ['verify_review']);
+        assert.deepEqual([finish.status, finish.checker], ['incomplete', null]);
+        assert.equal(
+          finish.cause,
+          'The statement review refused a cited premise, so no proof was checked. Theorem 3.14 (A. Author, On addition) is the claim itself: Compared with the cited text.'
+        );
+        assert.match(shown, /state that premise as its source does, or prove it, and run ch verify again/u);
+        assert.equal(f.state.checkpointBodies.length, 0);
+      }
+    });
+});
 
 test('#192 W8b: a supplied proof that cannot be checked as it is stops before anything starts', async (t) => {
   const f = await fixture(t);

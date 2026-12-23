@@ -1972,13 +1972,14 @@ test('go-v2.66 (CH-5741): installed verify records a judge its provider refused;
 });
 
 test('#192 W8b: installed verify --proof checks a supplied formalization: Lean first, then only its review, no formalizer', {
-  timeout: 8 * 60_000,
+  timeout: 12 * 60_000,
   skip: installedLean ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to the pinned Lean fixture.',
 }, async (t) => {
   await withLaunchCoupled(
     t,
     async (f) => {
-      const client = await recoveryClient(f);
+      // Its cited edition is answered here, by a page without the theorem.
+      const client = await recoveryClient(f, path.join(f.scratch, 'novelty-lookups.log'));
       assert.match(await client.run(['go']), ended);
       await installRecordLean(client);
       const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
@@ -2026,6 +2027,64 @@ test('#192 W8b: installed verify --proof checks a supplied formalization: Lean f
       assert.ok(passed.review && passed.backTranslation && passed.fidelity);
       const report = await fs.readFile(path.join(attempt.resultsPath!, 'verify.md'), 'utf8');
       assert.match(report, /Formalization supplied by the participant\./);
+
+      // --citations: a premise that is a published theorem, not proved. The real service records the check as resting on
+      // it; where the review finds the premise to be the claim itself, the check ends there, recorded without a proof.
+      const commutes = '∀ a b : Nat, a + b = b + a';
+      const cited = {
+        paper: 'A. Author, On addition',
+        theorem: 'Theorem 3.14',
+        edition: 'Second edition',
+        url: 'https://example.org/addition',
+        statement: 'Addition of natural numbers commutes.',
+      };
+      const checkedClaim = 'The list has twenty entries, given that addition commutes.';
+      const scope = { checked: checkedClaim, omissions: [], hypotheses: [{ binders: [1], ...cited }] };
+      const citations = path.join(folder, 'citations.json');
+      await fs.writeFile(
+        citations,
+        JSON.stringify({ checked: checkedClaim, premises: [{ premise: 'hComm', ...cited }] })
+      );
+      await fs.writeFile(
+        main,
+        'module\n\npublic import Mathlib.Data.Nat.Basic\n\n' +
+          `public theorem rangeLength (hComm : ${commutes}) : 0 + ${type} := (hComm 0 _).trans (by decide)\n`
+      );
+      await fs.writeFile(
+        verification,
+        'module\n\npublic import Ranges\n\n' +
+          `theorem restated (hComm : ${commutes}) : 0 + ${type} := rangeLength hComm\n` +
+          `theorem witness : (∃ _h : (${commutes}), True) → ∃ _h : (${commutes}), True := id\n`
+      );
+      for (const verdict of ['unmatched', 'restates_claim'] as const) {
+        const scenario = packagedScenario();
+        Object.assign(scenario.launchRoles as Record<string, unknown>, {
+          verify_review: publicationPhase('cited-review', {
+            kind: 'verify_review',
+            verdict: 'differs',
+            note: 'The cited edition was not read.',
+            scopeReview: { scope, assessments: [{ verdict, reason: 'The page has no such theorem.' }] },
+            ...syntheticFidelity(),
+          }),
+        });
+        await client.scenario(scenario);
+        const files = ['--proof', main, '--proof', verification, '--citations', citations];
+        const shown = await client.run(['verify', attempt.attemptId, '--again', ...files, '--yes'], {
+          timeoutMs: 300_000,
+        });
+        const check = (await index.read())![0]!.verified!.at(-1)!;
+        assert.deepEqual(check.statement?.scope, scope, shown);
+        assert.equal(check.statement?.origin.kind, 'supplied');
+        if (verdict === 'unmatched') {
+          assert.equal(check.status, 'passed', check.cause ?? undefined);
+          assert.equal(check.checker?.nonvacuity, 'conditional_witness');
+          assert.equal(check.fidelity?.label, 'weaker');
+          assert.match(shown, /weaker than asked: it rests on Theorem 3\.14 at https:\/\/example\.org\/addition/);
+        } else {
+          assert.deepEqual([check.status, check.checker], ['incomplete', null]);
+          assert.match(check.cause!, /^The statement review refused a cited premise, so no proof was checked\./);
+        }
+      }
     },
     pricedVerificationFixture
   );

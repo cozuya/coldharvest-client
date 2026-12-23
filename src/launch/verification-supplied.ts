@@ -1,12 +1,14 @@
 import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { verifyClaimScopeSchema } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { terminalShowsVerbatim } from '../text.ts';
 import { publishImmutable, settlePublishedFile } from '../persistence/atomic-file.ts';
 import { privateDirectory, readPrivateBytes } from '../providers/storage.ts';
 import {
   checkVerificationProject,
+  missingWitness,
   restatementRefusal,
   VerificationDraftError,
   withVerificationDraft,
@@ -24,6 +26,14 @@ import {
   verificationModuleName,
   verificationSha256,
 } from './verification-snapshot.ts';
+import {
+  citationsForm,
+  parseSuppliedCitations,
+  suppliedScope,
+  SuppliedCitationsError,
+  type ClaimScope,
+  type SuppliedCitations,
+} from './verification-supplied-citations.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
 /**
@@ -37,6 +47,8 @@ export type SuppliedProof = {
   readonly verification: string;
   /** `--declaration`: the main theorem, when not the main file's last top-level theorem. */
   readonly declaration?: string;
+  /** `--citations`: a JSON file naming the published theorem each cited premise comes from. */
+  readonly citations?: string;
 };
 
 export type SuppliedSources = {
@@ -46,6 +58,10 @@ export type SuppliedSources = {
   readonly declaration: string;
   /** The digest of the exact supplied main source: the statement origin's `sourceSha256`. */
   readonly sourceSha256: string;
+  /** `--citations`, as read. */
+  readonly citations?: SuppliedCitations;
+  /** Those citations bound to the frozen type's premises: known once the local check has read it. */
+  readonly scope?: ClaimScope;
 };
 
 /** A supplied proof that cannot be checked as it is: what to fix, said before anything is started or spent. */
@@ -187,7 +203,18 @@ export async function readSuppliedProof(
 ): Promise<SuppliedSources> {
   const mainBytes = await readSupplied(proof.main);
   const verificationBytes = await readSupplied(proof.verification);
+  const citationsText = proof.citations ? (await readSupplied(proof.citations)).toString('utf8') : null;
   for (const bytes of [mainBytes, verificationBytes]) checkPublic(bytes.toString('utf8'));
+  let citations: SuppliedCitations | null = null;
+  if (citationsText !== null) {
+    checkPublic(citationsText);
+    try {
+      citations = parseSuppliedCitations(citationsText);
+    } catch (error) {
+      if (!(error instanceof SuppliedCitationsError)) throw error;
+      throw citationsStop(path.basename(proof.citations!) + ' ' + error.message, true);
+    }
+  }
   const relativePath = path.basename(proof.main);
   checkPublic(relativePath);
   try {
@@ -266,7 +293,7 @@ export async function readSuppliedProof(
           ' and '
         )} ${converted.filter(({ moduleForm }) => moduleForm !== null).length > 1 ? 'have' : 'has'} the legacy header, so a converted copy was written to ${folder} (its definitions are kept public with \`@[expose] public section\`). ${nothing}`,
       'Review the converted copy, then supply it:',
-      `  --proof ${shellWord(supplied[0]!)} --proof ${shellWord(supplied[1]!)}${proof.declaration ? ' --declaration ' + shellWord(proof.declaration) : ''}`,
+      `  --proof ${shellWord(supplied[0]!)} --proof ${shellWord(supplied[1]!)}${proof.declaration ? ' --declaration ' + shellWord(proof.declaration) : ''}${proof.citations ? ' --citations ' + shellWord(proof.citations) : ''}`,
     ]);
   }
   const declaration = proof.declaration ?? lastTopLevelTheorem(mainBytes.toString('utf8'));
@@ -279,8 +306,16 @@ export async function readSuppliedProof(
     verification: { relativePath: 'Verification.lean', bytes: verificationBytes },
     declaration,
     sourceSha256: verificationSha256(mainBytes),
+    ...(citations && { citations }),
   };
 }
+
+/** Why the citations given with a supplied proof cannot be used, and (`form`) what the file must look like. */
+const citationsStop = (cause: string, form = false) =>
+  new SuppliedProofStop([
+    `The citations cannot be used: ${cause}. ${nothing}`,
+    ...(form ? ['  ' + citationsForm] : []),
+  ]);
 
 /** #192 W8c: a supplied statement whose type a terminal cannot show verbatim cannot be shown for review. */
 export function suppliedDisplayStop(declaration: string, elaboratedType: string): SuppliedProofStop | null {
@@ -354,6 +389,8 @@ export async function suppliedPreflight(
   typeRepresentation: string;
   /** #179 (CH-55329): the pinned library's predicates the type uses, for the blind back-translation. */
   libraryDefinitions: readonly { name: string; source: string }[];
+  /** `--citations`: the published theorems the statement assumes, bound to its premises. */
+  scope?: ClaimScope;
   checked: VerificationLocalResult;
 }> {
   const { root, toolchain, signal } = options;
@@ -411,12 +448,26 @@ export async function suppliedPreflight(
     // starts (a check started with it would only pause, recorded).
     const unshown = suppliedDisplayStop(sources.declaration, read.frozen.elaboratedType);
     if (unshown) throw unshown;
+    let scope: ClaimScope | undefined;
+    if (sources.citations)
+      try {
+        scope = suppliedScope(sources.citations, read.typeRepresentation, sources.declaration);
+      } catch (error) {
+        if (!(error instanceof SuppliedCitationsError)) throw error;
+        throw citationsStop('the file ' + error.message);
+      }
     const project = path.join(scratch, 'check');
     await fs.mkdir(project);
     await writeVerificationSource(project, sources.main.relativePath, sources.main.bytes);
     await writeVerificationSource(project, sources.verification.relativePath, sources.verification.bytes);
     const checked = await checkVerificationProject(
-      { ...lean, leanPath: project, recordProofExport: true, approvedTypeRepresentation: read.typeRepresentation },
+      {
+        ...lean,
+        leanPath: project,
+        recordProofExport: true,
+        approvedTypeRepresentation: read.typeRepresentation,
+        citedBinders: scope?.hypotheses.map((item) => item.binders),
+      },
       read.frozen
     );
     signal.throwIfAborted();
@@ -434,13 +485,32 @@ export async function suppliedPreflight(
               `Lean must find the restatement's type definitionally equal to the type of ${sources.declaration} once every definition is unfolded. A structure or inductive type defined in the main file does not unfold, so a main theorem stated over one cannot be restated: state it over Lean and Mathlib types (for example with the structure's fields as hypotheses), or define that type as an abbreviation of them.`,
             ]
           : []),
+        ...(checked.cause?.startsWith(missingWitness) ? witnessAdvice(sources.declaration, scope) : []),
+        ...(checked.cause?.includes('A cited premise depends on a binder outside its group')
+          ? [
+              'State a cited premise for every value (∀ …), as its source does, or have its entry also name each parameter it is about.',
+            ]
+          : []),
         ...leanErrors([checked.checker.build, checked.checker.kernelReplay]),
       ]);
-    return { ...read, checked };
+    return { ...read, ...(scope && { scope }), checked };
   } finally {
     // The recovery folder itself stays: another check of this account may be using it.
     if (!macBinding.unconfirmed) await fs.rm(scratch, { recursive: true, force: true });
   }
+}
+
+/** What the witness must be once Lean has not found it: under citations its form changes, and without them they exist. */
+function witnessAdvice(declaration: string, scope: ClaimScope | undefined) {
+  if (!scope)
+    return [
+      `When a hypothesis of ${declaration} is a published theorem that has no Lean proof, give --citations FILE.json naming where each one comes from. The result then says that it rests on them.`,
+      '  ' + citationsForm,
+    ];
+  const groups = scope.hypotheses.map(({ binders }) => binders.join(', ')).join('; ');
+  return [
+    `With --citations, the witness assumes that each cited theorem holds: its type is one implication for each entry of the file, in order, then the nested existential over every parameter. The premise of an entry is the nested existential over that entry’s parameters alone (here, by position: ${groups}). For ∀ (h : P), Q with h cited, the witness is (∃ _h : P, True) → ∃ _h : P, True, proved by id.`,
+  ];
 }
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/u);
@@ -451,6 +521,8 @@ const suppliedMarker = z.strictObject({
   byteLength: z.number().int().nonnegative(),
   verificationSha256: sha256,
   verificationByteLength: z.number().int().nonnegative(),
+  citations: z.string().optional(),
+  scope: verifyClaimScopeSchema.optional(),
 });
 const markerName = 'supplied.json';
 const mainName = 'supplied-main.lean';
@@ -470,6 +542,7 @@ export async function retainSuppliedProof(directory: string, sources: SuppliedSo
     byteLength: sources.main.bytes.length,
     verificationSha256: verificationSha256(sources.verification.bytes),
     verificationByteLength: sources.verification.bytes.length,
+    ...(sources.citations && { citations: JSON.stringify(sources.citations), scope: sources.scope }),
   });
 }
 
@@ -477,6 +550,7 @@ export async function retainSuppliedProof(directory: string, sources: SuppliedSo
 export async function savedSuppliedProof(directory: string): Promise<SuppliedSources | null> {
   const marker = await readVerificationJson(directory, markerName, suppliedMarker);
   if (!marker) return null;
+  if (!marker.citations !== !marker.scope) throw new VerificationDraftError('The saved supplied proof changed.');
   const read = async (name: string, byteLength: number, digest: string) => {
     await settlePublishedFile(directory, name);
     const bytes = await readPrivateBytes(directory, name, byteLength);
@@ -492,6 +566,8 @@ export async function savedSuppliedProof(directory: string): Promise<SuppliedSou
     },
     declaration: marker.declaration,
     sourceSha256: marker.sourceSha256,
+    ...(marker.citations && { citations: parseSuppliedCitations(marker.citations) }),
+    ...(marker.scope && { scope: marker.scope }),
   };
 }
 
@@ -503,6 +579,7 @@ export async function sameSuppliedProof(directory: string, sources: SuppliedSour
     saved.main.relativePath === sources.main.relativePath &&
     saved.declaration === sources.declaration &&
     saved.main.bytes.equals(sources.main.bytes) &&
-    saved.verification.bytes.equals(sources.verification.bytes)
+    saved.verification.bytes.equals(sources.verification.bytes) &&
+    JSON.stringify(saved.citations) === JSON.stringify(sources.citations)
   );
 }

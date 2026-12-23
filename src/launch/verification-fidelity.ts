@@ -104,6 +104,35 @@ function disputedReason(review: Review) {
   return 'the statement review did not match the solve’s claim (' + (review.verdict ?? 'no verdict') + ')';
 }
 
+/**
+ * Why a supplied proof's cited premises stop it before Lean, or null. A drafted statement goes on and is labelled
+ * weaker; a supplied one names its own citations, so one the review found to be the claim itself, impossible, or more
+ * than the source proves is refused. A premise the review could not match to its source goes on, labelled weaker.
+ */
+export function refusedPremises(statement: Statement, review: Review): string | null {
+  const refused = {
+    restates_claim: 'is the claim itself',
+    vacuous: 'cannot hold',
+    overstrong: 'says more than its source',
+  };
+  if (statement.origin.kind !== 'supplied') return null;
+  const found = (review.scopeReview?.assessments ?? []).flatMap(({ verdict, reason }, i) => {
+    // An assessment is of the citation the review repeats beside it, which it may have listed in another order.
+    const about = review.scopeReview!.scope.hypotheses[i];
+    const same = (item: NonNullable<typeof about>) => JSON.stringify([item.binders, item.theorem, item.url]);
+    const cited = about && statement.scope?.hypotheses.find((item) => same(item) === same(about));
+    return cited && verdict in refused
+      ? [cited.theorem + ' (' + cited.paper + ') ' + refused[verdict as keyof typeof refused] + ': ' + reason]
+      : [];
+  });
+  if (!found.length) return null;
+  // Within the receipt's limit, never cut inside a character.
+  return ('The statement review refused a cited premise, so no proof was checked. ' + found.join(' '))
+    .slice(0, 2000)
+    .replace(/[\uD800-\uDBFF]$/u, '')
+    .trimEnd();
+}
+
 /** The CLI's one line for a check Lean passed: the label describes the statement, never the checkers. */
 export function fidelityLine(
   label: FidelityLabel,
@@ -121,7 +150,10 @@ export function fidelityLine(
     : '';
   switch (label) {
     case 'matches':
-      return prefix + ' · matches the problem as stated' + rests;
+      // A match within a scope of cited theorems is no proof of the problem: it says what it rests on, never "as stated".
+      return rests
+        ? prefix + ' · weaker than asked' + rests.replace('; ', ': ') + ', which the review confirmed'
+        : prefix + ' · matches the problem as stated';
     case 'stronger':
       // The review says the problem's claim follows only when it assessed that; otherwise the judge found it stronger.
       return (
@@ -186,18 +218,25 @@ export function fidelityLine(
 export const verificationStatementStands = verificationProofAdmitted;
 
 /** The short heading for a check Lean passed; `fidelityLine` gives the whole sentence. */
-export function fidelityTitle(label: FidelityLabel, unavailable: 'translation' | 'judge' | null = null) {
+export function fidelityTitle(
+  label: FidelityLabel,
+  unavailable: 'translation' | 'judge' | null = null,
+  /** The check's statement, whose cited hypotheses a match rests on. */
+  statement: Statement | null = null
+) {
   return (
     'Lean-checked · ' +
     (label === 'disputed' && unavailable
       ? unavailableText(unavailable, null)
-      : {
-          matches: 'matches the problem as stated',
-          stronger: 'proves more than asked',
-          disputed: 'fidelity disputed',
-          weaker: 'weaker than asked',
-          different: 'a different statement',
-        }[label])
+      : label === 'matches' && statement?.scope?.hypotheses.length
+        ? 'weaker than asked, under cited hypotheses'
+        : {
+            matches: 'matches the problem as stated',
+            stronger: 'proves more than asked',
+            disputed: 'fidelity disputed',
+            weaker: 'weaker than asked',
+            different: 'a different statement',
+          }[label])
   );
 }
 
@@ -221,7 +260,7 @@ export function passedFidelity(
   const { fidelity, statement } = check;
   if (check.status !== 'passed' || !fidelity || !statement) return null;
   return {
-    title: fidelityTitle(fidelity.label, disputedByUnavailable(check)),
+    title: fidelityTitle(fidelity.label, disputedByUnavailable(check), statement),
     line: fidelityLine(
       fidelity.label,
       check.review,
