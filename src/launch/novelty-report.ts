@@ -45,18 +45,32 @@ export function noveltyLeanTarget(input: NoveltyCheck['input']) {
   return checksRecordImprovement(input) ? 'the claimed improvement' : 'the selected partial result';
 }
 
+/**
+ * The owner's decision (2026-12-13): one usable report that found nothing answers as nothing found, as the website
+ * reads it, though the stored whole-check verdict still needs two. What the terminal and the local report say then:
+ * who searched. A publication's search limits keep the limit (`singleProviderSearchLimit`).
+ */
+export function singleProviderSearchedBy(check: NoveltyCheck) {
+  if (!singleProviderSearchLimit(check)) return null;
+  const searched = check.providers.find(({ delivery }) => delivery.output)!;
+  return 'Searched by ' + providerName(searched.delivery.provider) + ' only.';
+}
+
+/** A new publication's search limit when one provider's usable report found nothing: how much was searched. */
 export function singleProviderSearchLimit(check: NoveltyCheck) {
-  const reports = check.providers.flatMap(({ delivery }) => (delivery.output ? [delivery.output] : []));
-  return check.verdict === 'inconclusive' && reports.length === 1 && reports[0]?.verdict === 'no_prior_found'
-    ? `One provider completed the search. A second report is required to conclude that no earlier ${
+  const searched = check.providers.filter(({ delivery }) => delivery.output);
+  return check.verdict === 'inconclusive' &&
+    searched.length === 1 &&
+    searched[0]!.delivery.output!.verdict === 'no_prior_found'
+    ? `Only ${providerName(searched[0]!.delivery.provider)} searched for earlier ${
         check.input.problem.standingRecord
           ? checksRecordImprovement(check.input)
-            ? 'equivalent or stronger record'
-            : 'matching partial result'
+            ? 'equivalent or stronger records'
+            : 'matching partial results'
           : check.input.problem.refutation
-            ? 'matching disproof'
-            : 'proof'
-      } was found.`
+            ? 'matching disproofs'
+            : 'proofs'
+      }, and it found none. No second provider has checked.`
     : null;
 }
 
@@ -165,7 +179,7 @@ export function noveltyReportLines(check: NoveltyCheck): string[] {
   const headline = checkNoveltyHeadline(check);
   const [title, ...rest] = noveltyHeadlineLines(headline);
   const paperLimit = participantPaperLimit(check);
-  const singleProvider = singleProviderSearchLimit(check);
+  const singleProvider = singleProviderSearchedBy(check);
   return [
     ...[noveltyTitle(check, title!), ...rest].map((line) =>
       line ? sanitizeTerminalText(line, { maxLength: headlineLineMaxLength }) : line
@@ -220,7 +234,7 @@ export function noveltyDetailLines(check: NoveltyCheck): string[] {
           (delivery.failure ? ' (' + short(delivery.failure) + ').' : '.')
       );
   }
-  const singleProvider = singleProviderSearchLimit(check);
+  const singleProvider = singleProviderSearchedBy(check);
   if (singleProvider) limits.add(singleProvider);
   const paperLimit = participantPaperLimit(check);
   if (paperLimit) limits.add(paperLimit);
@@ -444,18 +458,19 @@ export function noveltyCard(
   const outcome = noveltyOutcome(check);
   const limited = full === snippetsOnlyHeadline || full === unreadHeadline;
   const paperLimit = participantPaperLimit(check);
-  const singleProvider = singleProviderSearchLimit(check);
+  const singleProvider = singleProviderSearchedBy(check);
   // Keep the durable report's exact headline. The terminal separates access limits from the verdict.
   const title =
     outcome === 'found'
       ? 'Earlier work found'
       : outcome === 'unchecked' ||
-          (outcome === 'clear' && (paperLimit || singleProvider)) ||
+          (outcome === 'clear' && paperLimit) ||
           ((outcome === 'clear' || outcome === 'labelled') && unread.length)
         ? 'Search incomplete'
         : 'No earlier record found';
   if (paperLimit) rows.unshift({ label: 'Requested paper', value: paperLimit });
-  if (singleProvider) rows.unshift({ label: 'Reports', value: singleProvider });
+  // One usable report: nothing found is nothing found (the website's reading), and who searched is said plainly.
+  if (singleProvider) rows.unshift(singleProvider);
   if (limited)
     rows.unshift({
       label: 'Coverage',
@@ -473,7 +488,7 @@ export function noveltyCard(
     rows.push({ label: 'Run ' + extras.run.number, value: sanitizeTerminalText(extras.run.label, { maxLength: 120 }) });
   if (extras.time) rows.push({ label: 'Time', value: extras.time });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
-  const tone = outcome === 'clear' && !limited && !paperLimit && !singleProvider && !unread.length ? 'info' : 'warning';
+  const tone = outcome === 'clear' && !limited && !paperLimit && !unread.length ? 'info' : 'warning';
   const subject = extras.target ? 'Novelty · ' + extras.target : 'Novelty';
   return { compact: true, subject, tone, title, rows };
 }

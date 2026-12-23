@@ -52,6 +52,7 @@ import {
   providerGrammar,
   type OutputContext,
 } from './output.ts';
+import { paperTextsSection, type PaperTexts } from './novelty-pdf.ts';
 import type { LaunchTask } from './session.ts';
 import { menuPartIds, menuRetrievalAllowance, menuSignificance } from './target-source.ts';
 import { deliveredEstimate, spendPricingDate, usageReportFormat } from '../providers/usage-report.ts';
@@ -287,6 +288,11 @@ export interface ResolvedInputs {
   computationOff?: 'sandbox_unavailable';
   reviewFiles?: unknown;
   preparedPrompt?: string;
+  /**
+   * The owner's PDF batch: the open papers' texts a novelty check's client read and kept privately, each the text its
+   * record's sha256 names. Only a novelty check is given them; they are never published.
+   */
+  paperTexts?: PaperTexts;
 }
 const section = (title: string, body: string) => `${title}\n${body}`;
 /**
@@ -490,6 +496,9 @@ export async function launchRequest(
       ? []
       : [section('Files of the result under review (JSON):', JSON.stringify(resolved.reviewFiles))]),
     ...(resolved.preparedPrompt === undefined ? [] : [section('Prepared solve prompt:', resolved.preparedPrompt)]),
+    ...(role === 'novelty_check' && (resolved.paperTexts?.given.length || resolved.paperTexts?.notGiven.length)
+      ? [paperTextsSection(resolved.paperTexts)]
+      : []),
     ...(bindings.hint &&
     (profile.role === 'solve' || profile.role === 'solve_preparation' || profile.role === 'critique')
       ? [hintSection(bindings.hint, profile.role === 'critique')]

@@ -162,6 +162,25 @@ http.request = ((url: URL, options: http.RequestOptions, callback?: (response: h
     }
     return emit(event, ...args);
   }) as typeof pending.emit;
+  // HB32: every body the installed command sends the service (attempted or not), for a test that proves what never
+  // leaves this machine. Wraps whatever write and end the request ends up with.
+  const bodies = process.env.CH_TEST_SERVICE_BODIES;
+  if (bodies && path.isAbsolute(bodies)) {
+    const record = (chunk: unknown) => {
+      if (typeof chunk === 'string' || chunk instanceof Uint8Array)
+        appendFileSync(bodies, url.pathname + ' ' + Buffer.from(chunk).toString('base64') + '\n');
+    };
+    const write = pending.write.bind(pending);
+    const end = pending.end.bind(pending);
+    pending.write = ((chunk: unknown, ...rest: unknown[]) => {
+      record(chunk);
+      return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof pending.write;
+    pending.end = ((chunk?: unknown, ...rest: unknown[]) => {
+      if (typeof chunk !== 'function') record(chunk);
+      return (end as (...args: unknown[]) => typeof pending)(chunk, ...rest);
+    }) as typeof pending.end;
+  }
   if (callback) pending.on('response', callback);
   return pending;
 }) as typeof http.request;
@@ -278,6 +297,11 @@ if (process.env.CH_TEST_NOVELTY_REPLAY) {
           return [Buffer.from('{}'), 'application/json', 404] as const;
         case 'codeload.github.com':
           return [archive, 'application/gzip'] as const;
+        // HB32 (go-v2.76): an open paper's PDF, written by the test that names it.
+        case 'papers.example.org':
+          return process.env.CH_TEST_NOVELTY_PDF
+            ? ([readFileSync(process.env.CH_TEST_NOVELTY_PDF), 'application/pdf'] as const)
+            : ([Buffer.from('<!doctype html>'), 'text/html'] as const);
         case 'example.com':
         case 'example.org':
         case 'www.example.org':

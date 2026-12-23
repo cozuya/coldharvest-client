@@ -1,4 +1,4 @@
-import { parse } from 'parse5';
+import { startTags } from './html-tags.ts';
 import { LookupUnavailable, publicReference, type LookupReader } from './novelty-http.ts';
 import { noveltyLookupIdentity } from './novelty-source.ts';
 import { lookupText, searchWords, type LookupContext, type LookupRecord } from './novelty-scholarly.ts';
@@ -113,6 +113,8 @@ export interface Registry {
   readonly landing: string | null;
   /** The DOIs DataCite lists as this work's versions (a Zenodo concept DOI lists each version's). */
   readonly versions: readonly string[];
+  /** The license DataCite states for the work (its first rights entry's identifier, else its words), if any. */
+  readonly license?: string | null;
 }
 
 function dataciteRecord(payload: Fields, doi: string): Registry {
@@ -138,6 +140,9 @@ function dataciteRecord(payload: Fields, doi: string): Registry {
         .find((entry) => entry.descriptionType === 'Abstract')?.description
     ),
     version: text(attributes.version, 100),
+    license: ((rights) => text(rights.rightsIdentifier, 100) ?? text(rights.rights, 200) ?? null)(
+      object(list(attributes.rightsList)[0])
+    ),
     landing: publicReference(attributes.url)?.href ?? null,
     versions: list(attributes.relatedIdentifiers)
       .map(object)
@@ -197,22 +202,19 @@ const onZenodo = (url: URL) =>
 function linkedFiles(html: string, id: string) {
   const files = new Set<string>();
   const path = new RegExp(`^/records/${id}/files/([^/]+)$`, 'u');
-  const visit = (node: object) => {
-    if ((node as { nodeName?: string }).nodeName === 'a' && 'attrs' in node && Array.isArray(node.attrs))
-      for (const { name, value } of node.attrs as { name: string; value: string }[]) {
-        const url = name === 'href' ? URL.parse(value, 'https://zenodo.org/') : null;
-        const key = url && onZenodo(url) ? path.exec(url.pathname)?.[1] : undefined;
-        if (!key) continue;
-        try {
-          files.add(decodeURIComponent(key));
-        } catch {
-          // An address that does not decode names no file.
-        }
+  // Read with the tokenizer alone, so no page can multiply into a tree too large to hold (`startTags`).
+  startTags(html, (name, attribute) => {
+    const href = name === 'a' ? attribute('href') : null;
+    const url = href === null ? null : URL.parse(href, 'https://zenodo.org/');
+    const key = url && onZenodo(url) ? path.exec(url.pathname)?.[1] : undefined;
+    if (key)
+      try {
+        files.add(decodeURIComponent(key));
+      } catch {
+        // An address that does not decode names no file.
       }
-    if ('childNodes' in node && Array.isArray(node.childNodes)) for (const child of node.childNodes) visit(child);
-    if ('content' in node && node.content && typeof node.content === 'object') visit(node.content);
-  };
-  visit(parse(html));
+    return false;
+  });
   return [...files];
 }
 

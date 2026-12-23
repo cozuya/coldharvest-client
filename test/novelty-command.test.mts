@@ -9,7 +9,12 @@ import { parseArguments } from '../src/args.ts';
 import { outputIssues } from '../src/launch/output.ts';
 import { noveltyDelivery } from '../src/launch/novelty-pending.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
-import { leanCheckedRevision, runNoveltyCommand, selectNoveltyAttempt } from '../src/launch/novelty-command.ts';
+import {
+  leanCheckedRevision,
+  runNoveltyCommand,
+  selectNoveltyAttempt,
+  sentPapers,
+} from '../src/launch/novelty-command.ts';
 import type { NoveltyIndexEntry } from '../src/launch/novelty-index.ts';
 import { PromptCancelled } from '../src/ui/local.ts';
 import { verificationHintSelector } from '../src/launch/verification-selector.ts';
@@ -573,6 +578,14 @@ test('HB31: another participant’s result refused to this sign-in, missing, or 
   // The service decides at the check's start: a refused context starts nothing, whatever the lookup said.
   ran = await runOthers('123', { refuse: 'readNoveltyContext', yes: true });
   assert.deepEqual([ran.code, ran.shown.at(-1), ran.called], [3, guest, ['readNoveltyContext']]);
+  // go-v2.76: a guest's own run reads not_allowed, and starts nothing.
+  ran = await runOthers('123', {
+    others: { find: async () => othersTarget({ own: true, available: false, refusal: 'not_allowed' }) },
+  });
+  assert.deepEqual(
+    [ran.code, ran.shown, ran.called],
+    [3, ['Novelty checks need a signed-in account. Run ch login'], []]
+  );
   // The account's own attempt keeps the service's own refusal, as before.
   await assert.rejects(runOthers(early.attemptId, { refuse: 'readNoveltyContext', yes: true, opens: true }), {
     code: 'FORBIDDEN',
@@ -869,4 +882,51 @@ test('CH-110 delivers the accepted novelty report when cleanup times out after t
     { ...receipt, identity: { ...receipt.identity, requestId: 'different-turn' } },
   ])
     assert.equal((await deliver(changed as typeof receipt)).output, null);
+});
+
+test('HB32: a paper row the contract refuses is not sent alone, and rows that do not fit the lookup input drop unreadable ones first', () => {
+  const read = {
+    kind: 'read' as const,
+    url: 'https://papers.example.org/a',
+    pdfUrl: 'https://papers.example.org/a',
+    pdfSha256: 'a'.repeat(64),
+    textSha256: 'b'.repeat(64),
+    extractor: { name: 'pdftotext', version: '24.02.0' },
+    pages: 1,
+    totalPages: 1,
+    characters: 100,
+    cut: false,
+    license: null,
+  };
+  const unreadable = {
+    kind: 'unreadable' as const,
+    url: 'https://papers.example.org/b',
+    pdfUrl: null,
+    pdfSha256: null,
+    reason: 'no_open_pdf' as const,
+    license: null,
+  };
+  // More pages than any paper row may record: that row alone is not sent.
+  const long = {
+    ...read,
+    url: 'https://papers.example.org/c',
+    pdfUrl: 'https://papers.example.org/c',
+    pages: 5001,
+    totalPages: 5001,
+  };
+  assert.deepEqual(sentPapers({ lookups: [], lean: [] }, [unreadable, long, read]).papers, [unreadable, read]);
+  assert.deepEqual(sentPapers({ lookups: [], lean: [] }, [long]), { lookups: [], lean: [] });
+  // Lookups that leave room for the read row but not for both: the unreadable one is not sent.
+  const row = (limitation: string) => ({ service: 'OpenAlex' as const, query: 'q', hits: 0, results: [], limitation });
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  const lookups: ReturnType<typeof row>[] = [];
+  const left = () => 96 * 1024 - bytes({ lookups: [...lookups, row('')], lean: [], papers: [read] });
+  while (left() > 2000) lookups.push(row('x'.repeat(Math.min(2000, left() - 100))));
+  const room = left();
+  const full = { lookups: [...lookups, row('x'.repeat(room))], lean: [] };
+  assert.equal(bytes({ ...full, papers: [read] }), 96 * 1024);
+  assert.deepEqual(sentPapers(full, [unreadable, read]).papers, [read]);
+  // No room at all: nothing is sent.
+  const over = { lookups: [...lookups, row('x'.repeat(room + 1))], lean: [] };
+  assert.deepEqual(sentPapers(over, [read]), over);
 });

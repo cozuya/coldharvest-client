@@ -554,4 +554,18 @@ test('the macOS archive is attached later only to a published release, with noth
   assert.match(standalone, /runner: \$\{\{ inputs\.platforms == 'linux' && 'macos-15' \|\| 'none' \}\}/);
   assert.match(standalone, /runner: \$\{\{ inputs\.platforms == 'darwin' && 'ubuntu-24\.04' \|\| 'none' \}\}/);
   assert.match(standalone, /runner: \$\{\{ inputs\.platforms == 'darwin' && 'ubuntu-24\.04-arm' \|\| 'none' \}\}/);
+  // The macOS archive job also runs the open-PDF reader's test, which its name pattern must still select.
+  const pattern =
+    /- if: runner\.os == 'macOS'\n        run: node --import \.\/test\/helpers\/real-tmpdir\.mjs --test --test-name-pattern '([^']+)' test\/novelty-pdf\.test\.mts\n/.exec(
+      standalone
+    )?.[1];
+  assert.ok(pattern);
+  assert.equal(
+    (
+      fs
+        .readFileSync(path.join(project, 'test/novelty-pdf.test.mts'), 'utf8')
+        .match(new RegExp(`\\ntest\\('[^'\\n]*${pattern}`, 'g')) ?? []
+    ).length,
+    1
+  );
 });

@@ -1471,17 +1471,31 @@ test('reopens a private draft from an old push with a long theorem, stale notes 
   const singleProvider = {
     ...check,
     verdict: 'inconclusive',
-    providers: [{ delivery: { output: { ...check.providers[0]!.delivery.output!, verdict: 'no_prior_found' } } }],
+    providers: [
+      {
+        delivery: {
+          provider: 'openai',
+          output: { ...check.providers[0]!.delivery.output!, verdict: 'no_prior_found' },
+        },
+      },
+    ],
   } as typeof check;
   const oneProvider = publicationSearchLimits(singleProvider);
-  assert.match(oneProvider.join(' '), /One provider completed the search.*second report/);
+  // A new publication says how much was searched: one provider, and no second.
+  assert.ok(
+    oneProvider.includes('Only OpenAI searched for earlier proofs, and it found none. No second provider has checked.'),
+    oneProvider.join(' ')
+  );
   const sourceUrl = 'https://papers.example.test/question';
   const refutation = { sourceVersion: 'Second edition', locator: 'Theorem 3', sourceUrl, bylineUrls: [sourceUrl] };
   const refutationLimits = publicationSearchLimits({
     ...singleProvider,
     input: { ...singleProvider.input, problem: { ...check.input.problem, refutation } },
   });
-  assert.match(refutationLimits.join(' '), /second report is required to conclude that no earlier matching disproof/);
+  assert.match(
+    refutationLimits.join(' '),
+    /searched for earlier matching disproofs, and it found none\. No second provider has checked\./
+  );
   const oldScope = check.input.claim.scope.description;
   await fs.unlink(written[0]!);
   check.input.claim.scope.description = 'Unprinted local evidence.';

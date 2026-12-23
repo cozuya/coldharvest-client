@@ -23,6 +23,7 @@ import { PrivateStoreError } from '../persistence/private-store.ts';
 import { recoverReceipt } from '../providers/receipt.ts';
 import { digest, loadLaunchPrepared, privateDirectory, readPrivate, writeExclusive } from '../providers/storage.ts';
 import { ProviderError, type LaunchExecutionOutcome, type LaunchPrepared } from '../providers/types.ts';
+import { copiedNote, cutCopiedPassages, givenPapers, notGivenNote } from './novelty-pdf.ts';
 import { retiredRuleReport, type LocalNoveltyNote, type NoveltyTurn } from './novelty-repair.ts';
 import { localNoveltyMarkdown, localNoteName } from './novelty-local-report.ts';
 import { repairExecutionId } from './repair.ts';
@@ -133,7 +134,8 @@ export async function noveltyDelivery(
   findingIds: readonly string[] = [],
   originalSourceKeys: readonly string[] = [],
   retainSourceAdjustment?: (note: LocalNoveltyNote) => void,
-  unread?: UnreadReading
+  unread?: UnreadReading,
+  papers?: ReturnType<typeof givenPapers>
 ): Promise<NoveltyDelivery> {
   const parsed = postSolveNoveltyOutputSchema.safeParse(fallback ?? result?.research?.output);
   const report =
@@ -178,9 +180,32 @@ export async function noveltyDelivery(
         retainSourceAdjustment?.({ kind: 'source_adjustment', note: adjustmentNote(annotated.local.join('\n\n')) });
     }
   }
+  // The owner's PDF batch: a paper's text is never published. A long passage the report copied from one is cut where
+  // it stands, and a paper whose text the checker could not be given is named; neither note ever holds the text.
+  let withheld: string | null = null;
+  if (output && papers) {
+    const notes = papers.notGiven.length ? [notGivenNote(papers.notGiven)] : [];
+    const copied = papers.corpus ? cutCopiedPassages(output, papers.corpus) : null;
+    if (copied?.cuts.length) {
+      const parsed = postSolveNoveltyOutputSchema.safeParse(copied.value);
+      if (parsed.success) output = parsed.data;
+      else {
+        output = null;
+        withheld = 'The report copied long passages from a paper’s text and could not be shortened';
+      }
+      notes.push(copiedNote(copied.cuts));
+    }
+    if (output && notes.length) {
+      const annotated = annotatedNovelty(output, notes);
+      output = annotated.output;
+      if (annotated.local.length)
+        retainSourceAdjustment?.({ kind: 'source_adjustment', note: adjustmentNote(annotated.local.join('\n\n')) });
+    }
+  }
   const reason = output
     ? null
-    : (failure ??
+    : (withheld ??
+      failure ??
       (result?.failure ? result.failure.replaceAll('_', ' ') : 'Provider returned no valid novelty result'));
   // Keep the provider's wording in the evidence and its exact result in the private receipt.
   // A report recovered from an earlier refused turn may stand beside a later turn that left no receipt, so its
@@ -192,7 +217,10 @@ export async function noveltyDelivery(
       ? {
           ...output,
           sources: output.sources.map((source) =>
-            source.access === 'full_text' ? { ...source, access: 'snippet' as const } : source
+            // HB32: a paper whose text the client gave the checker was read in full, as the v37 policy has it cited.
+            source.access === 'full_text' && !papers?.given.includes(source.url)
+              ? { ...source, access: 'snippet' as const }
+              : source
           ),
         }
       : output;
@@ -210,6 +238,9 @@ export async function noveltyTurnDelivery(
   unread?: UnreadReading
 ): Promise<NoveltyDelivery> {
   const last = turns.at(-1);
+  // What the checker was given is read from its first turn's saved request (a repair turn repeats it), so a recovered
+  // turn is cut as a live one is.
+  const papers = givenPapers(turns[0]?.prepared.request.user);
   // Client #48 (go-v2.29): a report whose verdict, coverage and evidence labels disagree is a valid report, so the
   // client no longer downgrades or withholds one; the headline is derived from its cited sources.
   let note = null as LocalNoveltyNote | null;
@@ -234,7 +265,8 @@ export async function noveltyTurnDelivery(
           ? { kind: 'source_adjustment', note: adjustmentNote(earlier.note + '\n\n' + adjustment.note) }
           : (earlier ?? adjustment);
     },
-    unread
+    unread,
+    papers
   );
   if (note && last) {
     const directory = path.dirname(path.dirname(last.prepared.directory));

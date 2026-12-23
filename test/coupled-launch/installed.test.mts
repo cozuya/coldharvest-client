@@ -9,6 +9,7 @@ import { PrivateStoreError } from '../../src/persistence/private-store.ts';
 import { readArtifactBytes } from '../../src/launch/artifacts.ts';
 import { PublicationRouteCheckStore, verificationRoutePass } from '../../src/launch/route-check.ts';
 import { fixtureToolchain } from '../helpers/toolchain.mts';
+import { syntheticPdf } from '../helpers/synthetic-pdf.mts';
 import { after, before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
@@ -18,6 +19,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import {
   breakRecordWorkType,
   postSolveNoveltyOutputSchema,
@@ -49,6 +51,7 @@ import { acquirePathLock } from '../../src/persistence/path-lock.ts';
 import { runIndexRoot } from '../../src/persistence/run-index-file.ts';
 import { NoveltyIndex, noveltyIndexFile } from '../../src/launch/novelty-index.ts';
 import { runNoveltyLabel } from '../../src/launch/novelty-others.ts';
+import { copiedMark, sandboxExtractor } from '../../src/launch/novelty-pdf.ts';
 import { launchMutation } from '../../src/launch/service.ts';
 import {
   addDiscipline,
@@ -1413,8 +1416,10 @@ test('HB31: installed novelty <run> checks another participant’s public result
       const check = await f.collection('novelty_checks').findOne({ attemptId: history.workflowId });
       assert.equal(check?.ownerParticipantId, me);
       assert.equal(await f.collection('novelty_checks').countDocuments(), 1);
-      // The card names the run's novelty as the service decides it now, in the website's words (a one-provider "none
-      // found" reads there as no earlier record found, where the card's own headline asks for a second report).
+      // The card names the run's novelty as the service decides it now, in the website's words. One usable report that
+      // found nothing reads as nothing found on both, with who searched said plainly (the owner, 2026-12-13).
+      assert.doesNotMatch(lines, /Search incomplete|second report is required/);
+      assert.match(lines, /Searched by (?:OpenAI|Anthropic) only\./);
       const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
       const { target } = await f.service.call('findNoveltyTarget', {}, undefined, account.receipt!, f.signal, {
         run: String(run.runNumber),
@@ -3762,6 +3767,172 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
     },
     // A staged publication lane, so publish reaches its sign-in check (#179: the lane is read first).
     { wallClock: true, noveltyCheck: true, publish: true }
+  );
+});
+
+test('HB32: installed novelty reads an open PDF for its checker; the text never reaches the service', {
+  timeout: 240000,
+}, async (t) => {
+  // The installed command reads with the machine's own sandboxed reader, as the owner's will.
+  const missing = await sandboxExtractor.missing(AbortSignal.timeout(60_000));
+  if (missing) return t.skip(missing);
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const replay = path.join(f.scratch, 'novelty-lookups.log');
+      const client = await recoveryClient(f, replay);
+      // A marker only the paper's text holds, at word 100 of a passage the provider quotes whole: the copied-passage
+      // cut keeps the first 40 words, so no row, report, record, artifact or request body may carry it.
+      const marker = 'hbmarker' + randomUUID().replaceAll('-', '');
+      const words = Array.from({ length: 120 }, (_, i) => (i === 100 ? marker : 'theta' + i.toString(36)));
+      const passage = words.join(' ');
+      const pages = Array.from({ length: 20 }, (_, k) => words.slice(k * 6, k * 6 + 6).join(' '));
+      const pdf = path.join(f.scratch, 'paper.pdf');
+      await fs.writeFile(pdf, syntheticPdf(pages));
+      const bodies = path.join(f.scratch, 'service-bodies.log');
+      Object.assign(client.env, { CH_TEST_NOVELTY_PDF: pdf, CH_TEST_SERVICE_BODIES: bodies });
+      assert.match(await client.run(['go']), ended);
+      const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
+      const [attempt] = (await index.read())!;
+      assert(attempt?.eligibleResultId, JSON.stringify(attempt));
+      const paper = 'https://papers.example.org/article/1';
+      const answer = async (research: unknown) => {
+        const scenario = packagedScenario() as {
+          launchRoles: Record<string, { cases?: { provider: string; scenario: Record<string, unknown> }[] }>;
+        };
+        for (const { scenario: lane } of scenario.launchRoles.novelty_check!.cases!)
+          Object.assign(lane, { research, submissions: [research] });
+        await client.scenario(scenario);
+      };
+      // The first check could not open the paper: an earlier proof it names, blocked to it.
+      await answer(
+        postSolveNoveltyOutputSchema.parse({
+          ...outputFixtures().novelty_check,
+          verdict: 'inconclusive',
+          sources: [
+            {
+              url: paper,
+              title: 'An earlier paper',
+              authors: null,
+              year: 2025,
+              relation: 'same_result',
+              evidenceKind: 'proof',
+              evidence: 'The abstract states the same lemma.',
+              access: 'blocked',
+            },
+          ],
+          coverage: [{ url: paper, kind: 'unavailable', material: true, detail: 'The paper could not be opened.' }],
+        })
+      );
+      assert.doesNotMatch(await client.run(['novelty', '--yes']), /Reading open papers/);
+      // The second check reads it for its checker, whose report quotes the whole passage. The command is killed once
+      // both receipts are in, so sync rebuilds each delivery from its saved request and receipt.
+      await answer(
+        postSolveNoveltyOutputSchema.parse({
+          ...outputFixtures().novelty_check,
+          summary: 'The earlier paper reads: ' + passage + '.',
+        })
+      );
+      const blocked = client.env.CH_TEST_NOVELTY_MUTATION_BLOCK!;
+      await fs.writeFile(blocked, 'receipt-crash');
+      await client.run(['novelty', attempt.attemptId, '--yes'], { code: null });
+      await fs.unlink(blocked);
+      assert.match(await client.run(['sync']), /Recovered a stored novelty check/);
+      // A third check reads it again and delivers live.
+      assert.match(await client.run(['novelty', attempt.attemptId, '--yes']), /Reading open papers/);
+      const checks = (await index.read())![0]!.noveltyCheck.toSorted((a, b) => a.checkedAt.localeCompare(b.checkedAt));
+      assert.equal(checks.length, 3);
+      assert.deepEqual(checks[2]!.input.papers, checks[1]!.input.papers);
+      assert.equal(checks[0]!.input.papers, undefined);
+      const rows = (checks[1]!.input.papers ?? []) as Record<string, unknown>[];
+      assert.equal(rows.length, 1);
+      const { pdfSha256, textSha256, extractor, characters, ...row } = rows[0]!;
+      assert.deepEqual(row, {
+        kind: 'read',
+        url: paper,
+        pdfUrl: paper,
+        license: null,
+        pages: 20,
+        totalPages: 20,
+        cut: false,
+      });
+      assert.equal(
+        pdfSha256,
+        createHash('sha256')
+          .update(await fs.readFile(pdf))
+          .digest('hex')
+      );
+      assert.match(String(textSha256), /^[a-f0-9]{64}$/);
+      assert.ok(Number(characters) > passage.length);
+      assert.equal((extractor as { name: string }).name, sandboxExtractor.name);
+      // Each lane's delivery, recovered and live, kept the passage's first 40 words and cut the rest where it stood.
+      for (const { delivery } of [...checks[1]!.providers, ...checks[2]!.providers]) {
+        assert.ok(delivery.output, JSON.stringify(delivery));
+        assert.ok(
+          delivery.output.summary.startsWith(
+            'The earlier paper reads: ' + words.slice(0, 40).join(' ') + copiedMark(80)
+          ),
+          delivery.output.summary
+        );
+        assert.match(delivery.output.summary, /copied word for word from a paper’s text/);
+      }
+      // The text was kept only in this machine's private state, and given to the checker from there ...
+      const holding: string[] = [];
+      for (const entry of await fs.readdir(client.env.HOME!, { recursive: true, withFileTypes: true }))
+        if (entry.isFile() && (await fs.readFile(path.join(entry.parentPath, entry.name))).includes(marker))
+          holding.push(path.join(entry.parentPath, entry.name));
+      const kept = holding.filter((file) => /\/papers\/[a-f0-9]{64}\.txt$/.test(file));
+      assert.equal(kept.length, 1, JSON.stringify(holding));
+      assert.equal((await fs.stat(kept[0]!)).mode & 0o777, 0o600);
+      assert(
+        holding.some((file) => ['request.pending.json', 'prepared.json'].includes(path.basename(file))),
+        'a lane request holds the text: ' + JSON.stringify(holding)
+      );
+      // ... no request the command sent the service held any of it, as sent or unpacked ...
+      const unpacked = (bytes: Buffer) => [
+        bytes,
+        ...(bytes[0] === 0x1f && bytes[1] === 0x8b ? [gunzipSync(bytes)] : []),
+      ];
+      const sent = (await fs.readFile(bodies, 'utf8')).trim().split('\n');
+      assert.ok(sent.some((line) => line.startsWith('/v2/novelty/checks')));
+      for (const line of sent) {
+        const [route, body] = line.split(' ');
+        for (const bytes of unpacked(Buffer.from(body ?? '', 'base64')))
+          assert(!bytes.includes(marker), route + ' was sent the paper text');
+      }
+      // ... and no record or stored artifact the service keeps holds any of it.
+      let scanned = 0;
+      const artifacts = new Map<string, Buffer[]>();
+      const binaries = (value: unknown, found: Buffer[] = []): Buffer[] => {
+        // Stored bytes come back as a Buffer (the server's driver promotes them) or a BSON Binary.
+        const bson = value as { _bsontype?: string; buffer?: Uint8Array } | null;
+        if (value instanceof Uint8Array) found.push(Buffer.from(value));
+        else if (bson?._bsontype === 'Binary') found.push(Buffer.from(bson.buffer!));
+        else if (value && typeof value === 'object') for (const item of Object.values(value)) binaries(item, found);
+        return found;
+      };
+      for (const database of f.databases())
+        for (const { name } of await database.listCollections({}, { nameOnly: true }).toArray())
+          for (const document of await database.collection(name).find({}).toArray()) {
+            scanned++;
+            assert(!JSON.stringify(document).includes(marker), database.databaseName + '.' + name + ' holds the text');
+            for (const bytes of binaries(document).flatMap(unpacked))
+              assert(!bytes.includes(marker), database.databaseName + '.' + name + ' holds the text in bytes');
+            const content = binaries(document.content)[0];
+            if (name === 'artifact_contents' && content) {
+              const chunks = artifacts.get(String(document.artifactId)) ?? [];
+              chunks[Number(document.chunkIndex)] = content;
+              artifacts.set(String(document.artifactId), chunks);
+            }
+          }
+      assert(scanned > 0 && artifacts.size > 0);
+      // Each stored artifact, whole, as stored and (when gzip) unpacked.
+      for (const [id, chunks] of artifacts)
+        for (const bytes of unpacked(Buffer.concat(chunks)))
+          assert(!bytes.includes(marker), 'artifact ' + id + ' holds the paper text');
+    },
+    { wallClock: true, noveltyCheck: true }
   );
 });
 

@@ -89,6 +89,11 @@ export async function findNoveltyOthers(
     const { target } = found;
     if (run ? String(target.runNumber) !== selector : target.resultRevisionId !== selector)
       throw new LaunchServiceError('INVALID_RESPONSE', null);
+    // go-v2.76: a guest's own run reads not_allowed, as the service refuses a guest's check.
+    if (target.own && target.refusal === 'not_allowed') {
+      await ui.line('Novelty checks need a signed-in account. Run ' + commandName + ' login');
+      return EXIT.setup;
+    }
     if (target.own || target.available) return found;
     if (target.refusal === 'not_allowed') {
       await ui.line(othersResultsSignInLine('novelty', commandName));

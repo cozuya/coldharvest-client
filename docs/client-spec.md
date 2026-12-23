@@ -285,6 +285,14 @@ in-flight evidence and required critiques remain recoverable. Readable exports a
 ordered standing observations separately from immutable research bytes. A retired target's cached
 standing is explicitly historical; it is not presented as a fresh lookup.
 
+HB32 (go-v2.76): a novelty check may read the open PDFs of papers an earlier check could not read, and of material
+screening leads (at most six tried, three given), in a network-free sandbox: Poppler's `pdftotext` under Bubblewrap on
+Linux and WSL2, PDFKit on Apple silicon macOS. A machine without a working reader is told once what to install, and the
+check goes on without the texts. Another author's text is never published: it stays in the checker's private state and
+the provider lanes' requests, and the start freezes only each paper's public record (addresses, digests, extractor,
+page and character counts, a cut mark or the reason it was not read, and a license). A report's run of more than 80
+words copied from a paper is cut after its first 40 before it is delivered.
+
 New native v3 solve inputs include acknowledged client-probed Python availability. Retries retain
 the original input and timestamp; this adds no computation permission or server certification.
 Readable exports preserve all logical references in immutable alias indexes, group verified

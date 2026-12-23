@@ -90,8 +90,10 @@ export const coupledServer = () => (loaded ??= loadServer());
 // Then to 26dbe5b, which serves go-v2.74 (`ch verify` runs a Claude check on Opus 5.6, and a step it declines on Fable 5.2).
 // Then to f2cc6e6, the same contract and API: the run page names the declined step.
 // Then to 3c9fefc, which serves go-v2.75 (a novelty check of another participant's public result, credited to its checker).
-export const LAUNCH_SERVER_COMMIT = '3c9fefc5638369f9ba84843194f86809495bbf71';
-export const LAUNCH_SERVER_TREE = 'af91fe06d6abeaaa296a8038ebd956bf15dda509';
+// Then to ca1ad33, which serves go-v2.76 (the public record of each paper a novelty check read, and a page's earlier
+// proof refusing publication).
+export const LAUNCH_SERVER_COMMIT = 'ca1ad33db58d8fece4b16aad9c4d93ef91dccd43';
+export const LAUNCH_SERVER_TREE = '8f7e59d242c94d98a6a86de27d96de3f8bcd4cbc';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

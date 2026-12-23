@@ -91,6 +91,7 @@ import {
   supportsProofHint,
   supportsVerifyTargetResults,
   supportsNoveltyByOthers,
+  supportsNoveltyPapers,
   supportsBlindStopCause,
   supportsDroppedHypotheses,
   helperRefreshInterval,
@@ -3532,6 +3533,8 @@ async function launchAttempt(
         return await runNoveltyCommand(command, {
           ...standalone,
           root: noveltyRoot,
+          // HB32 (go-v2.76): the check reads open PDFs where the session's start freezes each paper's public record.
+          ...(supportsNoveltyPapers(currentAccount.sessionRevision ?? null) && { papers: {} }),
           // HB31 (go-v2.75): another participant's public result, only for a session that can check one.
           ...(supportsNoveltyByOthers(currentAccount.sessionRevision ?? null) && {
             others: {

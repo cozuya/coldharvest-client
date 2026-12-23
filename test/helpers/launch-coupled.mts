@@ -418,6 +418,8 @@ async function fixture(
       clock = new Date(clock.getTime() + ms);
     },
     collection: (name: string) => server.launchCollection(store, name),
+    /** HB32: both of the case's databases, for a scan of every record the service keeps. */
+    databases: () => [client.db(target.research), client.db(target.secrets)],
   };
 }
 export async function withLaunchCoupled(

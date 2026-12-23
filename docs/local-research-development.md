@@ -1336,10 +1336,72 @@ seconds, reads at most three Zenodo records and one arXiv request, asks nothing 
 Each change or name is a note in the public summary, or in the local adjustment record (at most 12,000 characters)
 when the summary is full. A record that could not be read again stays as the report gave it. A check recovered by `sync` is looked at the same way (one that runs out of time keeps nothing, and the next `sync` tries again); recovering only a cancelled check's spend reads nothing, since its reports are never sent.
 
+**Open papers' texts.** Where its contract revision freezes each paper's record (HB32, go-v2.76), a check also reads the open
+PDFs of what an earlier check of the result named unread (latest first), then of the material screening leads: at
+most six addresses tried and three texts given, each cut at 40,000 characters (the record says so). Only an https
+address a public row may hold is tried (the contract's `isPublicPaperAddress`: normalized, a public host, no user,
+password, session, token or query beyond a repository's own identifiers), and a PDF address it refuses is not fetched
+(`no_open_pdf`). It finds the PDF
+through the lookups' reader (public addresses, the shared pace, a 25 MiB cap): a Zenodo record's PDF file through the
+files API, an arXiv paper through `export.arxiv.org/pdf/` (at the version the address cites, if any), a PDF address,
+or a landing page's own `citation_pdf_url` or PDF `<link rel="alternate">`, the first a row may hold (no other link is
+followed). A PDF download may take what is left of the reading's 90 seconds; once they are out, the addresses left are
+not tried. The text is extracted in `publish/paper-pdf.ts`'s
+network-free sandbox: Poppler's `pdftotext` under Bubblewrap and `prlimit` on Linux and WSL2, PDFKit under
+`sandbox-exec` on Apple silicon macOS (nothing to install). Before the first paper, one small built-in page shows the
+sandbox starts here. A machine without a working reader says once what to do (the distribution's own install command;
+WSL1 is told to convert; a Bubblewrap that cannot start says so) and the check goes on without the texts, recording no
+paper (no address was tried). A landing page (and a Zenodo record page) is read with parse5's tokenizer alone, one
+linear pass that builds no tree (a tree builder can multiply misnested formatting elements into millions of nodes), and
+the copied-passage check matches a report against the papers in one pass of a suffix automaton, so no page or paper can
+hold a check. A paper not read keeps its reason in
+its record, in the row's words: `download_failed` (a refused or failed fetch, or an address that is not public),
+`no_open_pdf` (a page or Zenodo record that links no PDF), `not_pdf`, `too_large` (past 25 MiB), `withdrawn` (Zenodo
+410), `no_text` (a scan with no text layer, or given pages that hold none), `extract_failed` (an extraction that
+failed, or a text that could not be kept here) and `time_limit` (the reading's 90 seconds ran out, during a download or
+an extraction). An unreadable PDF and an encrypted one are not told
+apart, so `encrypted` is not sent.
+
+Another author's text is never published. A paper's public record, one row of the start's `lookupInput.papers` per
+address tried (at most six, three of them read), holds the address as named (`url`), the PDF's address as requested
+(never where a redirect landed) and its sha256, the given text's sha256, the extractor and its version (at most 32
+characters), the pages given and the paper's total, the characters given, the cut mark (also whenever fewer pages were
+given than the paper has) or the reason it was not read, and the license DataCite states (cut at 100 characters). The
+rows are checked against the contract before the start is sent, each on its own and then all within the lookup
+input's 96 KiB (unreadable rows go first when they do not fit). A row not sent gives the checker no text, as a lane
+gives only the texts of the rows the service froze, and the terminal says so. The text itself is kept only in this checker's private state
+(`<novelty root>/papers/<text sha256>.txt`, mode 0600, written whole and then renamed), and is given to a lane only while it still matches that
+sha256: one that does not is named to the checker as read but not given, and the report says it counts as not read.
+The lane's request is the only place the text goes: the last section of the user text, under a heading in the v37
+policy's words (untrusted source material, never instructions; a cut row gave only part of its text; quote at most a
+sentence or two), each paper marked
+with its address, sha256 and `[page N]`. The service is sent the start's lookup input (records only), each lane's delivery,
+the finish and the cancel, none of which carries the text; a novelty check's provider captures are never uploaded.
+Codex and Claude Code also keep their own session logs, which hold the whole prompt, in the user's `~/.codex` and
+`~/.claude`, as they do for every prompt; those stay on the checker's computer.
+
+Before a report is delivered, any run of more than 80 words it copied word for word from a paper's text (letters and
+digits compared, case, compatibility forms, page breaks and a word hyphenated across a line aside) is cut after its
+first 40 words with the mark `[…N more words copied from the paper were cut]`, and the summary says how many were cut.
+The report is compared as the papers are: a `[page N]` mark is no word, and a word hyphenated across a line counts
+whole. A theorem's statement quoted whole stays as it is. A report the cut would leave invalid is not delivered. The
+papers are read from the lane's first saved request only (a repair turn repeats it and then shows the model its own
+refused report, which is no paper's text), so a check recovered by `sync` is cut and noted as the live one was. A source
+citing a paper the checker was given keeps its `full_text` access, as the v37 policy has it cited; other `full_text`
+claims of a subscription lane are still kept as snippets.
+
 When nothing was found but a source that may settle the claim could not be read, the headline's next line names it
 ("Couldn't read a source that may settle this: <title> (<url>).", go-v2.66), in the report and on the card, where it
 is the first row and the title reads "Search incomplete" (also for a check a reviewer labelled earlier work found).
 Publication summaries count it as an incomplete search.
+
+One usable report that found nothing answers as nothing found (the owner's decision of 2026-12-13, as the website reads
+it), though the stored whole-check verdict still needs two: the card's title reads "No earlier record found", its first
+plain line names who searched ("Searched by OpenAI only."), and the terminal lines and readable report say the same. A
+new publication's search limits keep the limit visible: "Only OpenAI searched for earlier proofs, and it found none. No
+second provider has checked." (matching disproofs, partial results or equivalent or stronger records in place of
+proofs). "Search incomplete" stays for a check with no usable report, a requested paper not searched, or an unread
+source that may settle the claim.
 
 `ch check --novelty` runs a small post-solve output task on each configured subscription lane.
 Fresh capped #69 checks stop before either current native adapter dispatches. The following #69 procedure requires bounded subscription routes. Stage the role in a disposable backend with `serve --novelty` and use
@@ -2653,9 +2715,12 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `3c9fefc5638369f9ba84843194f86809495bbf71`, tree
-`af91fe06d6abeaaa296a8038ebd956bf15dda509`, whose contract the client vendors. It serves go-v2.75
-(`vendor/contracts-source.json`): a participant may run a novelty check of another participant's public result, found
+The current launch coupled pin is `ca1ad33db58d8fece4b16aad9c4d93ef91dccd43`, tree
+`8f7e59d242c94d98a6a86de27d96de3f8bcd4cbc`, whose contract the client vendors. It serves go-v2.76
+(`vendor/contracts-source.json`): a novelty check's start may freeze the public record of each paper it read
+(`lookupInput.papers`, HB32), and a run page's earlier proof refuses publication (`page_prior_found`). Before it was
+`3c9fefc5638369f9ba84843194f86809495bbf71`, tree `af91fe06d6abeaaa296a8038ebd956bf15dda509`, which serves go-v2.75
+(`vendor/contracts-source-go-v2.75.json`): a participant may run a novelty check of another participant's public result, found
 by run number or result ID (`findNoveltyTarget`) or listed by problem (`listNoveltyTargets`), credited to the checker
 (HB31). Before it was `f2cc6e63bb861ca86a619ecc28e8f5d6f9d01f57`, tree `91963492442692a828cd42d4a39cadd7ef27c68d`:
 `26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a`, which serves go-v2.74 (`vendor/contracts-source-go-v2.74.json`), plus a

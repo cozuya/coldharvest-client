@@ -84,7 +84,7 @@ test('the runtime allowlist admits built JavaScript, the audit source and runtim
     'missing file: dist/launch/verification-audit.lean',
     'missing file: dist/launch/verification-scratch-check.lean',
     'missing file: scripts/shortcut.mjs',
-    'missing file: vendor/coldharvest-contracts-go-v2.75.tgz',
+    'missing file: vendor/coldharvest-contracts-go-v2.76.tgz',
     'missing file: node_modules/@coldharvest/contracts/package.json',
     'missing file: node_modules/@coldharvest/contracts/dist/go-v1/index.js',
     'missing file: node_modules/@coldharvest/contracts/dist/go-v2/index.js',

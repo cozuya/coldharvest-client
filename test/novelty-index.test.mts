@@ -12,6 +12,7 @@ import {
   unreadHeadline,
 } from '../src/launch/novelty-report.ts';
 import { renderCard } from '../src/ui/card.ts';
+import { providerName } from '../src/ui/names.ts';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
@@ -949,7 +950,7 @@ test('short novelty findings follow the evidence for the verdict and distinguish
   const limits = noveltyDetailLines(check).at(-1)!;
   assert.match(
     limits,
-    /One provider completed.*second report.*synthetic-provider reported limited access to original material.*inspection of a downloaded Lean archive/
+    /Searched by .+ only\..*synthetic-provider reported limited access to original material.*inspection of a downloaded Lean archive/
   );
   assert.doesNotMatch(limits, /source download reached/);
 });
@@ -2375,7 +2376,10 @@ test('record novelty distinguishes partial scope from a complete improvement', (
   assert.match(publicationSearchLimits(check).join('\n'), /an uncertain match to the selected partial result/);
   check.providers[0]!.delivery.output = outputFixtures().novelty_check;
   check.verdict = 'inconclusive';
-  assert.match(singleProviderSearchLimit(check) ?? '', /no earlier matching partial result/);
+  assert.match(
+    singleProviderSearchLimit(check) ?? '',
+    /^Only .+ searched for earlier matching partial results, and it found none\. No second provider has checked\.$/
+  );
 
   check.input.claim.outcome = 'standard_met';
   check.input.claim.scope.coverage = 'full';
@@ -2385,7 +2389,10 @@ test('record novelty distinguishes partial scope from a complete improvement', (
     leanPlan: recordLeanPlan,
     evidencePaths: [],
   };
-  assert.match(singleProviderSearchLimit(check) ?? '', /no earlier equivalent or stronger record/);
+  assert.match(
+    singleProviderSearchLimit(check) ?? '',
+    /searched for earlier equivalent or stronger records, and it found none/
+  );
   check.verdict = 'no_prior_found';
   assert.equal(noveltyReportLines(check)[0], unreadHeadline);
   assert.match(publicationSearchLimits(check).join('\n'), /an uncertain match to the claimed improvement/);
@@ -2859,21 +2866,40 @@ test('CH-1 distinguishes a single report from the prior work it read in full', (
   assert.equal(title([source('https://example.org/paper', 'full_text')]), contract);
   output.coverage = [];
   const read = noveltyCheckSchema.parse(check);
+  // The owner's decision (2026-12-13): one usable report that found nothing reads as nothing found, as on the website,
+  // with who searched said plainly; a new publication's search limits say how much was searched.
   const card = noveltyCard(read, { time: null, report: null });
-  assert.equal(card.title, 'Search incomplete');
-  assert.equal(card.tone, 'warning');
-  assert.match(JSON.stringify(card.rows), /second report is required/);
+  assert.equal(card.title, 'No earlier record found');
+  assert.equal(card.tone, 'info');
+  assert.deepEqual(card.rows[0], 'Searched by ' + providerName(read.providers[0]!.delivery.provider) + ' only.');
+  assert.doesNotMatch(JSON.stringify(card.rows), /second report is required|Search incomplete/);
+  assert.ok(noveltyReportLines(read).includes(card.rows[0] as string));
+  assert.match(noveltyMarkdown([read]), /Searched by .+ only\./);
   const failed = structuredClone(read.providers[0]!);
   failed.profile.model.provider = failed.delivery.provider = 'other-provider';
   failed.delivery.output = null;
   failed.delivery.failure = 'Provider output was invalid';
   read.providers.unshift(failed);
   const afterFailure = noveltyCheckSchema.parse(read);
-  assert.equal(noveltyCard(afterFailure, { time: null, report: null }).title, 'Search incomplete');
-  assert.match(publicationSearchLimits(afterFailure).join(' '), /second report is required/);
+  // Another provider's failed report changes nothing: one usable report, and nothing found.
+  assert.equal(noveltyCard(afterFailure, { time: null, report: null }).title, 'No earlier record found');
+  assert.ok(
+    publicationSearchLimits(afterFailure).includes(
+      'Only ' +
+        providerName(read.providers.at(-1)!.delivery.provider) +
+        ' searched for earlier proofs, and it found none. No second provider has checked.'
+    )
+  );
+  // No usable report at all is still an incomplete search.
+  const none = structuredClone(afterFailure);
+  for (const { delivery } of none.providers)
+    Object.assign(delivery, { output: null, failure: 'Provider output was invalid' });
+  assert.equal(noveltyCard(noveltyCheckSchema.parse(none), { time: null, report: null }).title, 'Search incomplete');
   output.sources = [source('https://example.org/snippet', 'snippet')];
   const snippets = noveltyCheckSchema.parse(check);
-  assert.equal(noveltyCard(snippets, { time: null, report: null }).title, 'Search incomplete');
+  // Seen only as summaries: nothing found, with the coverage said beside who searched.
+  const limited = noveltyCard(snippets, { time: null, report: null });
+  assert.deepEqual([limited.title, limited.tone], ['No earlier record found', 'warning']);
   assert.equal(noveltyReportLines(snippets)[0], snippetsOnlyHeadline);
   assert.match(noveltyMarkdown([snippets]), new RegExp(`\\n## ${snippetsOnlyHeadline.replace(/[().]/g, '\\$&')} — `));
 });

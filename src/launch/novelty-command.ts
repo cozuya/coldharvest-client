@@ -18,6 +18,8 @@ import {
   modelOutputGrammar,
   eligibleVerificationSolve,
   noveltyContextSchema,
+  noveltyLookupInputSchema,
+  noveltyPaperSchema,
   noveltyTaskInputSchema,
   submitInstructions,
   submitToolDefinition,
@@ -38,6 +40,14 @@ import { attemptsForTarget, targetSelectorLine, type NoveltyIndex, type NoveltyI
 import { noveltyLookups, noveltySearchGuidance } from './novelty-lookups.ts';
 import { politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { unreadAddresses } from './novelty-unread.ts';
+import {
+  paperCandidates,
+  paperRows,
+  readOpenPapers,
+  readPaperText,
+  type PaperText,
+  type PdfExtractor,
+} from './novelty-pdf.ts';
 import {
   localNoveltyArtifact,
   lockPendingNovelty,
@@ -75,11 +85,35 @@ import {
 } from './novelty-others.ts';
 
 type FrozenInput = z.infer<typeof noveltyTaskInputSchema>;
+type LookupInput = z.infer<typeof noveltyLookupInputSchema>;
+
+/**
+ * HB32: the lookup input with the paper rows the contract accepts: each row on its own, then all of them within the
+ * input's size limit, dropping unreadable rows before read ones (the last first) until they fit.
+ */
+export function sentPapers(lookupInput: LookupInput, rows: readonly unknown[]): LookupInput {
+  const papers = rows.flatMap((row) => {
+    const parsed = noveltyPaperSchema.safeParse(row);
+    return parsed.success ? [parsed.data] : [];
+  });
+  const order = [...papers.filter(({ kind }) => kind === 'read'), ...papers.filter(({ kind }) => kind !== 'read')];
+  for (let kept = order.length; kept > 0; kept--) {
+    const chosen = new Set(order.slice(0, kept));
+    const candidate = { ...lookupInput, papers: papers.filter((paper) => chosen.has(paper)) };
+    if (noveltyLookupInputSchema.safeParse(candidate).success) return candidate;
+  }
+  return lookupInput;
+}
 type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
 type Route = { provider: string; mode: string };
 type Options = {
   /** go-v2.68 (Batch F): the reader for public lookups (the public reader unless a test replays it). */
   lookupReader?: LookupReader;
+  /**
+   * HB32 (go-v2.76): set where the check reads open PDFs, for a session whose start freezes each paper's public record
+   * into the lookup input (the sandboxed reader unless a test supplies one).
+   */
+  papers?: { readonly extractor?: PdfExtractor };
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
   stageEstimate?: StageEstimateLine;
   ui: StageUi & Pick<LocalUi, 'choose' | 'confirm' | 'path'> & Partial<Pick<LocalUi, 'step' | 'card' | 'outro'>>;
@@ -350,6 +384,16 @@ async function runLane(
   const started = performance.now();
   let failure: string | null = null;
   try {
+    // HB32: the texts of the papers the frozen input records as read, each read back from this checker's private state
+    // and given only while it still matches the sha256 its row names; one that does not is named to the checker as read
+    // but not given.
+    const paperTexts: { given: PaperText[]; notGiven: string[] } = { given: [], notGiven: [] };
+    for (const row of frozen.papers ?? []) {
+      if (row.kind !== 'read') continue;
+      const text = await readPaperText(options.root, row.textSha256);
+      if (text === null) paperTexts.notGiven.push(row.url);
+      else paperTexts.given.push({ address: row.url, textSha256: row.textSha256, text });
+    }
     const request = await launchRequest(
       task,
       {
@@ -375,7 +419,7 @@ async function runLane(
       },
       executionId,
       { selectedFieldKeys: [], artifactIds, suppliedFindingIds: frozen.claim.findings?.map((f) => f.findingId) ?? [] },
-      { outputRole }
+      { outputRole, paperTexts }
     );
     let prepared: LaunchPrepared = await executor.prepareLaunch(request, signal);
     while (true) {
@@ -827,6 +871,14 @@ async function runCheck(
     const checkStarted = performance.now();
     // go-v2.68 (Batch F): the lookups and every lane's unread sources share one reader, so Zenodo is asked at its pace.
     const lookupReader = politeReader(options.lookupReader ?? readPublicLookup);
+    // go-v2.68 (Batch F): what an earlier check of this attempt could not read is looked up first (latest first).
+    const earlierUnread = subject.earlier
+      .toReversed()
+      .flatMap((check) =>
+        check.providers.flatMap(({ delivery }) =>
+          delivery.output ? unreadAddresses(delivery.output, noveltyDeliverySourceKeys(check.input.problem)) : []
+        )
+      );
     const lookupInput = await runStage(ui, 'Searching scholarly sources and Lean projects…', () =>
       noveltyLookups(
         lookupContext,
@@ -834,21 +886,43 @@ async function runCheck(
         signal,
         lookupReader,
         selection.doi,
-        // go-v2.68 (Batch F): what an earlier check of this attempt could not read is looked up first (latest first).
-        subject.earlier
-          .toReversed()
-          .flatMap((check) =>
-            check.providers.flatMap(({ delivery }) =>
-              delivery.output ? unreadAddresses(delivery.output, noveltyDeliverySourceKeys(check.input.problem)) : []
-            )
-          )
+        earlierUnread
       )
     );
+    // The owner's PDF batch: the open PDFs of what an earlier check could not read, then of the material leads. Their
+    // texts stay in this checker's private state; only their records may be published.
+    const candidates = options.papers ? paperCandidates(earlierUnread, lookupContext.screeningLeads) : [];
+    const records = candidates.length
+      ? (
+          await runStage(ui, 'Reading open papers…', () =>
+            readOpenPapers(candidates, {
+              read: lookupReader,
+              signal,
+              root: options.root,
+              extractor: options.papers?.extractor,
+              missingReader: (line) => ui.line(line),
+            })
+          )
+        ).records
+      : [];
+    // HB32: the public rows, each checked against the contract before it is sent, and all of them within the lookup
+    // input's size (unreadable rows go first when they do not fit). A row not sent gives the checker no text: the
+    // lanes give only the texts of the rows the service froze.
+    const sent = sentPapers(lookupInput, paperRows(records));
+    const dropped =
+      records.filter(({ reason }) => reason === null).length -
+      (sent.papers ?? []).filter(({ kind }) => kind === 'read').length;
+    if (dropped > 0)
+      await ui.line(
+        (dropped === 1 ? 'One paper’s' : dropped + ' papers’') +
+          ' public record could not be sent, so the checker is not given ' +
+          (dropped === 1 ? 'its text.' : 'their texts.')
+      );
     const startBody = {
       ...launchMutation(randomUUID()),
       attemptId,
       resultRevisionId,
-      lookupInput,
+      lookupInput: sent,
       routes: lanes.map(({ profile: { model } }) => ({ provider: model.provider, mode: model.mode })),
     };
     const start = (current: AbortSignal) => service.call('startNoveltyCheck', {}, startBody, receipt, current);
@@ -872,7 +946,10 @@ async function runCheck(
         !sameNoveltyValue(draft.lanes, lanes) ||
         !sameNoveltyValue(frozen.problem, lookupContext.attempt.problem) ||
         !sameNoveltyValue(frozen.claim, lookupContext.claim) ||
-        !sameNoveltyValue({ lookups: frozen.lookups, lean: frozen.lean }, lookupInput)
+        !sameNoveltyValue(
+          { lookups: frozen.lookups, lean: frozen.lean, ...(frozen.papers !== undefined && { papers: frozen.papers }) },
+          sent
+        )
       )
         throw new LaunchServiceError('INVALID_RESPONSE', null, 'startNoveltyCheck');
       const current: PendingNovelty = {

@@ -89,6 +89,9 @@ test('client #48 (go-v2.29): the CH-96 report whose labels disagree is delivered
   assert.ok(!JSON.stringify(headline).includes('inconclusive'));
 });
 
+/** The saved request of a turn these tests build by hand: its task input, with no paper texts. */
+const savedRequest = { user: 'Current date: 2026-01-01\n\nTask input (JSON):\n{}' };
+
 test('client #48 (go-v2.29): a turn an earlier client refused only under the retired rules is delivered on recovery', async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'ch-retired-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -96,7 +99,7 @@ test('client #48 (go-v2.29): a turn an earlier client refused only under the ret
   await writeFile(path.join(directory, refusedOutputFile), JSON.stringify(report), { mode: 0o600 });
   const turns = (rules: string[]): NoveltyTurn[] => [
     {
-      prepared: { directory } as NoveltyTurn['prepared'],
+      prepared: { directory, request: savedRequest } as unknown as NoveltyTurn['prepared'],
       result: {
         state: 'returned',
         failure: 'invalid_output',
@@ -155,7 +158,7 @@ test('client #48: recovery finds an earlier retired-rule report behind an uncert
   await writeFile(path.join(directory, refusedOutputFile), JSON.stringify(report), { mode: 0o600 });
   const turns: NoveltyTurn[] = [
     {
-      prepared: { directory } as NoveltyTurn['prepared'],
+      prepared: { directory, request: savedRequest } as unknown as NoveltyTurn['prepared'],
       result: {
         state: 'returned',
         failure: 'invalid_output',
@@ -164,7 +167,7 @@ test('client #48: recovery finds an earlier retired-rule report behind an uncert
       } as unknown as NoveltyTurn['result'],
     },
     // The repair turn was dispatched but left no receipt.
-    { prepared: { directory: later } as NoveltyTurn['prepared'], result: null },
+    { prepared: { directory: later, request: savedRequest } as unknown as NoveltyTurn['prepared'], result: null },
   ];
   const recovered = await noveltyTurnDelivery('openai', 'subscription', turns, null, [], [findingId]);
   assert.equal(recovered.failure, null);

@@ -52,4 +52,6 @@ run Linux native-computation or util-linux PTY cases. Ordinary CI does not repla
 live provider inference is a separate operator action.
 
 The standalone archives (`.github/workflows/standalone.yml`) also build on GitHub-hosted runners, inside the release
-pipeline (`.github/workflows/release.yml`, started by a `v*` tag) or a manual dispatch; see [release](release.md).
+pipeline (`.github/workflows/release.yml`, started by a `v*` tag) or a manual dispatch; see [release](release.md). The macOS
+archive job (run by `release-darwin.yml`) also runs the novelty check's open-PDF reader test
+(`test/novelty-pdf.test.mts`, PDFKit under `sandbox-exec`), which never skips on Apple silicon.
