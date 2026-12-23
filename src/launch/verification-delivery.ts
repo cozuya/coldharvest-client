@@ -1,6 +1,11 @@
 import { sanitizeTerminalText } from '../text.ts';
 import { basisPays, shownCause } from './money-display.ts';
-import { provesMoreThanAsked, verificationOutcome, verificationSpendBasis } from './verify-output.ts';
+import {
+  provesMoreThanAsked,
+  unconfirmedRereview,
+  verificationOutcome,
+  verificationSpendBasis,
+} from './verify-output.ts';
 import { elapsedText } from '../ui/stage.ts';
 import { displayPath } from '../text.ts';
 import * as fs from 'node:fs/promises';
@@ -1053,15 +1058,19 @@ async function publishVerificationResult(
     if (options.foreign)
       await ui.line('Solved by ' + sanitizeTerminalText(options.foreign.solver, { maxLength: 64 }) + ' · Lean by you');
     const fidelity = passedFidelity(check);
+    const unconfirmed = unconfirmedRereview(check);
     await ui.line(
-      (fidelity
-        ? fidelity.line
-        : 'Lean verification ' + check.status + (provesMoreThanAsked(check) ? ' · proves more than asked' : '')) +
+      (unconfirmed
+        ? unconfirmed.title
+        : fidelity
+          ? fidelity.line
+          : 'Lean verification ' + check.status + (provesMoreThanAsked(check) ? ' · proves more than asked' : '')) +
         (check.cause ? ' · ' + shownCause(check.cause, basisPays(verificationSpendBasis(check))) : '') +
         ' · ' +
         elapsedText(check.elapsedMs) +
         ' · client-attested'
     );
+    if (unconfirmed) await ui.line(unconfirmed.earlier);
     if (check.statement?.origin.kind === 'existing')
       await ui.line('The correspondence of the existing statement to the original problem is its authors’ claim.');
     if (check.checker?.usesNativeDecide) await ui.line('The checked project uses native_decide.');

@@ -12,6 +12,8 @@ import {
   passedFidelity,
   recordedBlindCause,
   refusedPremises,
+  rereviewConfirms,
+  rereviewMayConfirm,
   unreadCitations,
   verificationFidelityLabel,
   verificationStatementReusable,
@@ -97,6 +99,30 @@ test('terminal results separate local proof checking from the model’s judgment
     fidelity: { label: 'matches', unread: [], redraft: null },
   });
   assert.deepEqual([whole.tone, whole.title], ['success', 'Lean checked the proof locally']);
+  // A scope that only leaves something out: both checks found it weaker than the problem, so it never reads as a full match.
+  const left = { checked: 'The core.', omissions: [{ kind: 'independence', claim: 'The rest.' }], hypotheses: [] };
+  const core = { typeSha256, scope: left } as never;
+  const coreReview = {
+    ...(review({ verdict: 'matches_scoped', target: 'weaker' }) as object),
+    scopeReview: { scope: left, assessments: [] },
+  } as never;
+  assert.equal(verificationFidelityLabel(core, coreReview, judged('weaker'), []), 'matches');
+  const partial = verificationOutcome({
+    status: 'passed',
+    statement: core,
+    review: coreReview,
+    backTranslation: judged('weaker'),
+    fidelity: { label: 'matches', unread: [], redraft: null },
+  });
+  assert.deepEqual([partial.tone, partial.title], ['warning', 'Lean-checked (core claim)']);
+  assert.ok(
+    partial.rows.some(
+      (row) =>
+        typeof row !== 'string' &&
+        row.value === 'Model review · weaker than asked: it proves only the core claim, which the review confirmed'
+    )
+  );
+  assert.equal(fidelityTitle('matches', null, core), 'Lean-checked · weaker than asked (core claim)');
   const failed = verificationOutcome({
     status: 'failed',
     statement: statement(true),
@@ -106,6 +132,56 @@ test('terminal results separate local proof checking from the model’s judgment
   assert.equal(failed.tone, 'stop');
   assert.equal(failed.title, 'Lean verification failed');
   assert.deepEqual(failed.rows, verificationScopeDetails(scope as never, false));
+  // A declined re-review ran no Lean: its card says what it did not confirm and that the earlier check stands.
+  const earlier = 'a2b4c6d8-0000-4000-8000-000000000001';
+  for (const [status, title] of [
+    ['failed', 'The re-review did not confirm the statement'],
+    ['incomplete', 'The re-review did not finish'],
+  ] as const) {
+    const declined = {
+      status,
+      statement: statement(false),
+      review: review({ verdict: 'matches', target: 'faithful' }),
+      backTranslation: judged('weaker'),
+      rereviewedFrom: earlier,
+      proofExecutions: [],
+      checker: null,
+    };
+    const card = verificationOutcome(declined);
+    assert.deepEqual([card.tone, card.title], ['warning', title]);
+    assert.deepEqual(card.rows, [
+      {
+        label: 'Earlier check',
+        value: 'Check ' + earlier + ' keeps its Lean pass and its record. This re-review did not run Lean.',
+      },
+    ]);
+    // One that went on to a proof of its own (an earlier client's) is a Lean check like any other.
+    assert.equal(
+      verificationOutcome({ ...declined, proofExecutions: [{}] as never }).title,
+      'Lean verification ' + status
+    );
+  }
+});
+
+test('go-v2.78: a re-review is confirmed exactly when its label counts, and its review goes on only where some judge could confirm it', () => {
+  for (const scoped of [undefined, 'faithful', 'unmatched'] as const)
+    for (const verdict of verdicts)
+      for (const target of targets)
+        for (const follows of [true, false])
+          for (const clean of [true, false]) {
+            const frozen = statement(!!scoped);
+            const found = review({ verdict, target, follows, clean, ...(scoped && { scoped }) });
+            const at = [scoped, verdict, target, follows, clean].join(' ');
+            const confirming = targets.filter((judge) => {
+              const label = verificationFidelityLabel(frozen, found, judged(judge), []);
+              const counts = label === 'matches' || label === 'stronger';
+              assert.equal(rereviewConfirms(frozen, found, judged(judge)), counts, at + ' ' + judge);
+              return counts;
+            });
+            assert.equal(rereviewMayConfirm(frozen, found), confirming.length > 0, at);
+            for (const missing of [judged(null), judged(null, false), null])
+              assert.equal(rereviewConfirms(frozen, found, missing), false, at);
+          }
 });
 
 const verdicts = ['matches', 'matches_scoped', 'weaker', 'stronger', 'differs'];

@@ -9,6 +9,7 @@ import {
   verificationFidelityApproves,
   verificationFidelityLabel,
   verificationProofAdmitted,
+  verificationRereviewApproves,
   type VerificationCheck,
   type VerifyBackTranslation,
 } from '@coldharvest/contracts/go-v2';
@@ -150,10 +151,13 @@ export function fidelityLine(
     : '';
   switch (label) {
     case 'matches':
-      // A match within a scope of cited theorems is no proof of the problem: it says what it rests on, never "as stated".
+      // A match within a scope is no proof of the whole problem: it says what it rests on or that it leaves something
+      // out, never "as stated".
       return rests
         ? prefix + ' · weaker than asked' + rests.replace('; ', ': ') + ', which the review confirmed'
-        : prefix + ' · matches the problem as stated';
+        : statement.scope?.omissions.length
+          ? prefix + ' · weaker than asked: it proves only the core claim, which the review confirmed'
+          : prefix + ' · matches the problem as stated';
     case 'stronger':
       // The review says the problem's claim follows only when it assessed that; otherwise the judge found it stronger.
       return (
@@ -221,7 +225,7 @@ export const verificationStatementStands = verificationProofAdmitted;
 export function fidelityTitle(
   label: FidelityLabel,
   unavailable: 'translation' | 'judge' | null = null,
-  /** The check's statement, whose cited hypotheses a match rests on. */
+  /** The check's statement, whose scope a match is within. */
   statement: Statement | null = null
 ) {
   return (
@@ -230,13 +234,15 @@ export function fidelityTitle(
       ? unavailableText(unavailable, null)
       : label === 'matches' && statement?.scope?.hypotheses.length
         ? 'weaker than asked, under cited hypotheses'
-        : {
-            matches: 'matches the problem as stated',
-            stronger: 'proves more than asked',
-            disputed: 'fidelity disputed',
-            weaker: 'weaker than asked',
-            different: 'a different statement',
-          }[label])
+        : label === 'matches' && statement?.scope?.omissions.length
+          ? 'weaker than asked (core claim)'
+          : {
+              matches: 'matches the problem as stated',
+              stronger: 'proves more than asked',
+              disputed: 'fidelity disputed',
+              weaker: 'weaker than asked',
+              different: 'a different statement',
+            }[label])
   );
 }
 
@@ -251,6 +257,65 @@ export function disputedByUnavailable(
     ? blindCheckUnavailable(check.statement, check.backTranslation)
     : null;
 }
+
+/**
+ * go-v2.78 (CH-124317): the label a re-review's two model checks give the frozen statement, by the full check's rule. A
+ * re-review whose cited sources were not all read is never approved, so none is unread here.
+ */
+export const rereviewFidelity = (
+  statement: Statement,
+  review: Review,
+  backTranslation: VerifyBackTranslation | null | undefined
+): Fidelity => ({
+  label: verificationFidelityLabel(statement, review, backTranslation, []),
+  unread: [],
+  redraft: null,
+});
+
+/**
+ * Whether a re-review's two model checks leave the earlier proof standing (the contract's rule, which the service
+ * applies too): the label counts, also where the reviewer and the judge differ (stronger and faithful). Never without a
+ * back-translation, which that rule still allows for records from before go-v2.43.
+ */
+export const rereviewConfirms = (
+  statement: Statement,
+  review: Review,
+  backTranslation: VerifyBackTranslation | null | undefined
+) =>
+  !!backTranslation &&
+  verificationRereviewApproves(
+    statement,
+    review,
+    backTranslation,
+    rereviewFidelity(statement, review, backTranslation)
+  );
+
+/** Whether a re-review's own review can still end confirmed: it does when the blind judge agrees with it. */
+export const rereviewMayConfirm = (statement: Statement, review: Review) =>
+  !!review.targetVerdict &&
+  rereviewConfirms(statement, review, {
+    typeSha256: statement.typeSha256,
+    translation: { statement: '' },
+    judge: { verdict: review.targetVerdict },
+  } as VerifyBackTranslation);
+
+/** A re-review declined before go-v2.78 only because its two model checks differed, where their label counts. */
+export const declinedByAgreement = (
+  check: Pick<
+    VerificationCheck,
+    'status' | 'rereviewedFrom' | 'statement' | 'review' | 'backTranslation' | 'proofExecutions' | 'checker'
+  >
+) =>
+  check.status === 'failed' &&
+  !!check.rereviewedFrom &&
+  !!check.statement &&
+  !!check.review &&
+  !!check.backTranslation?.judge?.verdict &&
+  // One whose checks agreed went on to a proof of its own, which is what failed.
+  !check.checker &&
+  !check.proofExecutions.length &&
+  !verificationBackTranslationApproves(check.statement, check.review, check.backTranslation) &&
+  rereviewConfirms(check.statement, check.review, check.backTranslation);
 
 /** A passed go-v2.57 check's fidelity heading and sentence, or null for any other check. */
 export function passedFidelity(

@@ -89,6 +89,7 @@ import {
   supportsFidelityLabel,
   supportsSuppliedProof,
   supportsProofHint,
+  supportsRereviewLabel,
   supportsVerifyOutputLimit,
   supportsVerifyTargetResults,
   supportsNoveltyByOthers,
@@ -3527,6 +3528,8 @@ async function launchAttempt(
             targetResults: supportsVerifyTargetResults(currentAccount.sessionRevision ?? null),
             // go-v2.66 (CH-5741): a refused blind check's record says so only where the session can record it.
             blindStops: supportsBlindStopCause(currentAccount.sessionRevision ?? null),
+            // go-v2.78: a re-review starts, or continues, only where the session can record the label that confirms it.
+            rereviewLabels: supportsRereviewLabel(currentAccount.sessionRevision ?? null),
             // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.
             providerSubsets: supportsProviderSubset(currentAccount.sessionRevision ?? null),
             privateTexts: [

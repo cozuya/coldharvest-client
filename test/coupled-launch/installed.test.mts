@@ -1821,7 +1821,7 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
       const output = await verify();
       assert.match(
         output,
-        /Re-reviewing the statement of check[\s\S]*Its proof stands unchanged[\s\S]*Lean verification passed/
+        /Re-reviewing the statement of check[\s\S]*Its proof stands unchanged[\s\S]*Model review · matches the problem as stated/
       );
       const rereviewed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(rereviewed.rereviewedFrom, historicalId);

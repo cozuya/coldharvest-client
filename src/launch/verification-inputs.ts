@@ -38,6 +38,7 @@ import {
   verificationSourcePathsCollide,
   type VerificationSource,
 } from './verification-snapshot.ts';
+import { unconfirmedRereview } from './verify-output.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 import { proofMainSource } from './verification-main-file.ts';
 
@@ -388,12 +389,15 @@ export async function verificationObservations(
 
 /**
  * Owner, 2026-12-20: the earlier checks `ch verify` names are the verified problem's own: every Lean check of that target
- * in the local run index, by any model or of a supplied proof, counted by outcome. Only the counts that are not zero.
+ * in the local run index, by any model or of a supplied proof, counted by outcome. Only the counts that are not zero. A
+ * re-review that did not confirm its statement ran no Lean, so it is none of them.
  */
 export function earlierProblemChecks(entries: readonly NoveltyIndexEntry[], targetId: string) {
   const checks = new Map(
     entries.flatMap((entry) =>
-      entry.problem.targetId === targetId ? (entry.verified ?? []).map((check) => [check.id, check] as const) : []
+      entry.problem.targetId === targetId
+        ? (entry.verified ?? []).flatMap((check) => (unconfirmedRereview(check) ? [] : [[check.id, check] as const]))
+        : []
     )
   );
   return (['passed', 'failed', 'incomplete'] as const).flatMap((status) => {

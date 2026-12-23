@@ -747,6 +747,8 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     defaultProvider: formalizer,
     signal: t.signal,
     commandName: 'ch',
+    // go-v2.78: a session that records a re-review by its label; an older one is refused before the review.
+    rereviewLabels: true,
     receipt: 'a'.repeat(43),
     service,
     routes: [
@@ -2610,6 +2612,7 @@ test('VF2: a delivery staged before back-translation that the service cannot che
   // As if staged by a client before go-v2.43: no back-translation; the service refuses a new checkpoint without one.
   const staged = await f.saved('delivery.json');
   delete staged.backTranslation;
+  delete staged.fidelity;
   await fs.rm(path.join(f.state.lastDirectory, 'delivery.json'));
   await fs.writeFile(path.join(f.state.lastDirectory, 'delivery.json'), JSON.stringify(staged), { mode: 0o600 });
   // That client stopped before its upload, so no manifest was kept.
@@ -3068,7 +3071,7 @@ test('#179 (CH-5741): a pass disputed only because its judge gave no verdict is 
       (choices) =>
         choices[0]?.value === 'rereview' &&
         choices[0].label ===
-          'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+          'Review the same statement afresh; its proof stands if they confirm it, and check ' +
             prior.id +
             ' keeps its record and label'
     ),
@@ -3536,7 +3539,7 @@ test('disproof judge: a pass its judge disputed without the claim’s direction 
       (choices) =>
         choices[0]?.value === 'rereview' &&
         choices[0].label ===
-          'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+          'Review the same statement afresh; its proof stands if they confirm it, and check ' +
             prior.id +
             ' keeps its record and label'
     ),
@@ -3986,8 +3989,179 @@ test('VF2 (hardening): a judged back-translation whose saved input is missing is
   assert.equal(f.state.finishBodies.length, 0);
 });
 
-test('VF2: a back-translation judge that disagrees with the reviewer blocks the approval, with both on record', async (t) => {
+test('go-v2.78 (CH-124317): a re-review is confirmed by the full check’s label, also where the reviewer and the judge differ', async (t) => {
+  const follows = { follows: true, note: 'The first conjunct is the catalog problem’s claim.' };
+  const item = { verdict: 'issue' as const, reason: 'It drops a hypothesis of the problem.' };
+  const stronger = { ...fidelity('stronger'), catalogClaim: follows };
+  for (const [options, reviewed, judged] of [
+    [{ fidelity: stronger, judgeVerdict: 'faithful' }, 'stronger', 'faithful'],
+    [{ judgeVerdict: 'stronger' }, 'faithful', 'stronger'],
+    // go-v2.72: both call it stronger, and the review's one objection is the hypotheses it drops.
+    [
+      {
+        verdict: 'stronger',
+        fidelity: { ...stronger, checklist: { ...stronger.checklist, hypotheses: item } },
+      },
+      'stronger',
+      'stronger',
+    ],
+  ] as const) {
+    const f = await fixture(t, options as FixtureOptions);
+    const { prior } = await passBeforeFidelity(f);
+    f.budgetReplies.push('');
+    assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+    assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+    const finish = JSON.parse(f.state.finishBodies[0]!);
+    assert.deepEqual([finish.status, finish.inheritedProof, finish.cause], ['passed', true, null]);
+    assert.deepEqual([finish.review.targetVerdict, finish.backTranslation.judge.verdict], [reviewed, judged]);
+    assert.deepEqual(finish.fidelity, { label: 'stronger', unread: [], redraft: null });
+    assert.deepEqual(finish.proofExecutions, prior.proofExecutions);
+    assert.deepEqual(JSON.parse(f.state.checkpointBodies[0]!).fidelity, finish.fidelity);
+    const shown = f.shown.join('\n');
+    assert.match(shown, /The re-review confirmed the statement of check .+\. Its proof stands unchanged\./u);
+    assert.match(shown, /proves more than asked/iu);
+    assert.doesNotMatch(shown, /does not confirm|not approved|Lean verification failed/iu);
+  }
+});
+
+test('go-v2.78: a sign-in that cannot record a re-review by its label is told before the review, new or saved, and before sending one', async (t) => {
   const f = await fixture(t, { judgeVerdict: 'stronger' });
+  const { prior } = await passBeforeFidelity(f);
+  const refused =
+    /^This sign-in was made by an earlier version of ch, .* Run ch login, then ch verify again\. Nothing was started or sent\.$/u;
+  f.options.rereviewLabels = false;
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
+  assert.ok(
+    f.shown.some((line) => refused.test(line)),
+    f.shown.join('\n')
+  );
+  assert.deepEqual([f.startBodies.length, f.phases()], [0, []]);
+  // One started under a newer sign-in and interrupted waits for such a sign-in again, then goes on.
+  f.options.rereviewLabels = true;
+  const { signal } = f.options;
+  const controller = new AbortController();
+  f.options.signal = AbortSignal.any([signal, controller.signal]);
+  f.state.interruptReview = controller;
+  await assert.rejects(f.run(f.index.attemptId, true), { name: 'AbortError' });
+  f.options.signal = signal;
+  assert.equal((await f.saved('start.json')).rereviewCandidate, prior.id);
+  f.shown.length = 0;
+  f.options.rereviewLabels = false;
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
+  assert.ok(
+    f.shown.some((line) => refused.test(line)),
+    f.shown.join('\n')
+  );
+  assert.deepEqual(f.phases(), []);
+  // Nor is a result only its label confirms sent from an older sign-in: it stays saved until a newer one sends it.
+  f.options.rereviewLabels = true;
+  f.state.checkpointRefusal = 'STORAGE_UNAVAILABLE';
+  await f.run(f.index.attemptId, true).catch(() => undefined);
+  assert.equal((await f.saved('delivery.json')).fidelity.label, 'stronger');
+  // The service gives a repeated upload its first ID; this fixture a new one, which the kept manifest would not match.
+  for (const name of await fs.readdir(f.state.lastDirectory))
+    if (name.startsWith('manifest-')) await fs.rm(path.join(f.state.lastDirectory, name));
+  const phases = f.phases();
+  f.state.checkpointRefusal = null;
+  f.shown.length = 0;
+  f.options.rereviewLabels = false;
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
+  assert.ok(
+    f.shown.some((line) => refused.test(line)),
+    f.shown.join('\n')
+  );
+  assert.equal(f.state.finishBodies.length, 0);
+  f.options.rereviewLabels = true;
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual([f.startBodies.length, JSON.parse(f.state.finishBodies[0]!).status], [1, 'passed']);
+  assert.deepEqual(f.phases(), phases, 'nothing is reviewed again');
+});
+
+test('a declined re-review never reads as a failed Lean check, and says the earlier check stands', async (t) => {
+  for (const [options, cause] of [
+    [
+      { judgeVerdict: 'weaker' },
+      'The back-translation judge found the statement weaker against the catalog problem; the statement review found it faithful.',
+    ],
+    [
+      { fidelity: fidelity('faithful', 'The catalog bound is strict.') },
+      'The statement review found the Lean statement faithful against the catalog problem, with issues in bounds and constants.',
+    ],
+    // The review alone would allow it; the judge is the one that did not.
+    [
+      {
+        verdict: 'stronger',
+        judgeVerdict: 'faithful',
+        fidelity: {
+          ...fidelity('stronger'),
+          catalogClaim: { follows: true, note: 'It follows.' },
+          checklist: { ...fidelity().checklist, hypotheses: { verdict: 'issue', reason: 'It drops one.' } },
+        },
+      },
+      'The back-translation judge found the statement faithful against the catalog problem; the statement review found it stronger, with issues in hypotheses.',
+    ],
+  ] as const) {
+    const f = await fixture(t, options as FixtureOptions);
+    const { prior } = await passBeforeFidelity(f);
+    assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
+    const finish = JSON.parse(f.state.finishBodies[0]!);
+    assert.deepEqual([finish.status, finish.cause], ['failed', cause]);
+    assert.equal(finish.fidelity, undefined);
+    const shown = f.shown.join('\n');
+    assert.ok(shown.includes('The re-review did not confirm the statement · ' + cause), shown);
+    assert.equal(f.shown.includes('Hypotheses: It drops one.'), cause.endsWith('in hypotheses.'), shown);
+    assert.ok(
+      f.shown.includes('Check ' + prior.id + ' keeps its Lean pass and its record. This re-review did not run Lean.'),
+      shown
+    );
+    assert.doesNotMatch(shown, /Lean verification failed/u);
+  }
+});
+
+test('go-v2.78: a re-review declined only because the two model checks had to agree is taken up again; any other decline is not', async (t) => {
+  const seed = await fixture(t, {
+    fidelity: { ...fidelity('stronger'), catalogClaim: { follows: true, note: 'It follows.' } },
+  });
+  const from = await passBeforeFidelity(seed);
+  seed.budgetReplies.push('');
+  assert.equal(await seed.run(seed.index.attemptId), EXIT.ok, seed.shown.join('\n'));
+  const { review, backTranslation } = JSON.parse(seed.state.finishBodies[0]!);
+  for (const [verdict, again, proved] of [
+    ['faithful', true],
+    ['weaker', false],
+    // The checks agreed (or an earlier client went on with them) and its own proof failed: that is no such decline.
+    ['stronger', false],
+    ['faithful', false, true],
+  ] as const) {
+    const f = await fixture(t);
+    const { prior } = await passBeforeFidelity(f);
+    assert.equal(prior.statement!.typeSha256, from.prior.statement!.typeSha256);
+    f.index.verified = [
+      prior,
+      {
+        ...prior,
+        id: fixtureId(86),
+        checkedAt: '2026-12-23T00:00:00.000Z',
+        status: 'failed',
+        cause: 'The two checks differ.',
+        rereviewedFrom: prior.id,
+        review,
+        backTranslation: { ...backTranslation, judge: { ...backTranslation.judge, verdict } },
+        proofExecutions: proved ? prior.proofExecutions : [],
+        checker: null,
+      } as typeof prior,
+    ];
+    f.budgetReplies.push('');
+    // Any other decline is followed by a full new check, which would need a Lean toolchain here.
+    await (again ? f.run(f.index.attemptId) : f.run(f.index.attemptId).catch(() => undefined));
+    const start = await f.saved('start.json');
+    assert.equal(start.rereviewCandidate, again ? prior.id : undefined, f.shown.join('\n'));
+    if (again) assert.equal(JSON.parse(f.state.finishBodies[0]!).status, 'passed');
+  }
+});
+
+test('VF2: a back-translation judge that disagrees with the reviewer blocks the approval, with both on record', async (t) => {
+  const f = await fixture(t, { judgeVerdict: 'weaker' });
   const { prior } = await passBeforeFidelity(f);
   assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
   assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
@@ -3996,14 +4170,14 @@ test('VF2: a back-translation judge that disagrees with the reviewer blocks the 
   assert.equal(finish.rereviewedFrom, prior.id);
   assert.equal(finish.inheritedProof, undefined);
   assert.equal(finish.review.targetVerdict, 'faithful');
-  assert.equal(finish.backTranslation.judge.verdict, 'stronger');
+  assert.equal(finish.backTranslation.judge.verdict, 'weaker');
   assert.equal(finish.backTranslation.judge.reason, 'Synthetic judge of the back-translation.');
-  assert.match(finish.cause, /judge found the statement stronger .* review found it faithful/);
+  assert.match(finish.cause, /judge found the statement weaker .* review found it faithful/);
   // Nothing is checkpointed, and the terminal says why.
   assert.equal(f.state.checkpointBodies.length, 0);
   assert.ok(
     f.shown.includes(
-      'The judge found the statement stronger and the reviewer found it faithful, so it is not approved.'
+      'The judge found the statement weaker and the reviewer found it faithful, so this re-review does not confirm it.'
     ),
     f.shown.join('\n')
   );

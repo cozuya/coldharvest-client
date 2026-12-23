@@ -219,7 +219,7 @@ export function needsFidelityRereview(
 /**
  * #179 (CH-5741, run 73): a labelled pass whose statement review approved it, labelled disputed only because the blind
  * judge (or the translation it reads) gave no verdict. Its frozen statement can be reviewed afresh as a go-v2.42
- * re-review: the proof stands if both reviews approve it, and the check keeps its record and label either way.
+ * re-review: the proof stands if they confirm it, and the check keeps its record and label either way.
  */
 export function needsJudgeRereview(
   check: Pick<

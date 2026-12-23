@@ -25,9 +25,19 @@ import {
   citationSources,
   readCitationSources,
 } from './verification-citations.ts';
-import { checklistLabels, provesMoreThanAsked, scopedPassLabel, verificationScopeDetails } from './verify-output.ts';
+import {
+  checklistLabels,
+  provesMoreThanAsked,
+  scopedPassLabel,
+  unconfirmedRereview,
+  verificationScopeDetails,
+} from './verify-output.ts';
 import {
   verificationStatementReusable,
+  declinedByAgreement,
+  rereviewConfirms,
+  rereviewFidelity,
+  rereviewMayConfirm,
   disputedByUnavailable,
   fidelityLine,
   fidelityTitle,
@@ -75,8 +85,8 @@ import {
   verifyManifestSchema,
   verifyReviewStoredOutputSchema,
   verificationFidelityApproves,
-  verificationBackTranslationApproves,
   verificationHasFidelity,
+  verificationRereviewByLabel,
   verifyStatementEvidenceSchema,
   verifyStatementOutputSchema,
   type VerificationLane,
@@ -297,6 +307,8 @@ type Options = {
   proofHints?: boolean;
   /** go-v2.66: the session can record a blind check's stop cause (`stopped`). */
   blindStops?: boolean;
+  /** go-v2.78: the session can record a re-review that its label confirms (`verificationRereviewApproves`). */
+  rereviewLabels?: boolean;
   /** go-v2.66 (A2): the session can list a problem's public results (`listVerificationTargets`). */
   targetResults?: boolean;
   /** go-v2.63: the session can start a check with only some of the account's providers. */
@@ -410,7 +422,11 @@ function candidateDetail({ attempt, lastCheck, judgeRereview, directionRereview,
   const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
   return (
     outcomeWords(supported.outcome, !!attempt.problem.refutation) +
-    (lastCheck ? ' · Last check ' + lastCheck.status : '') +
+    (lastCheck
+      ? unconfirmedRereview(lastCheck)
+        ? ' · Last re-review ' + (lastCheck.status === 'failed' ? 'did not confirm the statement' : 'did not finish')
+        : ' · Last check ' + lastCheck.status
+      : '') +
     (again
       ? ' · New check (--again)'
       : lastCheck?.status === 'passed' && needsNativeVerificationInventory(lastCheck.checker)
@@ -888,6 +904,10 @@ const suppliedSession = (command: string) =>
 
 const hintSession = (command: string) =>
   `This sign-in was made by an earlier version of ${command}, which cannot record a check with a hint. Run ${command} login, then ${command} verify again. Nothing was started.`;
+
+/** go-v2.78: an older session's re-review is approved only by the earlier rule, so its review could be paid for in vain. */
+const rereviewSession = (command: string) =>
+  `This sign-in was made by an earlier version of ${command}, which cannot record a re-review by its label. Run ${command} login, then ${command} verify again. Nothing was started or sent.`;
 
 /** go-v2.66: whether a saved check started with the hint given now (none matches none). */
 const sameHint = (saved: Hint | undefined, given: Hint | undefined) =>
@@ -1403,20 +1423,20 @@ async function showBackTranslation(
   ui: Options['ui'],
   review: RecordedReview,
   backTranslation: VerifyBackTranslation,
-  /** A re-review of an earlier pass still needs both reviews to agree (go-v2.57 keeps that rule for re-reviews). */
-  rereview = false
+  /** Whether a re-review confirms the statement of an earlier pass, whose proof stands only then. */
+  confirmed = true
 ) {
   const { translation, judge } = backTranslation;
   if (translation.statement !== null) await ui.line('Back-translation: ' + translation.statement, 640);
   if (judge?.verdict) {
     await ui.line('Judged against the catalog problem: ' + judge.verdict + ' · ' + judge.reason, 320);
-    if (rereview && judge.verdict !== review.targetVerdict)
+    if (!confirmed)
       await ui.line(
         'The judge found the statement ' +
           judge.verdict +
           ' and the reviewer found it ' +
           review.targetVerdict +
-          ', so it is not approved.'
+          ', so this re-review does not confirm it.'
       );
   }
 }
@@ -1473,9 +1493,6 @@ function unapprovedOutcome(
   if (!review.targetVerdict)
     return { status: declined, cause: 'The statement review has no fidelity review against the catalog problem.' };
   if (!verificationFidelityApproves(statement, review)) {
-    const issues = (Object.keys(checklistLabels) as (keyof typeof checklistLabels)[]).filter(
-      (item) => review.checklist![item].verdict === 'issue'
-    );
     // go-v2.52: a stronger statement passes only when the catalog problem's claim follows from it.
     const follows =
       review.targetVerdict !== 'stronger'
@@ -1494,13 +1511,19 @@ function unapprovedOutcome(
         review.targetVerdict +
         ' against the catalog problem' +
         follows +
-        (issues.length
-          ? ', with issues in ' +
-            issues.map((item) => checklistLabels[item].replace(/^(?!Lean)./, (first) => first.toLowerCase())).join(', ')
-          : '') +
+        issuesText(review) +
         '.',
     };
   }
+  return blindOutcome(review, backTranslation, blindCause);
+}
+
+/** The same where the review allowed the statement: what the blind back-translation and its judge left open. */
+function blindOutcome(
+  review: RecordedReview,
+  backTranslation: VerifyBackTranslation | undefined,
+  blindCause: BlindCheckCause
+): { status: 'failed' | 'incomplete'; cause: string } {
   if (!backTranslation) return { status: 'incomplete', cause: 'The statement was not back-translated.' };
   // #179 (CH-5741): a provider stop before the answer is said as one; it is never a verdict. go-v2.66: the record may
   // state it.
@@ -1528,8 +1551,20 @@ function unapprovedOutcome(
       backTranslation.judge.verdict +
       ' against the catalog problem; the statement review found it ' +
       review.targetVerdict +
+      issuesText(review) +
       '.',
   };
+}
+
+/** The checklist items a review found issues in, as the end of a sentence; empty for a clean one. */
+function issuesText(review: RecordedReview) {
+  const issues = (Object.keys(checklistLabels) as (keyof typeof checklistLabels)[]).filter(
+    (item) => review.checklist?.[item].verdict === 'issue'
+  );
+  return issues.length
+    ? ', with issues in ' +
+        issues.map((item) => checklistLabels[item].replace(/^(?!Lean)./, (first) => first.toLowerCase())).join(', ')
+    : '';
 }
 
 async function localSources(leanPath: string) {
@@ -1618,7 +1653,14 @@ async function continueApproved(
   installation?: Awaited<ReturnType<typeof install>>
 ): Promise<VerificationOutcome> {
   const retained = await retainedVerificationDelivery(directory);
-  if (retained) return deliverVerificationResult(directory, scope.draft, start, retained, scope.leanPath, options);
+  if (retained) {
+    // go-v2.78: one only its label confirms is refused from an older sign-in. It stays saved until a newer one sends it.
+    if (!options.rereviewLabels && verificationRereviewByLabel(retained)) {
+      await options.ui.line(rereviewSession(options.commandName));
+      return EXIT.setup;
+    }
+    return deliverVerificationResult(directory, scope.draft, start, retained, scope.leanPath, options);
+  }
   const approval = await readVerificationJson(directory, 'approval.json', verificationApproval);
   if (!approval) throw new Error('The verification approval is missing.');
   // #192 W8b: a supplied proof has no proof lane to run.
@@ -1895,7 +1937,7 @@ async function spikeCanStart(root: string, attemptId: string, resultRevisionId: 
  * go-v2.52: whether a saved review let its statement's source be published, for settling an interrupted publication of
  * that statement only. go-v2.57 (Lean is the gate): every completed review with the fidelity review does, whatever it
  * found, since the label never stops a check; a historical review without one only when it approved. The proof and the
- * finished check still require the back-translation and the label (or, for a re-review, the agreement rule).
+ * finished check still require the back-translation and the label (for a re-review, one that counts).
  */
 export function savedReviewApproves(
   statement: Parameters<typeof verificationFidelityApproves>[0],
@@ -2204,9 +2246,10 @@ async function prepareStatement(
       : undefined;
   // go-v2.42 (VF): a pass approved before the fidelity review is re-reviewed, never reused; its proof stands if approved.
   // A re-review that stopped without a verdict (an operational stop, not a finding) leaves the pass it re-reviewed
-  // available for another re-review.
+  // available for another re-review. So does one declined only because the two model checks had to agree (before
+  // go-v2.78), where their verdicts give a label that counts.
   const rereviewBase =
-    last?.status === 'incomplete' && last.rereviewedFrom
+    last?.rereviewedFrom && (last.status === 'incomplete' || declinedByAgreement(last))
       ? latest.verified?.find((check) => check.id === last.rereviewedFrom)
       : last;
   // #179: `--again` redoes a pass, which is then never re-reviewed; after any other check verify goes on as without it.
@@ -2257,7 +2300,7 @@ async function prepareStatement(
           value: 'rereview',
           label:
             unavailable || direction
-              ? 'Review the same statement afresh; its proof stands if both reviews approve, and check ' +
+              ? 'Review the same statement afresh; its proof stands if they confirm it, and check ' +
                 rereviewCandidate +
                 ' keeps its record and label'
               : 'Re-review the same statement; its proof stands if the review approves',
@@ -2270,6 +2313,10 @@ async function prepareStatement(
     );
     if (choice === null || choice === 'cancel') return EXIT.ok;
     if (choice === 'fresh') rereviewCandidate = undefined;
+  }
+  if (rereviewCandidate && !options.rereviewLabels) {
+    await ui.line(rereviewSession(commandName));
+    return EXIT.setup;
   }
   if (reuseCandidate && !selection.yes) {
     const choice = await ui.choose(
@@ -2858,6 +2905,11 @@ async function prepareStatement(
     inputs: NonNullable<Awaited<ReturnType<typeof rereviewInputs>>>,
     resolvedDefinitions: ReturnType<typeof backTranslationDefinitions>
   ): Promise<number> {
+    // One saved under a newer session waits for one again.
+    if (!options.rereviewLabels) {
+      await ui.line(rereviewSession(commandName));
+      return EXIT.setup;
+    }
     const statement = prior.statement!;
     const reviewLane = draft.lanes.review;
     const reviewer = reviewLane.profile.model;
@@ -2866,7 +2918,7 @@ async function prepareStatement(
     await ui.line(
       'Re-reviewing the statement of check ' +
         prior.id +
-        ' against the catalog problem, with a blind back-translation. Its proof stands if both approve; this check pays only for the review on ' +
+        ' against the catalog problem, with a blind back-translation. Its proof stands if they confirm the statement; this check pays only for the review on ' +
         routeText(reviewer) +
         '.'
     );
@@ -2996,14 +3048,15 @@ async function prepareStatement(
       await closeUnusablePhase(directory, 'review', reviewed, options);
       return EXIT.connectivity;
     }
-    const reviewApproved =
-      verdict.success && inputs.sourcesAvailable && verificationFidelityApproves(statement, review);
+    const reviewApproved = verdict.success && inputs.sourcesAvailable && rereviewMayConfirm(statement, review);
     if (reviewApproved && reviewSpend === null) {
       await ui.line('Verification stopped because provider spend is unavailable.');
       await ui.path(directory, 'Saved verification:');
       return EXIT.setup;
     }
-    if (verdict.success && !reviewApproved) await showReviewIssues(ui, statement, review);
+    // The hypotheses a stronger statement drops are the one objection it goes on with: shown too.
+    if (verdict.success && (!reviewApproved || !verificationFidelityApproves(statement, review)))
+      await showReviewIssues(ui, statement, review);
     let backTranslation: VerifyBackTranslation | undefined;
     let stop: string | null = null;
     let blindCause: BlindCheckCause = null;
@@ -3068,7 +3121,8 @@ async function prepareStatement(
         // A re-review is offered again rather than paused: its retried calls are recorded with it.
         retried.push(...translated.earlier);
         refusedSteps.push(...translated.refused);
-        if (backTranslation) await showBackTranslation(ui, review, backTranslation, true);
+        if (backTranslation)
+          await showBackTranslation(ui, review, backTranslation, rereviewConfirms(statement, review, backTranslation));
         if (translated.spendMicrousd === null) {
           await ui.line('Verification stopped because provider spend is unavailable.');
           await ui.path(directory, 'Saved verification:');
@@ -3081,26 +3135,16 @@ async function prepareStatement(
       review,
       ...backTranslationReceipts(backTranslation),
     ]);
+    const confirmed = reviewApproved && rereviewConfirms(statement, review, backTranslation);
     // A pass is staged only within its cap: the finish refuses one above it. A rejection keeps its verdict.
-    if (
-      stop === null &&
-      spendMicrousd !== null &&
-      spendMicrousd + refusedSpend(refusedSteps) > cap &&
-      reviewApproved &&
-      verificationBackTranslationApproves(statement, review, backTranslation)
-    ) {
+    if (stop === null && spendMicrousd !== null && spendMicrousd + refusedSpend(refusedSteps) > cap && confirmed) {
       // As for a passed proof: on a subscription the cap takes what it used.
       if (basisPays(rereviewBasis)) stop = 'The re-review exceeded its ' + usdText(cap) + ' cap.';
       else cap = spendMicrousd + refusedSpend(refusedSteps);
     }
-    const approved =
-      reviewApproved && stop === null && verificationBackTranslationApproves(statement, review, backTranslation);
+    const approved = confirmed && stop === null;
     if (approved)
-      await ui.line(
-        'The re-review and the back-translation approved the statement of check ' +
-          prior.id +
-          '. Its proof stands unchanged.'
-      );
+      await ui.line('The re-review confirmed the statement of check ' + prior.id + '. Its proof stands unchanged.');
     signal.throwIfAborted();
     const recorded = {
       rereviewedFrom: prior.id,
@@ -3132,14 +3176,9 @@ async function prepareStatement(
             }
           : stop
             ? { status: 'incomplete' as const, cause: stop }
-            : unapprovedOutcome(
-                statement,
-                review,
-                backTranslation,
-                'failed',
-                ' against the catalog problem',
-                blindCause
-              );
+            : reviewApproved
+              ? blindOutcome(review, backTranslation, blindCause)
+              : unapprovedOutcome(statement, review, backTranslation, 'failed', ' against the catalog problem');
     const pending = await stageVerificationDelivery(
       directory,
       outcome
@@ -3157,6 +3196,7 @@ async function prepareStatement(
             ...recorded,
             status: 'passed',
             cause: null,
+            fidelity: rereviewFidelity(statement, review, backTranslation),
             inheritedProof: true,
             inheritedChecker: prior.checker,
             formalizer: prior.formalizer,

@@ -64,9 +64,25 @@ export function scopedPassLabel(scope: ClaimScope) {
   return scope.hypotheses.length ? 'Lean-checked under cited hypotheses' : 'Lean-checked (core claim)';
 }
 
+/**
+ * A re-review that ended without approving the statement, as a heading and what it leaves standing; null for any other
+ * check. It ran no Lean, so it is never a failed Lean check, and the earlier check keeps its own record.
+ */
+export function unconfirmedRereview(
+  check: Pick<VerificationCheck, 'status'> &
+    Partial<Pick<VerificationCheck, 'rereviewedFrom' | 'proofExecutions' | 'checker'>>
+) {
+  if (!check.rereviewedFrom || check.status === 'passed' || check.checker || check.proofExecutions?.length) return null;
+  return {
+    title: check.status === 'failed' ? 'The re-review did not confirm the statement' : 'The re-review did not finish',
+    earlier: 'Check ' + check.rereviewedFrom + ' keeps its Lean pass and its record. This re-review did not run Lean.',
+  };
+}
+
 /** A mechanical pass and agreement about the statement are independent facts. Leave the report unchanged. */
 export function verificationOutcome(
-  check: Pick<VerificationCheck, 'status' | 'statement' | 'review' | 'backTranslation' | 'fidelity'>
+  check: Pick<VerificationCheck, 'status' | 'statement' | 'review' | 'backTranslation' | 'fidelity'> &
+    Parameters<typeof unconfirmedRereview>[0]
 ) {
   const rows: CardRow[] = [];
   const { status, statement, fidelity } = check;
@@ -76,11 +92,11 @@ export function verificationOutcome(
   if (status === 'passed' && fidelity && statement) {
     // #179: a label disputed only by a missing blind verdict says so; it is not a disagreement.
     const unavailable = disputedByUnavailable(check);
-    // Resting on cited theorems, even a match is no full proof.
-    const cited = scope?.hypotheses.length ? scopedPassLabel(scope) : null;
+    // Resting on cited theorems or leaving something out, even a match is no full proof.
+    const scoped = scope?.hypotheses.length || scope?.omissions.length ? scopedPassLabel(scope) : null;
     const limitation = {
-      matches: cited,
-      stronger: cited,
+      matches: scoped,
+      stronger: scoped,
       weaker: 'Weaker than the original claim',
       different: 'Different from the original claim',
       disputed: unavailable
@@ -105,6 +121,12 @@ export function verificationOutcome(
         'Model review'
       ),
     });
+  }
+  const unconfirmed = unconfirmedRereview(check);
+  if (unconfirmed) {
+    tone = 'warning';
+    title = unconfirmed.title;
+    rows.push({ label: 'Earlier check', value: unconfirmed.earlier });
   }
   if (scope) rows.push(...verificationScopeDetails(scope, scopeConfirmed(check)));
   return { tone, title, rows };
@@ -137,7 +159,7 @@ export function verifyMarkdown(
     const route = check.formalizer;
     const scope = check.statement?.scope;
     out.push(
-      `## ${passedFidelity(check)?.title ?? (check.status === 'passed' && scope ? scopedPassLabel(scope) : words(check.status))} — ${check.checkedAt}`,
+      `## ${unconfirmedRereview(check)?.title ?? passedFidelity(check)?.title ?? (check.status === 'passed' && scope ? scopedPassLabel(scope) : words(check.status))} — ${check.checkedAt}`,
       '',
       route
         ? `Check ${check.id}. Formalizer: ${providerName(route.provider)} ${route.modelId} (${route.effort}, ${words(route.mode)}).`
@@ -156,7 +178,11 @@ export function verifyMarkdown(
     if (check.rereviewedFrom)
       out.push(
         `Re-reviewed the statement of check ${check.rereviewedFrom}` +
-          (check.inheritedProof ? '; the proof of that check stands unchanged.' : '.'),
+          (check.inheritedProof
+            ? '; the proof of that check stands unchanged.'
+            : unconfirmedRereview(check)
+              ? '. That check keeps its Lean pass and its record; this re-review did not run Lean.'
+              : '.'),
         ''
       );
     if (check.statement) {

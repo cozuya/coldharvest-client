@@ -611,7 +611,11 @@ it ran stops the check before its proof, since no label can be formed from it; s
 back-translation phase evidence is missing, which the service requires at finish. A labelled
 statement is reused for a new proof only when its label is matches or stronger and the two model checks agreed (the
 service finishes a reused check only under the agreement rule), so CH-220218's pair is drafted afresh after a failed
-proof. Re-reviews keep the go-v2.43 agreement rule. `verify` and `publish` need a sign-in from go-v2.57 on: the
+proof. From go-v2.78 a re-review follows the full check's rule: its label is recorded, and the earlier proof
+stands when that is matches or stronger, also where the two model checks differ (stronger and faithful, CH-124317).
+A re-review that does not confirm the statement ran no Lean, so it never reads as a failed Lean check: `verify` says
+what it did not confirm and why, and that the earlier check keeps its pass and its record. One declined only under the
+earlier rule, which wanted both verdicts equal, is taken up again by the next `verify`. `verify` and `publish` need a sign-in from go-v2.57 on: the
 service hands a labelled check only to such a session. `fidelity.redraft` is always null: a redraft is a check of
 its own.
 
