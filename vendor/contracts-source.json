@@ -1,12 +1,12 @@
 {
   "protocol": "go-v2",
-  "revision": "go-v2.78",
-  "sourceCommit": "f6c89db6d56c53f3a01f827600855e00d5277e03",
-  "sourceTree": "526db640cccedc5f18a7ef4e0c0b58a3df0f9cd9",
+  "revision": "go-v2.79",
+  "sourceCommit": "4d4ba7509bf34f90816d1b7dedd39ed368bd81d8",
+  "sourceTree": "debad62dcebaa81f66a6530564b614c4c246157a",
   "sourceFiles": [
     {
       "path": "docs/launch-research-contract.md",
-      "sha256": "9980c675717876f3d952d07c21da10364a0672098dacaf53def5cac3d35f0da0"
+      "sha256": "87bb976342e979749df821546197756cf592e428b43245aff5e7b19e378780e8"
     },
     {
       "path": "package.json",
@@ -142,7 +142,7 @@
     },
     {
       "path": "packages/contracts/src/go-v2/operations.ts",
-      "sha256": "47cdce6747ef72a303ac6f17fb7bfbd3735fa86bd385907c52ba2151b8ea4ae0"
+      "sha256": "a90f17960a0332369651456601d53e9026af7a6e48e0d018a131f791aea5b005"
     },
     {
       "path": "packages/contracts/src/go-v2/outputs.ts",
@@ -150,7 +150,7 @@
     },
     {
       "path": "packages/contracts/src/go-v2/primitives.ts",
-      "sha256": "bfd5c7b0ffab9612188277bb40664031c234b3ce8f522eb5ed9f88c27332b119"
+      "sha256": "b794db8c4caacaabf38ae56115a3a0633254231379f5493da6bbe7a3b7f03904"
     },
     {
       "path": "packages/contracts/src/go-v2/prior-attempts.ts",
@@ -245,8 +245,8 @@
     "typescript": "7.0.2",
     "zod": "4.6.7"
   },
-  "inputDigest": "2b89adfd8e999535a3cf9d4fc835b066fc4c8ae8401bb446cd67a4638dae8daf",
-  "artifact": "coldharvest-contracts-go-v2.78.tgz",
-  "artifactSha256": "ef528235c0330a913640af2acac09826a79b911f82342b85f8edb0bff9757c40",
-  "artifactBytes": 856485
+  "inputDigest": "c0f347e5da6d30ed54c13ca5f9402b618500c96c9fb1efa8065f8baafdbf8dc0",
+  "artifact": "coldharvest-contracts-go-v2.79.tgz",
+  "artifactSha256": "e72184213f2ad61b2ece49d7d7234518caa95ad028c42781cc430ba788969fa8",
+  "artifactBytes": 857904
 }

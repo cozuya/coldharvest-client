@@ -2766,12 +2766,18 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `553ead55850e1f1fd5fbbeec08a222a79715c107`, tree
-`39070f1163f4652c5c36e4f1b59cef90fd208c90`, whose contract the client vendors. It serves go-v2.77
-(`vendor/contracts-source.json`): a verify step whose call ended at the provider's output cap may be done once more one
-effort lower, and the receipt that did the step says so (`limitedBy`, HB33). A session signed in before go-v2.77 cannot
-record such a call, so nothing is done again under one. The server is deployed before a client that vendors it is
-released. Before it was `ca1ad33db58d8fece4b16aad9c4d93ef91dccd43`, tree
+The current launch coupled pin is `4d4ba7509bf34f90816d1b7dedd39ed368bd81d8`, tree
+`debad62dcebaa81f66a6530564b614c4c246157a`, whose contract the client vendors. It serves go-v2.79
+(`vendor/contracts-source.json`): a signed-in request names the client's own revision and is served under it, so an
+updated client keeps its sign-in. The server is deployed before a client that vendors it is released. Before it was
+`f6c89db6d56c53f3a01f827600855e00d5277e03`, tree `526db640cccedc5f18a7ef4e0c0b58a3df0f9cd9`, which serves go-v2.78
+(`vendor/contracts-source-go-v2.78.json`): a `go` in an owner-only numbered slot (`go --slot`), and a re-review
+approved by its counting label. Before it was `553ead55850e1f1fd5fbbeec08a222a79715c107`, tree
+`39070f1163f4652c5c36e4f1b59cef90fd208c90`, which serves go-v2.77 (`vendor/contracts-source-go-v2.77.json`): a verify
+step whose call ended at the provider's output cap may be done once more one effort lower, and the receipt that did
+the step says so (`limitedBy`, HB33). A check served below go-v2.77 cannot record such a call, so nothing is done
+again in one.
+Before it was `ca1ad33db58d8fece4b16aad9c4d93ef91dccd43`, tree
 `8f7e59d242c94d98a6a86de27d96de3f8bcd4cbc`, which serves go-v2.76 (`vendor/contracts-source-go-v2.76.json`): a novelty check's start may freeze the public record of each paper it read
 (`lookupInput.papers`, HB32), and a run page's earlier proof refuses publication (`page_prior_found`). Before it was
 `3c9fefc5638369f9ba84843194f86809495bbf71`, tree `af91fe06d6abeaaa296a8038ebd956bf15dda509`, which serves go-v2.75

@@ -95,8 +95,10 @@ export const coupledServer = () => (loaded ??= loadServer());
 // Then to 553ead5, which serves go-v2.77 (a verify step capped at the output limit done once more one effort lower).
 // Then to f6c89db, which serves go-v2.78 (a go in an owner-only numbered slot, and a re-review approved by its
 // counting label).
-export const LAUNCH_SERVER_COMMIT = 'f6c89db6d56c53f3a01f827600855e00d5277e03';
-export const LAUNCH_SERVER_TREE = '526db640cccedc5f18a7ef4e0c0b58a3df0f9cd9';
+// Then to 4d4ba75, which serves go-v2.79 (each request served under the revision the client names, so an updated client
+// keeps its sign-in).
+export const LAUNCH_SERVER_COMMIT = '4d4ba7509bf34f90816d1b7dedd39ed368bd81d8';
+export const LAUNCH_SERVER_TREE = 'debad62dcebaa81f66a6530564b614c4c246157a';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;
