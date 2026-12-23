@@ -227,6 +227,17 @@ export async function noveltyDelivery(
   return { provider, output: supported, failure: reason, spendMicrousd: await noveltySpend(directory, result) };
 }
 
+/**
+ * The prompt a turn was sent, from its native input: the bytes its receipt's digest binds, which recovery checks before
+ * it uses a turn. The request's own copy beside them has no digest, so it is never read instead: a copied passage would
+ * pass uncut if that copy were damaged.
+ */
+function sentPrompt({ input }: LaunchPrepared): string {
+  const { user } = JSON.parse(input) as { user?: unknown };
+  if (typeof user !== 'string') throw new ProviderError('storage');
+  return user;
+}
+
 export async function noveltyTurnDelivery(
   provider: string,
   mode: PendingNovelty['lanes'][number]['profile']['model']['mode'],
@@ -238,9 +249,9 @@ export async function noveltyTurnDelivery(
   unread?: UnreadReading
 ): Promise<NoveltyDelivery> {
   const last = turns.at(-1);
-  // What the checker was given is read from its first turn's saved request (a repair turn repeats it), so a recovered
-  // turn is cut as a live one is.
-  const papers = givenPapers(turns[0]?.prepared.request.user);
+  // What the checker was given is read from its first turn (a repair turn repeats it), so a recovered turn is cut as a
+  // live one is.
+  const papers = givenPapers(turns[0] && sentPrompt(turns[0].prepared));
   // Client #48 (go-v2.29): a report whose verdict, coverage and evidence labels disagree is a valid report, so the
   // client no longer downgrades or withholds one; the headline is derived from its cited sources.
   let note = null as LocalNoveltyNote | null;

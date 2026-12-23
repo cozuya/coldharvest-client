@@ -4,12 +4,12 @@ import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { rm } from 'node:fs/promises';
-import { modelOutputGrammar, postSolveNoveltyOutputSchema } from '@coldharvest/contracts/go-v2';
+import { rm, writeFile } from 'node:fs/promises';
+import { canonicalTransportJson, modelOutputGrammar, postSolveNoveltyOutputSchema } from '@coldharvest/contracts/go-v2';
 import { fixtureId, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures';
 import { launchRequest } from '../src/launch/engine.ts';
 import { LookupUnavailable, type LookupReader } from '../src/launch/novelty-http.ts';
-import { noveltyTurnDelivery } from '../src/launch/novelty-pending.ts';
+import { noveltyTurnDelivery, recoverNoveltyTurns } from '../src/launch/novelty-pending.ts';
 import { loadLaunchPrepared } from '../src/providers/storage.ts';
 import type { LaunchExecutionOutcome } from '../src/providers/types.ts';
 import { launchInstructions, nativeFixture } from './helpers/launch-native.mts';
@@ -642,6 +642,29 @@ test('PDF batch: a live and a recovered delivery cut the same copied passage and
     []
   );
   assert.deepEqual(recovered, live);
+  // The papers are read from the input its receipt is bound to: a damaged copy of the prompt beside it changes nothing,
+  const file = path.join(prepared.directory, 'prepared.json');
+  assert.ok(saved.request.user.includes(run(150, 100)) && saved.input.includes(run(150, 100)));
+  const damage = async (change: (saved: { request: { user: string }; input: string }) => void) => {
+    const damaged = structuredClone(saved) as unknown as { request: { user: string }; input: string };
+    change(damaged);
+    await writeFile(file, canonicalTransportJson(damaged), { mode: 0o600 });
+    return (await loadLaunchPrepared(path.dirname(prepared.directory), prepared.request.executionId))!;
+  };
+  const damagedUser = await damage((value) => {
+    value.request.user = value.request.user.replaceAll(run(150, 100), 'unreadable');
+  });
+  assert.equal(damagedUser.request.user.includes(run(190, 10)), false);
+  const beside = [{ prepared: damagedUser, result: receiptOf(report) }];
+  assert.deepEqual(await noveltyTurnDelivery('openai', 'subscription', beside, null, []), live);
+  // recovery still takes such a turn (this one has no receipt yet, so there is nothing to deliver),
+  assert.deepEqual(await recoverNoveltyTurns(path.dirname(prepared.directory), damagedUser, 0), []);
+  // and it rebuilds nothing from a damaged input.
+  const damagedInput = await damage((value) => {
+    value.input = value.input.replaceAll(run(150, 100), 'unreadable');
+  });
+  await assert.rejects(recoverNoveltyTurns(path.dirname(prepared.directory), damagedInput, 0), { kind: 'storage' });
+  await writeFile(file, canonicalTransportJson(saved), { mode: 0o600 });
   assert.equal(
     live.output?.summary,
     'The paper proves it. ' +
@@ -671,9 +694,11 @@ test('PDF batch: a live and a recovered delivery cut the same copied passage and
     ...copiedReport(ownWords),
     sources: [source('https://zenodo.org/records/7'), source('https://example.org/elsewhere')],
   });
+  const repairUser = prepared.request.user + '\n\nYour refused output:\n' + JSON.stringify(own);
   const repair = {
     ...prepared,
-    request: { ...prepared.request, user: prepared.request.user + '\n\nYour refused output:\n' + JSON.stringify(own) },
+    request: { ...prepared.request, user: repairUser },
+    input: canonicalTransportJson({ ...JSON.parse(prepared.input), user: repairUser }),
   };
   const repaired = await noveltyTurnDelivery(
     'openai',

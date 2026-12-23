@@ -1408,10 +1408,11 @@ digits compared, case, compatibility forms, page breaks and a word hyphenated ac
 first 40 words with the mark `[…N more words copied from the paper were cut]`, and the summary says how many were cut.
 The report is compared as the papers are: a `[page N]` mark is no word, and a word hyphenated across a line counts
 whole. A theorem's statement quoted whole stays as it is. A report the cut would leave invalid is not delivered. The
-papers are read from the lane's first saved request only (a repair turn repeats it and then shows the model its own
-refused report, which is no paper's text), so a check recovered by `sync` is cut and noted as the live one was. A source
-citing a paper the checker was given keeps its `full_text` access, as the v37 policy has it cited; other `full_text`
-claims of a subscription lane are still kept as snippets.
+papers are read from the native input of the lane's first turn only (a repair turn repeats it and then shows the model
+its own refused report, which is no paper's text), so a check recovered later is cut and noted as the live one was.
+Recovery first checks that input's digest against the turn's receipt, and rebuilds no report from a damaged one. A
+source citing a paper the checker was given keeps its `full_text` access, as the v37 policy has it cited; other
+`full_text` claims of a subscription lane are still kept as snippets.
 
 When nothing was found but a source that may settle the claim could not be read, the headline's next line names it
 ("Couldn't read a source that may settle this: <title> (<url>).", go-v2.66), in the report and on the card, where it

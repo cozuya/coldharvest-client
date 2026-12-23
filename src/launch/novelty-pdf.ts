@@ -585,10 +585,10 @@ export function paperTextsSection({ given, notGiven }: PaperTexts) {
 }
 
 /**
- * What a checker was given, read from its first turn's saved request (a repair turn repeats that request and then
+ * What a checker was given, read from its first turn's prompt (a repair turn repeats that prompt and then
  * shows the model its own refused output, which is no paper's text): the papers' section (from its heading on), the
  * addresses of the texts given, and the papers it was told it was not given. A recovered delivery reads them from the
- * turn's own saved request, as a live one does, so the two are cut and noted alike. The task input before the section
+ * turn's own verified input, as a live one does, so the two are cut and noted alike. The task input before the section
  * is one line of JSON, so a heading there is never at a line's start.
  */
 export function givenPapers(user: string | undefined) {
