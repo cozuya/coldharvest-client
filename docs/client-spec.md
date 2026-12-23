@@ -203,10 +203,10 @@ general command stands. It needs a selector naming exactly one attempt, on the s
 list is read again before a number or prefix is taken to name one (two on the same CH number stop, listing each
 command). It is refused for another participant's result. The new check is never a re-review and inherits nothing, so
 it also redoes a pass that is itself a re-review; the judge-direction re-review, and any of a pass never published,
-stay a person's choice, never reachable through `--yes`. The earlier check is not touched, and the public pages keep
-showing a pass whatever a later check finds; publishing reads the latest check, so a redo that does not pass holds it
-back until one does. With `--again` and a last check that did not pass, verify goes on as without it, a re-review that
-gave no verdict included.
+stay a person's choice, never started by `--yes` (which only takes up one that stopped without a verdict). The earlier
+check is not touched, and the public pages keep showing a pass whatever a later check finds; publishing reads the
+latest check, so a redo that does not pass holds it back until one does. With `--again` and a last check that did not
+pass, verify goes on as without it, a re-review that gave no verdict included.
 
 An unfinished redo is saved like any check, marked as a redo on this machine only, and its card continues it with
 `--again`. Without the option, a pass that needs nothing is still only named as checked, and that line says the redo is

@@ -2177,11 +2177,15 @@ async function prepareStatement(
   // #179: `--again` redoes a pass, which is then never re-reviewed; after any other check verify goes on as without it.
   const redo = !!selection.again && last?.status === 'passed' && last.resultRevisionId === chosen.resultRevisionId;
   // The disproof-judge fix: a pass whose judge disagreed before it was told the claim's direction.
-  // One that stopped without a verdict was agreed to when it started, so it is taken up again without asking.
-  const asked = rereviewAsked(selection, options) || rereviewBase !== last;
+  // One that stopped without a verdict was agreed to when it started, so it is taken up again without asking, and without
+  // reading again why it was offered: a failed read must never start a full new check in its place.
+  const agreed = rereviewBase !== last;
+  const asked = rereviewAsked(selection, options) || agreed;
   const withoutDirection =
     !retained && !supplied && !redo && asked && rereviewBase?.resultRevisionId === chosen.resultRevisionId
-      ? await directionDisputes(rereviewBase, options)
+      ? agreed && judgeDisagreed(rereviewBase)
+        ? new Set([rereviewBase.id])
+        : await directionDisputes(rereviewBase, options)
       : noDirectionDisputes;
   // go-v2.66: nor a hinted one: a re-review's proof stands unchanged, so the hint would be published unread.
   let rereviewCandidate =

@@ -2885,6 +2885,33 @@ test('#179: a re-review of a pass never published that gave no verdict is taken 
   assert.equal(JSON.parse(f.state.finishBodies[0]!).rereviewedFrom, prior.id);
 });
 
+test('#179: a direction re-review taken up again whose judge file cannot be read stops; it never becomes a full new check', async (t) => {
+  const f = await fixture(t);
+  const { prior } = await judgeDisputedPass(f, 'Unreadable when taken up again.\n' + judgeInstructionBeforeDirection);
+  f.index.verified = [
+    prior,
+    {
+      ...prior,
+      id: fixtureId(89),
+      checkedAt: '2026-12-03T00:00:00.000Z',
+      status: 'incomplete',
+      cause: 'The back-translation returned no usable statement.',
+      rereviewedFrom: prior.id,
+      proofExecutions: [],
+      checker: null,
+    } as typeof prior,
+  ];
+  const getContent = f.options.service.getContent.bind(f.options.service);
+  f.options.service.getContent = async (query, receipt, signal) => {
+    if (query.params.artifactId === fixtureId(88)) throw new LaunchServiceError('NOT_FOUND');
+    return getContent(query, receipt, signal);
+  };
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
+  assert.match(f.shown.at(-1)!, /^The earlier passing check is unavailable\./u);
+  assert.equal((await f.saved('start.json')).rereviewCandidate, prior.id);
+  assert.deepEqual([f.phases(), f.state.finishBodies], [[], []]);
+});
+
 test('#179: a published pass is asked about without the word on publishing', async (t) => {
   const f = await fixture(t);
   await judgeUnavailablePass(f);
