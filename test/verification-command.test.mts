@@ -9237,6 +9237,8 @@ test('a verdict accepted before the provider flags the next request stands, thro
           // Shape only, from Codex 0.179.0: an error frame that will not be retried, then a failed turn.
           errorBeforeTerminal: { message: flagged, codexErrorInfo: 'other' },
           terminalStatus: judge === 'openai' ? 'failed' : 'error_during_execution',
+          // Codex completes the refused turn a moment after its error, as on a busy host.
+          ...(judge === 'openai' && { terminalDelayMs: 400 }),
           ...variant,
         },
       },

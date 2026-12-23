@@ -1309,8 +1309,8 @@ export async function dispatchCodex(
     if (kind === 'unsupported_capability' && capability && !run.failure) run.detail ??= named(capability);
     run.failure ??= kind;
     budget?.stopped(kind);
-    // #179 W8j: an error that will not be retried is followed by the harness's own completed turn, which carries the
-    // usage. Any other stop, a policy's included, signals at once.
+    // #179 W8j: an error that will not be retried, a refusal included, is followed by the harness's own completed turn,
+    // which carries the usage. Any other stop signals at once.
     if (awaitEnd) rpc.process.stopAfterStatement(kind, statedFailureDrain.ms);
     else rpc.process.stop(kind);
     emit({ kind: 'stop', reason: kind });
@@ -1745,7 +1745,10 @@ export async function dispatchCodex(
         }
       } else if (method === 'error') {
         const failure = beforeOutput(classifyFailure(params.error), params.error);
-        if (failure === 'refusal' && stopOnSafetyRefusal(launch)) stop('refusal', undefined, false);
+        // A refusal Codex would retry is stopped at once, before the request is made again. One it will not retry has
+        // ended the turn: the completed turn that follows is waited for, as after any other such error (#179).
+        if (failure === 'refusal' && stopOnSafetyRefusal(launch))
+          stop('refusal', undefined, false, params.willRetry === false);
         else if (run.launch && params.willRetry === true) {
           // #57 R3c: the harness's own retries are observed, whatever their number or cause. The wall
           // clock bounds them, and a failure that ends the turn arrives as one.

@@ -456,6 +456,7 @@ test('openai: a context window exceeded after only input echoes is the input ref
 
 // #179 W8j: only an error that ends the exchange waits for the harness's own end. A refusal a role stops on is the
 // client's policy: the harness is signalled at once, before it can continue past the refusal or retry the request.
+// The exception is a refusal Codex says it will not retry, below.
 for (const [provider, mode] of [
   ['anthropic', 'refusal'],
   ['anthropic', 'retry_refusal'],
@@ -495,6 +496,28 @@ for (const shape of ['assistant', 'error'] as const)
     assert(frames.some((value) => value.type === shape && value.error));
     assert(!frames.some((value) => value.type === 'result'));
   });
+
+// #179: a refusal Codex says it will not retry has ended its turn, so a role that stops at one still reads that end.
+// Stopped at once, a turn completed a moment later was lost: CI on a busy host, 2026-12-22.
+test('openai: a refusal that is not retried waits for the completed turn on a role that stops at one (#179)', async () => {
+  const f = await nativeFixture(roots, 'openai');
+  f.request.task.launch!.outputRole = 'novelty_check';
+  Object.assign(f.scenario, {
+    errorBeforeTerminal: { message: 'synthetic usage policy refusal' },
+    terminalStatus: 'failed',
+    terminalDelayMs: 400,
+  });
+  await f.setScenario();
+  const prepared = await f.executor.prepareLaunch(f.request, signal());
+  const outcome = await f.executor.dispatchLaunch(prepared, signal());
+  assert.equal(outcome.failure, 'refusal');
+  const frames = (await fs.readFile(path.join(prepared.directory, 'stdout.ndjson'), 'utf8'))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert(frames.some((value) => value.method === 'error' && value.params.willRetry === false));
+  assert(frames.some((value) => value.method === 'turn/completed' && value.params.turn.status === 'failed'));
+});
 
 // #179 W8j: while a harness writes the end of an error it stated, nothing more is written to it.
 test('a process draining after a stated error accepts no more input, and stops at once with no drain reader', async () => {
