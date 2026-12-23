@@ -144,10 +144,8 @@ export function buildLimitCause(run: VerificationCommandRun | null): string | nu
 export function verificationCommandStop(phase: string, run: VerificationCommandRun) {
   if (run.diskLimit === 'free_space')
     return 'The verification volume ran below 4 GiB free. Free space before retrying.';
-  // The macOS guard measures the volume's free space, so another program's writes count too (the owner's Mac: a
-  // concurrent `ch run` on the same disk stopped a clean check). A proof round's rerun checks its saved files (verification-proof.ts).
-  if (run.diskLimit === 'growth')
-    return 'Lean checking paused: more than 2 GiB was written to this disk while it ran, often by another program (for example another coldharvest run). Let that finish first.';
+  // The macOS guard counts only the check's own files, never another program's writes (CH-224613, macos-job.py).
+  if (run.diskLimit === 'growth') return 'Lean checking stopped: its own files grew by more than 2 GiB on this disk.';
   const reason = verificationUnavailableReason(run);
   return phase + ' ' + run.outcome + (reason ? ': ' + reason : '') + '.';
 }

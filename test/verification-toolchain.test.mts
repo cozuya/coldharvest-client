@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { zstdCompressSync } from 'node:zlib';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { stagingPrefix } from '../src/persistence/atomic-file.ts';
 import { citedPaperText, readPaperPdf } from '../src/launch/publish/paper-pdf.ts';
 import assert from 'node:assert/strict';
@@ -17,6 +17,7 @@ import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import { NativeProcess } from '../src/providers/process.ts';
 import {
   verificationLeanPin,
@@ -450,6 +451,43 @@ test('macOS verification checks disk space before launch and during job growth',
       else assert.ok((await fs.lstat(path.join(root, 'started'))).isFile());
     });
   }
+});
+
+test('macOS verification goes on while another program writes to the same disk (CH-224613)', {
+  skip: process.platform !== 'darwin' || process.arch !== 'arm64',
+}, async (t) => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'ch-verification-volume-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const own = path.join(root, 'own');
+  await fs.mkdir(own);
+  await withMacProbeJob(async (solveDirectory) => {
+    const native = new NativeProcess({
+      binary: '/bin/sh',
+      args: ['-c', '/usr/bin/touch started; /bin/sleep 6; /usr/bin/touch finished'],
+      cwd: own,
+      solveDirectory,
+      macMemory: {
+        maxBytes: 1024 ** 3,
+        intervalMs: 100,
+        disk: { directories: [own], minFreeBytes: 0, maxGrowthBytes: 1024 ** 2 },
+      },
+      env: { PATH: '/usr/bin:/bin' },
+      signal: t.signal,
+      timeoutMs: 20000,
+    });
+    native.end();
+    let ended = false;
+    void native.done.finally(() => (ended = true));
+    while (!ended && !(await fs.lstat(path.join(own, 'started')).catch(() => null))) await setTimeout(50);
+    // Beside the job's directory, on its volume, and far past what the job itself may write.
+    for (let part = 0; part < 4; part++)
+      await fs.writeFile(path.join(root, 'other-' + part), randomBytes(16 * 1024 ** 2));
+    await native.done;
+    assert.equal(native.macDiskLimit, null);
+    assert.equal(native.exitCode, 0);
+    assert.equal(native.localProcessStopped, true);
+    assert.ok((await fs.lstat(path.join(own, 'finished'))).isFile());
+  });
 });
 
 test('macOS verification holds a retained check until its previous grant is settled', {

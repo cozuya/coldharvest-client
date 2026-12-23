@@ -1051,7 +1051,12 @@ for a moment while it can no longer be read, so each tick rereads within one 150
 A tick with no complete sample is unknown, and the job stops as unavailable only after 3 seconds without a complete
 sample. The members that could be read are a lower bound: two scans in a row over 16 GiB are an overrun at once, complete
 or not. One scan sums readings taken moments apart, so a single over-limit scan is confirmed by an immediate second one.
-It also samples free space on every writable volume, stopping at 2 GiB of observed growth or below 4 GiB free.
+It also samples free space on every writable volume and stops below 4 GiB free, whichever program used it. When the
+falls in free space add up to more than 2 GiB on a volume, the job measures its own directories there: files it created
+or changed, each counted whole. It stops only when those pass 2 GiB, so another program's writes (a macOS update,
+another `ch run`) do not use up a check's allowance. The walk is spread over the sampling ticks and rests 5 seconds
+between passes; a finished job is measured once more in full. It cannot see a file the job removed but still holds
+open; the 4 GiB floor bounds that.
 Individual files and core dumps remain bounded by Darwin kernel limits. The checked TOOLCHAIN.json names the platform,
 archive checksum and memory enforcement, and its digest binds verification reuse
 to the same platform. Fresh publication replay and the package reproduction scripts

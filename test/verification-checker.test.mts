@@ -469,10 +469,10 @@ test('CH-55532: an unavailable command says why, in fixed text only', () => {
   for (const outcome of ['exited', 'timeout', 'oom', 'interrupted'] as const) {
     assert.equal(verificationUnavailableReason({ ...run(''), outcome }), null, outcome);
     assert.equal(verificationCommandStop('Lean build', { ...run(''), outcome }), 'Lean build ' + outcome + '.');
-    // The macOS guard measures the volume, so the stop names the likely other writer and asks to let it finish.
-    assert.match(
+    // The macOS guard counts only the check's own files, so the stop never blames another program.
+    assert.equal(
       verificationCommandStop('Lean build', { ...run(''), outcome: 'unavailable', diskLimit: 'growth' }),
-      /^Lean checking paused: more than 2 GiB was written to this disk while it ran, often by another program \(for example another coldharvest run\)\. Let that finish first\.$/
+      'Lean checking stopped: its own files grew by more than 2 GiB on this disk.'
     );
   }
   assert.equal(

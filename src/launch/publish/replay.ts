@@ -174,7 +174,7 @@ export function publicationReplayStop(replay: VerificationLocalResult): string {
       return audit.diskLimit === 'free_space'
         ? 'The Lean declaration audit ran out of free disk space. Free space before retrying.'
         : audit.diskLimit === 'growth'
-          ? 'The Lean declaration audit stopped: more than 2 GiB was written to this disk while it ran, often by another program (for example another coldharvest run). Retry publication once that has finished.'
+          ? 'The Lean declaration audit stopped: its own files grew by more than 2 GiB on this disk.'
           : 'The Lean declaration audit exceeded the available scratch space.';
     if (limits.includes('tasks'))
       return 'The Lean declaration audit hit the publication scope’s ' + publicationTaskLimit + '-task limit.';

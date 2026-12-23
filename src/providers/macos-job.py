@@ -16,6 +16,7 @@ import resource
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -206,25 +207,146 @@ def watch_footprint(cid, child, limit, unknown_since):
         return None, since
 
 
-def watch_volumes(guard, descriptors):
-    for directory in guard['directories']:
-        descriptors.append(os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
-    return [volume_available(fd) for fd in descriptors]
-
-
 def volume_available(fd):
     stats = os.fstatvfs(fd)
     return stats.f_bavail * stats.f_frsize
 
 
-def check_volumes(guard, descriptors, baseline):
-    for fd, initial in zip(descriptors, baseline):
-        available = volume_available(fd)
-        if available < guard['minFreeBytes']:
+# A volume's free space also falls when other programs write to it, and a macOS update
+# alone stopped a check that way (CH-224613). So its falls only start a walk of the job's
+# own directories, and the growth limit applies to the files the job created or changed
+# there. The walk runs in slices between memory samples (a Mathlib package tree has about
+# 150,000 entries) and rests between passes. The free-space floor is checked on every tick
+# and counts every program: it alone bounds what a walk cannot see, such as a file the job
+# removed but still holds open.
+WALK_SLICE = .05
+WALK_REST = 5
+WALK_ENTRIES_ALLOWED = 2_000_000
+# File times come from a coarser clock than time_ns() on some systems.
+CLOCK_SLACK_NS = 20_000_000
+
+
+def changed_files(descriptors, since):
+    # Yields (descriptor, bytes) for every directory and entry it passes, with the bytes of
+    # those files created or changed since then. A changed file counts whole and once,
+    # wherever it moves during the walk. The package tree is cloned before the job starts,
+    # so only files the job changes in it count. Each directory is opened from its parent's
+    # descriptor and only as a directory: one the job swaps for a link or a pipe meanwhile
+    # is passed over. (os.fwalk lists a directory whole and, in Python 3.9, can block on a pipe.)
+    def enter(name, parent):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            return fd, os.scandir(fd)
+        except OSError:
+            os.close(fd)
+            raise
+
+    seen = set()
+    entries = 0
+    for root in descriptors:
+        branch = [enter('.', root)]  # The open directories, from the root down to the one being read.
+        try:
+            while branch:
+                fd, listing = branch[-1]
+                entry = next(listing, None)
+                if entry is None:
+                    branch.pop()
+                    listing.close()
+                    os.close(fd)
+                    continue
+                size = 0
+                entries += 1
+                if entries > WALK_ENTRIES_ALLOWED:
+                    raise RuntimeError('too many files to measure')
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        branch.append(enter(entry.name, fd))
+                    elif info.st_ctime_ns >= since and (info.st_dev, info.st_ino) not in seen:
+                        seen.add((info.st_dev, info.st_ino))
+                        size = max(info.st_size, info.st_blocks * 512)
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        raise
+                yield root, size
+        finally:
+            for fd, listing in branch:
+                listing.close()
+                os.close(fd)
+
+
+class Volume:
+    # Falls in free space add up and a rise takes nothing back: space another program frees
+    # must not hide what the job writes. The job wrote at most `fallen` here in all, and at
+    # most `measured + recent` now: what the last walk found and the falls since it began.
+    def __init__(self, fd):
+        self.fd = fd
+        self.free = volume_available(fd)
+        self.fallen = self.recent = self.measured = self.counted = 0
+
+    def read(self):
+        free = volume_available(self.fd)
+        fall = max(0, self.free - free)
+        self.fallen += fall
+        self.recent += fall
+        self.free = free
+        return free
+
+
+class DiskGuard:
+    def __init__(self, guard):
+        self.guard = guard
+        self.descriptors = []
+        self.volumes = {}  # By descriptor; directories on one device share theirs.
+        self.since = None
+        self.walk = None
+        self.rest_until = 0
+
+    def open(self):
+        devices = {}
+        for directory in self.guard['directories']:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            self.descriptors.append(fd)
+            self.volumes[fd] = devices.setdefault(os.fstat(fd).st_dev, Volume(fd))
+        self.since = time.time_ns() - CLOCK_SLACK_NS
+
+    def close(self):
+        for fd in self.descriptors:
+            os.close(fd)
+
+    def check(self, finished=False):
+        # `finished`: every process of the job has stopped. Measure what it left in full now,
+        # whatever earlier walks found: a file moved during one can be missed.
+        limit = self.guard['maxGrowthBytes']
+        volumes = set(self.volumes.values())
+        if any([volume.read() < self.guard['minFreeBytes'] for volume in volumes]):
             return DISK_FREE
-        if initial - available > guard['maxGrowthBytes']:
-            return DISK_GROWTH
-    return None
+        if finished:
+            self.walk = None
+        if self.walk is None:
+            if finished:
+                due = any(volume.fallen > limit for volume in volumes)
+            else:
+                due = (any(volume.measured + volume.recent > limit for volume in volumes)
+                       and time.monotonic() >= self.rest_until)
+            if not due:
+                return None
+            self.walk = changed_files(self.descriptors, self.since)
+            for volume in volumes:
+                volume.recent = volume.counted = 0
+        until = time.monotonic() + WALK_SLICE
+        for fd, size in self.walk:
+            volume = self.volumes[fd]
+            volume.counted += size
+            if volume.counted > limit and volume.fallen > limit:
+                return DISK_GROWTH
+            if not finished and time.monotonic() >= until:
+                return None
+        self.walk = None
+        for volume in volumes:
+            volume.measured = min(volume.counted, volume.fallen)
+        self.rest_until = time.monotonic() + WALK_REST
+        return None
 
 
 def drain(cid, until, keep_self=False, leader=None):
@@ -345,7 +467,7 @@ def send_startup(sock, payload):
 def job(address, target, parent):
     os.umask(0o077)
     isolated = None
-    volumes = []
+    disk = None
     control = socket.socket(socket.AF_UNIX)
     started = False
     stage = 'admission'
@@ -377,10 +499,10 @@ def job(address, target, parent):
                 min(ceiling, hard) if hard >= 0 else ceiling,
             ))
             coalition_footprint(own)
-        disk = memory.get('disk') if memory else None
-        if disk:
-            baseline = watch_volumes(disk, volumes)
-            disk_stop = check_volumes(disk, volumes, baseline)
+        if memory and memory.get('disk'):
+            disk = DiskGuard(memory['disk'])
+            disk.open()
+            disk_stop = disk.check()
             if disk_stop is not None:
                 control.sendall(DISK_STATUS[disk_stop])
                 return
@@ -405,7 +527,7 @@ def job(address, target, parent):
                 footprint, unknown_since = watch_footprint(own, child, memory['maxBytes'], unknown_since)
             if disk:
                 stage = 'disk sampling'
-                disk_stop = check_volumes(disk, volumes, baseline)
+                disk_stop = disk.check()
                 if disk_stop is not None:
                     control.sendall(struct.pack('!i', disk_stop))
                     return
@@ -420,9 +542,11 @@ def job(address, target, parent):
             wait = max(0, interval - (time.monotonic() - sampled_at))
             if stopping or select.select([control], [], [], wait)[0]:
                 break
-        if disk:
+        if disk and child.returncode is not None:
+            # Nothing the child left behind may go on writing, unsampled, while its files are measured.
             stage = 'disk sampling'
-            disk_stop = check_volumes(disk, volumes, baseline)
+            drain(own, time.monotonic() + 3, keep_self=True)
+            disk_stop = disk.check(finished=True)
             if disk_stop is not None:
                 control.sendall(struct.pack('!i', disk_stop))
                 return
@@ -441,8 +565,8 @@ def job(address, target, parent):
             control.close()
         except OSError:
             pass  # Still drain the isolated job if closing the socket fails.
-        for fd in volumes:
-            os.close(fd)
+        if disk:
+            disk.close()
         if isolated is not None:
             while True:
                 try:
