@@ -839,11 +839,19 @@ export class LaunchJournal {
     }
   }
 
-  /** Whether a save must stop waiting for the lock now: its deadline passed, or its command is being stopped. */
+  /**
+   * Whether a save must stop waiting for the lock now: its deadline passed, or its command is being stopped. After the
+   * first interrupt each save still has `afterInterruptMs` from when it was queued (`until - ms`), so a lane's work
+   * saved late in the shutdown keeps its own grace.
+   */
   private stopWaiting(until: number) {
     const now = performance.now();
     const since = interruptedSince();
-    return now >= until || forcedExitPending() || (since !== null && now - since >= this.wait.afterInterruptMs);
+    return (
+      now >= until ||
+      forcedExitPending() ||
+      (since !== null && now - Math.max(since, until - this.wait.ms) >= this.wait.afterInterruptMs)
+    );
   }
   /** True when a dead writer held the lock: it is recovered (or another process recovered it), so try again now. */
   private async recoverDeadWriter(accountId: string, until = performance.now() + this.wait.ms): Promise<boolean> {

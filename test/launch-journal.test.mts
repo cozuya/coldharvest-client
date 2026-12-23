@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { withInterrupt } from '../src/interrupt.ts';
 import { randomUUID } from 'node:crypto';
 import {
@@ -916,6 +917,38 @@ test('0.1.29: interrupts end a save still waiting for another command’s lock, 
   assert.deepEqual(
     (await new LaunchJournal(root).load(account)).invocations.map((entry) => entry.invocationId),
     [first.invocationId, orphan.invocationId, saved.invocationId]
+  );
+});
+
+test('0.1.29: a save queued well after the first interrupt still has its own grace behind another command’s lock', async (t) => {
+  const root = (await journal(t)).root;
+  const first = go();
+  await new LaunchJournal(root).create(account, first);
+  const lock = path.join(root, account + '.json.lock');
+  // A lane's drained work is saved after the interrupt's grace has passed, while another command holds the lock; that
+  // command lets go as soon as the save has had to wait.
+  const release = onJournalWait(() => void fs.unlink(lock).catch(() => {}));
+  t.after(release);
+  const late = go();
+  const exited: number[] = [];
+  await withInterrupt(
+    async () => {
+      process.emit('SIGINT', 'SIGINT');
+      await delay(1_300);
+      await fs.writeFile(lock, '', { mode: 0o600 });
+      await new LaunchJournal(root, {}, quiet(30_000, 0, 1_000)).create(account, late);
+    },
+    {
+      exit: (code) => {
+        exited.push(code);
+        return undefined as never;
+      },
+    }
+  );
+  assert.deepEqual(exited, []);
+  assert.deepEqual(
+    (await new LaunchJournal(root).load(account)).invocations.map((entry) => entry.invocationId),
+    [first.invocationId, late.invocationId]
   );
 });
 
