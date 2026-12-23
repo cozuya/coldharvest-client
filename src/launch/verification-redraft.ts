@@ -29,7 +29,7 @@ type EarlierDraft = z.infer<typeof earlierDraftSchema>;
 export const savedRedraftSchema = z.strictObject({
   earlierDraft: earlierDraftSchema,
   capMicrousd: z.number().int().nonnegative().nullable(),
-  /** The first check's spend is only a minimum, so that cap cannot hold exactly: the redraft's proof is asked for. */
+  /** The first check's spend is only a minimum, so that cap cannot hold exactly: an API key's proof is asked for. */
   spendMinimum: z.literal(true).optional(),
 });
 export type SavedRedraft = z.infer<typeof savedRedraftSchema>;

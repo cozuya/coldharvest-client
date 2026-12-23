@@ -1,5 +1,12 @@
 import { spendBasis } from './spend-label.ts';
-import { basisPays, raiseStopQuestion, shownCause, stopsAtLine, stoppingPointQuestion } from './money-display.ts';
+import {
+  basisPays,
+  goesOnUnasked,
+  raiseStopQuestion,
+  shownCause,
+  stopsAtLine,
+  stoppingPointQuestion,
+} from './money-display.ts';
 import { elapsedText, runStage, type StageUi } from '../ui/stage.ts';
 import { providerName } from '../ui/names.ts';
 import { displayPath } from '../text.ts';
@@ -1195,6 +1202,8 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
   const referenceTables = async () =>
     referenceTablesFor(await (dispatchCheck ?? (retainedCheck ??= derive(false))), approvedTable);
   let cap = approval.capMicrousd;
+  /** What the participant agreed to at the start; the cap may have been raised since to admit a step. */
+  const agreed = (await readVerificationJson(directory, 'consent.json', proofCap))?.capMicrousd ?? cap;
   const rounds: LedgerReceipt[] = [];
   const checkedRounds = new Map<string, VerificationFileIdentity>();
   let archivedRoundCount = 0;
@@ -1276,34 +1285,32 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
         finalCause = 'The evidence limit cannot admit another proof round.';
         break;
       }
-      const minimum = await confirmAfterMinimum(
-        directory,
-        'proof attempt ' + number,
-        options.yes,
-        ui,
-        signal,
-        basisPays(basis)
-      );
-      if (!minimum) {
+      if (
+        basisPays(basis) &&
+        !(await confirmAfterMinimum(directory, 'proof attempt ' + number, options.yes, ui, signal))
+      ) {
         capPause = 'Spend so far is only a minimum.';
         break;
       }
       if (reserve > cap - total) {
         const raised = total + reserve;
+        // A live check's session budget is never passed unasked.
+        const unasked = !options.sessionBudget && goesOnUnasked(basis, total, agreed);
         if (
-          options.yes ||
           !Number.isSafeInteger(raised) ||
-          // #92 B5: the question says what the last check found (a resumed run read it from disk without showing
-          // it). #179 W8l: on a subscription it is the stopping point's plain question, asked once: a "yes" to the
-          // minimum's question just above admits the attempt. An API key's says its stop.
-          (!(minimum === 'asked' && !basisPays(basis)) &&
-            !(await ui.confirm(
-              (checked ? 'Last proof check: ' + (checked.cause ?? checked.status) + ' ' : '') +
-                (basisPays(basis)
-                  ? raiseStopQuestion(cap, raised, 'start proof attempt ' + number)
-                  : stoppingPointQuestion('start proof attempt ' + number)),
-              signal
-            )))
+          (!unasked &&
+            (options.yes ||
+              // #92 B5: the question says what the last check found (a resumed run read it from disk without showing
+              // it). #179 W8l: on a subscription it is the stopping point's plain question, and Enter goes on. An API
+              // key's says its stop.
+              !(await ui.confirm(
+                (checked ? 'Last proof check: ' + (checked.cause ?? checked.status) + ' ' : '') +
+                  (basisPays(basis)
+                    ? raiseStopQuestion(cap, raised, 'start proof attempt ' + number)
+                    : stoppingPointQuestion('start proof attempt ' + number)),
+                signal,
+                !basisPays(basis)
+              ))))
         ) {
           capPause = 'The cap cannot admit another proof round.';
           break;
@@ -1394,12 +1401,22 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
               await ui.line(resumedBudgetMessage(cap, basis));
               showRetainedBudget = false;
             },
-            confirmProofReplacement: async () =>
-              !options.yes &&
-              (await ui.confirm(
-                'This saved preparation never started and its proof instructions, compiler access or native settings have changed. Keep the approved statement and replace it with a new proof round under the same cap?',
-                signal
-              )) === true,
+            confirmProofReplacement: async () => {
+              // Nothing was sent, so on a subscription replacing it loses nothing and asks nothing.
+              if (!basisPays(basis)) {
+                await ui.line(
+                  'The saved proof request was never sent and its instructions or settings have changed, so it is prepared again.'
+                );
+                return true;
+              }
+              return (
+                !options.yes &&
+                (await ui.confirm(
+                  'This saved preparation never started and its proof instructions, compiler access or native settings have changed. Keep the approved statement and replace it with a new proof round under the same cap?',
+                  signal
+                )) === true
+              );
+            },
             remainingMicrousd: Math.max(0, cap - total),
             report: (message) => ui.line(message),
             quietRestore: !!ui.card,

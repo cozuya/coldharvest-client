@@ -44,6 +44,14 @@ export function raiseStopQuestion(capMicrousd: number, raisedMicrousd: number, n
 export const stoppingPointQuestion = (next: string): string => next.charAt(0).toUpperCase() + next.slice(1) + '?';
 
 /**
+ * Owner, 2026-12-23: going on costs no money in a check that uses only subscriptions, so its cap ends it only once the
+ * known spend reaches what was agreed to at the start. Until then the next step is admitted without a question, although
+ * one as large as the largest so far would not fit under the cap.
+ */
+export const goesOnUnasked = (basis: string, totalMicrousd: number, agreedMicrousd: number): boolean =>
+  !basisPays(basis) && totalMicrousd < agreedMicrousd;
+
+/**
  * A recorded cause, or a line that says one, as the terminal shows it. The causes a cap stops a check with stay in the
  * record as they are (the service and the repair rule read them); the terminal says them as the stopping point, or the
  * API-key stop, they are.

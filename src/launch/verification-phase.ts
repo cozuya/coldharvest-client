@@ -112,6 +112,11 @@ type PhaseOptions = {
   directory: string;
   evidenceDirectory?: string;
   remainingMicrousd: number;
+  /**
+   * Only for a step that starts unasked, below what the participant agreed to: what is left of that. The step's own
+   * retry is held to it alone (none once it is spent), since the cap may have been raised to admit the step.
+   */
+  unaskedMicrousd?: number | undefined;
   signal: AbortSignal;
   executor: VerificationPhaseExecutor;
   sources?: readonly VerificationSource[];
@@ -216,10 +221,11 @@ export async function spendIsMinimum(directory: string) {
   return exists(path.join(directory, spendMinimumFile));
 }
 /**
- * V1: a minimum settles what was returned, but the cap can no longer hold exactly, so a new proof round after one
- * needs the participant's word: asked interactively, and a pause with --yes. Asked before each new round only; a
- * saved round, and the local check of a returned proof, go ahead. The statement and review are single phases the
- * participant has already consented to under the cap.
+ * V1: a minimum settles what was returned, but the stop on an API key can no longer hold exactly, so there a new proof
+ * round after one needs the participant's word: asked interactively, and a pause with --yes. Asked before each new round
+ * only; a saved round, and the local check of a returned proof, go ahead. The statement and review are single phases the
+ * participant has already consented to under the cap. A check on subscriptions alone spends no money and never asks
+ * (owner, 2026-12-23): its records keep the minimum.
  */
 export async function confirmAfterMinimum(
   directory: string,
@@ -229,19 +235,15 @@ export async function confirmAfterMinimum(
     line(text: string): Promise<void>;
     confirm(text: string, signal: AbortSignal): Promise<boolean | null | undefined>;
   },
-  signal: AbortSignal,
-  pays = false
-): Promise<boolean | 'asked'> {
+  signal: AbortSignal
+): Promise<boolean> {
   if (!(await spendIsMinimum(directory))) return true;
-  // #179 W8l: a stopping point's plain question; 'asked' when the participant said yes to it. The spend so far is a
-  // minimum (the cap cannot hold exactly), which the records keep. On a subscription the terminal does not say it; an
-  // API key's stop is money, so there it is said, without an amount.
-  const caveat = pays ? 'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. ' : '';
+  const caveat = 'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. ';
   if (yes) {
     await ui.line(caveat + 'Run verify interactively to start ' + next + '.');
     return false;
   }
-  return (await ui.confirm(caveat + 'Start ' + next + '?', signal)) === true ? 'asked' : false;
+  return (await ui.confirm(caveat + 'Start ' + next + '?', signal)) === true;
 }
 
 export async function retainVerificationJson(directory: string, name: string, value: unknown) {
@@ -790,7 +792,9 @@ export async function runVerificationPhase(
     const begun = (await exists(directory)) && (await translationStarted(directory, phase, evidenceDirectory));
     const spent = receipt.spendMicrousd ?? 0;
     const failed = earlier?.receipt.spendMicrousd ?? 0;
-    const left = own.remainingMicrousd - total() - spent - failed;
+    const used = total() + spent + failed;
+    const left = own.remainingMicrousd - used;
+    const unaskedMicrousd = own.unaskedMicrousd === undefined ? undefined : own.unaskedMicrousd - used;
     const reserveFloorMicrousd = Math.max(...spends, spent, failed, own.reserveFloorMicrousd ?? 0);
     // An API key's stop is real money, so a fallback starts there only with the room a retry needs. (A subscription's
     // step was admitted before its first call, and the fallback finishes it.) A lower effort is a retry on either.
@@ -798,7 +802,9 @@ export async function runVerificationPhase(
     const room =
       begun ||
       (declined && lane.profile.model.mode !== 'api_key') ||
-      left >= Math.max(reserveFloorMicrousd, admitted, routeReserveMicrousd);
+      (unaskedMicrousd === undefined
+        ? left >= Math.max(reserveFloorMicrousd, admitted, routeReserveMicrousd)
+        : unaskedMicrousd > 0);
     const { effort } = next.profile.model;
     // A recovery only reconciles a call that may have run; it never starts one.
     const continues = stepContinues(receipt);
@@ -842,6 +848,7 @@ export async function runVerificationPhase(
       directory,
       evidenceDirectory,
       remainingMicrousd: Math.max(0, left),
+      ...(unaskedMicrousd !== undefined && { unaskedMicrousd }),
       reserveFloorMicrousd,
       ...(given && { archivedCitationEditions: async () => given }),
       ...(beforeDispatch && {
@@ -896,7 +903,9 @@ async function runRetriedPhase(
   }
   if (
     (options.recoverOnly ||
-      remainingMicrousd < Math.max(spend, routeReserveMicrousd, options.reserveFloorMicrousd ?? 0)) &&
+      (options.unaskedMicrousd === undefined
+        ? remainingMicrousd < Math.max(spend, routeReserveMicrousd, options.reserveFloorMicrousd ?? 0)
+        : options.unaskedMicrousd <= spend)) &&
     !(await readPhaseDispatch(retryDirectory, phase, false))
   )
     return { ...first, earlier: null };
@@ -1150,7 +1159,7 @@ async function runVerificationPhaseOnce(
             );
           signal.throwIfAborted();
           replacedBeforeDispatch = true;
-          failure = 'Replaced the unsubmitted preparation with the participant’s confirmation.';
+          failure = 'Replaced the unsubmitted preparation before anything was sent.';
         }
       }
       if (canDispatch && !replacedBeforeDispatch) {

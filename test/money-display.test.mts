@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   basisPays,
+  goesOnUnasked,
   raiseStopQuestion,
   shownCause,
   stoppingPointQuestion,
@@ -18,6 +19,15 @@ test('#179 W8l: only a basis that includes an API key pays money', () => {
   assert.equal(basisPays(spendBasis([])), false);
   assert.equal(basisPays(apiKey), true);
   assert.equal(basisPays(mixed), true);
+});
+
+test('only a check on subscriptions goes on unasked, until its known spend reaches what was agreed to', () => {
+  const agreed = 50_000_000;
+  assert.deepEqual(
+    [0, agreed - 1, agreed, agreed + 1].map((total) => goesOnUnasked(subscription, total, agreed)),
+    [true, true, false, false]
+  );
+  for (const basis of [apiKey, mixed]) assert.equal(goesOnUnasked(basis, 0, agreed), false);
 });
 
 test('#179 W8l: an API key says where it stops and asks once to raise it', () => {

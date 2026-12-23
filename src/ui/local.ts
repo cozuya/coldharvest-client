@@ -752,7 +752,8 @@ export class LocalUi {
     if (typeof result === 'symbol') throw new PromptCancelled();
     return result;
   }
-  async confirm(message: string, signal: AbortSignal): Promise<boolean | null> {
+  /** Enter answers `initial`: No, unless the caller's question is only whether to go on. */
+  async confirm(message: string, signal: AbortSignal, initial = false): Promise<boolean | null> {
     signal.throwIfAborted();
     if (!usesClack(this.context) || !this.context.stdin?.isTTY) return null;
     const prompts = await import('@clack/prompts');
@@ -762,7 +763,7 @@ export class LocalUi {
         output: this.context.stdout as Writable,
         signal,
         message,
-        initialValue: false,
+        initialValue: initial,
       })
     );
     if (typeof result === 'symbol') throw new PromptCancelled();

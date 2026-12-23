@@ -1,4 +1,11 @@
-import { basisPays, raiseStopQuestion, shownCause, stopsAtLine, stoppingPointQuestion } from './money-display.ts';
+import {
+  basisPays,
+  goesOnUnasked,
+  raiseStopQuestion,
+  shownCause,
+  stopsAtLine,
+  stoppingPointQuestion,
+} from './money-display.ts';
 import { spendBasis } from './spend-label.ts';
 import type { StageEstimateLine } from './stage-estimates.ts';
 import { macVerificationSpaceAvailable } from './verification-macos.ts';
@@ -1137,6 +1144,8 @@ async function phaseRoom(
   phase: 'statement' | 'review' | 'backtranslate' | 'backjudge',
   spent: readonly (number | null)[],
   cap: number,
+  /** What the participant agreed to at the start; `cap` may have been raised since to admit a step. */
+  agreed: number,
   selection: Selection,
   options: Options,
   resumed: boolean,
@@ -1149,23 +1158,34 @@ async function phaseRoom(
   cap = saved?.capMicrousd ?? cap;
   const total = spent.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
   const required = total + Math.max(routeReserveMicrousd, ...spent.map((amount) => amount ?? 0));
+  const known = !spent.includes(null) && Number.isSafeInteger(required);
+  // A live check's session budget is never passed unasked.
+  const unasked = known && !options.sessionBudget && goesOnUnasked(basis, total, agreed);
   // #179 W8l: where the next run asks to go on, its question is the stopping point's only words.
-  const asking = resumed && !selection.yes && !spent.includes(null) && Number.isSafeInteger(required);
-  const remaining = await remainingVerificationSpend(spent, cap, options.ui, basis, asking);
+  const asking = known && resumed && !selection.yes;
+  const remaining = await remainingVerificationSpend(spent, cap, options.ui, basis, unasked || asking);
   if (spent.includes(null)) await options.ui.path(directory, 'Saved verification:');
-  if (remaining !== null || !asking) return { cap, remaining };
-  const next = step;
+  if (remaining !== null || !(unasked || asking)) return { cap, remaining };
   if (
+    !unasked &&
     !(await options.ui.confirm(
-      basisPays(basis) ? raiseStopQuestion(cap, required, next) : stoppingPointQuestion(next),
-      options.signal
+      basisPays(basis) ? raiseStopQuestion(cap, required, step) : stoppingPointQuestion(step),
+      options.signal,
+      !basisPays(basis)
     ))
   ) {
     await options.ui.line(pausedLine(cap, basis));
     return { cap, remaining: null };
   }
-  await retainVerificationJson(directory, name, { capMicrousd: required });
+  // An earlier run's raise stands as saved; what this run admits unasked follows from the spend again.
+  if (!(unasked && saved)) await retainVerificationJson(directory, name, { capMicrousd: required });
   return { cap: required, remaining: required - total };
+}
+
+/** What a step that starts now, unasked, has left of the amount agreed to; none where a person's yes or a budget admits it. */
+function unaskedLeft(options: Options, basis: string, agreed: number, spent: readonly (number | null)[]) {
+  const total = spent.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
+  return !options.sessionBudget && goesOnUnasked(basis, total, agreed) ? { unaskedMicrousd: agreed - total } : {};
 }
 
 type ReviewedStatement = NonNullable<VerificationCheck['statement']>;
@@ -1279,6 +1299,7 @@ async function backTranslate(
       (await translationStarted(phase.directory, 'backjudge', phase.evidenceDirectory ?? phase.directory)))
   ) {
     let left = remainingMicrousd - paid - failedFirst - declined;
+    const judgeUnasked = (phase.unaskedMicrousd ?? 0) - paid - failedFirst - declined;
     // The same reserve as any later phase: the largest observed cost on this route, with the floor.
     const judgeFloor = Math.max(
       paid,
@@ -1307,6 +1328,8 @@ async function backTranslate(
               ...options,
               fallback: fallback?.judge,
               remainingMicrousd: left,
+              // Once the translation has spent it, only a person's yes admits the judge.
+              unaskedMicrousd: judgeUnasked > 0 ? judgeUnasked : undefined,
               reserveFloorMicrousd: judgeFloor,
               beforeDispatch: (directory, previousSpend) =>
                 admit(directory, paid + failedFirst + (previousSpend ?? 0), Math.max(judgeFloor, previousSpend ?? 0)),
@@ -1539,7 +1562,11 @@ async function retainedInformalProof(directory: string, scope: Scope, options: O
 }
 
 /** The pinned Lean toolchain, installed after asking; with `ask` false only one already installed (null otherwise). */
-async function install(selection: Selection, options: Options, ask = true) {
+async function install(
+  selection: Selection,
+  options: Options,
+  { ask = true, basis = spendBasis(options.routes.map(({ mode }) => mode)) } = {}
+) {
   const { ui, signal, toolchainRoot } = options;
   const installation = await (options.toolchain ?? ensureVerificationToolchain)({
     root: toolchainRoot,
@@ -1549,7 +1576,10 @@ async function install(selection: Selection, options: Options, ask = true) {
       await ui.line('Install pinned Lean ' + lean + ' and the Mathlib cache at ' + mathlib + '.');
       await ui.line('The download is about 5 GB and uses about ' + installedGiB + ' GiB installed.');
       await ui.path(destination, 'Toolchain path:');
-      return selection.yes || (await ui.confirm('Install the pinned Lean toolchain?', signal)) === true;
+      // The check needs it, so on subscriptions Enter goes on.
+      return (
+        selection.yes || (await ui.confirm('Install the pinned Lean toolchain?', signal, !basisPays(basis))) === true
+      );
     },
   });
   if (
@@ -1593,7 +1623,7 @@ async function continueApproved(
   if (supplied)
     return checkSuppliedProof(directory, start, scope, approval, supplied, selection, options, installation);
   const archive = await retainedInformalProof(directory, scope, options);
-  installation ??= await install(selection, options);
+  installation ??= await install(selection, options, { basis: spendBasis(start.routes.map(({ mode }) => mode)) });
   if (!installation) return EXIT.ok;
   // #179 W8i (CH-55352): the proof workspace holds the result's own files, not only the Lean project. They are read
   // before a saved cap pause is cleared, so a check that cannot stage them keeps its saved partial work.
@@ -1646,7 +1676,7 @@ async function checkSuppliedProof(
     approval.frozen.declaration !== supplied.declaration
   )
     throw new VerificationDraftError('The saved approval is not of the supplied proof.');
-  installation ??= await install(selection, options);
+  installation ??= await install(selection, options, { basis: spendBasis(start.routes.map(({ mode }) => mode)) });
   if (!installation) return EXIT.ok;
   await clearVerificationCapPause(directory);
   // A paused check starts its project again from the saved sources, in a stable recovery directory: on macOS an earlier
@@ -2066,11 +2096,14 @@ async function prepareStatement(
     retained,
     setAside,
     redraft,
+    typed = selection,
   }: {
     retained?: { directory: string; start: z.infer<typeof verificationJournalStartSchema> };
     setAside?: string;
     /** This check redrafts the statement the check just recorded stopped at. */
     redraft?: Redraft;
+    /** What was typed, where `selection` has since taken the first check's choices. */
+    typed?: Selection;
   } = {}
 ): Promise<VerificationOutcome> {
   const { ui, signal, service, receipt, commandName } = options;
@@ -2300,7 +2333,7 @@ async function prepareStatement(
         return {
           harnesses,
           proceeds,
-          toolchain: supplied && proceeds ? await install(selection, options, false) : null,
+          toolchain: supplied && proceeds ? await install(selection, options, { ask: false }) : null,
         };
       },
       ({ toolchain, proceeds }) =>
@@ -2666,7 +2699,7 @@ async function prepareStatement(
           source.sha256 === prior.statement.source.sha256 &&
           canonicalTransportJson(verificationInventory(pinned)) === canonicalTransportJson(approval.sources)
         ) {
-          preparedToolchain = await install(selection, options);
+          preparedToolchain = await install(selection, options, { basis });
           if (!preparedToolchain) {
             await ui.line('Lean toolchain installation skipped.');
             return EXIT.ok;
@@ -2829,6 +2862,7 @@ async function prepareStatement(
       await retainVerificationJson(directory, 'closed.json', { reason: 'declined' });
       return EXIT.ok;
     }
+    const agreedMicrousd = cap;
     // A cap below the review's reserve pauses before any dispatch (a resumed run may raise it); a review already
     // dispatched is reconciled whatever the cap.
     const dispatched = await fs.lstat(path.join(directory, 'review-dispatch.json')).then(
@@ -2838,7 +2872,17 @@ async function prepareStatement(
     // A cap raised before the review was dispatched stands after it.
     cap = (await readVerificationJson(directory, 'cap-before-review.json', consentSchema))?.capMicrousd ?? cap;
     if (!dispatched) {
-      const room = await phaseRoom(directory, 'review', [], cap, selection, options, !!existingConsent, rereviewBasis);
+      const room = await phaseRoom(
+        directory,
+        'review',
+        [],
+        cap,
+        agreedMicrousd,
+        selection,
+        options,
+        !!existingConsent,
+        rereviewBasis
+      );
       cap = room.cap;
       if (room.remaining === null) {
         await ui.line('Verification paused before the re-review. Run verify again to continue.');
@@ -2871,6 +2915,7 @@ async function prepareStatement(
             ...phaseOptions,
             fallback: fallbackLane(reviewLane),
             remainingMicrousd: cap!,
+            ...unaskedLeft(options, rereviewBasis, agreedMicrousd, []),
             beforeDispatch: async (dispatchDirectory, previousSpend = 0) => {
               await options.sessionBudget?.admit(Math.max(routeReserveMicrousd, previousSpend), dispatchDirectory);
             },
@@ -2947,7 +2992,17 @@ async function prepareStatement(
         ...refusedSpends(refusedSteps),
         review.spendMicrousd,
       ];
-      const room = await phaseRoom(directory, 'backtranslate', paid, cap, selection, options, true, rereviewBasis);
+      const room = await phaseRoom(
+        directory,
+        'backtranslate',
+        paid,
+        cap,
+        agreedMicrousd,
+        selection,
+        options,
+        true,
+        rereviewBasis
+      );
       cap = room.cap;
       if (room.remaining === null) stop = 'The cap cannot admit the back-translation.';
       else {
@@ -2957,7 +3012,7 @@ async function prepareStatement(
           context,
           reviewLane,
           resolvedDefinitions,
-          phaseOptions,
+          { ...phaseOptions, ...unaskedLeft(options, rereviewBasis, agreedMicrousd, paid) },
           room.remaining,
           async (dispatchDirectory, _spent, reserve) => {
             await options.sessionBudget?.admit(
@@ -2974,6 +3029,7 @@ async function prepareStatement(
               'backjudge',
               [...paid, ...translationSpend],
               room.cap,
+              agreedMicrousd,
               selection,
               options,
               true,
@@ -3011,8 +3067,11 @@ async function prepareStatement(
       spendMicrousd + refusedSpend(refusedSteps) > cap &&
       reviewApproved &&
       verificationBackTranslationApproves(statement, review, backTranslation)
-    )
-      stop = 'The re-review exceeded its ' + usdText(cap) + ' cap.';
+    ) {
+      // As for a passed proof: on a subscription the cap takes what it used.
+      if (basisPays(rereviewBasis)) stop = 'The re-review exceeded its ' + usdText(cap) + ' cap.';
+      else cap = spendMicrousd + refusedSpend(refusedSteps);
+    }
     const approved =
       reviewApproved && stop === null && verificationBackTranslationApproves(statement, review, backTranslation);
     if (approved)
@@ -3446,6 +3505,7 @@ async function prepareStatement(
     return EXIT.ok;
   }
   if (retained) await clearVerificationCapPause(directory);
+  const agreedMicrousd = capMicrousd;
   const spent: (number | null)[] = forecast ? [...refusedSpends(refusedSteps), forecast.spendMicrousd] : [];
   // #192 W8b: a supplied proof has no statement phase; its review is admitted below.
   const statementRoom = supplied
@@ -3455,6 +3515,7 @@ async function prepareStatement(
         'statement',
         spent,
         capMicrousd,
+        agreedMicrousd,
         selection,
         options,
         retainedConsent !== null,
@@ -3473,7 +3534,7 @@ async function prepareStatement(
         true
       )) ?? EXIT.setup
     );
-  const installation = preparedToolchain ?? (await install(selection, options));
+  const installation = preparedToolchain ?? (await install(selection, options, { basis }));
   if (!installation) {
     await ui.line('Lean toolchain installation skipped.');
     return EXIT.ok;
@@ -3510,6 +3571,7 @@ async function prepareStatement(
             fallback: fallbackLane(statementLane),
             statementCheck: { toolchain: installation, sources: previousSources },
             remainingMicrousd,
+            ...unaskedLeft(options, basis, agreedMicrousd, spent),
             admittedFloorMicrousd: Math.max(0, ...spent.map((amount) => amount ?? 0)),
             ...(informalProof.length && {
               archivedCitationEditions: () => archivedCitationEditions(informalProof, signal, options.lookup),
@@ -3628,7 +3690,17 @@ async function prepareStatement(
   }
   const reviewRoom = options.onFrozenStatement
     ? { cap: capMicrousd, remaining: capMicrousd - draftTotal }
-    : await phaseRoom(directory, 'review', spent, capMicrousd, selection, options, retained !== undefined, basis);
+    : await phaseRoom(
+        directory,
+        'review',
+        spent,
+        capMicrousd,
+        agreedMicrousd,
+        selection,
+        options,
+        retained !== undefined,
+        basis
+      );
   capMicrousd = reviewRoom.cap;
   if (reviewRoom.remaining === null)
     return (
@@ -4104,6 +4176,7 @@ async function prepareStatement(
             },
           }),
           remainingMicrousd: reviewCap - spentBeforeReview,
+          ...unaskedLeft(options, basis, agreedMicrousd, [spentBeforeReview]),
           admittedFloorMicrousd: Math.max(
             0,
             ...retryReceipts().map(({ spendMicrousd }) => spendMicrousd),
@@ -4281,6 +4354,7 @@ async function prepareStatement(
       'backtranslate',
       paid,
       capMicrousd,
+      agreedMicrousd,
       selection,
       options,
       retained !== undefined,
@@ -4307,7 +4381,12 @@ async function prepareStatement(
         context,
         reviewLane,
         resolvedDefinitions,
-        { ...execute, directory: reviewAttempt.directory, recoverOnly: !!restatementIssue },
+        {
+          ...execute,
+          directory: reviewAttempt.directory,
+          recoverOnly: !!restatementIssue,
+          ...unaskedLeft(options, basis, agreedMicrousd, paid),
+        },
         room.remaining,
         async (dispatchDirectory, _spent, reserve) => {
           await options.sessionBudget?.admit(
@@ -4324,6 +4403,7 @@ async function prepareStatement(
             'backjudge',
             [...paid, ...translationSpend],
             room.cap,
+            agreedMicrousd,
             selection,
             options,
             retained !== undefined,
@@ -4401,6 +4481,7 @@ async function prepareStatement(
         ...backTranslationReceipts(backTranslation),
       ].flatMap((item) => (item ? [item.spendMicrousd] : [])),
     ];
+    // A redraft is a whole second check: with less than a call's room left it would stop halfway, so it is not started.
     const left =
       !redrafts && statement.origin.kind === 'written'
         ? await remainingVerificationSpend(billed, capMicrousd, ui, basis, true)
@@ -4490,6 +4571,15 @@ async function prepareStatement(
       reviewedStatementFiles(source, sources, installation.pin, suppliedFiles)
     );
     const code = await deliverVerificationResult(directory, draft, request, pending, leanPath, options);
+    if (declinedDifferent && selection.yes && code === EXIT.ok)
+      await ui.line(
+        'Nothing was proved: --yes never proves a statement both model checks call different from the problem. To go on, run ' +
+          options.commandName +
+          ' verify ' +
+          (selection.selector ?? attemptId) +
+          typedOptions(typed, options) +
+          '. It starts a new check, and asks you before it proves a statement that is still different.'
+      );
     return next && code === EXIT.ok ? { code, redraft: next } : code;
   }
   // go-v2.52: a review with a catalog-claim assessment approves only with its back-translation, so both are bound.
@@ -5096,7 +5186,10 @@ async function runChosen(
       return EXIT.setup;
     }
     const again = { ...selection, formalizer, ...(hint && { hint }) };
-    const outcome = await prepareStatement(chosen, entries, again, { ...options, routes }, root, { redraft });
+    const outcome = await prepareStatement(chosen, entries, again, { ...options, routes }, root, {
+      redraft,
+      typed: selection,
+    });
     return typeof outcome === 'number' ? outcome : outcome.code;
   };
   try {

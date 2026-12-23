@@ -1766,25 +1766,17 @@ test('go-v2.66 (CH-5741): installed verify records a judge its provider refused;
       const capped = { effort: 'high', scenario: { submissions: [], cappedResponses: 1 } };
       roles.verify_review = { ...roles.verify_review, cases: [capped] };
       await client.scenario(scenario);
-      // A refused session's spend is only a minimum, so with --yes the check pauses before its proof (V1).
-      const paused = await client.run(['verify', attempt.attemptId, '--yes'], { code: 3, timeoutMs: 150_000 });
+      // A refused session's spend is only a minimum (V1). On subscriptions the check goes on to its proof all the same.
+      const output = await client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: 150_000 });
       assert.match(
-        paused,
+        output,
         / hit its output limit on the statement review at high effort · trying once more at medium\n/
       );
-      assert.match(paused, /Judge unavailable \(provider refusal\)/);
-      assert.match(paused, /Run verify interactively to start proof attempt 1\./);
-      const output = await client.run(['verify', attempt.attemptId], {
-        answers: [
-          ['Verify which attempt?', '\r'],
-          ['Continue the saved verification of ', '\r'],
-          ['Start proof attempt 1?', '\x1b[D\r'],
-        ],
-        timeoutMs: 150_000,
-      });
+      assert.match(output, /Judge unavailable \(provider refusal\)/);
+      assert.doesNotMatch(output, /proof attempt 1\?|Run verify interactively/);
       // Lean passed; with no judge's verdict the card says the statement match is unconfirmed (0.1.23).
       assert.match(output, /Statement match unconfirmed: judge unavailable/);
-      assert.match(output, /Proof +Passed local Lean check/);
+      assert.match(output, /Proof: Passed local Lean check/);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
       assert.equal(passed.fidelity?.label, 'disputed');
@@ -2101,8 +2093,8 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       assert.equal(rejectedDraft.review, null);
       assert.equal(rejectedDraft.proofExecutions.length, 0);
 
-      // This synthetic usage must cost more than half the default $50 cap to exercise readmission.
-      const costlyProofTokens = 750_000;
+      // This synthetic usage must cost more than the default $50 cap: until it is reached, a subscription goes on unasked.
+      const costlyProofTokens = 1_500_000;
       await scripts('matches', 'exact rfl', false, costlyProofTokens);
       // #179 W8l: the recorded cause (the cap cannot admit another proof round) is said as a pause.
       assert.match(await run(3), /Paused before the next proof attempt\./);
@@ -2113,8 +2105,9 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
         answers: [
           ['Verify which attempt?', '\r'],
           ['Continue the saved verification of ', '\r'],
-          ['Start proof attempt 2?', '\x1b[D\r'],
-          ['Start proof attempt 3?', '\x1b[D\r'],
+          // Enter goes on.
+          ['Start proof attempt 2?', '\r'],
+          ['Start proof attempt 3?', '\r'],
         ],
         code: 3,
         timeoutMs: 150000,
@@ -2128,7 +2121,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       assert.equal(afterResume - beforeResume, 2);
       const partial = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(partial.proofExecutions.length, 3);
-      assert.ok(partial.spendMicrousd! > 25_000_000);
+      assert.ok(partial.spendMicrousd! > 50_000_000);
       assert.ok(partial.capMicrousd > 50_000_000);
       const partialEvidence = path.join(attempt.resultsPath, 'lean', 'evidence', partial.id);
       const [before, after, repeated] = await Promise.all(
@@ -2180,7 +2173,7 @@ test('installed verify publishes exact client-attested Lean evidence and rebuild
       assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, beforeClosing);
       const savedPartial = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(savedPartial.proofExecutions.length, 1);
-      assert.ok(savedPartial.spendMicrousd! > 25_000_000);
+      assert.ok(savedPartial.spendMicrousd! > 50_000_000);
       assert.equal(savedPartial.capMicrousd, 50_000_000);
       const savedEvidence = path.join(attempt.resultsPath, 'lean', 'evidence', savedPartial.id, 'evidence');
       const failedRound = JSON.parse(

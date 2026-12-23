@@ -564,12 +564,12 @@ reviews the same frozen statement with `rereviewedFrom`, then back-translates it
 be bound to that exact statement (its surface, a compiler representation, one source per cited hypothesis in order,
 each of the shape a fresh review reads and from the cited edition),
 or the check drafts afresh. A sign-in made before go-v2.43 is asked to sign in again before `verify` starts anything. Only the review lane is
-priced and billed, its route is named before consent, and a cap
-below its reserve pauses before dispatch. An approval checkpoints with `rereviewedFrom` and
+priced and billed, its route is named before consent, and on an API key a cap
+below its reserve pauses before dispatch (a subscription goes on as in any check). An approval checkpoints with `rereviewedFrom` and
 finishes `passed` with `inheritedProof`: the earlier formalizer, toolchain, proof receipts and checker are carried
 unchanged, every carried file is re-uploaded as the same bytes (the build and kernel-replay logs get new
 artifact IDs), and the check's spend is the new review's and back-translation's; one above its cap is not staged
-as passed. A re-reviewed pass is never offered a paid recheck. A re-review that stops without a verdict leaves the
+as passed on an API key, and on a subscription the cap takes it. A re-reviewed pass is never offered a paid recheck. A re-review that stops without a verdict leaves the
 pass it re-reviewed available for another. A re-review that does not approve finishes `failed`
 with only the borrowed statement and its drafting record; nothing is proved. An earlier check that failed its
 proof is not re-reviewed: without a fidelity approval it drafts a new statement.
@@ -625,13 +625,14 @@ the instruction to answer the catalog problem itself. Its reviewer and judge nev
 the first check's providers and under what is left of its cap, without asking again; when too little is left, the
 rule below applies directly. `earlier-draft.json`, saved before the second check starts, holds the objections and
 that cap, so a check interrupted at any point continues under both. When the first check's usage was only partly
-measured, what is left of its cap is not exact: the second check's proof is asked for first, and pauses with
-`--yes`, as the first one's would have been. If a provider of the first check is no longer
+measured, what is left of its cap is not exact: with an API key on any route the second check's proof is asked for
+first, and pauses with `--yes`, as the first one's would have been. If a provider of the first check is no longer
 used here, nothing is redrafted and `verify` says so.
 
 If the redraft is also called different by both, `verify` stops before the proof. In a terminal it asks whether to
 prove it anyway (a passing check would be labelled a different statement); without an answer the check stays saved.
-With `--yes`, or outside a terminal, it records the check without a proof and says why. A later `ch verify` of the
+With `--yes`, or outside a terminal, it records the check without a proof, and its last line says why and gives the
+command, without `--yes`, that asks. A later `ch verify` of the
 same result starts from the recorded objections, under a cap of its own, and gets no second redraft (for another
 participant's result the objections are read from this machine's own last finished check of it). A statement taken from the archived
 Lean of a run is not redrafted, and the stop applies to it. A supplied proof (`--proof`), a statement-only run and a
@@ -807,15 +808,23 @@ the run or declines it; a decline is recorded, so the next run does not offer it
 
 The terminal shows money only where an API key pays (#179 W8l). On a subscription the run keeps its
 API-equivalent cap ($50 by default, raised to admit the next phase when the run starts) as its own bound and never
-shows it. Its later stopping points are plain questions ("Start proof attempt 3?", "Start the statement review?"),
-a passed proof over the cap is kept unasked, and its steps show their time. On an API key the run says once where
+shows it. Once started, a check whose routes are all subscriptions asks nothing about going on (owner, 2026-12-23): usage
+that was only partly measured never pauses it, and a step, or its one retry, that may not fit under the cap
+starts all the same while the known spend is below what was agreed to at the start (`goesOnUnasked`), so the check can end
+above the cap by its last step. Only when the known spend has reached the cap does it stop: with `--yes` it ends saved;
+in a terminal, continuing it asks a plain question ("Start proof attempt 3?", "Start the statement review?") that Enter
+answers with yes. A passed proof or an approved re-review over the cap is kept unasked, a saved proof request that was
+never sent and whose instructions or settings have changed is prepared again with a line that says so, and Enter also
+accepts the Lean installation. What still waits for a person: proving a statement both model checks call different, and
+setting a saved check aside. A live check's session budget is never passed unasked. A check with an API key on any route
+keeps every question, and Enter does not spend. A subscription's steps show their time. On an API key the run says once where
 it stops ("Stops at $50.00 of your API key. A session already running can go past it."; the start question can set
 another amount) and asks once when it gets
 there ("Raise the stop on your API key from $50.00 to $57.00 and start proof attempt 3?"); a pause no question goes
 on from names the stop it paused at. Neither shows a
 spend bar, a running total or the spend of saved phases, and a cap's recorded cause is said as the stopping point
 it is. The amounts stay in the saved check, its `verify.md` and the run page. `--yes` never raises an API key's stop: it
-prints the stop it uses (a subscription's cap still takes what a passed proof used). The same holds elsewhere: the `go` end card says each plan week's share and its
+prints the stop it uses. The same holds elsewhere: the `go` end card says each plan week's share and its
 time, with no Cost or Billed row; a novelty card says its time; `check` says which routes passed, with amounts only
 under `COLDHARVEST_CHECK_LIMIT_USD`; and `publish` says where it stops only on an API key ("Stops at $15.00 of your
 API key."). The usage reports, ledgers and saved receipts keep every amount.
@@ -2820,9 +2829,9 @@ takes nothing from it, on either provider: Codex's next request, which only ends
 answer was not. The answer stands under the usual identity, route and schema checks (a proof's files still have to pass
 Lean), so nothing falls back, nothing is retried and the record states no stop; the reason stays in the 0600 receipt
 (`stoppedAfterAnswer`). A statement draft that only repeats the one its display repair refused is not an answer yet. The
-flagged request reports no usage, so the step's spend is a minimum. On a subscription, when the saved usage ledger shows
-that this last request is the only one without usage, `--yes` does not pause for it before the next proof attempt (Codex
-only: Claude Code's ledger cannot show it); any other gap, and an API key, still pauses. After a failed proof phase, interactive verification offers to reuse the approved statement or draft a new one.
+flagged request reports no usage, so the step's spend is a minimum, which never pauses a check on subscriptions. With an
+API key on another route, a gap pauses the check before its next proof attempt, unless the saved usage ledger shows that
+this last request is the only one without usage (Codex only: Claude Code's ledger cannot show it). After a failed proof phase, interactive verification offers to reuse the approved statement or draft a new one.
 #193 (go-v2.74): a lane may name the model its step falls back to (`refusalFallback`: Opus 5.6's is Fable 5.2). When the
 lane's own model declines a step, only that step is done again, from the same input, on the same lane with that model;
 the finished steps are kept, and a line says so ("Opus 5.6 declined the statement review (cryptography-related math) ·
@@ -2830,7 +2839,7 @@ continuing on Fable 5.2"). A declined proof round goes on as the next round. A r
 retry, and a continued check keeps the fallback it already made (`<phase>-fallback/` beside the declined call). Both
 models declining ends the step as any safety stop does. The declined call's receipt goes on the receipt of the call that
 did its step (`refusedBy`) and into the check's total and cap; usage it never reported counts as 0 and makes the total a
-minimum, without the pause `--yes` otherwise makes there. On an API key such a step does not go on until the amount is
+minimum, without a pause. On an API key such a step does not go on until the amount is
 known. The provider's request IDs and explanation stay in the 0600 receipt and go to the service with the finish alone
 (`refusalDetails`: this check's own calls only, not those of an approval it reuses), never into the public record. The
 declined call's phase file is published with the check's when this machine has it; a missing one is no error. A re-review
@@ -2847,8 +2856,8 @@ which stands. The next step starts at its lane's effort again. The retry runs in
 `<phase>-lower-effort/` beside the capped call, whose receipt goes on the receipt of the call that did the step
 (`limitedBy`) and into the total and the cap, and whose phase file is published with the check's. The retry starts only once the capped
 session's process is confirmed stopped, and only when the cap has room for the larger of the capped call and what the
-step's own admission kept free (the check's largest call so far, at least the usual reserve); without room a line says
-that and the step ends. An API key's step also waits for a known amount. A retry that was never sent is no call of the
+step's own admission kept free (the check's largest call so far, at least the usual reserve), or, when every route is a
+subscription, while the known spend is below what was agreed to at the start; without room a line says that and the step ends. An API key's step also waits for a known amount. A retry that was never sent is no call of the
 check: the capped one stays the step's own, at the effort it really ran at.
 A capped proof round's files go to Lean first; only when they are missing, unusable or do not pass is the round done again,
 as the next round, one effort lower and from the same starting files. The policy's own efforts never change.

@@ -44,6 +44,7 @@ import {
   withSpendMinimum,
 } from '../src/launch/verification-fallback.ts';
 import {
+  type VerificationPhaseExecutor,
   proofRoundDirectory,
   runVerificationPhase,
   savedVerificationProgress,
@@ -390,6 +391,7 @@ async function step(
     within,
     repair,
     remaining = 10_000_000,
+    unasked,
     admittedFloor,
     editions,
     checked = false,
@@ -407,6 +409,8 @@ async function step(
     limits?: boolean;
     /** What the check's stop leaves the step. */
     remaining?: number;
+    /** What is left of the amount agreed to, in a check that goes on unasked. */
+    unasked?: number;
     /** The check's largest call before the step. */
     admittedFloor?: number;
     editions?: () => Promise<{ linkedUrl: string; edition: string; url: string }[]>;
@@ -475,6 +479,7 @@ async function step(
       contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
       targetVersionId: fixtureId(4),
       remainingMicrousd: remaining,
+      ...(unasked !== undefined && { unaskedMicrousd: unasked }),
       ...(admittedFloor && { admittedFloorMicrousd: admittedFloor }),
       spendMinimumLabels: true,
       signal,
@@ -969,6 +974,31 @@ test('HB33: a capped step is done again only with room for another call like it'
   const key = await step(t, 'review', [call], { mode: 'api_key' });
   const unknown = await key.again();
   assert.deepEqual([key.models.length, unknown.receipt.spendMicrousd, unknown.refused, key.lines], [1, null, [], []]);
+});
+
+test('HB33: in a check that goes on unasked, a step’s own calls go on until what was agreed to is spent', async (t) => {
+  const [capped, failed] = [
+    { capped: true, spend: 6_000_000 },
+    { failure: 'transport', spend: 3_000_000 },
+  ] as const;
+  // Whether the cap has less room than another call as large, or was raised far above what was agreed to: only what is
+  // left of the latter counts.
+  for (const remaining of [7_000_000, 80_000_000])
+    for (const [script, unasked, calls] of [
+      [[capped, {}], 6_000_001, 2],
+      [[capped, {}], 6_000_000, 1],
+      [[failed, {}], 3_000_001, 2],
+      [[failed, {}], 3_000_000, 1],
+      // The capped call and the failed one after it count together.
+      [[capped, failed, {}], 9_000_001, 3],
+      [[capped, failed, {}], 9_000_000, 2],
+      // A model that declines hands the step on whatever is left; a call that then fails is not retried without any.
+      [[{ refused: 'before', spend: 6_000_000 }, failed, {}], 5_000_000, 2],
+    ] as const) {
+      const f = await step(t, 'review', [...script], { remaining, unasked });
+      await f.again();
+      assert.equal(f.models.length, calls, JSON.stringify([script, remaining, unasked]));
+    }
 });
 
 test('HB33: a try at a lower effort that was never sent is no call of the step: the capped one stays its own', async (t) => {
@@ -1670,12 +1700,18 @@ async function approved(
   extra: {
     refusedSteps?: RefusedStep[];
     cap?: number;
+    /** What was agreed to at the start, when the cap has been raised since. */
+    agreed?: number;
     /** Runs the judge's step in the check's directory and returns its receipt. */
     judge?: (directory: string) => Promise<ReturnType<typeof receipt>>;
     /** The proof's lane is an OpenAI model's on this route. */
     codex?: Mode;
     /** The session can record a capped call. */
     limits?: boolean;
+    /** Runs once a round is prepared, before it is sent. */
+    prepared?: () => void;
+    /** In a terminal: answers each question, given what Enter would answer. Without it the run is under `--yes`. */
+    confirm?: (message: string, preselected: boolean) => boolean;
   } = {}
 ) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-proof-'));
@@ -1686,6 +1722,12 @@ async function approved(
   await fs.writeFile(path.join(directory, 'statement.lean'), source, { mode: 0o600 });
   const digest = await verificationTypeDigest('True');
   const own = { declaration: 'exactClaim', relativePath: 'Main.lean', elaboratedType: 'True', typeSha256: digest };
+  if (extra.agreed)
+    await fs.writeFile(
+      path.join(directory, 'consent.json'),
+      canonicalTransportJson({ capMicrousd: extra.agreed }) + '\n',
+      { mode: 0o600 }
+    );
   const evidence = toolchainEvidence;
   const lanes = lanesFor();
   if (extra.codex) onCodex(lanes.proof, extra.codex);
@@ -1734,11 +1776,12 @@ async function approved(
       ui: {
         line: async (line: string) => void lines.push(line),
         path: async () => {},
-        confirm: async () => assert.fail('--yes asks nothing.'),
+        confirm: async (message: string, _signal: AbortSignal, preselected = false) =>
+          extra.confirm ? extra.confirm(message, preselected) : assert.fail('--yes asks nothing.'),
       } as never,
       resumed: true,
       signal,
-      yes: true,
+      yes: !extra.confirm,
       context: { ...context, noveltyCheckId: fixtureId(6), lean: [existingLead] } as never,
       contextRef: approval.statement.source,
       checkId: fixtureId(9),
@@ -1750,7 +1793,17 @@ async function approved(
       spendMinimumLabels: true,
       lowerEffortRetry: extra.limits ?? true,
       installation: { directory, bin: directory, packages: directory, evidence } as VerificationToolchain,
-      executor,
+      executor: (...args) => {
+        const native = (executor as VerificationPhaseExecutor)(...args);
+        return {
+          ...native,
+          async prepareLaunch(...rest) {
+            const saved = await native.prepareLaunch(...rest);
+            extra.prepared?.();
+            return saved;
+          },
+        };
+      },
     });
   return { directory, models, requests, starts, efforts, lines, run };
 }
@@ -1842,7 +1895,8 @@ const round = (note: string) => {
 };
 
 test('#193: the next proof round’s room counts the largest call so far, a declined one included', async (t) => {
-  // The declined round cost 6 USD. The fallback has just that much room; after its cheap round the next has less.
+  // The declined round cost 6 USD. The fallback has just that much room; after its cheap round the spend has reached
+  // what was agreed to, and the next has less.
   for (const [cap, goesOn] of [
     [12_000_350, false],
     [12_100_400, true],
@@ -1852,7 +1906,7 @@ test('#193: the next proof round’s room counts the largest call so far, a decl
       round('first'),
       { failure: 'invalid_output' as const },
     ];
-    const proof = await approved(t, script, { cap });
+    const proof = await approved(t, script, { cap, agreed: 6_000_350 });
     const result = await proof.run();
     assert.equal('pending' in result, goesOn, proof.lines.join('\n'));
     assert.deepEqual(proof.models, goesOn ? [opus, fable, fable] : [opus, fable]);
@@ -1860,7 +1914,7 @@ test('#193: the next proof round’s room counts the largest call so far, a decl
 });
 
 test('#193: a repair starts from the files the source audit refused, though a declined round followed them', async (t) => {
-  const proof = await approved(t, [round('first'), { refused: 'before', spend: 6_000_000 }], { cap: 10_000_000 });
+  const proof = await approved(t, [round('first'), { refused: 'before', spend: 10_000_000 }], { cap: 10_000_000 });
   assert.ok('code' in (await proof.run()), proof.lines.join('\n'));
   assert.deepEqual(proof.models, [opus, opus]);
   // Published as it stands, instead of raising the cap.
@@ -1915,13 +1969,13 @@ test('#193: a proof interrupted between the refusal and the fallback goes on wit
   assert.deepEqual(proof.models, [opus, fable]);
   assert.equal(continued.pending.refusedSteps?.[0]?.continuedBy, continued.pending.proofExecutions[0]!.executionId);
 
-  // With --yes the cap stops the check before the fallback: the declined round is then the check's own.
-  const capped = await approved(t, [{ refused: 'before', spend: 6_000_000 }], { cap: 10_000_000 });
+  // With --yes the cap, once reached, stops the check before the fallback: the declined round is then the check's own.
+  const capped = await approved(t, [{ refused: 'before', spend: 10_000_000 }], { cap: 10_000_000 });
   assert.ok('code' in (await capped.run()), capped.lines.join('\n'));
   assert.deepEqual(capped.models, [opus]);
   const saved = JSON.parse(await fs.readFile(path.join(capped.directory, 'cap-pause.json'), 'utf8'));
   assert.equal(saved.proofExecutions.length, 1);
-  assert.equal(saved.spendMicrousd, 3 * 100 + 6_000_000);
+  assert.equal(saved.spendMicrousd, 3 * 100 + 10_000_000);
   assert.deepEqual(
     saved.refusedSteps.map((step: RefusedStep) => [step.receipt.executionId, step.continuedBy]),
     [[saved.proofExecutions[0].executionId, null]]
@@ -2052,10 +2106,10 @@ test('HB33: a capped proof round the cap or an interruption stops there goes on 
   assert.ok('pending' in (await proof.run()), proof.lines.join('\n'));
   assert.deepEqual(proof.efforts(), ['max', 'xhigh']);
 
-  // With --yes no more room can be asked for: the pause keeps the round as the check's own.
+  // With --yes the check ends once the cap is reached: the pause keeps the round as the check's own.
   const paused = await approved(
     t,
-    [round('first'), { capped: true, spend: 6_000_000, files: round('partial').files }],
+    [round('first'), { capped: true, spend: 10_000_000, files: round('partial').files }],
     {
       cap: 10_000_000,
     }
@@ -2064,7 +2118,7 @@ test('HB33: a capped proof round the cap or an interruption stops there goes on 
   assert.deepEqual(paused.efforts(), ['max', 'max']);
   const saved = JSON.parse(await fs.readFile(path.join(paused.directory, 'cap-pause.json'), 'utf8'));
   assert.deepEqual([saved.proofExecutions.length, saved.refusedSteps], [2, undefined]);
-  assert.equal(saved.spendMicrousd, 4 * 100 + 6_000_000);
+  assert.equal(saved.spendMicrousd, 4 * 100 + 10_000_000);
   // A repair of that check starts from the round before it, whose files it was delivered with.
   await fs.rename(path.join(paused.directory, 'cap-pause.json'), path.join(paused.directory, 'delivery.json'));
   const source = (await sourceAuditStop(paused.directory))?.sources.find(
@@ -2136,16 +2190,19 @@ test('a proof round answered before the stop that fails the local check goes on 
   assert.deepEqual([finish['spendMicrousd'], finish['spendMinimum']], [5 * 100, true]);
   assert.equal(await spendIsMinimum(proof.directory), false);
 
-  // Any other gap in its usage: the files are checked, and --yes pauses before the second round.
-  const gap = await approved(t, [{ ...round, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } }], {
-    codex: 'subscription',
-  });
-  assert.ok('code' in (await gap.run()), gap.lines.join('\n'));
-  assert.deepEqual(gap.models, [sol]);
-  assert.ok(gap.lines.includes('Run verify interactively to start proof attempt 2.'), gap.lines.join('\n'));
-  const saved = JSON.parse(await fs.readFile(path.join(gap.directory, 'cap-pause.json'), 'utf8'));
-  assert.equal(saved.proofExecutions[0].spendMinimum, true);
-  assert.equal(withSpendMinimum(saved).spendMinimum, true);
+  // Any other gap in its usage: on a subscription the second round is sent the same way, and the records keep the gap.
+  const gap = await approved(
+    t,
+    [{ ...round, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } }, { failure: 'invalid_output' }],
+    { codex: 'subscription' }
+  );
+  const wide = await gap.run();
+  assert.ok('pending' in wide, gap.lines.join('\n'));
+  assert.deepEqual(gap.models, [sol, sol]);
+  assert.ok(!gap.lines.some((line) => /interactively|proof attempt 2\?/u.test(line)), gap.lines.join('\n'));
+  assert.equal(wide.pending.proofExecutions[0]?.spendMinimum, true);
+  assert.equal(withSpendMinimum(wide.pending).spendMinimum, true);
+  assert.equal(await spendIsMinimum(gap.directory), true);
 
   // On an API key the amount is not known, so the check pauses with the round's files saved, before their local check.
   const key = await approved(t, [round], { codex: 'api_key' });
@@ -2158,12 +2215,11 @@ test('a proof round answered before the stop that fails the local check goes on 
   assert.deepEqual((await fs.readdir(kept)).sort(), Object.keys(files));
 });
 
-test('with --yes a check pauses before its proof for usage nobody can place, not for the request refused after a step’s answer', async (t) => {
-  const paused = 'Run verify interactively to start proof attempt 1.';
+test('usage nobody can place never holds a subscription’s proof under --yes; the records say the spend is a minimum', async (t) => {
   const stopped = { refused: 'answered', minimum: true } as const;
-  const cases: [string, Call, boolean][] = [
-    ['only the refused request', { ...stopped, ledger: refusedLastLedger }, false],
-    ['more than one request', { ...stopped, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } }, true],
+  const cases: [string, Call][] = [
+    ['only the refused request', { ...stopped, ledger: refusedLastLedger }],
+    ['more than one request', { ...stopped, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } }],
     [
       'an earlier response',
       {
@@ -2174,18 +2230,16 @@ test('with --yes a check pauses before its proof for usage nobody can place, not
           responses: [{ complete: false }, { complete: true }],
         },
       },
-      true,
     ],
     [
       'the submission’s own request',
       { ...stopped, ledger: { ...refusedLastLedger, failedAttemptCalls: { ...noCalls, internal: 1 } } },
-      true,
     ],
-    ['no response at all', { ...stopped, ledger: { ...refusedLastLedger, responses: [] } }, true],
-    ['Claude Code’s ledger', { ...stopped, ledger: { ...refusedLastLedger, harness: 'claude_code' } }, true],
-    ['a ledger that shows nothing', stopped, true],
+    ['no response at all', { ...stopped, ledger: { ...refusedLastLedger, responses: [] } }],
+    ['Claude Code’s ledger', { ...stopped, ledger: { ...refusedLastLedger, harness: 'claude_code' } }],
+    ['a ledger that shows nothing', stopped],
   ];
-  for (const [name, call, pauses] of cases) {
+  for (const [name, call] of cases) {
     const proof = await approved(t, [{ failure: 'invalid_output' }], {
       judge: async (within) => {
         const judged = await (await step(t, 'backjudge', [call], { codex: true, within })).again();
@@ -2194,12 +2248,75 @@ test('with --yes a check pauses before its proof for usage nobody can place, not
       },
     });
     const result = await proof.run();
-    assert.equal(proof.lines.includes(paused), pauses, name + ': ' + proof.lines.join('\n'));
-    assert.deepEqual(proof.models, pauses ? [] : [opus], name);
-    // Either way the receipt and the total say the spend is a minimum.
-    if (!('pending' in result)) continue;
+    assert.ok(!proof.lines.some((line) => /interactively/u.test(line)), name + ': ' + proof.lines.join('\n'));
+    assert.deepEqual(proof.models, [opus], name);
+    assert.ok('pending' in result, name);
+    // The receipt and the total say the spend is a minimum.
     assert.equal(result.pending.backTranslation?.judge?.spendMinimum, true, name);
     assert.equal((await send(t, proof.directory, result.pending)).finish['spendMinimum'], true, name);
+  }
+});
+
+test('in a terminal a subscription’s proof is asked for only once the cap is reached, and Enter goes on', async (t) => {
+  const asked: [string, boolean][] = [];
+  const confirm = (message: string, preselected: boolean) => {
+    asked.push([message, preselected]);
+    return preselected;
+  };
+  const gap = { minimum: true, ledger: { ...refusedLastLedger, attemptsWithoutUsage: 2 } } as const;
+  // The first round's usage is only partly known. The second then leaves less than another as large, and the third
+  // reaches the cap.
+  const script = [
+    { ...round('first'), ...gap },
+    { ...round('second'), spend: 6_000_000 },
+    { ...round('third'), spend: 6_000_000 },
+    { failure: 'invalid_output' as const },
+  ];
+  const proof = await approved(t, script, { cap: 10_000_000, codex: 'subscription', confirm });
+  const result = await proof.run();
+  assert.ok('pending' in result, proof.lines.join('\n'));
+  assert.equal(proof.models.length, 4);
+  assert.equal(asked.length, 1, JSON.stringify(asked));
+  assert.match(asked[0]![0], /Start proof attempt 4\?$/u);
+  assert.equal(asked[0]![1], true);
+  assert.ok(result.pending.capMicrousd > 12_000_000);
+
+  // On an API key every one of those is a question about money, and Enter does not spend.
+  asked.length = 0;
+  const key = await approved(t, [{ ...round('first'), spend: 6_000_000 }], {
+    cap: 10_000_000,
+    codex: 'api_key',
+    confirm,
+  });
+  assert.ok('code' in (await key.run()), key.lines.join('\n'));
+  assert.deepEqual(key.models, [sol]);
+  assert.equal(asked.length, 1, JSON.stringify(asked));
+  assert.match(asked[0]![0], /Raise the stop on your API key from \$10\.00 to \$12\.00 and start proof attempt 2\?$/u);
+  assert.equal(asked[0]![1], false);
+});
+
+test('a saved proof request that was never sent is prepared again: unasked on a subscription, with a yes on an API key', async (t) => {
+  for (const codex of ['subscription', 'api_key'] as const) {
+    const stop = new AbortController();
+    const proof = await approved(t, [{ failure: 'invalid_output' }], { codex, prepared: () => stop.abort() });
+    assert.deepEqual(await proof.run(stop.signal), { code: EXIT.interrupted });
+    // An earlier client wrote other instructions into it.
+    const file = path.join(proof.directory, 'proof-1', 'proof-dispatch.json');
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+    saved.request.system = 'Earlier instructions.';
+    await fs.writeFile(file, canonicalTransportJson(saved) + '\n');
+    const result = await proof.run();
+    const said = proof.lines.filter((line) => line.startsWith('The saved proof request was never sent')).length;
+    if (codex === 'api_key') {
+      assert.deepEqual([result, said, proof.models], [{ code: EXIT.setup }, 0, []], proof.lines.join('\n'));
+      assert.match(proof.lines.join('\n'), /Run verify interactively to replace it and keep this approval\./u);
+      continue;
+    }
+    assert.ok('pending' in result, proof.lines.join('\n'));
+    assert.deepEqual([said, proof.models], [1, [sol]], proof.lines.join('\n'));
+    assert.notEqual(proof.requests[0]!.system, saved.request.system);
+    // The one never sent cost nothing.
+    assert.equal(result.pending.spendMicrousd, 4 * 100);
   }
 });
 

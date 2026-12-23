@@ -367,6 +367,8 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
   const picks: { value: string; label: string }[][] = [];
   const lookupUrls: URL[] = [];
   const confirmReplies: boolean[] = [];
+  /** What Enter would answer to each confirmation, in the order they were asked. */
+  const preselected: boolean[] = [];
   // #92 B5: answers to choice prompts (the saved-run choice among them); the preselected option otherwise.
   const chooseReplies: string[] = [];
   const budgetReplies: (string | null)[] = [];
@@ -812,8 +814,9 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
         prompts.push(message);
         return (chooseReplies.shift() as typeof initial | undefined) ?? initial;
       },
-      async confirm(message) {
+      async confirm(message, _signal, initial = false) {
         prompts.push(message);
+        preselected.push(initial);
         return confirmReplies.shift() ?? false;
       },
       async inputText(message, initial, validate) {
@@ -996,6 +999,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     prompts,
     picks,
     confirmReplies,
+    preselected,
     chooseReplies,
     budgetReplies,
     startBodies,
@@ -3706,8 +3710,9 @@ test('VF2 (hardening): a judge the cap cannot admit pauses the check, and the ne
   f.options.onStatementCheckpoint = async (approved) => {
     checkpoints.push(approved);
   };
-  // At the $50 cap: the review and the translation fit ($17 each), the judge's $17 reserve then does not.
-  f.state.reviewSpend = 17_000_000;
+  // At the $50 cap: the translation goes on unasked, though the review's $26 leaves less than another call as large.
+  // The $52 spent then has reached the cap, so the judge does not.
+  f.state.reviewSpend = 26_000_000;
   assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
   assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', 'verify_backtranslate']);
   assert.deepEqual(checkpoints, []);
@@ -3718,8 +3723,8 @@ test('VF2 (hardening): a judge the cap cannot admit pauses the check, and the ne
     ),
     f.shown.join('\n')
   );
-  // Interactively, the next run asks to go on (#179 W8l: a subscription's plain question; its cap takes the judge's
-  // reserve) and continues from the translation.
+  // Interactively, the next run asks to go on (#179 W8l: a subscription's plain question, which Enter answers with yes;
+  // its cap takes the judge's reserve) and continues from the translation.
   f.confirmReplies.push(true);
   assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
   assert.ok(
@@ -3727,37 +3732,85 @@ test('VF2 (hardening): a judge the cap cannot admit pauses the check, and the ne
     f.prompts.join('\n')
   );
   assert.deepEqual(f.phases(), ['verify_statement', 'verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  assert.deepEqual(f.preselected, [true]);
   assert.deepEqual(checkpoints, [true]);
-  assert.equal((await f.saved('approval.json')).capMicrousd, 51_000_000);
+  assert.equal((await f.saved('approval.json')).capMicrousd, 78_000_000);
 });
 
-test('VF2 (hardening): a retried translation’s failed call leaves the judge’s room too', async (t) => {
+test('VF2 (hardening): a retried translation’s failed call counts toward the cap, which stops the judge only once it is reached', async (t) => {
+  // At the $50 cap, on subscriptions. With $17 each, the review and the failed translation leave $16: less than another
+  // call as large, and the retry still goes on. The three have then reached the cap, so the judge does not start.
+  // Counting only the retry would have left $16 and admitted it. With $14 each the three stay below it, and it does.
+  // A $30 review leaves less than the translation may cost, so the cap takes $60; the $25 it then fails with has passed
+  // the $50 agreed to, so it is not retried, though $5 is left of the $60. Nor is a $10 one after a $40 review, though
+  // the cap raised to $80 has room for three more.
+  for (const [reviewSpend, translateSpend, calls, judged] of [
+    [17_000_000, 17_000_000, 2, false],
+    [14_000_000, 14_000_000, 2, true],
+    [30_000_000, 25_000_000, 1, false],
+    [40_000_000, 10_000_000, 1, false],
+  ] as const) {
+    const f = await fixture(t);
+    await passBeforeFidelity(f);
+    f.state.reviewSpend = reviewSpend;
+    const create = f.options.executor;
+    let failed = false;
+    f.options.executor = (...args) => {
+      const native = create(...args);
+      return {
+        ...native,
+        async dispatchLaunch(prepared, ...rest) {
+          const translates = prepared.request.task.launch.outputRole === 'verify_backtranslate';
+          if (translates) f.state.reviewSpend = translateSpend;
+          const result = await native.dispatchLaunch(prepared, ...rest);
+          if (!translates || failed) return result;
+          failed = true;
+          return { ...result, failure: 'transport', research: null };
+        },
+      };
+    };
+    f.budgetReplies.push('');
+    await f.run(f.index.attemptId, true);
+    assert.deepEqual(
+      f.phases(),
+      [
+        'verify_review',
+        ...Array.from({ length: calls }, () => 'verify_backtranslate'),
+        ...(judged ? ['verify_backjudge'] : []),
+      ],
+      f.shown.join('\n')
+    );
+    // A translation that failed for good leaves nothing to judge.
+    if (calls === 2)
+      assert.equal(
+        f.shown.some((line) => /Paused before the back-translation judge/.test(line)),
+        !judged,
+        f.shown.join('\n')
+      );
+    assert.deepEqual(f.prompts, []);
+  }
+});
+
+test('an approved re-review on a subscription that ends above the cap is kept, unasked, as a passed proof is', async (t) => {
   const f = await fixture(t);
   await passBeforeFidelity(f);
-  // At the $50 cap: the review ($14), the failed translation ($14) and its retry ($14) leave $8, below the judge's $14
-  // reserve. Counting only the retry would have left $22 and admitted it.
   f.state.reviewSpend = 14_000_000;
   const create = f.options.executor;
-  let failed = false;
   f.options.executor = (...args) => {
     const native = create(...args);
     return {
       ...native,
       async dispatchLaunch(prepared, ...rest) {
-        const result = await native.dispatchLaunch(prepared, ...rest);
-        if (prepared.request.task.launch.outputRole !== 'verify_backtranslate' || failed) return result;
-        failed = true;
-        return { ...result, failure: 'transport', research: null };
+        // The judge fits under the $50 cap and costs more than was set aside for it.
+        if (prepared.request.task.launch.outputRole === 'verify_backjudge') f.state.reviewSpend = 30_000_000;
+        return native.dispatchLaunch(prepared, ...rest);
       },
     };
   };
-  f.budgetReplies.push('');
-  await f.run(f.index.attemptId, true);
-  assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backtranslate'], f.shown.join('\n'));
-  assert.ok(
-    f.shown.some((line) => /Paused before the back-translation judge/.test(line)),
-    f.shown.join('\n')
-  );
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  const finish = JSON.parse(f.state.finishBodies.at(-1)!);
+  assert.deepEqual([finish.status, finish.spendMicrousd, finish.capMicrousd], ['passed', 58_000_000, 58_000_000]);
+  assert.deepEqual(f.prompts, []);
 });
 
 /**
@@ -3834,9 +3887,9 @@ for (const route of ['subscription', 'api-key'] as const)
   test(`#179 W8l: the verify resume screen, ${route} (snapshot before and after)`, async (t) => {
     // An API key's run: the review on an Anthropic API key, the formalizer on an OpenAI subscription.
     const f = route === 'api-key' ? apiKeyReview(await legacyFixture(t, {}, 'api_key')) : await legacyFixture(t);
-    // The estimate spent $30: the statement's $30 reserve does not fit under the $50 default, so an unattended run
-    // pauses after the estimate.
-    f.state.estimateSpend = 30_000_000;
+    // An unattended run pauses after the estimate. An API key's spent $30: the statement's $30 reserve does not fit
+    // under the $50 default. A subscription's has reached it.
+    f.state.estimateSpend = route === 'api-key' ? 30_000_000 : 51_000_000;
     const paused = await resumeScreen(f, () => f.run('CH-40', true));
     // The next run continues the saved one and is asked to go on; declining the toolchain then ends it before the
     // statement.
@@ -6247,9 +6300,9 @@ test('a paid interrupted estimate is published as incomplete without redispatch'
 
 test('an unattended pre-draft cap stop can publish the saved estimate through the interactive prompt', async (t) => {
   const f = await legacyFixture(t);
-  f.state.estimateSpend = 30_000_000;
+  f.state.estimateSpend = 51_000_000;
   assert.equal(await f.run('CH-40', true), EXIT.setup);
-  assert.equal((await f.saved('cap-pause.json')).spendMicrousd, 30_000_000);
+  assert.equal((await f.saved('cap-pause.json')).spendMicrousd, 51_000_000);
   await assert.rejects(f.saved('delivery.json'), { code: 'ENOENT' });
   const paused = await f.saved('cap-pause.json');
   const scope = await f.saved('scope.json');
@@ -6262,7 +6315,7 @@ test('an unattended pre-draft cap stop can publish the saved estimate through th
   assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
   const check = f.state.selected.verified?.[0];
   assert.equal(check?.status, 'incomplete');
-  assert.equal(check?.spendMicrousd, 30_000_000);
+  assert.equal(check?.spendMicrousd, 51_000_000);
   assert.equal(check?.estimate?.executionId, f.requests[0]!.executionId);
   assert.deepEqual(f.phases(), ['verify_estimate']);
   assert.equal(f.startBodies.length, 1);
@@ -6270,7 +6323,7 @@ test('an unattended pre-draft cap stop can publish the saved estimate through th
 
 test('a retry can finish the completion marker after preserving the full readable verification receipt', async (t) => {
   const f = await legacyFixture(t);
-  f.state.estimateSpend = 30_000_000;
+  f.state.estimateSpend = 51_000_000;
   assert.equal(await f.run('CH-40', true), EXIT.setup);
   const detailsPath = f.shown.find((line) => path.basename(line).startsWith('estimate-details-'));
   assert.ok(detailsPath);
@@ -6311,7 +6364,7 @@ test('a retry can finish the completion marker after preserving the full readabl
 
 test('publishing a saved partial checks its own embedded legacy proof before uploading it', async (t) => {
   const f = await legacyFixture(t);
-  f.state.estimateSpend = 30_000_000;
+  f.state.estimateSpend = 51_000_000;
   assert.equal(await f.run('CH-40', true), EXIT.setup);
   const directory = f.state.lastDirectory;
   const partial = await f.saved('cap-pause.json');
@@ -7141,7 +7194,7 @@ test('#179 W8o: a session that runs without its memory limit says so once in the
   );
 });
 
-test('V1: after a minimum spend, new paid work waits for the participant (asked, or paused with --yes)', async (t) => {
+test('V1: after a minimum spend, new work on an API key waits for the participant (asked, or paused with --yes)', async (t) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-minimum-confirm-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const lines: string[] = [];
@@ -7156,22 +7209,16 @@ test('V1: after a minimum spend, new paid work waits for the participant (asked,
   assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal), true);
   assert.deepEqual([lines, asked], [[], []]);
   await fs.writeFile(path.join(directory, spendMinimumFile), '{}');
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal), false);
-  // #179 W8l: the stopping point's plain words; the minimum stays in the record.
-  assert.equal(lines[0], 'Run verify interactively to start proof attempt 3.');
-  // A yes says it asked, so the proof loop does not ask a subscription the same question again.
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal), 'asked');
-  assert.equal(asked[0], 'Start proof attempt 3?');
-  answer = null;
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal), false);
   // An API key's stop is money: its question says the stop cannot hold exactly, with no amount.
-  answer = true;
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal, true), 'asked');
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal), true);
   assert.equal(
     asked.at(-1),
     'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. Start proof attempt 3?'
   );
-  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal, true), false);
+  answer = null;
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', false, ui, signal), false);
+  assert.deepEqual(lines, []);
+  assert.equal(await confirmAfterMinimum(directory, 'proof attempt 3', true, ui, signal), false);
   assert.equal(
     lines.at(-1),
     'Usage so far was not fully measured, so the stop on your API key cannot hold exactly. Run verify interactively to start proof attempt 3.'
@@ -7386,6 +7433,14 @@ test('a toolchain decline, absent default route, stale result and unknown spend 
     assert.deepEqual(f.phases(), []);
     assert.match(f.shown.join('\n'), /Install pinned Lean .*Mathlib cache/);
     assert.match(f.prompts.at(-1)!, /Install the pinned/);
+    // The check needs it, so on subscriptions Enter goes on; with an API key it does not.
+    assert.deepEqual(f.preselected, [true]);
+    const key = apiKeyReview(await fixture(subtest));
+    key.state.install = true;
+    key.budgetReplies.push('');
+    assert.equal(await key.run(), EXIT.ok, key.shown.join('\n'));
+    assert.match(key.prompts.at(-1)!, /Install the pinned/);
+    assert.deepEqual(key.preselected, [false]);
   });
   await t.test('default unavailable', async (subtest) => {
     const f = await fixture(subtest);
@@ -8743,14 +8798,47 @@ test('verification reviews a frozen compiler type and saves only matching approv
   });
 });
 
-test('a subscription phase is refused when the remaining cap is below the observed reserve', async (t) => {
-  const f = await legacyFixture(t);
-  f.state.estimateSpend = 26_000_000;
-  assert.equal(await f.run('CH-40', true), EXIT.setup);
-  assert.deepEqual(f.phases(), ['verify_estimate']);
-  assert.match(f.shown.join('\n'), /Verification paused before the next phase\./);
-  assert.doesNotMatch(f.shown.join('\n'), /\$26/);
-  await assert.rejects(fs.stat(path.join(f.resultsPath, 'lean')), { code: 'ENOENT' });
+test('a subscription check goes on below the observed reserve, unasked, and pauses once the cap is reached', async (t) => {
+  const run = async (
+    estimateSpend: number,
+    yes: boolean,
+    options?: Partial<Awaited<ReturnType<typeof fixture>>['options']>
+  ) => {
+    const f = await legacyFixture(t);
+    f.state.estimateSpend = estimateSpend;
+    // The next step starts with the toolchain, which is declined here.
+    f.options.toolchain = async () => null;
+    Object.assign(f.options, options);
+    if (!yes) f.budgetReplies.push('');
+    const code = await f.run('CH-40', yes);
+    assert.deepEqual(f.phases(), ['verify_estimate']);
+    assert.doesNotMatch(f.shown.join('\n'), /\$\d/);
+    const raised = await f.saved('cap-before-statement.json').catch(() => null);
+    return { code, paused: /Verification paused before the next phase\./.test(f.shown.join('\n')), raised, f };
+  };
+  // $26 of the $50 leaves less than another call as large.
+  const below = await run(26_000_000, true);
+  assert.deepEqual([below.code, below.paused], [EXIT.ok, false], below.f.shown.join('\n'));
+  assert.deepEqual(below.raised, { capMicrousd: 52_000_000 });
+  // The same command continues the check it left unfinished, and asks nothing.
+  assert.equal(await below.f.run('CH-40', true), EXIT.ok, below.f.shown.join('\n'));
+  assert.deepEqual([below.f.phases(), below.f.startBodies.length], [['verify_estimate'], 1]);
+  assert.deepEqual(below.f.prompts, []);
+  const reached = await run(50_000_000, true);
+  assert.deepEqual([reached.code, reached.paused, reached.raised], [EXIT.setup, true, null]);
+  // In a terminal, starting the check already agrees to its next step: nothing more is asked.
+  const started = await run(26_000_000, false);
+  assert.deepEqual([started.code, started.paused], [EXIT.ok, false], started.f.shown.join('\n'));
+  assert.deepEqual(started.f.prompts, ['Start Lean verification?']);
+  // A live check's own budget is never passed.
+  const sessionBudget = { remainingMicrousd: 50_000_000, async admit() {} };
+  const bounded = await run(26_000_000, true, { sessionBudget });
+  assert.deepEqual([bounded.code, bounded.paused, bounded.raised], [EXIT.setup, true, null]);
+  // An API key's stop is money: it pauses as it did.
+  const key = apiKeyReview(await legacyFixture(t, {}, 'api_key'));
+  key.state.estimateSpend = 26_000_000;
+  assert.equal(await key.run('CH-40', true), EXIT.setup, key.shown.join('\n'));
+  assert.match(key.shown.join('\n'), /Verification paused at its \$50\.00 stop on your API key\./);
 });
 
 test('incompatible workspace pins stop before any provider work', async (t) => {
@@ -10942,10 +11030,14 @@ test('resume rechecks the paid round and a new round repairs the Mathlib header 
   const preflightRound = path.join(directory, 'proof-2');
   const frozenRequest = JSON.parse(await fs.readFile(path.join(preflightRound, 'proof-dispatch.json'), 'utf8'));
   assert.ok(await fs.stat(path.join(preflightRound, 'executions', frozenRequest.executionId, 'prepared.json')));
+  // Under other native settings the adapter asks for the saved preparation to be replaced.
   await native.setScenario({ ...scenario, mode: 'unordered_controls' });
-  const beforeControlsChanged = f.shown.length;
-  assert.deepEqual(await runProof(toolchain), { code: EXIT.setup });
-  assert.match(f.shown.slice(beforeControlsChanged).join('\n'), /Run verify interactively to replace/);
+  const executions = path.join(preflightRound, 'executions');
+  const savedPreparation = JSON.parse(
+    await fs.readFile(path.join(executions, frozenRequest.executionId, 'prepared.json'), 'utf8')
+  );
+  const adapter = new SubscriptionExecutor({ ...native, root: executions, verificationToolchain: toolchain });
+  assert.equal(await adapter.recheckPreparedProof(savedPreparation, t.signal), 'replace');
   await native.setScenario(scenario);
   await temporarilyUnwritable('proof-2');
   assert.deepEqual(await runProof(unavailableTools), { code: EXIT.setup });
@@ -12216,7 +12308,7 @@ test('#192 W8c: a saved check ready to send is never set aside for a supplied pr
 
 test('#192 W8c: work paused at its cap can be sent before a supplied proof sets it aside (#179 W8l: no amount is said)', async (t) => {
   const f = await legacyFixture(t);
-  f.state.estimateSpend = 30_000_000;
+  f.state.estimateSpend = 51_000_000;
   assert.equal(await f.run('CH-40', true), EXIT.setup);
   const paused = f.state.lastDirectory;
   f.options.suppliedProofs = true;
@@ -12231,7 +12323,7 @@ test('#192 W8c: work paused at its cap can be sent before a supplied proof sets 
   f.shown.length = 0;
   assert.equal(await runVerificationCommand({ selector: 'CH-40', yes: false, proof }, f.options), EXIT.ok);
   assert.deepEqual(asked, [['aside', 'publish', 'cancel']]);
-  assert.doesNotMatch(f.shown.join('\n'), /\$30/);
+  assert.doesNotMatch(f.shown.join('\n'), /\$51/);
   await assert.rejects(fs.stat(path.join(paused, 'closed.json')), { code: 'ENOENT' });
 });
 
@@ -12898,6 +12990,11 @@ test('a draft both checks call different is redrafted once from their objections
   assert.equal(finishes[1].capMicrousd, finishes[0].capMicrousd - 700_000);
   assert.equal(f.state.checkpointBodies.length, 0);
   assert.deepEqual(f.prompts, []);
+  // It ends with why nothing was proved, and the command that asks.
+  assert.equal(
+    f.shown.at(-1),
+    `Nothing was proved: --yes never proves a statement both model checks call different from the problem. To go on, run ch verify ${f.index.attemptId}. It starts a new check, and asks you before it proves a statement that is still different.`
+  );
   // Only the second drafter reads the first draft and the objections to it: both reviews stay blind to them.
   const drafts = f.requests.map((request) => 'earlierDraft' in phaseInput(request));
   assert.deepEqual(drafts, [false, false, false, false, true, false, false, false]);
@@ -13079,7 +13176,7 @@ test('another participant’s result whose redraft was different is drafted once
   assert.equal(f.state.finishBodies.length, 3);
 });
 
-test('a redraft after a check whose usage was only partly measured never starts its proof unasked', {
+test('a redraft after a check whose usage was only partly measured goes on to its proof, unasked', {
   skip: !toolchainRoot,
 }, async (t) => {
   for (const interrupted of [false, true])
@@ -13093,7 +13190,7 @@ test('a redraft after a check whose usage was only partly measured never starts 
           ...native,
           async dispatchLaunch(prepared, ...rest) {
             const role = prepared.request.task.launch.outputRole;
-            // The second draft is reviewed as a match, so only the missing usage can hold its proof.
+            // The second draft is reviewed as a match, so only the missing usage could hold its proof.
             if (role === 'verify_statement' && f.state.finishBodies.length) {
               f.state.verdict = 'matches';
               redrafting.fidelity = fidelity();
@@ -13129,15 +13226,11 @@ test('a redraft after a check whose usage was only partly measured never starts 
         }) as typeof service.call;
         await assert.rejects(f.run(f.index.attemptId, true), /Interrupted before the second start/);
       }
-      // Under --yes the redraft pauses before its proof; nothing is sent for it.
-      assert.equal(await f.run(f.index.attemptId, true), EXIT.setup, f.shown.join('\n'));
-      assert.deepEqual(f.phases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
+      // Under --yes the redraft goes on to its proof; its records keep that the spend is a minimum.
+      await assert.rejects(f.run(f.index.attemptId, true), (error) => error === proof, f.shown.join('\n'));
+      assert.deepEqual(modelPhases(), [...draftPhases, ...draftPhases], f.shown.join('\n'));
       assert.equal(f.state.finishBodies.length, 1);
-      assert.ok(f.shown.includes('Run verify interactively to start proof attempt 1.'), f.shown.join('\n'));
-      // In a terminal it is asked for, and goes on with a yes.
-      f.confirmReplies.push(true);
-      await assert.rejects(f.run(f.index.attemptId), (error) => error === proof);
-      assert.equal(f.prompts.at(-1), 'Start proof attempt 1?');
-      assert.equal(modelPhases().length, 8);
+      assert.deepEqual(f.prompts, []);
+      assert.equal(await spendIsMinimum(path.dirname(f.state.lastDirectory)), true);
     });
 });
