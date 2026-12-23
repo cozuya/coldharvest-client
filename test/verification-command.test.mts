@@ -65,6 +65,8 @@ import {
   publicationLineageAvailable,
   retainedPublicationApproval,
 } from '../src/launch/publish/evidence.ts';
+import { parseArguments } from '../src/args.ts';
+import { TransportError } from '../src/http.ts';
 import type { LaunchSession, LaunchWorkflow } from '../src/launch/session.ts';
 import type { LaunchTransfer } from '../src/launch/transfer.ts';
 import { publicationScanner, publicationTextCheck } from '../src/launch/publish/privacy.ts';
@@ -768,6 +770,9 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
         shown.push(value);
       },
       async exact(value) {
+        shown.push(value);
+      },
+      async copyable(value) {
         shown.push(value);
       },
       async path(value) {
@@ -2846,6 +2851,40 @@ test('#179: a pass never published is offered its re-review only where a person 
   }
 });
 
+test('#179: with no terminal to ask in, a pass never published is offered no re-review, nor sent to --yes for one', async (t) => {
+  const f = await fixture(t);
+  await judgeUnavailablePass(f);
+  f.index.published = [];
+  f.options.ui.interactive = () => false;
+  f.options.ui.choose = async () => null;
+  assert.equal(await f.run(), EXIT.ok, f.shown.join('\n'));
+  assert.ok(!f.shown.some((line) => /re-review offered|--yes/u.test(line)), f.shown.join('\n'));
+  assert.deepEqual([f.startBodies, f.phases()], [[], []]);
+});
+
+test('#179: a re-review of a pass never published that gave no verdict is taken up again, also under --yes', async (t) => {
+  const f = await fixture(t);
+  const { prior } = await judgeUnavailablePass(f);
+  f.index.published = [];
+  f.index.verified = [
+    prior,
+    {
+      ...prior,
+      id: fixtureId(89),
+      checkedAt: '2026-12-03T00:00:00.000Z',
+      status: 'incomplete',
+      cause: 'The back-translation returned no usable statement.',
+      rereviewedFrom: prior.id,
+      proofExecutions: [],
+      checker: null,
+    } as typeof prior,
+  ];
+  // Never a full new check in its place: the person agreed to the re-review when it started.
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  assert.equal(JSON.parse(f.state.finishBodies[0]!).rereviewedFrom, prior.id);
+});
+
 test('#179: a published pass is asked about without the word on publishing', async (t) => {
   const f = await fixture(t);
   await judgeUnavailablePass(f);
@@ -2879,36 +2918,47 @@ test('#192 W8b: a passed check of a supplied proof says how to check its own fil
   f.options.origin = 'https://coldharvest.io';
   const call = f.options.service.call.bind(f.options.service);
   let own = true;
-  f.options.service.call = (async (name: string, ...rest: unknown[]) =>
-    name === 'findVerificationTarget'
-      ? { target: { own, runNumber: 73, resultRevisionId: check.resultRevisionId } }
-      : (call as (...args: unknown[]) => unknown)(name, ...rest)) as never;
+  let lost = false;
+  f.options.service.call = (async (name: string, ...rest: unknown[]) => {
+    if (name !== 'findVerificationTarget') return (call as (...args: unknown[]) => unknown)(name, ...rest);
+    if (lost) throw new TransportError('timeout');
+    return { target: { own, runNumber: 73, resultRevisionId: check.resultRevisionId } };
+  }) as never;
   assert.equal(await f.run('CH-40', true), EXIT.ok, f.shown.join('\n'));
-  assert.match(f.shown.at(-2)!, /^CH-40 is already Lean-checked .*earlier work on it\.$/u);
+  assert.match(
+    f.shown.at(-2)!,
+    /^CH-40 is already Lean-checked .*earlier work on it\. Its proof was supplied, not written by a model\. .* make a new empty folder and run this in it\./u
+  );
+  assert.ok(!f.shown.at(-2)!.includes('--again'), f.shown.at(-2)!);
   assert.equal(
     f.shown.at(-1),
     [
-      'Its proof was supplied, not written by a model. To check the same proof again, download its two files:',
-      '  curl -fsSo Main.lean https://coldharvest.io/api/research/v1/runs/73/files/' + fixtureId(88),
-      '  curl -fsSo Verification.lean https://coldharvest.io/api/research/v1/runs/73/files/' + fixtureId(70),
-      'Then, in the same folder, run:',
-      '  ch verify 73 --again --proof Main.lean --proof Verification.lean --declaration exactClaim',
-      'It builds Lean on this computer and has the statement reviewed afresh. No model writes a new proof.',
+      'curl -fsSo Main.lean https://coldharvest.io/api/research/v1/runs/73/files/' + fixtureId(88) + ' &&',
+      'curl -fsSo Verification.lean https://coldharvest.io/api/research/v1/runs/73/files/' + fixtureId(70) + ' &&',
+      'ch verify CH-40 --again --proof Main.lean --proof Verification.lean --declaration exactClaim',
     ].join('\n')
   );
+  // The command given is one this version takes (a run number with --proof is not).
+  const parsed = parseArguments(f.shown.at(-1)!.split('\n').at(-1)!.split(' ').slice(1));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
   // Of what was typed, only the providers are kept: no formalizer goes with a supplied proof.
   f.options.providersNamed = ['openai'];
   const typed = { selector: 'CH-40', yes: true, formalizer: 'anthropic' as const };
   assert.equal(await runVerificationCommand(typed, f.options), EXIT.ok);
   assert.match(
     f.shown.at(-1)!,
-    /\n  ch verify 73 --again --proof Main\.lean --proof Verification\.lean --declaration exactClaim --provider openai\n/u
+    /\nch verify CH-40 --again --proof Main\.lean --proof Verification\.lean --declaration exactClaim --provider openai$/u
   );
   delete f.options.providersNamed;
-  // Without its public run, the general command is given as before.
+  // Without its public run, or a connection to read it over, the general command is given as before.
+  const general = /To run a full new check anyway, run ch verify CH-40 --again$/u;
   own = false;
   assert.equal(await f.run('CH-40', true), EXIT.ok);
-  assert.match(f.shown.at(-1)!, /To run a full new check anyway, run ch verify CH-40 --again$/u);
+  assert.match(f.shown.at(-1)!, general);
+  own = true;
+  lost = true;
+  assert.equal(await f.run('CH-40', true), EXIT.ok);
+  assert.match(f.shown.at(-1)!, general);
 });
 
 test('#179 (CH-5741): the picker names the blind step that gave no verdict', async (t) => {

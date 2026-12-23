@@ -286,8 +286,8 @@ type Options = {
   /** go-v2.63: the session can start a check with only some of the account's providers. */
   providerSubsets?: boolean;
   ui: StageUi &
-    Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'path'> &
-    Partial<Pick<LocalUi, 'card' | 'outro' | 'request'>>;
+    Pick<LocalUi, 'choose' | 'confirm' | 'inputText' | 'line' | 'exact' | 'copyable' | 'path'> &
+    Partial<Pick<LocalUi, 'card' | 'outro' | 'request' | 'interactive'>>;
   service: Pick<LaunchService, 'call' | 'getContent' | 'putVerificationChunk'>;
   /** The service's origin, which also serves a public run's files. */
   origin?: string;
@@ -445,13 +445,14 @@ async function attemptsDirectionDisputes(entries: readonly NoveltyIndexEntry[], 
 /**
  * Whether a person is asked before a re-review starts, and so can be offered one that only they can decide on: of a pass
  * whose judge ran without the claim's direction (only they can tell a disproof from a proof), or of one never published
- * (a re-reviewed check cannot be). Never under `--yes` or unattended, nor for a hinted, supplied or another participant's
- * check, which is never a re-review. (Nor is a redo: `prepareStatement`.)
+ * (a re-reviewed check cannot be). Never under `--yes` or with no terminal to ask in, nor for a hinted, supplied or
+ * another participant's check, which is never a re-review. (Nor is a redo: `prepareStatement`.)
  */
 function rereviewAsked(selection: Selection, options: Options) {
   return (
     !selection.yes &&
     !selection.unattended &&
+    options.ui.interactive?.() !== false &&
     !selection.hint &&
     !selection.supplied &&
     !options.foreign &&
@@ -529,12 +530,15 @@ async function candidatesForVerification(
 type AgainOptions = Pick<Options, 'commandName' | 'service' | 'origin' | 'receipt' | 'signal' | 'providersNamed'>;
 
 /**
- * How to check a supplied proof again: its two files, by the links its public run serves them at, and the command that
- * names them. `--again` alone would have a model write a new proof. Null when the run or the files cannot be read.
+ * How to check a supplied proof again, as one block to paste: its two files, by the links its public run serves them at,
+ * and the command that names them. `--again` alone would have a model write a new proof. Null when the run or the files
+ * cannot be read: it is only advice, so nothing else waits on it. An abort is thrown.
  */
 async function suppliedAgain(
   { statement, manifest, resultRevisionId }: NonNullable<NoveltyIndexEntry['verified']>[number],
-  { service, origin, receipt, signal, commandName, providersNamed }: AgainOptions
+  { service, origin, receipt, signal, commandName, providersNamed }: AgainOptions,
+  /** The attempt as `--proof` takes it: a CH number or an attempt ID, never a run number. */
+  name: string
 ) {
   if (statement?.origin.kind !== 'supplied' || !manifest || !origin) return null;
   try {
@@ -548,24 +552,20 @@ async function suppliedAgain(
     if (ids.some((id) => id === undefined)) return null;
     const api = new URL('/api/research/v1/runs/' + target.runNumber + '/files/', origin).href;
     return [
-      'Its proof was supplied, not written by a model. To check the same proof again, download its two files:',
-      ...names.map((name, i) => '  curl -fsSo ' + shellWord(name) + ' ' + api + ids[i]),
-      'Then, in the same folder, run:',
-      '  ' +
-        commandName +
+      ...names.map((file, i) => 'curl -fsSo ' + shellWord(file) + ' ' + api + ids[i] + ' &&'),
+      commandName +
         ' verify ' +
-        target.runNumber +
+        name +
         ' --again' +
-        names.map((name) => ' --proof ' + shellWord(name)).join('') +
+        names.map((file) => ' --proof ' + shellWord(file)).join('') +
         ' --declaration ' +
         shellWord(statement.origin.declaration) +
         // Of what was typed, only the providers go with a supplied proof: it has no formalizer.
         (providersNamed ?? []).map((provider) => ' --provider ' + provider).join(''),
-      'It builds Lean on this computer and has the statement reviewed afresh. No model writes a new proof.',
     ].join('\n');
   } catch (error) {
-    if (error instanceof LaunchServiceError) return null;
-    throw error;
+    if (signal.aborted) throw error;
+    return null;
   }
 }
 
@@ -573,7 +573,7 @@ async function suppliedAgain(
  * A named result whose current check passed is not offered again: say so, with its label and the next command, instead
  * of "Nothing to verify" (CH-55532). Null when the selector names no single such result. The attempt is named as the
  * delivery card names it, and publish is suggested only where the card would suggest it. `again`: how to check a supplied
- * proof again, shown as it is typed.
+ * proof again, shown apart so that it can be copied.
  */
 async function alreadyChecked(
   selection: Selection,
@@ -612,7 +612,7 @@ async function alreadyChecked(
   // a retry that reuses an earlier approval, which a redo does not continue).
   const saved = (await pendingVerification(options.root)).get(entry.attemptId)?.start;
   const waiting = saved?.resultRevisionId === entry.eligibleResultId && !inheritsEarlier(saved);
-  const again = waiting || selection.proof ? null : await suppliedAgain(check, options);
+  const again = waiting || selection.proof ? null : await suppliedAgain(check, options, name);
   const line =
     subject +
     ' is already Lean-checked (' +
@@ -626,7 +626,7 @@ async function alreadyChecked(
         redo +
         (typed ? '. To set it aside for one with the options given, run ' + redo + typed : '')
       : again
-        ? ''
+        ? ' Its proof was supplied, not written by a model. To check the same proof again, make a new empty folder and run this in it. It downloads the two files, builds Lean on this computer and has the statement reviewed afresh; no model writes a new proof.'
         : ' To run a full new check anyway, run ' + redo + typed);
   return { line, again };
 }
@@ -714,7 +714,7 @@ async function chooseCandidate(
   if (matches.length === 0 && !offered.length) {
     const checked = await alreadyChecked(selection, entries, named, options);
     await ui.line(checked?.line ?? nothingToVerifyLine(selection, entries, named, options));
-    if (checked?.again) await ui.exact(checked.again);
+    if (checked?.again) await ui.copyable(checked.again);
     return { code: EXIT.ok };
   }
   // With --yes the account's one attempt named is checked, as before; another participant's is named by its run.
@@ -2177,7 +2177,8 @@ async function prepareStatement(
   // #179: `--again` redoes a pass, which is then never re-reviewed; after any other check verify goes on as without it.
   const redo = !!selection.again && last?.status === 'passed' && last.resultRevisionId === chosen.resultRevisionId;
   // The disproof-judge fix: a pass whose judge disagreed before it was told the claim's direction.
-  const asked = rereviewAsked(selection, options);
+  // One that stopped without a verdict was agreed to when it started, so it is taken up again without asking.
+  const asked = rereviewAsked(selection, options) || rereviewBase !== last;
   const withoutDirection =
     !retained && !supplied && !redo && asked && rereviewBase?.resultRevisionId === chosen.resultRevisionId
       ? await directionDisputes(rereviewBase, options)

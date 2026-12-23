@@ -520,8 +520,9 @@ published phase file: it must name that judge's execution and hold `judgeInstruc
 offer and holds up nothing else. Only a person can tell a disproof from a proof, so the offer asks and says which claims
 it concerns: it is never taken under `--yes` or unattended, nor for a hinted, supplied or another participant's check.
 Either of those last two is offered of a pass never published too, but then only where a person is asked, and the
-question says that publishing needs a full check first after a re-review; under `--yes` or unattended such a pass is
-never re-reviewed. A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
+question says that publishing needs a full check first after a re-review; under `--yes` or with no terminal to ask in
+such a pass is never offered one. A re-review that stopped without a verdict was agreed to when it started, so `--yes`
+takes it up again. A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
 dispute gets one fresh review rather than repeated ones. The re-review: the check starts with no estimate and no re-draft, reads the earlier
 check's review input (type representation, cited sources, informal proof) and files back from the service, and
 reviews the same frozen statement with `rereviewedFrom`, then back-translates it. The archived review input must

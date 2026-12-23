@@ -196,16 +196,17 @@ problem as stated, or every one is already Lean-checked.
 #179: `verify <CH-number or attempt ID> --again` runs a full new check of one of the account's own attempts whose
 latest check passed. It is the only way to redo a pass whose evidence is complete, and it is never offered: the line
 that says an attempt is already Lean-checked names the option, with the other options typed but never `--yes`. For a
-pass of a supplied proof that line instead gives its two files' links on the public run and the whole
-`verify <run number> --again --proof … --proof Verification.lean --declaration …` command, since `--again` alone would
-have a model write a new proof; if the run or its files cannot be read, the general command stands. It needs
-a selector naming exactly one attempt, on the service as well as here: the attempt list is read again before a number
-or prefix is taken to name one (two on the same CH number stop, listing each command). It is refused for another
-participant's result. The new check is never a re-review and inherits nothing, so it also redoes a pass that is itself
-a re-review; the judge-direction re-review, and any of a pass never published, stay a person's
-choice, never reachable through `--yes`. The earlier check is not touched, and the public pages keep showing a pass whatever a later check finds; publishing reads the latest
-check, so a redo that does not pass holds it back until one does. With `--again` and a last check that did not pass,
-verify goes on as without it, a re-review that gave no verdict included.
+pass of a supplied proof that line instead gives one block to paste in a new empty folder: its two files' links on the
+public run and the whole `verify <CH-number or attempt ID> --again --proof … --proof Verification.lean --declaration
+…` command, since `--again` alone would have a model write a new proof; if the run or its files cannot be read, the
+general command stands. It needs a selector naming exactly one attempt, on the service as well as here: the attempt
+list is read again before a number or prefix is taken to name one (two on the same CH number stop, listing each
+command). It is refused for another participant's result. The new check is never a re-review and inherits nothing, so
+it also redoes a pass that is itself a re-review; the judge-direction re-review, and any of a pass never published,
+stay a person's choice, never reachable through `--yes`. The earlier check is not touched, and the public pages keep
+showing a pass whatever a later check finds; publishing reads the latest check, so a redo that does not pass holds it
+back until one does. With `--again` and a last check that did not pass, verify goes on as without it, a re-review that
+gave no verdict included.
 
 An unfinished redo is saved like any check, marked as a redo on this machine only, and its card continues it with
 `--again`. Without the option, a pass that needs nothing is still only named as checked, and that line says the redo is
