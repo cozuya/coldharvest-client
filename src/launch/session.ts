@@ -115,9 +115,9 @@ export class LaunchSession {
     this.workerId = workerId;
   }
   async entry(): Promise<LaunchInvocation> {
-    const entry = (await this.journal.load(this.accountId)).invocations.find(
-      (value) => value.invocationId === this.invocationId
-    );
+    // A compacted attempt is read back whole from its archive (#179 compaction): an archive that fails its checks
+    // refuses this attempt alone.
+    const entry = await this.journal.entry(this.accountId, this.invocationId);
     if (!entry) throw new LaunchJournalError('conflict');
     return entry;
   }

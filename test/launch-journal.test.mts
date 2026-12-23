@@ -459,7 +459,7 @@ test('records only move forward: identities, the workflow, executions, uploads a
   assert.deepEqual(restoreReceipt({ workflow: { id: workflow.id, revision: 2 } }, workflow), { workflow });
   assert.deepEqual(restoreReceipt({ artifact: 1 }, null), { artifact: 1 });
   assert.throws(() => restoreReceipt({ workflow: { id: workflow.id, revision: 4 } }, workflow), conflict);
-  const saved = (await j.load(account)).invocations[0]!;
+  const saved = (await j.restore(account, (await j.load(account)).invocations[0]!))!;
   assert.deepEqual(
     [saved.executions.length, saved.uploads.length, saved.operations.length, saved.workflow!.revision],
     [2, 1, 2, 3]
@@ -609,7 +609,7 @@ test('a journal written by the go-v2.1 client still loads, its requests kept byt
       response: null,
     });
   });
-  const loaded = (await j.load(account)).invocations.find((value) => value.invocationId === entry.invocationId)!;
+  const loaded = (await j.entry(account, entry.invocationId))!;
   assert.equal((loaded.startRequest as { client: { contractRevision: string } }).client.contractRevision, 'go-v2.1');
   assert.equal(
     (loaded.operations[0]!.body as { client: { contractRevision: string } }).client.contractRevision,
@@ -685,9 +685,7 @@ test('a pending request the go-v2.1 client journaled is settled, not replayed, a
   assert.equal(sent.length, 1);
   assert.notEqual(sent[0]!.idempotencyKey, old);
   assert.equal(sent[0]!.client.contractRevision, researchContractRevision);
-  const operations = (await j.load(account)).invocations.find(
-    (value) => value.invocationId === entry.invocationId
-  )!.operations;
+  const operations = (await j.entry(account, entry.invocationId))!.operations;
   const kept = operations.find((value) => value.key === old)!;
   assert.equal(kept.state, 'rejected');
   assert.equal((kept.body as { client: { contractRevision: string } }).client.contractRevision, 'go-v2.1');

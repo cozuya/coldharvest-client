@@ -130,7 +130,13 @@ async function client(f: LaunchFixture, home = f.scratch, sharedNative?: Awaited
     });
     return { code, output };
   };
-  const journal = async () => new LaunchJournal(launchJournalRoot(env)).load((await accounts.active())!.accountId);
+  /** The active account's journal, every attempt whole (one compacted is read back from its archive). */
+  const journal = async () => {
+    const j = new LaunchJournal(launchJournalRoot(env));
+    const id = (await accounts.active())!.accountId;
+    const stored = await j.load(id);
+    return { ...stored, invocations: await Promise.all(stored.invocations.map((entry) => j.restore(id, entry))) };
+  };
   /** The invocation `resume` continues: the newest one whose start the service did not refuse. */
   const latest = async () => (await journal()).invocations.findLast((entry) => !entry.startRejected)!;
   const newest = async () => (await journal()).invocations.at(-1)!;

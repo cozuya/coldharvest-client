@@ -6,6 +6,7 @@ import {
   busyJournalStep,
   indexStopLine,
   journalRecoveryLine,
+  journalSizeLine,
   journalWaitLine,
   LOCAL_RECORDS_HELP,
   newerRecordsLine,
@@ -133,6 +134,12 @@ test('0.1.25: records a newer ColdHarvest wrote ask for an update; an interrupte
   assert.equal(journalWaitLine, 'Waiting for another ColdHarvest command to finish saving this account’s records…');
   assert.match(journalRecoveryLine('finished'), /that save has now been finished\.$/);
   assert.match(journalRecoveryLine('set_aside'), /set aside and the last complete records are used\.$/);
+  // 0.1.30: a save that leaves the records past 48 MB says so once, with the size, the limit and the page.
+  assert.equal(
+    journalSizeLine(50.4 * 1024 * 1024),
+    `This account's ColdHarvest records on this machine are getting full (50 MB of 64 MB; saving stops at 64 MB). What to do: ${LOCAL_RECORDS_HELP}`
+  );
+  assert.doesNotMatch(journalSizeLine(49 * 1024 * 1024), /journal|corrupt|damaged/i);
   // The user-facing page ships in the public repository, where every recovery line points.
   assert.equal(LOCAL_RECORDS_HELP, 'https://github.com/cozuya/coldharvest-client/blob/main/docs/local-records.md');
 });

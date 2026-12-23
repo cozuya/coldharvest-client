@@ -1246,6 +1246,174 @@ test('installed verify backfills candidates and asks for a cap before any provid
   );
 });
 
+// 0.1.30: a busy account's journal, as 0.1.27 wrote it (the format is unchanged since), past 16 MB. Its next save
+// compacts the settled attempts; every command reads them as before, and one damaged archive stops only its attempt.
+test('installed commands read a 0.1.27 journal past 16 MB, compact it at its next save, and use it as before', {
+  timeout: 480000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const client = await recoveryClient(f);
+      const tree = async (root: string) => {
+        const files = new Map<string, string>();
+        const walk = async (dir: string) => {
+          for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) await walk(full);
+            else
+              files.set(
+                path.relative(root, full),
+                createHash('sha256')
+                  .update(await fs.readFile(full))
+                  .digest('hex')
+              );
+          }
+        };
+        await walk(root);
+        return files;
+      };
+      assert.match(await client.run(['go']), ended);
+      const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const first = (await client.invocations()).at(-1)!;
+      const { targetNo } = await f.collection('targets').findOne({ _id: first.workflow!.selection!.targetId });
+      assert.match(await client.run(['run', `CH-${targetNo}`, '--fresh']), ended);
+      const second = (await client.invocations()).at(-1)!;
+      const attempts = [first, second].map((entry) => entry.workflow!.id);
+      const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
+      // What the commands make of the two attempts while the journal is whole: a copy of each, the run index sync
+      // rebuilds, and publish.
+      const observe = async (label: string) => {
+        const copies: Map<string, string>[] = [];
+        for (const attemptId of attempts) {
+          const copy = path.join(f.scratch, `copy-${label}-${attemptId}`);
+          assert.match(await client.run(['sync', '--path', copy, '--attempt', attemptId]), /./);
+          copies.push(await tree(copy));
+        }
+        await fs.unlink(noveltyIndexFile(client.env));
+        await client.run(['sync']);
+        const rows = (await index.read())!
+          .filter((row) => attempts.includes(row.attemptId))
+          .map((row) => [row.attemptId, row.resultsPath, row.eligibleResultId])
+          .sort();
+        return { copies, rows, publish: await client.run(['publish']) };
+      };
+      const before = await observe('whole');
+      assert.equal(before.rows.length, 2);
+      assert.match(before.publish, /Nothing to publish/);
+      assert.ok(before.copies.every((copy) => copy.size > 3));
+      // As 0.1.27 left it: its writer stamp, and the first attempt's settled bookkeeping past 16 MB.
+      const root = launchJournalRoot(client.env);
+      const file = path.join(root, `${account.accountId}.json`);
+      const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+      const entry = stored.invocations.find(
+        (item: { invocationId: string }) => item.invocationId === first.invocationId
+      );
+      const model = entry.operations.find((operation: { state: string }) => operation.state === 'acknowledged');
+      assert.ok(model, 'the attempt settled an operation');
+      let size = Buffer.byteLength(JSON.stringify(stored));
+      for (let n = 0; size < 18 * 1024 * 1024; n++) {
+        const key = randomUUID();
+        const operation = structuredClone(model);
+        Object.assign(operation, { key, label: `${model.label}:earlier-${n}` });
+        for (const part of [operation.body, operation.response])
+          if (part && typeof part === 'object' && 'idempotencyKey' in part) part.idempotencyKey = key;
+        entry.operations.push(operation);
+        size += Buffer.byteLength(JSON.stringify(operation)) + 1;
+      }
+      await fs.writeFile(file, JSON.stringify(stored));
+      await fs.writeFile(
+        path.join(root, `${account.accountId}.writer.json`),
+        JSON.stringify({ client: '0.1.27', contractRevision: 'go-v2.73' }),
+        { mode: 0o600 }
+      );
+      // The next attempt reads it whole and saves: both earlier attempts are archived (neither is the latest, nor
+      // the newest of its slot), and the journal is small again.
+      assert.match(await client.run(['run', `CH-${targetNo}`]), ended);
+      const third = (await client.invocations()).at(-1)!;
+      const compacted = JSON.parse(await fs.readFile(file, 'utf8'));
+      assert.deepEqual(
+        compacted.invocations.map((item: { archived?: unknown }) => 'archived' in item),
+        [true, true, false]
+      );
+      const after = (await fs.stat(file)).size;
+      assert.ok(after < 1024 * 1024, String(after));
+      const archives = path.join(root, `${account.accountId}.archive`);
+      const names = (await fs.readdir(archives)).sort();
+      assert.equal(names.length, 2);
+      for (const name of names) assert.equal((await fs.stat(path.join(archives, name))).mode & 0o777, 0o600);
+      t.diagnostic(`${(size / 1048576).toFixed(1)} MB -> ${(after / 1024).toFixed(0)} KB`);
+      // Every command reads the archived attempts as it read them whole.
+      const compactedView = await observe('compacted');
+      assert.deepEqual(compactedView, before);
+      assert.match(await client.run(['resume']), ended);
+      // One damaged archive: what needs that attempt stops, naming it and the file; all else goes on.
+      const damaged = path.join(archives, names.find((name) => name.startsWith(first.invocationId + '.'))!);
+      const bytes = await fs.readFile(damaged);
+      const changed = Buffer.from(bytes);
+      changed[changed.length - 20]! ^= 1;
+      await fs.writeFile(damaged, changed);
+      const refused = await client.run(
+        ['sync', '--path', path.join(f.scratch, 'copy-damaged'), '--attempt', attempts[0]!],
+        { code: EXIT.setup }
+      );
+      assert.match(refused, /The archived records of one attempt on this machine are missing or damaged/);
+      assert.ok(refused.includes(`Attempt: ${first.invocationId}.`), refused);
+      assert.ok(refused.replace(/\s+│?\s*/g, '').includes(damaged.replace(/\s+/g, '')), refused);
+      assert.match(refused, /Keep this file as it is; don't delete it\./);
+      assert.doesNotMatch(refused, /corrupt|can't be read: the file is damaged/);
+      const other = path.join(f.scratch, 'copy-other');
+      await client.run(['sync', '--path', other, '--attempt', attempts[1]!]);
+      assert.deepEqual(await tree(other), before.copies[1]);
+      assert.match(await client.run(['resume']), ended);
+      assert.match(await client.run(['publish']), /Nothing to publish/);
+      assert.match(await client.run(['run', `CH-${targetNo}`]), ended);
+      assert.notEqual((await client.invocations()).at(-1)!.invocationId, third.invocationId);
+      // Verify reads only what the journal keeps in place: with that archive still damaged, it opens the attempt up to
+      // its start question (its policy replaces the one with a publication lane, so it comes last).
+      const { activatePublication } = await import(
+        pathToFileURL(path.join(f.server.root, 'scripts/policies-publish.mts')).href
+      );
+      await activatePublication(
+        f.store,
+        {
+          revision: 'installed-compacted-verify',
+          formalize: true,
+          frontier: f.routes.map((route) => ({
+            model: {
+              ...route,
+              modelId: route.provider === 'openai' ? 'gpt-6.2-astra' : `synthetic-${route.provider}`,
+              effort: 'high',
+              capabilities: ['retrieval', 'isolated_context', 'structured_output', 'files'],
+            },
+            thinking: 'provider_default',
+            computation: f.server.defaultLaunchComputation(),
+          })),
+        },
+        f.account.participant.id,
+        1
+      );
+      const dispatches = async () => (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
+      const dispatched = await dispatches();
+      const verified = await client.run(['verify', first.workflow!.id], {
+        answers: [
+          ['Verify which attempt?', '\r'],
+          ['Choose the Lean formalizer', '\x1b[B\r'],
+          ['Start Lean verification?', '\x1b[B\r'],
+        ],
+      });
+      assert.match(verified, /Verification skipped/);
+      assert.equal(await dispatches(), dispatched);
+      assert.deepEqual(await fs.readFile(damaged), changed, 'the damaged archive is kept as it is');
+      await fs.writeFile(damaged, bytes);
+      const restored = path.join(f.scratch, 'copy-restored');
+      await client.run(['sync', '--path', restored, '--attempt', attempts[0]!]);
+      assert.deepEqual(await tree(restored), before.copies[0]);
+    },
+    { wallClock: true, formalize: true, publish: true }
+  );
+});
+
 const installedLean = process.env.COLDHARVEST_TEST_LEAN_ROOT;
 const pricedVerificationFixture: NonNullable<Parameters<typeof withLaunchCoupled>[2]> = {
   wallClock: true,

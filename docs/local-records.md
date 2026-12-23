@@ -31,6 +31,30 @@ removing the lock of a command that is still running can lose your records.
    same `--slot` as the command that stopped, if it had one).
 2. If the message still names the lock, don't remove it yourself: back up the folder and open an issue, as below.
 
+## "getting full" and "archived records"
+
+A busy account's records grow with every attempt. Once they pass 16 MB, ColdHarvest moves what finished attempts no
+longer need day to day (their settled requests and finished uploads) into one private archive file per attempt, in
+the `.archive` folder beside the records, and keeps a short record of each attempt in place. A command opens an
+archive only when it needs that attempt's details: `ch sync` of that attempt, `ch publish` of it (for its privacy
+check), and the refresh of its results folder after a check. Listing your runs, choosing an attempt and starting new
+work don't.
+
+- Let running ColdHarvest commands finish before you update. Once a newer version archives these records, a command
+  still running the older version can no longer save to them.
+- "getting full": a save that leaves the records past 48 MB says so once. What stays whole is each slot's newest
+  attempt and any attempt with work not yet delivered or uploads not finished, including a closed attempt whose last
+  uploads never finished. Finish what you can with `ch resume`; the next save archives what is settled. At 64 MB
+  nothing more is saved ("are full"), and your existing records are kept. If the records stay near the limit, open an
+  issue as below.
+- "The archived records of one attempt … are missing or damaged": one archive file is gone or no longer matches what
+  the records say it holds. Only what needs that attempt stops; other attempts, new runs and `ch resume` go on. A
+  check that needed it still finishes, and its results folder is brought up to date by `ch sync` once the file is
+  back. Don't delete or edit the file. Put it back from a backup if you have one (the folder `chmod 700`, its files
+  `chmod 600`); otherwise back up the folder and open an issue as below.
+- An older ColdHarvest can't read archived records. It says they were written by a newer version and changes
+  nothing: update, as above.
+
 ## Records that can't be used
 
 These messages say the records could not be read or saved: "can't be read: the file is damaged", "aren't a private

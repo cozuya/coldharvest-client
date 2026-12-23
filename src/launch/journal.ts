@@ -9,7 +9,7 @@ import { constants, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
@@ -39,6 +39,16 @@ import { resolveResultsPath } from '../paths.ts';
 import { packageVersion } from '../context.ts';
 
 const MAX_JOURNAL_BYTES = 64 * 1024 * 1024;
+/**
+ * When a save moves settled attempts' bookkeeping into archive files (`compactAt`), when commands start saying the
+ * account file is getting full (`noticeAt`), and the most it may hold (`max`).
+ */
+export const journalLimits = {
+  compactAt: 16 * 1024 * 1024,
+  noticeAt: 48 * 1024 * 1024,
+  max: MAX_JOURNAL_BYTES,
+} as const;
+type JournalLimits = { readonly compactAt: number; readonly noticeAt: number; readonly max: number };
 const absolutePath = z
   .string()
   .min(1)
@@ -242,95 +252,116 @@ const startRequestSchema = z.union([
 ]);
 /** Commands that make no results folder: an admin collection and an admin re-critique (R2) have no run of their own. */
 const folderless = (command: string) => command === 'seed' || command === 'recritique';
-export const launchInvocationSchema = z
-  .strictObject({
-    invocationId: idSchema,
-    startKey: idSchema,
-    workerId: idSchema,
-    createdAt: instantSchema,
-    command: z.enum(['go', 'seed', 'run', 'target', 'recritique']),
-    count: z.number().int().min(1).max(transportLimits.adminCycles).nullable(),
-    cwd: absolutePath.nullable(),
-    destination: absolutePath.nullable(),
-    // A target's first request holds the participant's exact private text; this journal is private local storage.
-    startRequest: startRequestSchema.nullable(),
-    startRejected: z.boolean(),
-    workflow: workflowSchema.nullable(),
-    workspace: workspaceSchema.nullable(),
-    // #106: the Linux results folder `sync --path <dir> --relocate` made the attempt's own. The created workspace stays
-    // recorded as where the folder was first written; this location takes its place from then on.
-    relocated: absolutePath.optional(),
-    // #156 (B4): the ranked candidate a GO is closed for, saved before the close is sent: a lost close reply still
-    // leaves `resume` the `run CH-k` that starts it.
-    switchTo: z.number().int().positive().optional(),
-    // #156 (B4): this GO asks before it starts its next candidate (`go --choose`), so a `resume` asks too.
-    asksNext: z.literal(true).optional(),
-    executions: z.array(launchExecutionSchema),
-    uploads: z.array(launchUploadSchema),
-    operations: z.array(pendingOperationSchema),
-    // An attempt this machine solved under the local-development profile, copied into this profile so it can be
-    // verified and published here (#156). It is never this profile's latest invocation, so nothing resumes it.
-    adoptedFrom: z.literal('local-development').optional(),
-  })
-  .superRefine((entry, ctx) => {
-    const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
-    if (entry.startRejected && (!entry.startRequest || entry.workflow)) fail('A rejected start grants no workflow.');
-    const start = entry.startRequest;
-    if (
-      start &&
-      (start.invocationId !== entry.invocationId ||
-        start.idempotencyKey !== entry.startKey ||
-        (entry.workflow === null && start.workerId !== entry.workerId) ||
-        (entry.command === 'seed' ? !('count' in start) || start.count !== entry.count : 'count' in start) ||
-        (entry.command === 'run') !== 'target' in start ||
-        (entry.command === 'target') !== 'text' in start ||
-        (entry.command === 'recritique') !== 'resultRevisionId' in start)
-    )
-      fail('The saved first request must bind this invocation exactly.');
-    // #156 N3R2-3: a re-critique's workflow is of the result revision it was started for.
-    const reviewed = entry.workflow?.results[0]?.id;
-    if (start && 'resultRevisionId' in start && reviewed !== undefined && reviewed !== start.resultRevisionId)
-      fail('A re-critique workflow must be of the result revision it was started for.');
-    if ((entry.command === 'seed') !== (entry.count !== null)) fail('Only seed has a cycle count.');
-    if ((entry.switchTo !== undefined || entry.asksNext !== undefined) && entry.command !== 'go')
-      fail('Only a GO chooses its next candidate.');
-    if (!folderless(entry.command) && entry.cwd === null && entry.destination === null)
-      fail('An unavailable invocation directory requires an explicit absolute destination.');
-    if (folderless(entry.command) && (entry.destination !== null || entry.workspace !== null))
-      fail('A collection or re-critique does not create a solve workspace.');
-    if (entry.relocated !== undefined && (folderless(entry.command) || !entry.workflow?.runId))
-      fail('Only an attempt with a run has a results folder to relocate.');
-    if (
-      entry.workflow &&
-      (entry.workflow.invocationId !== entry.invocationId || entry.workflow.command !== entry.command)
-    )
-      fail('The workflow must belong to this invocation.');
-    if (entry.workspace && !entry.workflow?.runId) fail('Workspace planning follows an admitted run.');
-    if (entry.adoptedFrom && entry.workflow?.phase !== 'finished') fail('Only a finished attempt is adopted.');
-    for (const operation of entry.operations) {
-      if (operation.state !== 'acknowledged') continue;
-      let restored: unknown;
-      try {
-        restored = restoreReceipt(operation.response, entry.workflow);
-      } catch {
-        restored = null;
-      }
-      if (!researchOperations[operation.operation].response.safeParse(restored).success)
-        fail('An acknowledged operation holds the accepted contract receipt.');
+/**
+ * A compacted (settled) attempt's operations and uploads live in its archive file, not the account file: their counts,
+ * and the archive's sha256 and length, which must match when it is read back.
+ */
+const archivedSchema = z.strictObject({
+  sha256: sha256Schema,
+  byteLength: z.number().int().positive().max(MAX_JOURNAL_BYTES),
+  operations: z.number().int().nonnegative(),
+  uploads: z.number().int().nonnegative(),
+});
+const invocationShape = {
+  invocationId: idSchema,
+  startKey: idSchema,
+  workerId: idSchema,
+  createdAt: instantSchema,
+  command: z.enum(['go', 'seed', 'run', 'target', 'recritique']),
+  count: z.number().int().min(1).max(transportLimits.adminCycles).nullable(),
+  cwd: absolutePath.nullable(),
+  destination: absolutePath.nullable(),
+  // A target's first request holds the participant's exact private text; this journal is private local storage.
+  startRequest: startRequestSchema.nullable(),
+  startRejected: z.boolean(),
+  workflow: workflowSchema.nullable(),
+  workspace: workspaceSchema.nullable(),
+  // #106: the Linux results folder `sync --path <dir> --relocate` made the attempt's own. The created workspace stays
+  // recorded as where the folder was first written; this location takes its place from then on.
+  relocated: absolutePath.optional(),
+  // #156 (B4): the ranked candidate a GO is closed for, saved before the close is sent: a lost close reply still
+  // leaves `resume` the `run CH-k` that starts it.
+  switchTo: z.number().int().positive().optional(),
+  // #156 (B4): this GO asks before it starts its next candidate (`go --choose`), so a `resume` asks too.
+  asksNext: z.literal(true).optional(),
+  executions: z.array(launchExecutionSchema),
+  uploads: z.array(launchUploadSchema),
+  operations: z.array(pendingOperationSchema),
+  // An attempt this machine solved under the local-development profile, copied into this profile so it can be
+  // verified and published here (#156). It is never this profile's latest invocation, so nothing resumes it.
+  adoptedFrom: z.literal('local-development').optional(),
+};
+const { operations: _operations, uploads: _uploads, ...settledShape } = invocationShape;
+const invocationCoreSchema = z.strictObject(settledShape);
+/** The rules of an attempt that do not read its operations or uploads, which a compacted attempt keeps archived. */
+function checkInvocation(
+  entry: z.infer<typeof invocationCoreSchema>,
+  ctx: { addIssue: (issue: { code: 'custom'; message: string }) => void }
+) {
+  const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+  if (entry.startRejected && (!entry.startRequest || entry.workflow)) fail('A rejected start grants no workflow.');
+  const start = entry.startRequest;
+  if (
+    start &&
+    (start.invocationId !== entry.invocationId ||
+      start.idempotencyKey !== entry.startKey ||
+      (entry.workflow === null && start.workerId !== entry.workerId) ||
+      (entry.command === 'seed' ? !('count' in start) || start.count !== entry.count : 'count' in start) ||
+      (entry.command === 'run') !== 'target' in start ||
+      (entry.command === 'target') !== 'text' in start ||
+      (entry.command === 'recritique') !== 'resultRevisionId' in start)
+  )
+    fail('The saved first request must bind this invocation exactly.');
+  // #156 N3R2-3: a re-critique's workflow is of the result revision it was started for.
+  const reviewed = entry.workflow?.results[0]?.id;
+  if (start && 'resultRevisionId' in start && reviewed !== undefined && reviewed !== start.resultRevisionId)
+    fail('A re-critique workflow must be of the result revision it was started for.');
+  if ((entry.command === 'seed') !== (entry.count !== null)) fail('Only seed has a cycle count.');
+  if ((entry.switchTo !== undefined || entry.asksNext !== undefined) && entry.command !== 'go')
+    fail('Only a GO chooses its next candidate.');
+  if (!folderless(entry.command) && entry.cwd === null && entry.destination === null)
+    fail('An unavailable invocation directory requires an explicit absolute destination.');
+  if (folderless(entry.command) && (entry.destination !== null || entry.workspace !== null))
+    fail('A collection or re-critique does not create a solve workspace.');
+  if (entry.relocated !== undefined && (folderless(entry.command) || !entry.workflow?.runId))
+    fail('Only an attempt with a run has a results folder to relocate.');
+  if (
+    entry.workflow &&
+    (entry.workflow.invocationId !== entry.invocationId || entry.workflow.command !== entry.command)
+  )
+    fail('The workflow must belong to this invocation.');
+  if (entry.workspace && !entry.workflow?.runId) fail('Workspace planning follows an admitted run.');
+  if (entry.adoptedFrom && entry.workflow?.phase !== 'finished') fail('Only a finished attempt is adopted.');
+  const executions = entry.executions.map((v) => v.clientExecutionId);
+  if (new Set(executions).size !== executions.length) fail('Journal identities must be unique.');
+}
+export const launchInvocationSchema = z.strictObject(invocationShape).superRefine((entry, ctx) => {
+  checkInvocation(entry, ctx);
+  const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+  for (const operation of entry.operations) {
+    if (operation.state !== 'acknowledged') continue;
+    let restored: unknown;
+    try {
+      restored = restoreReceipt(operation.response, entry.workflow);
+    } catch {
+      restored = null;
     }
-    for (const keys of [
-      entry.executions.map((v) => v.clientExecutionId),
-      entry.uploads.map((v) => v.id),
-      entry.operations.map((v) => v.key),
-    ])
-      if (new Set(keys).size !== keys.length) fail('Journal identities must be unique.');
-  });
+    if (!researchOperations[operation.operation].response.safeParse(restored).success)
+      fail('An acknowledged operation holds the accepted contract receipt.');
+  }
+  for (const keys of [entry.uploads.map((v) => v.id), entry.operations.map((v) => v.key)])
+    if (new Set(keys).size !== keys.length) fail('Journal identities must be unique.');
+});
+/** A settled attempt as the account file keeps it once compacted: everything but its operations and uploads. */
+export const archivedInvocationSchema = z
+  .strictObject({ ...settledShape, archived: archivedSchema })
+  .superRefine((entry, ctx) => checkInvocation(entry, ctx));
 const accountSchema = z
   .strictObject({
     version: z.literal(2),
     accountId: idSchema,
     latest: idSchema.nullable(),
-    invocations: z.array(launchInvocationSchema),
+    invocations: z.array(z.union([launchInvocationSchema, archivedInvocationSchema])),
   })
   .superRefine((account, ctx) => {
     const ids = account.invocations.map((entry) => entry.invocationId);
@@ -347,6 +378,26 @@ export function ownInvocations<T extends Pick<LaunchInvocation, 'adoptedFrom'>>(
   return account.invocations.filter((entry) => !entry.adoptedFrom);
 }
 export type LaunchInvocation = z.infer<typeof launchInvocationSchema>;
+export type ArchivedInvocation = z.infer<typeof archivedInvocationSchema>;
+/** An attempt as `load()` gives it: whole, or compacted, when `restore()` reads its operations and uploads back. */
+export type StoredInvocation = LaunchInvocation | ArchivedInvocation;
+export const isArchived = (entry: StoredInvocation): entry is ArchivedInvocation => 'archived' in entry;
+/** The slot an attempt was started in (undefined: the default slot). */
+const slotOf = ({ startRequest }: Pick<LaunchInvocation, 'startRequest'>) =>
+  startRequest && 'slot' in startRequest ? startRequest.slot : undefined;
+/**
+ * An attempt whose operations and uploads nothing will add to or replay: finished (or refused at its start), nothing
+ * pending, every dispatched execution delivered and every upload finalized.
+ */
+const settledAttempt = (entry: LaunchInvocation) =>
+  (entry.operations.length > 0 || entry.uploads.length > 0) &&
+  (entry.startRejected ||
+    entry.workflow?.phase === 'finished' ||
+    entry.workflow?.status === 'completed' ||
+    entry.workflow?.status === 'closed') &&
+  entry.operations.every((operation) => operation.state !== 'pending') &&
+  entry.executions.every((execution) => execution.dispatch === null || execution.delivered !== null) &&
+  entry.uploads.every((upload) => upload.finalized);
 export type LaunchExecution = z.infer<typeof launchExecutionSchema>;
 /** A refreshed solve needs a new private directory and upload identities.
  * Accepted inputs and actual dispatch receipts retain their original identity. */
@@ -387,14 +438,21 @@ const journalStops = {
   storage:
     "This account's ColdHarvest records on this machine could not be read or saved: a storage error, such as a full disk, a permission problem or an interrupted save. Existing records were preserved.",
   newer: "This machine's ColdHarvest records were written by a newer version of ColdHarvest. Nothing was changed.",
+  full: "This account's ColdHarvest records on this machine are full, so nothing more was saved. Existing records were preserved.",
+  archive:
+    'The archived records of one attempt on this machine are missing or damaged, so that attempt was not used. Other attempts are not affected, and nothing was changed.',
 } as const;
 export class LaunchJournalError extends Error {
   readonly reason: keyof typeof journalStops;
   /** The journal that failed, when it is not the active account's own (a claimed guest's retained journal). */
   accountId?: string;
-  constructor(reason: LaunchJournalError['reason']) {
-    super(journalStops[reason]);
+  /** `archive`: the attempt whose archive was refused, and that file. */
+  readonly archive?: { readonly invocationId: string; readonly file: string };
+  constructor(reason: LaunchJournalError['reason'], archive?: { invocationId: string; file: string }) {
+    // The file is shown on its own line where a command ends (`archive.file`).
+    super(archive ? `${journalStops[reason]} Attempt: ${archive.invocationId}.` : journalStops[reason]);
     this.reason = reason;
+    if (archive) this.archive = archive;
   }
 }
 /**
@@ -486,6 +544,12 @@ const waitListeners = new Set<() => void>();
 export function onJournalWait(listener: () => void): () => void {
   waitListeners.add(listener);
   return () => void waitListeners.delete(listener);
+}
+const sizeListeners = new Set<(bytes: number) => void>();
+/** Hear each save that leaves an account file past `journalLimits.noticeAt`; the returned function stops listening. */
+export function onJournalSize(listener: (bytes: number) => void): () => void {
+  sizeListeners.add(listener);
+  return () => void sizeListeners.delete(listener);
 }
 /** A short, jittered pause between tries for the lock, so waiting commands never retry in step. */
 const lockPause = (remaining: number) => delay(Math.max(1, Math.min(remaining, 10 + Math.random() * 40)));
@@ -669,6 +733,22 @@ function privateFile(stat: Stats): boolean {
     (process.platform === 'win32' || ((stat.mode & 0o077) === 0 && stat.uid === process.getuid?.()))
   );
 }
+async function syncPath(directory: string) {
+  if (process.platform === 'win32') return;
+  const handle = await fs.open(directory, constants.O_RDONLY);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+/** An attempt's archive: its record exactly as the account file held it, and that file's digest. */
+function archiveBytes(entry: LaunchInvocation) {
+  const bytes = Buffer.from(JSON.stringify(entry));
+  return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+/** How many compacted attempts one process keeps read back (each is checked against its file on every use). */
+const ARCHIVE_CACHE_ENTRIES = 8;
 async function privateDirectory(directory: string): Promise<void> {
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   // Ancestors may be legitimate aliases (for example /var on macOS). The journal directory itself must be
@@ -723,40 +803,31 @@ let ownIdentity: Promise<string | null> | undefined;
 const writerIdentity = (pid: number) =>
   pid === process.pid ? (ownIdentity ??= processIdentity(pid)) : processIdentity(pid);
 
-function validateRecoveredAccount(current: LaunchAccountJournal, value: unknown, stamp: JournalWriter | null) {
-  const parsed = accountSchema.safeParse(value);
-  if (!parsed.success && writtenByNewer(value, stamp)) throw new LaunchJournalError('newer');
-  if (!parsed.success || parsed.data.accountId !== current.accountId) throw new LaunchJournalError('corrupt');
-  const next = parsed.data;
-  const added = next.invocations.length === current.invocations.length + 1;
-  if (added) {
-    // An adopted attempt is appended without becoming the latest.
-    const appended = next.invocations.at(-1)!;
-    if (next.latest !== (appended.adoptedFrom ? current.latest : appended.invocationId))
-      throw new LaunchJournalError('conflict');
-  } else if (next.invocations.length !== current.invocations.length || next.latest !== current.latest) {
-    throw new LaunchJournalError('conflict');
-  }
-  // Each journal transaction appends one invocation or advances at most one existing record.
-  // In particular a staged snapshot must never roll back a dispatch or forget retained work.
-  let changed = false;
-  for (const [index, previous] of current.invocations.entries()) {
-    const entry = next.invocations[index]!;
-    if (same(previous, entry)) continue;
-    if (added || changed || !checkTransition(previous, entry)) throw new LaunchJournalError('conflict');
-    changed = true;
-  }
-}
-
 export class LaunchJournal {
   readonly root: string;
   private readonly io: LaunchJournalIO;
   private readonly pending = new Map<string, Promise<void>>();
   private readonly wait: JournalWait;
-  constructor(root: string, io: Partial<LaunchJournalIO> = {}, wait: JournalWait = journalWait) {
+  private readonly limits: JournalLimits;
+  /**
+   * The last few compacted attempts read back in this process, by account and archive file, with the file's identity
+   * when it was checked: a later read uses one only while that file is still the same private file of its recorded
+   * length. Recovery never uses it.
+   */
+  private readonly archives = new Map<
+    string,
+    { readonly whole: LaunchInvocation; readonly ino: number; readonly mtimeMs: number; readonly ctimeMs: number }
+  >();
+  constructor(
+    root: string,
+    io: Partial<LaunchJournalIO> = {},
+    wait: JournalWait = journalWait,
+    limits: JournalLimits = journalLimits
+  ) {
     this.root = root;
     this.io = { rename: fs.rename, open: fs.open, unlink: fs.unlink, ...io };
     this.wait = wait;
+    this.limits = limits;
   }
   private file(accountId: string): string {
     if (!idSchema.safeParse(accountId).success) throw new LaunchJournalError('unsafe');
@@ -783,9 +854,9 @@ export class LaunchJournal {
       try {
         const info = await handle.stat();
         if (!privateFile(info)) throw new LaunchJournalError('unsafe');
-        if (info.size > MAX_JOURNAL_BYTES) throw new LaunchJournalError('corrupt');
+        if (info.size > this.limits.max) throw new LaunchJournalError('full');
         const bytes = await handle.readFile();
-        if (bytes.length > MAX_JOURNAL_BYTES) throw new LaunchJournalError('corrupt');
+        if (bytes.length > this.limits.max) throw new LaunchJournalError('full');
         const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
         const parsed = accountSchema.safeParse(value);
         if (!parsed.success && writtenByNewer(value, await this.writer(accountId)))
@@ -803,7 +874,233 @@ export class LaunchJournal {
   }
   async latest(accountId: string): Promise<LaunchInvocation | null> {
     const account = await this.load(accountId);
-    return account.invocations.find((entry) => entry.invocationId === account.latest) ?? null;
+    const latest = account.invocations.find((entry) => entry.invocationId === account.latest);
+    return latest ? this.restore(accountId, latest) : null;
+  }
+  /** One attempt, whole: a compacted one is read back from its archive. Null when the account has no such attempt. */
+  async entry(accountId: string, invocationId: string): Promise<LaunchInvocation | null> {
+    const found = (await this.load(accountId)).invocations.find((entry) => entry.invocationId === invocationId);
+    return found ? this.restore(accountId, found) : null;
+  }
+  private archiveDirectory(accountId: string) {
+    return path.join(this.root, `${accountId}.archive`);
+  }
+  /**
+   * The whole attempt. A compacted one is read back from its archive, which must be a private file of exactly the
+   * recorded length and sha256, a valid attempt with this identity, and agree with every field the account file kept.
+   * Anything else refuses that attempt alone (`archive`, naming it and the file); no partial attempt is ever returned.
+   */
+  async restore(
+    accountId: string,
+    entry: StoredInvocation,
+    options: { readonly fresh?: boolean } = {}
+  ): Promise<LaunchInvocation> {
+    if (!isArchived(entry)) return entry;
+    const file = path.join(
+      this.archiveDirectory(this.file(accountId) && accountId),
+      `${entry.invocationId}.${entry.archived.sha256}.json`
+    );
+    const refused = () => new LaunchJournalError('archive', { invocationId: entry.invocationId, file });
+    const key = `${accountId}/${path.basename(file)}`;
+    const cached = options.fresh ? undefined : this.archives.get(key);
+    let whole: LaunchInvocation | undefined;
+    let identity: Stats | undefined;
+    if (cached) {
+      const info = await fs.lstat(file).catch(() => null);
+      if (
+        info &&
+        privateFile(info) &&
+        info.size === entry.archived.byteLength &&
+        info.ino === cached.ino &&
+        info.mtimeMs === cached.mtimeMs &&
+        info.ctimeMs === cached.ctimeMs
+      ) {
+        whole = cached.whole;
+        identity = info;
+      }
+    }
+    if (!whole) {
+      let bytes: Buffer;
+      try {
+        const handle = await fs.open(
+          file,
+          constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+        );
+        try {
+          const info = await handle.stat();
+          if (!privateFile(info) || info.size !== entry.archived.byteLength) throw refused();
+          identity = info;
+          bytes = await handle.readFile();
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        if (error instanceof LaunchJournalError) throw error;
+        throw refused();
+      }
+      if (createHash('sha256').update(bytes).digest('hex') !== entry.archived.sha256) throw refused();
+      let value: unknown;
+      try {
+        value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      } catch {
+        throw refused();
+      }
+      const parsed = launchInvocationSchema.safeParse(value);
+      if (!parsed.success) throw refused();
+      whole = parsed.data;
+    }
+    const { archived, ...kept } = entry;
+    const { operations, uploads, ...rest } = whole;
+    let agrees: boolean;
+    try {
+      agrees =
+        whole.invocationId === entry.invocationId &&
+        operations.length === archived.operations &&
+        uploads.length === archived.uploads &&
+        same(kept, rest);
+    } catch {
+      agrees = false; // A value the comparison cannot encode never matches.
+    }
+    if (!agrees) throw refused();
+    if (!options.fresh && identity) {
+      this.archives.delete(key);
+      this.archives.set(key, { whole, ino: identity.ino, mtimeMs: identity.mtimeMs, ctimeMs: identity.ctimeMs });
+      for (const oldest of this.archives.keys()) {
+        if (this.archives.size <= ARCHIVE_CACHE_ENTRIES) break;
+        this.archives.delete(oldest);
+      }
+    }
+    return structuredClone(whole);
+  }
+  /**
+   * Writes an attempt's archive: its exact bytes, flushed and renamed into place. Callers sync the archive folder and
+   * the folder that holds it before an account naming it is installed. Returns the stub that names it.
+   */
+  private async writeArchive(accountId: string, entry: LaunchInvocation): Promise<ArchivedInvocation> {
+    const directory = this.archiveDirectory(accountId);
+    await privateDirectory(directory);
+    const { bytes, sha256 } = archiveBytes(entry);
+    const file = path.join(directory, `${entry.invocationId}.${sha256}.json`);
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+      const handle = await fs.open(temporary, 'wx', 0o600);
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      // An identical archive written before (an attempt compacted again unchanged) is replaced by the same bytes.
+      await fs.rename(temporary, file);
+    } catch (error) {
+      await fs.rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
+    const { operations, uploads, ...kept } = entry;
+    return {
+      ...kept,
+      archived: { sha256, byteLength: bytes.length, operations: operations.length, uploads: uploads.length },
+    };
+  }
+  /** The attempts a save may compact: settled, and not the latest, a slot's newest, nor `keep`. */
+  private static compactable(account: LaunchAccountJournal, keep: string | undefined) {
+    const newest = new Map<number | undefined, string>();
+    for (const entry of ownInvocations(account)) newest.set(slotOf(entry), entry.invocationId);
+    const current = new Set([account.latest, keep, ...newest.values()]);
+    return (entry: StoredInvocation): entry is LaunchInvocation =>
+      !isArchived(entry) && !current.has(entry.invocationId) && settledAttempt(entry);
+  }
+  /**
+   * After 0.1.29: moves settled attempts' operations and uploads into one archive file each. Each archive is written
+   * and flushed (and its directory synced) before the account file stops holding them, so a crash between leaves the
+   * whole account and at worst an unused archive. The latest attempt, each slot's newest and `keep` stay whole.
+   */
+  private async compact(
+    accountId: string,
+    account: LaunchAccountJournal,
+    keep: string | undefined
+  ): Promise<LaunchAccountJournal> {
+    const settled = account.invocations.filter(LaunchJournal.compactable(account, keep));
+    if (!settled.length) return account;
+    const stubs = new Map<string, ArchivedInvocation>();
+    for (const entry of settled) stubs.set(entry.invocationId, await this.writeArchive(accountId, entry));
+    // The archives, and the archive folder's own entry, are on disk before the account stops holding their data.
+    await syncPath(this.archiveDirectory(accountId));
+    await syncPath(this.root);
+    return { ...account, invocations: account.invocations.map((entry) => stubs.get(entry.invocationId) ?? entry) };
+  }
+  /**
+   * A dead writer's staged account may append one attempt or advance one (a compacted one is read back first, as its
+   * save did), and may compact any number of others, each only into an archive that holds exactly what it had.
+   */
+  private async validateRecovered(
+    accountId: string,
+    current: LaunchAccountJournal,
+    value: unknown,
+    stamp: JournalWriter | null
+  ) {
+    const parsed = accountSchema.safeParse(value);
+    if (!parsed.success && writtenByNewer(value, stamp)) throw new LaunchJournalError('newer');
+    if (!parsed.success || parsed.data.accountId !== current.accountId) throw new LaunchJournalError('corrupt');
+    const next = parsed.data;
+    const added = next.invocations.length === current.invocations.length + 1;
+    if (added) {
+      // An adopted attempt is appended without becoming the latest.
+      const appended = next.invocations.at(-1)!;
+      if (isArchived(appended) || next.latest !== (appended.adoptedFrom ? current.latest : appended.invocationId))
+        throw new LaunchJournalError('conflict');
+    } else if (next.invocations.length !== current.invocations.length || next.latest !== current.latest) {
+      throw new LaunchJournalError('conflict');
+    }
+    // Each journal transaction appends one invocation or advances at most one existing record.
+    // In particular a staged snapshot must never roll back a dispatch or forget retained work.
+    const whole = (entry: StoredInvocation) => this.restore(accountId, entry, { fresh: true }).catch(() => null);
+    // What the save may have compacted: what a save of `next` could compact (its changed attempt, if any, stays whole).
+    const compactable = LaunchJournal.compactable(next, undefined);
+    // A missing or damaged archive is written again from a record that hashes to exactly the digest its stub names.
+    const rewrite = async (stub: ArchivedInvocation, record: LaunchInvocation) => {
+      const { bytes, sha256 } = archiveBytes(record);
+      if (sha256 !== stub.archived.sha256 || bytes.length !== stub.archived.byteLength) return null;
+      await this.writeArchive(accountId, record);
+      return whole(stub);
+    };
+    let changed = false;
+    let compacted = false;
+    for (const [index, previous] of current.invocations.entries()) {
+      const entry = next.invocations[index]!;
+      if (same(previous, entry)) continue;
+      if (!isArchived(previous) && isArchived(entry)) {
+        if (!compactable(previous)) throw new LaunchJournalError('conflict');
+        // The archive may be gone or damaged; this account still holds the attempt whole.
+        const archived = (await whole(entry)) ?? (await rewrite(entry, previous));
+        if (!archived || !same(archived, previous)) throw new LaunchJournalError('conflict');
+        compacted = true;
+        continue;
+      }
+      let before = await whole(previous);
+      if (!before && isArchived(previous) && !isArchived(entry)) {
+        // A change to a compacted attempt whose archive is now gone or damaged: the record it changed is its stub with
+        // the operations and uploads the change kept (a change of location or folder touches neither).
+        const { archived: _archived, ...kept } = previous;
+        const record = launchInvocationSchema.safeParse({
+          ...kept,
+          operations: entry.operations,
+          uploads: entry.uploads,
+        });
+        if (record.success) before = await rewrite(previous, record.data);
+        compacted = true;
+      }
+      if (added || changed || !before || isArchived(entry) || !checkTransition(before, entry))
+        throw new LaunchJournalError('conflict');
+      changed = true;
+    }
+    // Every archive this save introduced is on disk, with its folder's entry, before it is installed: also when a
+    // recovery that rewrote one was itself interrupted before syncing (its archive then reads back, and is synced here).
+    // Stubs the account already held were synced when they were installed.
+    if (compacted) {
+      await syncPath(this.archiveDirectory(accountId));
+      await syncPath(this.root);
+    }
   }
   /** A missing or malformed owner record never supplies authority to break a live lock. */
   private async deadWriter(lock: string) {
@@ -905,8 +1202,9 @@ export class LaunchJournal {
               if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
             }
             if (complete) {
-              validateRecoveredAccount(current, value, await this.writer(accountId));
+              await this.validateRecovered(accountId, current, value, await this.writer(accountId));
               await handle.sync();
+              await this.stampWriter(accountId);
             }
           } finally {
             await handle.close();
@@ -947,39 +1245,54 @@ export class LaunchJournal {
       return null;
     }
   }
-  /** Stamp this client as the account journal's writer, under the journal lock, before it stages a write. */
-  private async stampWriter(accountId: string) {
+  /**
+   * Stamp this client as the account journal's writer, under the journal lock, before it stages a write. Whether the
+   * stamp is in place: only then may the write compact, so an older client refuses a compacted journal as newer.
+   */
+  private async stampWriter(accountId: string): Promise<boolean> {
     const own = journalWriter();
     const current = await this.writer(accountId);
-    if (current?.client === own.client && current.contractRevision === own.contractRevision) return;
+    if (current?.client === own.client && current.contractRevision === own.contractRevision) return true;
     const target = this.writerFile(accountId);
     const temporary = `${target}.${randomUUID()}.part`;
     try {
-      await fs.writeFile(temporary, JSON.stringify(own), { flag: 'wx', mode: 0o600 });
+      const handle = await fs.open(temporary, 'wx', 0o600);
+      try {
+        await handle.writeFile(JSON.stringify(own));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await fs.rename(temporary, target);
+      await syncPath(this.root);
+      return true;
     } catch {
       // Best effort: the stamp only words a later refusal, and each entry also names the client that started it.
       await fs.unlink(temporary).catch(() => {});
+      return false;
     }
   }
 
   private async syncDirectory() {
-    if (process.platform === 'win32') return;
-    const directory = await fs.open(this.root, constants.O_RDONLY);
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
-    }
+    await syncPath(this.root);
   }
 
-  private async transaction(accountId: string, change: (account: LaunchAccountJournal) => void): Promise<void> {
+  /**
+   * `restore`: an attempt read back whole before `change` sees it, if compacted (it stays whole when saved). `keep`: an
+   * attempt this save leaves whole without reading it back (one it appends).
+   */
+  private async transaction(
+    accountId: string,
+    change: (account: LaunchAccountJournal) => void,
+    restore?: string,
+    keep: string | undefined = restore
+  ): Promise<void> {
     // Independent provider callbacks share one journal instance. Its writes are queued; other instances
     // wait for the exclusive lock (`journalWait`) before any transaction starts.
     // The wait is counted from here, so saves queued behind one another share it rather than each waiting anew.
     const until = performance.now() + this.wait.ms;
     const prior = this.pending.get(accountId) ?? Promise.resolve();
-    const work = protectJournalWrite(() => prior.then(() => this.commit(accountId, change, until)));
+    const work = protectJournalWrite(() => prior.then(() => this.commit(accountId, change, until, restore, keep)));
     const settled = work.catch(() => {});
     this.pending.set(accountId, settled);
     try {
@@ -996,7 +1309,9 @@ export class LaunchJournal {
   private async commit(
     accountId: string,
     change: (account: LaunchAccountJournal) => void,
-    until: number
+    until: number,
+    restore: string | undefined,
+    keep: string | undefined
   ): Promise<void> {
     const file = this.file(accountId);
     await privateDirectory(this.root);
@@ -1050,12 +1365,24 @@ export class LaunchJournal {
       if (pending.some((name) => name.startsWith(`${accountId}.json.`) && name.endsWith('.tmp')))
         throw new LaunchJournalError('storage'); // A failed commit is retained for explicit reconciliation.
       const account = await this.readAccount(file, accountId);
+      const index = account.invocations.findIndex((entry) => entry.invocationId === restore);
+      if (index >= 0) account.invocations[index] = await this.restore(accountId, account.invocations[index]!);
       change(account);
-      await this.stampWriter(accountId);
+      const stamped = await this.stampWriter(accountId);
       const validated = accountSchema.safeParse(account);
       if (!validated.success) throw new LaunchJournalError('conflict');
-      const bytes = Buffer.from(JSON.stringify(validated.data));
-      if (bytes.length > MAX_JOURNAL_BYTES) throw new LaunchJournalError('storage');
+      let saved = validated.data;
+      let bytes = Buffer.from(JSON.stringify(saved));
+      if (stamped && bytes.length > this.limits.compactAt) {
+        // Best effort: an archive folder or file that cannot be written leaves this save whole (within the limit);
+        // a later save compacts. Archives it did write stay unused.
+        try {
+          saved = await this.compact(accountId, saved, keep);
+          bytes = Buffer.from(JSON.stringify(saved));
+        } catch {}
+      }
+      if (bytes.length > this.limits.max) throw new LaunchJournalError('full');
+      if (bytes.length >= this.limits.noticeAt) for (const listener of sizeListeners) listener(bytes.length);
       const staged = await fs.open(temporary, 'wx', 0o600);
       try {
         await staged.writeFile(bytes);
@@ -1108,34 +1435,48 @@ export class LaunchJournal {
     const parsed = launchInvocationSchema.safeParse(entry);
     if (!parsed.success || !parsed.data.adoptedFrom) throw new LaunchJournalError('conflict');
     let added = false;
-    await this.transaction(accountId, (account) => {
-      if (account.invocations.some((item) => item.invocationId === entry.invocationId)) return;
-      account.invocations.push(parsed.data);
-      added = true;
-    });
+    // The appended attempt is the one being changed: it stays whole in this save (recovery refuses a compacted append).
+    await this.transaction(
+      accountId,
+      (account) => {
+        if (account.invocations.some((item) => item.invocationId === entry.invocationId)) return;
+        account.invocations.push(parsed.data);
+        added = true;
+      },
+      undefined,
+      entry.invocationId
+    );
     return added;
   }
   async create(accountId: string, entry: LaunchInvocation): Promise<void> {
     const parsed = launchInvocationSchema.safeParse(entry);
     if (!parsed.success || parsed.data.adoptedFrom) throw new LaunchJournalError('conflict');
-    await this.transaction(accountId, (account) => {
-      const prior = account.invocations.find((item) => item.invocationId === entry.invocationId);
-      if (prior) {
-        if (!same(prior, parsed.data)) throw new LaunchJournalError('conflict');
-        return; // An idempotent old start never steals `latest` from a newer invocation.
-      }
-      account.invocations.push(parsed.data);
-      account.latest = entry.invocationId;
-    });
+    await this.transaction(
+      accountId,
+      (account) => {
+        const prior = account.invocations.find((item) => item.invocationId === entry.invocationId);
+        if (prior) {
+          if (!same(prior, parsed.data)) throw new LaunchJournalError('conflict');
+          return; // An idempotent old start never steals `latest` from a newer invocation.
+        }
+        account.invocations.push(parsed.data);
+        account.latest = entry.invocationId;
+      },
+      entry.invocationId
+    );
   }
   async update(accountId: string, invocationId: string, change: (entry: LaunchInvocation) => void): Promise<void> {
-    await this.transaction(accountId, (account) => {
-      const entry = account.invocations.find((item) => item.invocationId === invocationId);
-      if (!entry) throw new LaunchJournalError('conflict');
-      const before = structuredClone(entry);
-      change(entry);
-      if (!checkTransition(before, entry)) throw new LaunchJournalError('conflict');
-    });
+    await this.transaction(
+      accountId,
+      (account) => {
+        const entry = account.invocations.find((item) => item.invocationId === invocationId);
+        if (!entry || isArchived(entry)) throw new LaunchJournalError('conflict');
+        const before = structuredClone(entry);
+        change(entry);
+        if (!checkTransition(before, entry)) throw new LaunchJournalError('conflict');
+      },
+      invocationId
+    );
   }
 }
 
@@ -1143,7 +1484,7 @@ export class LaunchJournal {
  * Only entries with a server workflow are associated as historical research; never replay
  * an unacknowledged request from a retired guest.
  */
-export type LocalLaunchInvocation = LaunchInvocation & { localAccountId: string };
+export type LocalLaunchInvocation = StoredInvocation & { localAccountId: string };
 export async function localLaunchHistory(
   journal: LaunchJournal,
   accountId: string,

@@ -198,8 +198,11 @@ import {
   localLaunchHistory,
   type LocalLaunchInvocation,
   newLaunchInvocation,
+  isArchived,
   onJournalRecovery,
+  onJournalSize,
   onJournalWait,
+  type StoredInvocation,
   ownInvocations,
   type JournalRecovery,
   type LaunchInvocation,
@@ -476,6 +479,12 @@ export const journalRecoveryLine = (recovery: JournalRecovery) =>
     : 'An earlier ColdHarvest command was interrupted while saving its records; its unfinished save was set aside and the last complete records are used.';
 /** 0.1.29: the one line a command prints the first time a save waits for another command's (parallel slots). */
 export const journalWaitLine = 'Waiting for another ColdHarvest command to finish saving this account’s records…';
+/**
+ * The one line a command prints when a save leaves this account's records file past 48 MB (after compaction): saves
+ * stop at 64 MB.
+ */
+export const journalSizeLine = (bytes: number) =>
+  `This account's ColdHarvest records on this machine are getting full (${Math.floor(bytes / (1024 * 1024))} MB of 64 MB; saving stops at 64 MB). What to do: ${LOCAL_RECORDS_HELP}`;
 /** How to update this ColdHarvest, for a client too old for the service (PROTOCOL_UNSUPPORTED). */
 export const updateAdvice = (profile: Pick<BuildProfile, 'kind'>, standalone = false) =>
   profile.kind !== 'release'
@@ -603,10 +612,10 @@ export { LAUNCH_CONTRIBUTION_NOTICE };
 type StartOperation = 'startGo' | 'startRun' | 'startTarget' | 'startCollection' | 'startRecritique';
 /** Admin commands that make no results folder and never solve: `seed` and `recritique` (R2) have no run of their own. */
 const runless = (command: string) => command === 'seed' || command === 'recritique';
-const invocationSlot = ({ startRequest }: LaunchInvocation) =>
+const invocationSlot = ({ startRequest }: Pick<LaunchInvocation, 'startRequest'>) =>
   startRequest && 'slot' in startRequest ? startRequest.slot : undefined;
 // An explicit, known folder still selects its own attempt. A plain sync or a new path follows the default slot.
-const defaultSyncAttempt = (value: LaunchInvocation) =>
+const defaultSyncAttempt = (value: StoredInvocation) =>
   !!value.workflow && !runless(value.command) && invocationSlot(value) === undefined;
 /**
  * go-v2.64 (run 50): every profile a plan can dispatch: its role profiles and, where it pins one, the known-result
@@ -690,13 +699,13 @@ const workRoot = (context: Pick<CliContext, 'env' | 'profile'>, account: string,
   path.join(path.dirname(launchJournalRoot(context.env, context.profile)), 'launch-work', account, invocation);
 
 /** The attempt's results folder as recorded: its relocation (#106), its created workspace, or the path `go` was given. */
-const savedFolder = (invocation: LaunchInvocation) =>
+const savedFolder = (invocation: StoredInvocation) =>
   invocation.relocated ?? invocation.workspace?.path ?? invocation.destination;
-function recordedResultsPath(invocation: LaunchInvocation) {
+function recordedResultsPath(invocation: StoredInvocation) {
   return savedFolder(invocation) ?? invocation.cwd;
 }
 /** #114: whether the recorded path is the results folder itself, not the directory its command ran in. */
-const recordedFolder = (invocation: LaunchInvocation) => !!savedFolder(invocation);
+const recordedFolder = (invocation: StoredInvocation) => !!savedFolder(invocation);
 
 const reservesFolder = (workflow: LaunchWorkflow) =>
   !!workflow.runId || (workflow.status !== 'closed' && workflow.status !== 'completed');
@@ -758,7 +767,7 @@ async function resultsFolderOwner(
   return undefined;
 }
 
-function localResultPaths(invocations: readonly LaunchInvocation[]): Map<string, string> {
+function localResultPaths(invocations: readonly StoredInvocation[]): Map<string, string> {
   const paths = new Map<string, string>();
   for (const invocation of invocations) {
     if (invocation.workflow && invocation.relocated) paths.set(invocation.workflow.id, invocation.relocated);
@@ -910,6 +919,7 @@ export async function launchCommand(
         ...(next.outdatedTold && { outdatedTold: true }),
         ...(next.maintenanceTold && { maintenanceTold: true }),
         ...(next.journalWaitTold && { journalWaitTold: true }),
+        ...(next.journalSizeTold && { journalSizeTold: true }),
       }
     );
   };
@@ -952,6 +962,7 @@ export async function launchCommand(
       ...(next.outdatedTold && { outdatedTold: true }),
       ...(next.maintenanceTold && { maintenanceTold: true }),
       ...(next.journalWaitTold && { journalWaitTold: true }),
+      ...(next.journalSizeTold && { journalSizeTold: true }),
       ...(next.ordinaryOnly && { ordinaryOnly: next.ordinaryOnly }),
     };
     code = await launchOnce(command, context, options, next);
@@ -1051,6 +1062,8 @@ interface Handoff {
   maintenanceTold?: true;
   /** 0.1.29: a save waited for another command's: said once per terminal command, across a handoff too. */
   journalWaitTold?: true;
+  /** The records file passed 48 MB: said once per terminal command, across a handoff too. */
+  journalSizeTold?: true;
   /** go-v2.54: an attempt this command drives is under way, so a window ahead is said to it. */
   working?: true;
   accountId?: string;
@@ -2521,7 +2534,7 @@ async function launchAttempt(
     const history = () => localLaunchHistory(journal, account!.accountId, account!.claimedGuests);
     // #114: before an attempt's folder is recorded, its default results folder is `resultsFolderName` in the directory
     // its command ran in, as `resultsFolder` derives it. Checked like a results folder once its run is known.
-    const derivedFolderAllowed = async (invocation: LaunchInvocation, workflow: LaunchWorkflow | null | undefined) => {
+    const derivedFolderAllowed = async (invocation: StoredInvocation, workflow: LaunchWorkflow | null | undefined) => {
       if (recordedFolder(invocation) || !invocation.cwd || !workflow?.runId || !workflow.targetCard) return true;
       const card = await readArtifactJson(service, receipt, workflow.targetCard, targetCardSchema, signal);
       return resultsPathAllowed(path.join(invocation.cwd, resultsFolderName(card.targetNo, workflow.runId)));
@@ -2541,7 +2554,7 @@ async function launchAttempt(
     }
     let wslResume:
       | {
-          invocations: LaunchInvocation[];
+          invocations: StoredInvocation[];
           latest: LaunchWorkflow | null;
           retainedOnly: boolean;
           folderBlocked: boolean;
@@ -2553,7 +2566,8 @@ async function launchAttempt(
       // #156: an attempt adopted from the local-development profile is never resumed here.
       const invocations = ownInvocations(await journal.load(account.accountId));
       const { workflow: latest } = await latestForSlot(signal);
-      const local = latest && invocations.find((value) => value.invocationId === latest.invocationId);
+      const found = latest && invocations.find((value) => value.invocationId === latest.invocationId);
+      const local = found ? await journal.restore(account.accountId, found) : found;
       const folderBlocked =
         wsl &&
         !!local &&
@@ -2774,7 +2788,8 @@ async function launchAttempt(
       );
       if (
         local?.executions.some((execution) => !execution.delivered && holdsReceipt(execution)) ||
-        local?.uploads.some((upload) => !upload.finalized)
+        // A compacted attempt finalized every upload before it was archived.
+        (local && !isArchived(local) && local.uploads.some((upload) => !upload.finalized))
       ) {
         await ui.line(
           'This machine has undelivered work. Closing gives up adopting it permanently. Run ' +
@@ -3647,10 +3662,12 @@ async function launchAttempt(
       // A lost final reply can leave a locally active workflow. Reconciliation
       // of already finished research must never dispatch a provider.
       skipRefresh = !latest || ['closed', 'completed'].includes(latest.status) || !!wslResume?.retainedOnly;
-      entry = latest ? (invocations.find((value) => value.invocationId === latest.invocationId) ?? null) : null;
+      const found = latest && invocations.find((value) => value.invocationId === latest.invocationId);
+      entry = found ? await journal.restore(account.accountId, found) : null;
       // Only the newest local invocation in this slot can still be owed a start reply.
       const newest = invocations.findLast((invocation) => invocationSlot(invocation) === slot);
-      const unsent = newest && !newest.startRejected && !newest.workflow ? newest : null;
+      const unsent =
+        newest && !newest.startRejected && !newest.workflow ? await journal.restore(account.accountId, newest) : null;
       const unacknowledged = (command: string) =>
         `The last ${name} ${command}${slotOption} from this machine was never acknowledged, and another attempt is the latest in ${slotLabel}. This command sent nothing for it; whether it ran cannot be told from this machine.`;
       if (
@@ -3715,9 +3732,9 @@ async function launchAttempt(
         await journal.update(account.accountId, entry.invocationId, (value) => {
           value.workflow ??= latest;
         });
-        entry = (await journal.load(account.accountId)).invocations.find(
-          (value) => value.invocationId === entry!.invocationId
-        )!;
+        const adopted = await journal.entry(account.accountId, entry.invocationId);
+        if (!adopted) throw new LaunchJournalError('conflict');
+        entry = adopted;
       }
       // U1c: an attempt paused at a subscription usage limit waits for the reset its provider stated (`--now` tries
       // sooner). The driver decides it after delivering what this machine owes, before any lease or dispatch.
@@ -6780,6 +6797,9 @@ async function launchAttempt(
       return written.path;
     } catch (error) {
       if (at.signal.aborted) throw error;
+      // 0.1.30: an archived attempt whose archive fails its checks is refused naming that attempt and its file, by the
+      // command (`sync`) or the caller that asked for the folder.
+      if (error instanceof LaunchJournalError && error.archive) throw error;
       const reason =
         error instanceof ResultsFolderError
           ? error.message
@@ -7376,6 +7396,11 @@ async function launchAttempt(
     notices.journalWaitTold = true;
     void say(journalWaitLine);
   });
+  const stopSizeLines = onJournalSize((bytes) => {
+    if (notices.journalSizeTold) return;
+    notices.journalSizeTold = true;
+    void say(journalSizeLine(bytes));
+  });
   try {
     return options.signal ? await work(options.signal) : await withInterrupt(work);
   } catch (error) {
@@ -7542,7 +7567,11 @@ async function launchAttempt(
             : error.message
       );
       const journalAccount = error instanceof LaunchJournalError ? (error.accountId ?? activeAccountId) : undefined;
-      if (error instanceof LaunchJournalError && journalAccount) {
+      if (error instanceof LaunchJournalError && error.archive) {
+        // One compacted attempt's archive failed its checks: only what needs that attempt stops; it names the file.
+        await ui.path(error.archive.file, 'Archived attempt records:');
+        await ui.line(`Keep this file as it is; don't delete it. What to do: ${LOCAL_RECORDS_HELP}`);
+      } else if (error instanceof LaunchJournalError && journalAccount) {
         const file = path.join(launchJournalRoot(context.env, context.profile), `${journalAccount}.json`);
         await ui.path(file, 'Account journal:');
         await ui.path(`${file}.lock`, 'Journal lock:');
@@ -7570,6 +7599,7 @@ async function launchAttempt(
   } finally {
     stopRecoveryLines();
     stopWaitLines();
+    stopSizeLines();
     await releaseAttempt?.().catch(() => {});
     // Whatever ended the command, queued progress is written before the terminal is released.
     await settled;

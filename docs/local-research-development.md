@@ -1647,6 +1647,25 @@ Server #50 B06 moves the client to go-v2.1 in steps. The first step adds the pro
   before it holds the lock. A dead writer's lock is recovered at once, as before, even during a forced exit; whether
   the holder is alive is asked at most twice a second (0.1.29; the wait was 2 s, too short for a 20 MB journal and
   five slots).
+  Past 16 MiB a save compacts (0.1.30): each settled attempt that is neither the latest, the newest own attempt of
+  its slot, nor the one being changed or appended moves its operations and uploads to
+  `<account>.archive/<invocation>.<sha256>.json` (its exact serialized record: private, written and fsynced, then
+  the archive folder and the journal folder synced, before the staged account that holds only its stub is renamed
+  in), and keeps every other field with the archive's digest, length and counts. Settled means started-and-rejected
+  or a finished, completed or closed workflow, with no pending operation, every dispatched execution delivered and
+  every upload finalized. Compaction is best effort: when an archive cannot be written the save is written whole
+  (within the limit) and a later save compacts. A save compacts only once this client's writer stamp (fsynced) is in
+  place, so an older client refuses a compacted journal as `newer` (0.1.29 does, and writes nothing); development
+  builds share one version, so an older one says `corrupt`. `load()` returns stubs; `restore()`, `entry()` and
+  `latest()` read back one attempt's archive, checked against the stub (file mode, length, digest, schema, identity,
+  counts and fields; the last few read back are reused only while their file is unchanged), and a failed check is
+  `archive` naming that attempt and file: only work that needs that attempt stops (sync and publish of it, the
+  results-folder refresh after a check, adoption of it, which offers it again later). Changing an archived attempt
+  restores it first, and it stays whole until a later save compacts it again. Recovering a dead writer's compacting
+  save reads each new archive from disk, refuses a compacted attempt that was not compactable, and writes a missing
+  or damaged archive again from the whole attempt the account still holds (it must match the stub's digest). A save
+  that leaves the file past 48 MiB says so once per command; past 64 MiB a save is refused as `full`. Archives no
+  stub names are left in place.
 - `session.ts`: exactly-once mutations. The whole request is journaled before it is sent; a lost reply is answered
   by replaying the same bytes, and a refusal that can never succeed settles the record.
 - `transfer.ts`: resumable artifact upload under the lease or a dispatch, digest-checked download, snapshots.

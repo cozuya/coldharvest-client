@@ -9,7 +9,13 @@ import { privateDirectory } from '../providers/storage.ts';
 import { PromptCancelled, type LocalUi } from '../ui/local.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import { NoveltyIndexError } from './novelty-index.ts';
-import { LaunchJournal, LaunchJournalError, launchJournalRoot, type LaunchInvocation } from './journal.ts';
+import {
+  LaunchJournal,
+  LaunchJournalError,
+  launchJournalRoot,
+  type LaunchInvocation,
+  type StoredInvocation,
+} from './journal.ts';
 import { LaunchServiceError, type LaunchService } from './service.ts';
 import { verificationJournalStartSchema } from './verification-delivery.ts';
 
@@ -201,7 +207,7 @@ export async function offerDevelopmentAdoption(options: AdoptionOptions): Promis
   const { source, target, accountId, journal, service, receipt, ui, signal } = options;
   if (path.resolve(source) === path.resolve(target)) return null;
   const sourceJournal = new LaunchJournal(path.join(source, 'launch-journals'));
-  let invocations: LaunchInvocation[];
+  let invocations: StoredInvocation[];
   try {
     ({ invocations } = await sourceJournal.readOnly(accountId));
   } catch (error) {
@@ -277,7 +283,9 @@ export async function offerDevelopmentAdoption(options: AdoptionOptions): Promis
     unreadable: 0,
   };
   const leftBehind: string[] = [];
-  const leave = (local: LaunchInvocation, reason: 'notFound' | 'stillOpen' | 'unreadable') => {
+  // Attempts whose archive could not be read this time: named, not brought over, and offered again next time.
+  const unarchived: { invocationId: string; file: string }[] = [];
+  const leave = (local: StoredInvocation, reason: 'notFound' | 'stillOpen' | 'unreadable') => {
     summary[reason]++;
     leftBehind.push(local.invocationId);
   };
@@ -303,10 +311,20 @@ export async function offerDevelopmentAdoption(options: AdoptionOptions): Promis
       leave(local, 'stillOpen');
       continue;
     }
+    // A compacted attempt comes over whole, read back from its archive. One whose archive fails its checks stays, and
+    // is offered again once the archive is put back.
+    let whole: LaunchInvocation;
+    try {
+      whole = await sourceJournal.restore(accountId, local);
+    } catch (error) {
+      if (!(error instanceof LaunchJournalError) || !error.archive) throw error;
+      unarchived.push(error.archive);
+      continue;
+    }
     // An attempt left unfinished here was closed on the service when its data moved: it comes over as the service
     // holds it, closed, and is never continued.
     const entry: LaunchInvocation = {
-      ...structuredClone(local),
+      ...structuredClone(whole),
       ...(local.workflow!.phase !== 'finished' && { workflow }),
       adoptedFrom: 'local-development',
     };
@@ -355,6 +373,12 @@ export async function offerDevelopmentAdoption(options: AdoptionOptions): Promis
       `${plural(summary.noAttempt, 'start has', 'starts have')} no attempt recorded on this machine (refused, or never answered) and ${summary.noAttempt === 1 ? 'is' : 'are'} not brought over.`
     );
   for (const line of lines) await ui.line(line);
+  for (const { invocationId, file } of unarchived) {
+    await ui.line(
+      `Attempt ${invocationId} was not brought over: its archived records on this machine are missing or damaged. It is offered again once they are back.`
+    );
+    await ui.line(`Archived attempt records: ${sanitizeTerminalText(file, { maxLength: 4096 })}`);
+  }
   return summary;
 }
 
