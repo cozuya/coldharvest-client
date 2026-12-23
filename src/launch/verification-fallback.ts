@@ -16,7 +16,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { launchRefusalLimit, launchRefusalSchema, providerRequestIdSchema } from '../providers/types.ts';
-import { stepDeclinedLine } from './solve-only.ts';
+import { claudeModelName, stepDeclinedLine } from './solve-only.ts';
 
 /** What a declined call's private receipt keeps: the public facts, then the provider's request IDs and explanation. */
 export const stepRefusalSchema = z.strictObject({
@@ -67,6 +67,10 @@ const stepWords: Readonly<Record<Phase, string>> = {
 /** “Opus 5.6 declined the statement review (cryptography-related math) · continuing on Fable 5.2”. */
 export const refusedStepLine = ({ phase, refusal, receipt }: RefusedStep, lane: Pick<VerificationLane, 'profile'>) =>
   stepDeclinedLine(receipt.route.modelId, stepWords[phase], refusal.category, lane.profile.model.modelId);
+
+/** Said when an API key's stop does not leave its declined step the room to go on. */
+export const noRoomLine = (lane: Pick<VerificationLane, 'profile'>) =>
+  'The stop on your API key leaves no room to do this step on ' + claudeModelName(lane.profile.model.modelId) + '.';
 
 /** The lane a declined step goes on with: the same one, on the model it names for that. None when it names none. */
 export function fallbackLane<T extends Pick<VerificationLane, 'profile' | 'refusalFallback'>>(lane: T): T | undefined {

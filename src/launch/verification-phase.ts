@@ -63,7 +63,13 @@ import { stagedResultInstruction, type StagedResultFile } from './verification-i
 import { redraftInstruction } from './verification-redraft.ts';
 import { approvedMainFile, sourceEvidenceInstruction } from './verification-submit-audit.ts';
 import { answeredBeforeRefusal, onlyRefusedRequestUnmeasured, providerRefusal } from './refusal.ts';
-import { refusalContinues, refusedStepLine, stepRefusalSchema, type RefusedStep } from './verification-fallback.ts';
+import {
+  noRoomLine,
+  refusalContinues,
+  refusedStepLine,
+  stepRefusalSchema,
+  type RefusedStep,
+} from './verification-fallback.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
 
 export interface VerificationSessionBudget {
@@ -681,7 +687,15 @@ export async function runVerificationPhase(
   extra: Readonly<Record<string, unknown>>,
   options: PhaseOptions & { fallback?: VerificationPhaseLane | undefined }
 ) {
-  const { fallback, ...own } = options;
+  const { fallback, archivedCitationEditions, ...rest } = options;
+  // Looked up once for the step, so a call that repeats it is given the same editions.
+  let editions: ReturnType<NonNullable<typeof archivedCitationEditions>> | undefined;
+  const own: PhaseOptions = {
+    ...rest,
+    ...(archivedCitationEditions && {
+      archivedCitationEditions: () => (editions ??= archivedCitationEditions()),
+    }),
+  };
   if (!fallback) return { ...(await runRetriedPhase(input, lane, extra, own)), refused: [] as RefusedStep[] };
   const { phase } = input;
   const first = await runRetriedPhase(input, lane, extra, { ...own, refusal: 'continues' });
@@ -689,8 +703,18 @@ export async function runVerificationPhase(
   const directory = fallbackDirectory(own.directory, phase);
   const evidenceDirectory = own.evidenceDirectory ?? own.directory;
   const begun = (await exists(directory)) && (await translationStarted(directory, phase, evidenceDirectory));
+  const spent = first.receipt.spendMicrousd ?? 0;
+  const left = own.remainingMicrousd - spent - (first.earlier?.receipt.spendMicrousd ?? 0);
+  // An API key's stop is real money, so a fallback starts there only with the room a retry needs. (A subscription's step
+  // was admitted before its first call, and the fallback finishes it.)
+  const room =
+    begun ||
+    lane.profile.model.mode !== 'api_key' ||
+    left >= Math.max(spent, routeReserveMicrousd, own.reserveFloorMicrousd ?? 0);
   // A recovery only reconciles a fallback that may have run; it never starts one.
-  if (!refusalContinues(first.receipt) || (own.recoverOnly && !begun)) {
+  const continues = refusalContinues(first.receipt);
+  if (!continues || !room || (own.recoverOnly && !begun)) {
+    if (continues && !room && !own.recoverOnly) await own.report?.(noRoomLine(fallback));
     if (first.spendMinimum) await markSpendMinimum(evidenceDirectory);
     return { ...first, refused: [refusedStep(phase, first)] };
   }
@@ -699,7 +723,6 @@ export async function runVerificationPhase(
   await privateDirectory(directory, true);
   // The step was admitted under the cap before its first call, and this finishes that step: the next one's admission
   // counts what the declined call spent.
-  const spent = first.receipt.spendMicrousd ?? 0;
   const { beforeDispatch, apiRetryRoom } = own;
   const second = await runRetriedPhase(
     input,
@@ -710,7 +733,7 @@ export async function runVerificationPhase(
       refusal: 'record',
       directory,
       evidenceDirectory,
-      remainingMicrousd: Math.max(0, own.remainingMicrousd - spent - (first.earlier?.receipt.spendMicrousd ?? 0)),
+      remainingMicrousd: Math.max(0, left),
       ...(beforeDispatch && {
         beforeDispatch: (prepared: string, previousSpend = 0) =>
           beforeDispatch(prepared, Math.max(previousSpend, spent)),

@@ -1240,7 +1240,12 @@ async function backTranslate(
   ) {
     let left = remainingMicrousd - paid - failedFirst - declined;
     // The same reserve as any later phase: the largest observed cost on this route, with the floor.
-    const judgeFloor = Math.max(paid, failedFirst, reserveFloor);
+    const judgeFloor = Math.max(
+      paid,
+      failedFirst,
+      ...refused.map(({ receipt }) => receipt.spendMicrousd ?? 0),
+      reserveFloor
+    );
     const reserve = Math.max(routeReserveMicrousd, judgeFloor);
     if (left < reserve && judgeRoom) {
       const raised = await judgeRoom([

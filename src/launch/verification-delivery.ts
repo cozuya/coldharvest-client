@@ -230,6 +230,7 @@ const capStops = new Set([
   'The evidence limit cannot admit another proof round.',
 ]);
 const roundVerdict = z.object({ cause: z.string().nullable(), checker: z.object({ sourceAudit: z.string() }) });
+const roundEnd = z.object({ failure: z.string().nullable() });
 
 /**
  * #156 (V 1, 9): the one rule for whether a check's final record can seed a proof repair. It must be unpassed and
@@ -283,7 +284,13 @@ export async function sourceAuditStop(
       const round = path.join(directory, 'proof-' + number);
       // A round the cap stopped before admission was never dispatched; the last dispatched round decides.
       const names = await fs.readdir(round).catch(() => [] as string[]);
-      if (!names.includes('checked.json') && !names.includes('proof-receipt.json')) continue;
+      if (!names.includes('checked.json')) {
+        if (!names.includes('proof-receipt.json')) continue;
+        // #193: nor does a round its model declined, whose files are never checked: the fallback starts from the round
+        // before it.
+        const end = await readVerificationJson(round, 'proof-receipt.json', roundEnd).catch(() => null);
+        if (end?.failure === 'refusal') continue;
+      }
       const verdict = await readVerificationJson(round, 'checked.json', roundVerdict).catch(() => null);
       if (verdict?.checker.sourceAudit === 'forbidden' && sourceAuditCause(verdict.cause)) cause = verdict.cause;
       break;

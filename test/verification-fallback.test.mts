@@ -24,6 +24,7 @@ import { backTranslationLanes } from '../src/launch/verification-backtranslation
 import {
   deliverVerificationResult,
   retainedVerificationDelivery,
+  sourceAuditStop,
   stageVerificationDelivery,
 } from '../src/launch/verification-delivery.ts';
 import {
@@ -98,7 +99,12 @@ function lanesFor(mode: Mode = 'subscription', fallback = true) {
               effort: phase === 'estimate' ? 'low' : 'max',
               capabilities: ['structured_output', 'files'],
             },
-            limits: phase === 'estimate' ? { ...profile.limits, requests: 3 } : profile.limits,
+            ...(phase === 'review' && mode === 'api_key' && { harness: 'native_cli' }),
+            limits: {
+              ...profile.limits,
+              ...(phase === 'estimate' && { requests: 3 }),
+              ...(phase === 'review' && mode === 'api_key' && { tokenEnforcement: 'observed_usage' }),
+            },
             turns: phase === 'estimate' ? turnAllowanceFor(0) : profile.turns,
             computation:
               phase === 'proof'
@@ -153,6 +159,8 @@ function onCodex(lane: Pick<VerificationLane, 'profile' | 'refusalFallback'>, mo
 type Call = {
   refused?: 'before' | 'partway' | 'answered';
   answer?: object;
+  /** `submit` had refused the answer for control characters alone, and the adapter kept it. */
+  provisional?: true;
   /** What the execution's saved usage ledger says. */
   ledger?: object;
   /** The Lean files a proof round leaves in its workspace, by path. */
@@ -278,7 +286,12 @@ function scripted(script: Call[]) {
             ],
             refusalRequestIds: [requestId],
             refusedBeforeOutput: call.refused === 'before',
-            ...(answered && { submitted: true, submissions: { calls: 1, accepted: 1, rejected: 0 } }),
+            ...(answered && {
+              submitted: true,
+              submissions: call.provisional
+                ? { calls: 1, accepted: 0, rejected: 1 }
+                : { calls: 1, accepted: 1, rejected: 0 },
+            }),
             endedAt: fixtureTime,
           },
         }),
@@ -353,6 +366,8 @@ async function step(
     codex = false,
     within,
     repair,
+    remaining = 10_000_000,
+    editions,
   }: {
     mode?: Mode;
     fallback?: boolean;
@@ -360,6 +375,9 @@ async function step(
     codex?: boolean;
     /** The check's own directory, when the step is part of one. */
     within?: string;
+    /** What the check's stop leaves the step. */
+    remaining?: number;
+    editions?: () => Promise<{ linkedUrl: string; edition: string; url: string }[]>;
     /** The statement's display repair: the draft it refused is still waiting for another. */
     repair?: object;
   } = {}
@@ -404,6 +422,7 @@ async function step(
       executor,
       recoverOnly,
       ...(declines && { fallback: declines }),
+      ...(editions && { archivedCitationEditions: editions }),
       ...(repair && {
         statementCheck: {
           sources: [],
@@ -420,12 +439,12 @@ async function step(
       checkId: fixtureId(9),
       contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
       targetVersionId: fixtureId(4),
-      remainingMicrousd: 10_000_000,
+      remainingMicrousd: remaining,
       spendMinimumLabels: true,
       signal,
     });
   const declinedLines = () => lines.filter((line) => line.includes(' declined '));
-  return { directory, models, requests, declinedLines, again };
+  return { directory, models, requests, lines, declinedLines, again };
 }
 
 /** Every file under `directory`, by its path from there. */
@@ -546,6 +565,14 @@ test('a verify step whose answer was accepted before its provider stopped the se
     }
 });
 
+test('an answer `submit` had not accepted is no answer when the provider stops the session: the step goes on with the fallback', async (t) => {
+  const f = await step(t, 'review', [{ refused: 'answered', provisional: true }, {}]);
+  const result = await f.again();
+  assert.deepEqual(f.models, [opus, fable]);
+  assert.equal(result.failure, null);
+  assert.equal(result.refused.length, 1);
+});
+
 test('a statement draft its display repair refused is no answer when the provider stops the session; a corrected one is', async (t) => {
   const refusedDraft = answers.verify_statement!;
   const corrected = { ...refusedDraft, source: 'module\npublic theorem exactClaim : 1 = 1 := by sorry\n' };
@@ -655,6 +682,46 @@ test('#193: usage a refused session never reported holds up an API key’s step 
   assert.equal(held.failure, 'refusal');
   assert.equal(held.receipt.spendMicrousd, null);
   assert.equal(held.refused[0]!.continuedBy, null);
+});
+
+test('#193: a declined step goes on only within an API key’s stop; a subscription’s step is finished', async (t) => {
+  const script = (): Call[] => [{ refused: 'before', spend: 6_000_000 }, {}];
+  const line = 'The stop on your API key leaves no room to do this step on Fable 5.2.';
+  // The room a retry needs: what the declined call cost, beside what it left.
+  for (const [remaining, goesOn] of [
+    [6_000_000, false],
+    [11_999_999, false],
+    [12_000_000, true],
+  ] as const) {
+    const f = await step(t, 'review', script(), { mode: 'api_key', remaining });
+    const result = await f.again();
+    assert.deepEqual(f.models, goesOn ? [opus, fable] : [opus]);
+    assert.equal(result.failure, goesOn ? null : 'refusal');
+    assert.equal(f.lines.includes(line), !goesOn);
+    assert.equal(result.refused[0]!.continuedBy === null, !goesOn);
+  }
+  const owned = await step(t, 'review', script(), { remaining: 6_000_000 });
+  assert.equal((await owned.again()).failure, null);
+  assert.deepEqual(owned.models, [opus, fable]);
+});
+
+test('#193: the fallback reads the citation editions the declined draft was given', async (t) => {
+  let looked = 0;
+  const f = await step(t, 'statement', [{ refused: 'before' }, {}], {
+    editions: async () => [
+      {
+        linkedUrl: 'https://arxiv.org/abs/2611.00001',
+        edition: 'v' + ++looked,
+        url: 'https://arxiv.org/abs/2611.00001v1',
+      },
+    ],
+  });
+  await f.again();
+  assert.deepEqual(f.models, [opus, fable]);
+  assert.deepEqual(
+    f.requests.map((request) => proofInput(request).archivedCitationEditions[0].edition),
+    ['v1', 'v1']
+  );
 });
 
 test('go-v2.74: a lane’s fallback is the same lane with only its model replaced, and names none itself', () => {
@@ -1306,15 +1373,48 @@ test('#193: a proof both models decline ends as a refusal; the second is the pro
   );
 });
 
-test('go-v2.74: a proof’s rounds stay on the fallback from the first declined one on, which is the order the contract holds them to', async (t) => {
-  // Refused by the check's own source audit, which needs no Lean, so another round follows.
-  const round = (note: string) => {
-    const files = {
-      'Main.lean': 'module\npublic theorem exactClaim : True := by trivial\n',
-      'Verification.lean': `module\npublic import Main\n-- ${note}\npublic theorem restatement : True := by sorry\n`,
-    };
-    return { answer: { kind: 'formalize', summary: 'Synthetic proof.', files: Object.keys(files) }, files };
+/** A finished proof round the check's own source audit refuses, which needs no Lean, so another round follows. */
+const round = (note: string) => {
+  const files = {
+    'Main.lean': 'module\npublic theorem exactClaim : True := by trivial\n',
+    'Verification.lean': `module\npublic import Main\n-- ${note}\npublic theorem restatement : True := by sorry\n`,
   };
+  return { answer: { kind: 'formalize', summary: 'Synthetic proof.', files: Object.keys(files) }, files };
+};
+
+test('#193: the next proof round’s room counts the largest call so far, a declined one included', async (t) => {
+  // The declined round cost 6 USD. The fallback has just that much room; after its cheap round the next has less.
+  for (const [cap, goesOn] of [
+    [12_000_350, false],
+    [12_100_400, true],
+  ] as const) {
+    const script = [
+      { refused: 'before' as const, spend: 6_000_000 },
+      round('first'),
+      { failure: 'invalid_output' as const },
+    ];
+    const proof = await approved(t, script, { cap });
+    const result = await proof.run();
+    assert.equal('pending' in result, goesOn, proof.lines.join('\n'));
+    assert.deepEqual(proof.models, goesOn ? [opus, fable, fable] : [opus, fable]);
+  }
+});
+
+test('#193: a repair starts from the files the source audit refused, though a declined round followed them', async (t) => {
+  const proof = await approved(t, [round('first'), { refused: 'before', spend: 6_000_000 }], { cap: 10_000_000 });
+  assert.ok('code' in (await proof.run()), proof.lines.join('\n'));
+  assert.deepEqual(proof.models, [opus, opus]);
+  // Published as it stands, instead of raising the cap.
+  await fs.rename(path.join(proof.directory, 'cap-pause.json'), path.join(proof.directory, 'delivery.json'));
+  const stop = await sourceAuditStop(proof.directory);
+  assert.match(stop?.cause ?? '', /Verification\.lean:4: Forbidden Lean source mechanism: sorry/u);
+  assert.deepEqual(
+    stop?.sources.map(({ relativePath }) => relativePath),
+    ['Main.lean', 'Verification.lean']
+  );
+});
+
+test('go-v2.74: a proof’s rounds stay on the fallback from the first declined one on, which is the order the contract holds them to', async (t) => {
   const proof = await approved(t, [
     round('first'),
     { refused: 'before', spend: null },

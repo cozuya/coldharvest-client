@@ -177,7 +177,7 @@ export const laneDeclinedLine = (targetNo: number | null, category: string | nul
   `${solveOnlyName} declined ${target(targetNo)}${categoryText(category)}` +
   (model === null ? '' : ` · ${sanitizeTerminalText(model, { maxLength: 60 })} continues`);
 /** The terminal says Mythos 5.2 where the website names the Fable family (`modelDisplayName`). */
-const claudeModelName = (modelId: string) =>
+export const claudeModelName = (modelId: string) =>
   probedModelNames[modelId] ?? sanitizeTerminalText(modelDisplayName(modelId), { maxLength: 60 });
 /** `verify`: `declined` declined one step of a check, which goes on with `model` doing that step (both model IDs). */
 export const stepDeclinedLine = (declined: string, step: string, category: string | null, model: string) =>

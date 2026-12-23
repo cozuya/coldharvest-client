@@ -318,8 +318,13 @@ export async function verificationObservations(
         )
     )
   );
-  // go-v2.74: a review its model declined was planned on that model, as this one is.
-  const planned = ({ review }: (typeof history)[number]) => review?.refusedBy?.route ?? review?.route;
+  // go-v2.74: a review its model declined was planned on that model, as this one is; the fallback's first call says so,
+  // which a retry leaves behind.
+  const planned = ({ review, retriedExecutions }: (typeof history)[number]) =>
+    review?.refusedBy?.route ??
+    retriedExecutions?.find(({ phase, receipt }) => phase === 'review' && receipt.refusedBy)?.receipt.refusedBy
+      ?.route ??
+    review?.route;
   const comparable = history.filter(
     (check) =>
       check.toolchain?.lean === 'v' + verificationLeanPin.version &&

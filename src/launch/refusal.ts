@@ -29,13 +29,15 @@ export function providerRefusal(sessions: readonly Pick<LaunchExecutionOutcome, 
 
 /**
  * Whether the session had given its answer before its provider refused to go on: `submit` accepted a valid output and
- * the adapter kept it (`submitted`: read back, parsed, with the retrieval evidence its role needs). Codex's next request,
- * which the model makes only to end its turn, can be flagged although the answer was not.
+ * the adapter kept it (`submitted`: read back, parsed, with the retrieval evidence its role needs). The adapter also keeps
+ * an output `submit` refused for control characters alone, so the acceptance is asked for by itself. Codex's next
+ * request, which the model makes only to end its turn, can be flagged although the answer was not.
  */
 export const answeredBeforeRefusal = (outcome: LaunchExecutionOutcome) =>
   outcome.failure === 'refusal' &&
   outcome.state !== 'rejected_before_execution' &&
   outcome.launch?.submitted === true &&
+  !!outcome.launch.submissions?.accepted &&
   outcome.research !== null;
 
 /** What a ledger says of a turn whose one failed request ended it, when every other request reported its usage. */

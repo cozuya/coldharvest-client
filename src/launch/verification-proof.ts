@@ -1217,13 +1217,10 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
           ...rounds,
         ];
   // #193: the cap also counts what this check's declined calls spent (a reused approval's were the earlier check's).
+  const declinedCalls = () => (approval.reusedApprovalFrom ? refused : [...refusedBefore, ...refused]);
   const spentSoFar = () => {
     const spend = verificationSpend(receipts());
-    return spend === null
-      ? null
-      : spend +
-          refusedSpend(approval.reusedApprovalFrom ? refused : [...refusedBefore, ...refused]) +
-          (declinedRound?.receipt.spendMicrousd ?? 0);
+    return spend === null ? null : spend + refusedSpend(declinedCalls()) + (declinedRound?.receipt.spendMicrousd ?? 0);
   };
   for (let number = 1; number <= 128; number++) {
     const round = path.join(directory, 'proof-' + number);
@@ -1244,7 +1241,9 @@ export async function runVerificationProof(approval: Approval, options: ProofOpt
     if (total === null) return reportSaved(options, 'Provider spend is unavailable.');
     const reserve = Math.max(
       routeReserveMicrousd,
-      ...[...receipts(), declinedRound?.receipt].map((receipt) => receipt?.spendMicrousd ?? 0)
+      ...[...receipts(), ...declinedCalls().map(({ receipt }) => receipt), declinedRound?.receipt].map(
+        (receipt) => receipt?.spendMicrousd ?? 0
+      )
     );
     if (admission) {
       cap = admission.capMicrousd;

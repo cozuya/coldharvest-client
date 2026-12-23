@@ -2293,6 +2293,23 @@ test('estimate calibration uses observed comparable passes from the same formali
     (await verificationObservations([{ ...row, verified: [declined] }], context, check.formalizer!, planning)).samples,
     [{ sameTarget: true, elapsedMs: 67, spendMicrousd: 4 }]
   );
+  // The fallback's first call carries the refusal, which leaves the review itself when that call was retried.
+  const { refusedBy, ...second } = declined.review;
+  const retried = {
+    ...declined,
+    review: second,
+    retriedExecutions: [
+      {
+        phase: 'review' as const,
+        failure: 'transport' as const,
+        receipt: { executionId: fixtureId(521), route: second.route, elapsedMs: 5, spendMicrousd: 0, refusedBy },
+      },
+    ],
+  };
+  assert.deepEqual(
+    (await verificationObservations([{ ...row, verified: [retried] }], context, check.formalizer!, planning)).samples,
+    [{ sameTarget: true, elapsedMs: 72, spendMicrousd: 4 }]
+  );
   const unavailable = await verificationObservations([row], context, check.formalizer!, {
     ...planning,
     readManifest: async () => null,
