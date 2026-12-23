@@ -303,12 +303,35 @@ async function fixture(
   const exchanges: Exchange[] = [];
   const network = createNodeHttpClient({ timeoutMs: 10000, maxBodyBytes: transportLimits.chunkBytes });
   let lose: ((exchange: Exchange) => boolean) | undefined,
-    failBefore: ((exchange: { method: string; path: string }) => boolean) | undefined;
+    failBefore: ((exchange: { method: string; path: string }) => boolean) | undefined,
+    refuse:
+      | {
+          matches: (exchange: { method: string; path: string }) => boolean;
+          seconds: number;
+          left: number;
+          done: number;
+        }
+      | undefined;
   const http: HttpClient = {
     async request(url, message, abort) {
       if (url.origin !== 'http://127.0.0.1:3030') throw new Error('Unexpected client destination.');
       if (failBefore?.({ method: message.method, path: url.pathname }))
         throw new Error('Synthetic interruption before the request reached the server.');
+      // A spent request budget: the service refuses before any work, naming how long to wait (#150).
+      if (refuse && refuse.left > 0 && refuse.matches({ method: message.method, path: url.pathname })) {
+        refuse.left--;
+        refuse.done++;
+        const requestId = randomUUID();
+        const error = { code: 'RATE_LIMITED', message: 'Too many requests.', currentRevision: null };
+        return {
+          status: 429,
+          mediaType: 'application/json',
+          requestIdHeader: requestId,
+          body: Buffer.from(
+            JSON.stringify({ protocol: 'go-v2', requestId, error: { ...error, retryAfterSeconds: refuse.seconds } })
+          ),
+        };
+      }
       const local = new URL(url);
       local.port = String(httpPort);
       const result = await network.request(local, { ...message, headers: { ...message.headers, ...proxied } }, abort);
@@ -413,6 +436,15 @@ async function fixture(
     /** Matching requests never reach the server until cleared with `null`. */
     failBefore(predicate: ((exchange: { method: string; path: string }) => boolean) | null) {
       failBefore = predicate ?? undefined;
+    },
+    /**
+     * The next `count` matching requests are refused as a spent request budget (429 RATE_LIMITED, `seconds` to wait)
+     * without reaching the server. Returns how many have been refused so far.
+     */
+    refuseBefore(matches: (exchange: { method: string; path: string }) => boolean, seconds: number, count: number) {
+      const state = { matches, seconds, left: count, done: 0 };
+      refuse = state;
+      return () => state.done;
     },
     advance(ms: number) {
       clock = new Date(clock.getTime() + ms);

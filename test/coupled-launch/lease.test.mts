@@ -57,6 +57,39 @@ test('real Fastify/Mongo: renewal keeps the lease, and failed heartbeats are ret
   });
 });
 
+test('real Fastify/Mongo: a renewal refused for a spent request budget is sent again, and the lease is kept', {
+  timeout: 120000,
+}, async (t) => {
+  // Another command's full read of the account (verify on another machine: the account's budget is shared) has spent
+  // the service's request budget, so the service refuses this solve's renewals before doing anything, naming the wait.
+  await withLaunchCoupled(t, async (f) => {
+    const { session } = await f.start('go');
+    await withLaunchLease(
+      session,
+      f.signal,
+      async (scope) => {
+        await until(() => heartbeats(f) >= 1, 'a renewal');
+        const before = Date.parse((await session.entry()).workflow!.lease!.expiresAt);
+        // A short wait is waited out inside the request, and the renewal is sent again.
+        let refused = f.refuseBefore((e) => /\/heartbeat$/.test(e.path), 1, 2);
+        let seen = heartbeats(f);
+        await until(() => refused() === 2 && heartbeats(f) > seen, 'a renewal after two refusals');
+        assert.deepEqual([scope.ended(), scope.signal.aborted, scope.retries()], [null, false, 0]);
+        // A wait longer than a request waits out is a failed renewal, retried inside the lease window like an outage.
+        refused = f.refuseBefore((e) => /\/heartbeat$/.test(e.path), 120, 1);
+        seen = heartbeats(f);
+        await until(() => refused() === 1 && heartbeats(f) > seen, 'a renewal after a long refusal');
+        assert.deepEqual([scope.ended(), scope.signal.aborted], [null, false]);
+        assert.ok(scope.retries() >= 1);
+        const renewed = (await session.entry()).workflow!;
+        assert.equal(renewed.status, 'active');
+        assert.ok(Date.parse(renewed.lease!.expiresAt) >= before);
+      },
+      options
+    );
+  });
+});
+
 test('real Fastify/Mongo: a lease with little time left is renewed before it closes', {
   timeout: 120000,
 }, async (t) => {
