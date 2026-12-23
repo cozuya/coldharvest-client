@@ -199,6 +199,7 @@ import {
   type LocalLaunchInvocation,
   newLaunchInvocation,
   onJournalRecovery,
+  onJournalWait,
   ownInvocations,
   type JournalRecovery,
   type LaunchInvocation,
@@ -473,6 +474,8 @@ export const journalRecoveryLine = (recovery: JournalRecovery) =>
   recovery === 'finished'
     ? 'An earlier ColdHarvest command was interrupted while saving its records; that save has now been finished.'
     : 'An earlier ColdHarvest command was interrupted while saving its records; its unfinished save was set aside and the last complete records are used.';
+/** 0.1.29: the one line a command prints the first time a save waits for another command's (parallel slots). */
+export const journalWaitLine = 'Waiting for another ColdHarvest command to finish saving this account’s records…';
 /** How to update this ColdHarvest, for a client too old for the service (PROTOCOL_UNSUPPORTED). */
 export const updateAdvice = (profile: Pick<BuildProfile, 'kind'>, standalone = false) =>
   profile.kind !== 'release'
@@ -906,6 +909,7 @@ export async function launchCommand(
         ...(next.interaction && { interaction: next.interaction }),
         ...(next.outdatedTold && { outdatedTold: true }),
         ...(next.maintenanceTold && { maintenanceTold: true }),
+        ...(next.journalWaitTold && { journalWaitTold: true }),
       }
     );
   };
@@ -947,6 +951,7 @@ export async function launchCommand(
       span,
       ...(next.outdatedTold && { outdatedTold: true }),
       ...(next.maintenanceTold && { maintenanceTold: true }),
+      ...(next.journalWaitTold && { journalWaitTold: true }),
       ...(next.ordinaryOnly && { ordinaryOnly: next.ordinaryOnly }),
     };
     code = await launchOnce(command, context, options, next);
@@ -1044,6 +1049,8 @@ interface Handoff {
   outdatedTold?: true;
   /** go-v2.54 (#164): a scheduled maintenance window was announced: once per terminal command, across a handoff. */
   maintenanceTold?: true;
+  /** 0.1.29: a save waited for another command's: said once per terminal command, across a handoff too. */
+  journalWaitTold?: true;
   /** go-v2.54: an attempt this command drives is under way, so a window ahead is said to it. */
   working?: true;
   accountId?: string;
@@ -7362,6 +7369,13 @@ async function launchAttempt(
   let releaseAttempt = null as (() => Promise<void>) | null;
   // 0.1.25: an interrupted save another command left is finished or set aside on the next read, with one line.
   const stopRecoveryLines = onJournalRecovery((recovery) => void say(journalRecoveryLine(recovery)));
+  // 0.1.29: a save that waits for another command's (parallel slots on one account) says so once per command, across
+  // its GOs and handoffs.
+  const stopWaitLines = onJournalWait(() => {
+    if (notices.journalWaitTold) return;
+    notices.journalWaitTold = true;
+    void say(journalWaitLine);
+  });
   try {
     return options.signal ? await work(options.signal) : await withInterrupt(work);
   } catch (error) {
@@ -7555,6 +7569,7 @@ async function launchAttempt(
     return EXIT.internal;
   } finally {
     stopRecoveryLines();
+    stopWaitLines();
     await releaseAttempt?.().catch(() => {});
     // Whatever ended the command, queued progress is written before the terminal is released.
     await settled;

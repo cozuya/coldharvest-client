@@ -33,7 +33,7 @@ import {
   transportLimits,
   workflowSchema,
 } from '@coldharvest/contracts/go-v2';
-import { protectJournalWrite } from '../interrupt.ts';
+import { forcedExitPending, interruptedSince, protectJournalWrite } from '../interrupt.ts';
 import { acquirePathLock, PathLockBusy, processIdentity } from '../persistence/path-lock.ts';
 import { resolveResultsPath } from '../paths.ts';
 import { packageVersion } from '../context.ts';
@@ -473,6 +473,23 @@ export function onJournalRecovery(listener: (recovery: JournalRecovery) => void)
   return () => void recoveryListeners.delete(listener);
 }
 /**
+ * 0.1.29: how long a save waits for another live command's save of the same account journal, from when it is queued,
+ * when it says so, and how much longer it waits once its command is interrupted. Each save reads, checks and rewrites
+ * the whole journal (megabytes for a busy account), so parallel slots can queue for seconds; a paid lane's save is
+ * never refused for that. A dead writer is still recovered at once, and a writer that holds the lock past the wait
+ * still ends in `busy`. A second interrupt gives up any save still waiting.
+ */
+export const journalWait = { ms: 60_000, noticeMs: 3_000, afterInterruptMs: 5_000 } as const;
+type JournalWait = { readonly ms: number; readonly noticeMs: number; readonly afterInterruptMs: number };
+const waitListeners = new Set<() => void>();
+/** Hear each save that has waited `journalWait.noticeMs` for another command's; the returned function stops listening. */
+export function onJournalWait(listener: () => void): () => void {
+  waitListeners.add(listener);
+  return () => void waitListeners.delete(listener);
+}
+/** A short, jittered pause between tries for the lock, so waiting commands never retry in step. */
+const lockPause = (remaining: number) => delay(Math.max(1, Math.min(remaining, 10 + Math.random() * 40)));
+/**
  * go-v2 journals are a separate directory: go-v1 journals stay readable and are never rewritten. A release build keeps
  * its own state beside the development build's, one folder per origin, never mixed: its receipts and attempts belong
  * to another service.
@@ -735,9 +752,11 @@ export class LaunchJournal {
   readonly root: string;
   private readonly io: LaunchJournalIO;
   private readonly pending = new Map<string, Promise<void>>();
-  constructor(root: string, io: Partial<LaunchJournalIO> = {}) {
+  private readonly wait: JournalWait;
+  constructor(root: string, io: Partial<LaunchJournalIO> = {}, wait: JournalWait = journalWait) {
     this.root = root;
     this.io = { rename: fs.rename, open: fs.open, unlink: fs.unlink, ...io };
+    this.wait = wait;
   }
   private file(accountId: string): string {
     if (!idSchema.safeParse(accountId).success) throw new LaunchJournalError('unsafe');
@@ -820,15 +839,21 @@ export class LaunchJournal {
     }
   }
 
-  private async recoverDeadWriter(accountId: string) {
+  /** Whether a save must stop waiting for the lock now: its deadline passed, or its command is being stopped. */
+  private stopWaiting(until: number) {
+    const now = performance.now();
+    const since = interruptedSince();
+    return now >= until || forcedExitPending() || (since !== null && now - since >= this.wait.afterInterruptMs);
+  }
+  /** True when a dead writer held the lock: it is recovered (or another process recovered it), so try again now. */
+  private async recoverDeadWriter(accountId: string, until = performance.now() + this.wait.ms): Promise<boolean> {
     const file = this.file(accountId);
     const lock = file + '.lock';
-    if (!(await this.deadWriter(lock))) return;
+    if (!(await this.deadWriter(lock))) return false;
     let recovered: JournalRecovery | null = null;
     await protectJournalWrite(async () => {
-      // Serialize reclaimers across processes. The dead writer's original sentinel stays in place
-      // throughout recovery, so even an older client cannot start a new transaction here.
-      const until = performance.now() + 2000;
+      // Serialize reclaimers across processes, until the caller's own deadline. The dead writer's original sentinel
+      // stays in place throughout recovery, so even an older client cannot start a new transaction here.
       let release;
       for (;;) {
         try {
@@ -838,8 +863,8 @@ export class LaunchJournal {
           break;
         } catch (error) {
           if (!(error instanceof PathLockBusy)) throw error;
-          if (performance.now() >= until) throw new LaunchJournalError('busy');
-          await delay(25);
+          if (this.stopWaiting(until)) throw new LaunchJournalError('busy');
+          await lockPause(until - performance.now());
         }
       }
       try {
@@ -889,6 +914,7 @@ export class LaunchJournal {
       }
     });
     if (recovered) for (const listener of recoveryListeners) listener(recovered);
+    return true;
   }
 
   private writerFile(accountId: string) {
@@ -941,9 +967,11 @@ export class LaunchJournal {
 
   private async transaction(accountId: string, change: (account: LaunchAccountJournal) => void): Promise<void> {
     // Independent provider callbacks share one journal instance. Its writes are queued; other instances
-    // wait briefly for the exclusive lock before any transaction starts.
+    // wait for the exclusive lock (`journalWait`) before any transaction starts.
+    // The wait is counted from here, so saves queued behind one another share it rather than each waiting anew.
+    const until = performance.now() + this.wait.ms;
     const prior = this.pending.get(accountId) ?? Promise.resolve();
-    const work = protectJournalWrite(() => prior.then(() => this.commit(accountId, change)));
+    const work = protectJournalWrite(() => prior.then(() => this.commit(accountId, change, until)));
     const settled = work.catch(() => {});
     this.pending.set(accountId, settled);
     try {
@@ -957,24 +985,45 @@ export class LaunchJournal {
       if (this.pending.get(accountId) === settled) this.pending.delete(accountId);
     }
   }
-  private async commit(accountId: string, change: (account: LaunchAccountJournal) => void): Promise<void> {
+  private async commit(
+    accountId: string,
+    change: (account: LaunchAccountJournal) => void,
+    until: number
+  ): Promise<void> {
     const file = this.file(accountId);
     await privateDirectory(this.root);
     const lock = `${file}.lock`;
     let held: fs.FileHandle;
-    const until = performance.now() + 2000;
-    for (;;) {
+    const queued = until - this.wait.ms;
+    let told = false;
+    let asked = Number.NEGATIVE_INFINITY;
+    let retryNow = false;
+    // Only acquisition is retried. Once acquired, the callback, rename and flush run exactly once.
+    for (let attempt = 0; ; attempt++) {
+      // Checked before every retry, so nothing is acquired past the deadline or once the command is being stopped:
+      // nothing of this save is written yet. A dead writer's lock just recovered is tried at once all the same.
+      if (attempt > 0 && (retryNow ? performance.now() >= until : this.stopWaiting(until)))
+        throw new LaunchJournalError('busy');
+      retryNow = false;
       try {
         held = await fs.open(lock, 'wx', 0o600);
         break;
       } catch (error) {
         if (errno(error) !== 'EEXIST') throw new LaunchJournalError('storage');
-        await this.recoverDeadWriter(accountId);
-        const remaining = until - performance.now();
-        if (remaining <= 0) throw new LaunchJournalError('busy');
-        // Only acquisition is retried. Once acquired, the callback, rename and flush run exactly once.
-        await delay(Math.min(25, remaining));
       }
+      // Whether the holder is alive is asked at most twice a second (on macOS each question runs `ps`).
+      if (performance.now() - asked >= 500) {
+        asked = performance.now();
+        if (await this.recoverDeadWriter(accountId, until)) {
+          retryNow = true;
+          continue;
+        }
+      }
+      if (!told && performance.now() - queued >= this.wait.noticeMs) {
+        told = true;
+        for (const listener of waitListeners) listener();
+      }
+      await lockPause(until - performance.now());
     }
     const stage = randomUUID();
     const temporary = `${file}.${stage}.tmp`;

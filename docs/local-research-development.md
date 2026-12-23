@@ -1625,7 +1625,14 @@ Server #50 B06 moves the client to go-v2.1 in steps. The first step adds the pro
   refusal to its code and request ID, and rejects a reply that does not answer the request.
 - `journal.ts`: the go-v2 account journal, in `launch-journals/` beside the go-v1 `journals/`. It records each
   invocation's first request, workflow, executions with their physical requests, uploads and pending mutations,
-  and refuses any update that rewrites an identity or moves a record backwards.
+  and refuses any update that rewrites an identity or moves a record backwards. Every save reads, checks and
+  rewrites the whole account under its `.lock`, so parallel slots queue: a save waits up to 60 s, counted from when
+  it was queued (saves queued in one process share it), for another live command's save, retrying every 10–50 ms
+  (jittered), says once per command after 3 s that it is waiting, and only then reports `busy`. Once its command is
+  interrupted it waits at most 5 s more, and a second interrupt gives it up at once; nothing of a save is written
+  before it holds the lock. A dead writer's lock is recovered at once, as before, even during a forced exit; whether
+  the holder is alive is asked at most twice a second (0.1.29; the wait was 2 s, too short for a 20 MB journal and
+  five slots).
 - `session.ts`: exactly-once mutations. The whole request is journaled before it is sent; a lost reply is answered
   by replaying the same bytes, and a refusal that can never succeed settles the record.
 - `transfer.ts`: resumable artifact upload under the lease or a dispatch, digest-checked download, snapshots.
@@ -2546,7 +2553,8 @@ For launch attempts, `ch close` asks before discarding the latest open attempt, 
 started on another machine. Interrupt an active worker or wait for its lease to expire first.
 A provider call can continue after closure. Late receipts remain evidence only.
 
-Launch journal writes finish before Ctrl+C exits. On the next read or write, a confirmed dead
+Launch journal writes that hold the lock finish before Ctrl+C exits; a save still waiting for another command's
+lock is given up (it has written nothing). On the next read or write, a confirmed dead
 writer's single complete staged transaction is validated and installed. Truncated bytes are kept
 privately with a `.partial` suffix and the previous committed journal is used. If the writer or
 transaction cannot be identified safely, use the manual procedure below. Locks from older clients

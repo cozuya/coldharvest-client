@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { withInterrupt } from '../src/interrupt.ts';
 import { randomUUID } from 'node:crypto';
 import {
@@ -18,7 +19,9 @@ import {
   launchMutationNames,
   localLaunchHistory,
   newLaunchInvocation,
+  journalWait,
   onJournalRecovery,
+  onJournalWait,
   writtenByNewer,
   type JournalRecovery,
   type LaunchInvocation,
@@ -763,6 +766,255 @@ test('a dead journal writer finishes one complete transaction, and partial bytes
   await assert.rejects(j.load(account), newer);
   await fs.access(stage);
   assert.deepEqual(heard, ['finished', 'set_aside']);
+});
+
+const quiet = (ms: number, noticeMs = 3_000, afterInterruptMs = 5_000) => ({ ms, noticeMs, afterInterruptMs });
+const isBusy = (e: unknown) => e instanceof LaunchJournalError && e.reason === 'busy';
+const go = () => newLaunchInvocation({ kind: 'go', path: null }, '/synthetic/cwd');
+
+test('0.1.29: a save waits for a live writer, is heard once when it waits long, and is still refused past the wait', async (t) => {
+  // Parallel slots of one account queue for each whole-journal save; a paid lane's save is not refused within a minute.
+  assert.deepEqual(journalWait, { ms: 60_000, noticeMs: 3_000, afterInterruptMs: 5_000 });
+  const root = (await journal(t)).root;
+  const first = go();
+  await new LaunchJournal(root).create(account, first);
+  const lock = path.join(root, account + '.json.lock');
+  const heard: number[] = [];
+  t.after(onJournalWait(() => heard.push(1)));
+  // A quick save is not heard.
+  const quick = go();
+  await new LaunchJournal(root, {}, quiet(30_000, 100)).create(account, quick);
+  assert.equal(heard.length, 0);
+  // A writer whose owner record is not yet readable is live: it is waited for, never broken. It lets go once the
+  // waiting save has been heard.
+  await fs.writeFile(lock, '', { mode: 0o600 });
+  const release = onJournalWait(() => void fs.unlink(lock));
+  const second = go();
+  await new LaunchJournal(root, {}, quiet(30_000, 100)).create(account, second);
+  release();
+  assert.equal(heard.length, 1);
+  // Past the wait, a writer still holding the lock ends the save as `busy`, with nothing written.
+  await fs.writeFile(lock, '', { mode: 0o600 });
+  const tried = performance.now();
+  await assert.rejects(new LaunchJournal(root, {}, quiet(300, 100)).create(account, go()), isBusy);
+  assert.ok(performance.now() - tried >= 290);
+  assert.equal(heard.length, 2);
+  await fs.access(lock);
+  await fs.unlink(lock);
+  const ids = (await new LaunchJournal(root).load(account)).invocations.map((entry) => entry.invocationId);
+  assert.deepEqual(ids, [first.invocationId, quick.invocationId, second.invocationId]);
+});
+
+test('0.1.29: a save outlasts a live writer that holds the lock past the old two seconds', async (t) => {
+  const root = (await journal(t)).root;
+  await new LaunchJournal(root).create(account, go());
+  const lock = path.join(root, account + '.json.lock');
+  await fs.writeFile(lock, '', { mode: 0o600 });
+  const released = setTimeout(() => void fs.unlink(lock), 2_500);
+  t.after(() => clearTimeout(released));
+  const entry = go();
+  await new LaunchJournal(root).create(account, entry);
+  assert.equal((await new LaunchJournal(root).latest(account))?.invocationId, entry.invocationId);
+});
+
+test('0.1.29: saves queued in one process share one wait behind a stuck lock', async (t) => {
+  const root = (await journal(t)).root;
+  const j = new LaunchJournal(root, {}, quiet(500));
+  await j.create(account, go());
+  await fs.writeFile(path.join(root, account + '.json.lock'), '', { mode: 0o600 });
+  const began = performance.now();
+  const results = await Promise.allSettled([j.create(account, go()), j.create(account, go()), j.create(account, go())]);
+  const elapsed = performance.now() - began;
+  assert.ok(results.every((result) => result.status === 'rejected' && isBusy(result.reason)));
+  // Each waiting anew would take three times as long.
+  assert.ok(elapsed >= 480 && elapsed < 1_200, String(elapsed));
+});
+
+test('0.1.29: interrupts end a save still waiting for another command’s lock, but not one a dead writer blocks', async (t) => {
+  const root = (await journal(t)).root;
+  const first = go();
+  await new LaunchJournal(root).create(account, first);
+  const lock = path.join(root, account + '.json.lock');
+  const exited: number[] = [];
+  const exit = (code: number) => {
+    exited.push(code);
+    return undefined as never;
+  };
+  // The first interrupt leaves a waiting save a short grace; it is not waited out for the whole minute.
+  await fs.writeFile(lock, '', { mode: 0o600 });
+  let began = performance.now();
+  await assert.rejects(
+    withInterrupt(
+      async () => {
+        const save = new LaunchJournal(root, {}, quiet(30_000, 3_000, 300)).create(account, go());
+        setTimeout(() => process.emit('SIGINT', 'SIGINT'), 100);
+        await save;
+      },
+      { exit }
+    ),
+    isBusy
+  );
+  let elapsed = performance.now() - began;
+  assert.ok(elapsed >= 380 && elapsed < 5_000, String(elapsed));
+  assert.deepEqual(exited, []);
+  // A second interrupt gives it up at once, leaving the other command's lock alone.
+  began = performance.now();
+  await assert.rejects(
+    withInterrupt(
+      async () => {
+        const save = new LaunchJournal(root, {}, quiet(30_000)).create(account, go());
+        setTimeout(() => {
+          process.emit('SIGINT', 'SIGINT');
+          process.emit('SIGINT', 'SIGINT');
+        }, 100);
+        await save;
+      },
+      { exit }
+    ),
+    isBusy
+  );
+  elapsed = performance.now() - began;
+  assert.ok(elapsed < 5_000, String(elapsed));
+  assert.deepEqual(exited, [130]);
+  await fs.access(lock);
+  await fs.unlink(lock);
+  assert.deepEqual(
+    (await new LaunchJournal(root).load(account)).invocations.map((entry) => entry.invocationId),
+    [first.invocationId]
+  );
+  // A dead writer's lock is recovered and the save goes through even during a forced exit.
+  const orphan = go();
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import { LaunchJournal } from './src/launch/journal.ts';
+    const [root, id, entry] = process.argv.slice(1);
+    await new LaunchJournal(root, { rename: async () => process.exit(27) }).create(id, JSON.parse(entry));
+  `,
+      root,
+      account,
+      JSON.stringify(orphan),
+    ],
+    { timeout: 10000 }
+  );
+  assert.equal(child.status, 27, String(child.stderr));
+  if (!JSON.parse(await fs.readFile(lock, 'utf8')).scope) return; // No boot identity here: never recovered.
+  const saved = go();
+  await withInterrupt(
+    async () => {
+      const save = new LaunchJournal(root, {}, quiet(30_000)).create(account, saved);
+      process.emit('SIGINT', 'SIGINT');
+      process.emit('SIGINT', 'SIGINT');
+      await save;
+    },
+    { exit }
+  );
+  assert.deepEqual(exited, [130, 130]);
+  assert.deepEqual(
+    (await new LaunchJournal(root).load(account)).invocations.map((entry) => entry.invocationId),
+    [first.invocationId, orphan.invocationId, saved.invocationId]
+  );
+});
+
+test('0.1.29: five processes saving to one 20 MB account journal at once all land, none refused', async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-launch-journal-'));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const root = path.join(parent, 'launch-journals');
+  await fs.mkdir(root, { mode: 0o700 });
+  const id = randomUUID();
+  // A busy account's history: thousands of earlier attempts, past 20 MB, read and rewritten whole on every save.
+  const template = newLaunchInvocation({ kind: 'go', path: null }, '/synthetic/' + 'p'.repeat(1500));
+  const earlier = Array.from({ length: 12_000 }, () => ({
+    ...template,
+    invocationId: randomUUID(),
+    startKey: randomUUID(),
+    workerId: randomUUID(),
+  }));
+  const bytes = JSON.stringify({
+    version: 2,
+    accountId: id,
+    latest: earlier.at(-1)!.invocationId,
+    invocations: earlier,
+  });
+  assert.ok(bytes.length > 20 * 1024 * 1024);
+  await fs.writeFile(path.join(root, id + '.json'), bytes, { mode: 0o600 });
+  const start = path.join(parent, 'start');
+  // Each process is ready before any saves, then all start together; every save that had to wait is counted.
+  const script = `
+    import * as fs from 'node:fs';
+    import { LaunchJournal, LaunchJournalError, newLaunchInvocation, onJournalWait } from './src/launch/journal.ts';
+    const [root, id, start] = process.argv.slice(1);
+    let waited = 0;
+    onJournalWait(() => waited++);
+    const j = new LaunchJournal(root, {}, { ms: 60_000, noticeMs: 0, afterInterruptMs: 5_000 });
+    process.stdout.write('ready\\n');
+    while (!fs.existsSync(start)) await new Promise((resolve) => setTimeout(resolve, 2));
+    const ids = [];
+    try {
+      for (let i = 0; i < 2; i++) {
+        const entry = newLaunchInvocation({ kind: 'go', path: null }, '/synthetic/slot');
+        await j.create(id, entry);
+        ids.push(entry.invocationId);
+      }
+    } catch (error) {
+      process.stdout.write(JSON.stringify({ ids, waited, refused: error instanceof LaunchJournalError ? error.reason : String(error) }));
+      process.exit(3);
+    }
+    process.stdout.write(JSON.stringify({ ids, waited }));
+  `;
+  const children = Array.from({ length: 5 }, () => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, root, id, start], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    let ready: () => void;
+    const isReady = new Promise<void>((resolve) => (ready = resolve));
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+      if (out.startsWith('ready\n')) ready();
+    });
+    child.stderr.on('data', (chunk) => (err += chunk));
+    const closed = once(child, 'close').then(([code]) => ({ code, out: out.replace(/^ready\n/u, ''), err }));
+    return { child, isReady, closed };
+  });
+  try {
+    const deadline = AbortSignal.timeout(60_000);
+    await Promise.race([
+      Promise.all(children.map(({ isReady }) => isReady)),
+      once(deadline, 'abort').then(() => assert.fail('the writers never became ready')),
+    ]);
+    const began = performance.now();
+    await fs.writeFile(start, '');
+    const results = await Promise.all(children.map(({ closed }) => closed));
+    const reports = results.map(({ code, out, err }) => {
+      assert.equal(code, 0, out + err);
+      return JSON.parse(out) as { ids: string[]; waited: number };
+    });
+    const waited = reports.reduce((sum, report) => sum + report.waited, 0);
+    t.diagnostic(
+      `${(bytes.length / 1024 / 1024).toFixed(1)} MB; 10 saves in ${Math.round(performance.now() - began)} ms; ${waited} waited for another's`
+    );
+    assert.ok(waited >= 1);
+    const saved = await new LaunchJournal(root).load(id);
+    const ids = new Set(saved.invocations.map((entry) => entry.invocationId));
+    const added = reports.flatMap((report) => report.ids);
+    assert.equal(added.length, 10);
+    for (const entry of added) assert.ok(ids.has(entry));
+    assert.equal(saved.invocations.length, earlier.length + 10);
+    assert.ok(added.includes(saved.latest!));
+    assert.deepEqual(
+      (await fs.readdir(root)).filter((name) => name.endsWith('.lock') || name.endsWith('.tmp')),
+      []
+    );
+  } finally {
+    // No writer outlives the test or its fixture.
+    for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await Promise.allSettled(children.map(({ closed }) => closed));
+  }
 });
 
 test('two interrupts during a staged write wait for the rename and lock cleanup', async (t) => {

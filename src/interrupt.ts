@@ -19,6 +19,15 @@ export async function protectJournalWrite<T>(work: () => Promise<T>): Promise<T>
 async function drainJournalWrites() {
   while (journalWrites.size) await Promise.allSettled([...journalWrites]);
 }
+let forcing = 0;
+/**
+ * 0.1.29: a forced exit is waiting for journal writes. A save still waiting for another command's lock gives up
+ * (it has written nothing), so the second interrupt never waits out the journal's long lock wait.
+ */
+export const forcedExitPending = () => forcing > 0;
+let interrupted: number | null = null;
+/** 0.1.29: when the running cancellable work was first interrupted (`performance.now()`), or null. */
+export const interruptedSince = () => interrupted;
 
 export async function withInterrupt<T>(
   work: (signal: AbortSignal) => Promise<T>,
@@ -31,10 +40,14 @@ export async function withInterrupt<T>(
       if (!journalWrites.size) return exit(EXIT.interrupted);
       if (!exiting) {
         exiting = true;
-        void drainJournalWrites().then(() => exit(EXIT.interrupted));
+        forcing++;
+        void drainJournalWrites()
+          .then(() => exit(EXIT.interrupted))
+          .finally(() => forcing--);
       }
       return;
     }
+    interrupted ??= performance.now();
     controller.abort();
   };
   process.on('SIGINT', onSignal);
@@ -43,6 +56,7 @@ export async function withInterrupt<T>(
     return await work(controller.signal);
   } finally {
     if (controller.signal.aborted) await drainJournalWrites();
+    interrupted = null;
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
   }

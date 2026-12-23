@@ -6,6 +6,7 @@ import {
   busyJournalStep,
   indexStopLine,
   journalRecoveryLine,
+  journalWaitLine,
   LOCAL_RECORDS_HELP,
   newerRecordsLine,
 } from '../src/launch/commands.ts';
@@ -125,8 +126,11 @@ test('0.1.25: records a newer ColdHarvest wrote ask for an update; an interrupte
     newerRecordsLine({ kind: 'release' }, 'ch'),
     journalRecoveryLine('finished'),
     journalRecoveryLine('set_aside'),
+    journalWaitLine,
   ])
     assert.doesNotMatch(line, /corrupt|journal|docs\//i);
+  // 0.1.29: parallel slots on one account wait their turn to save, with one quiet line.
+  assert.equal(journalWaitLine, 'Waiting for another ColdHarvest command to finish saving this account’s records…');
   assert.match(journalRecoveryLine('finished'), /that save has now been finished\.$/);
   assert.match(journalRecoveryLine('set_aside'), /set aside and the last complete records are used\.$/);
   // The user-facing page ships in the public repository, where every recovery line points.
