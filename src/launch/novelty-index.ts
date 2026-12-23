@@ -387,10 +387,100 @@ export function noveltyIndexFile(env: Readonly<NodeJS.ProcessEnv>): string {
 
 type NoveltyReadService = Pick<LaunchService, 'call' | 'getContent'>;
 
-/** Authoritative account attempts without writing or requiring a local run index. */
-export async function* readNoveltyAttempts(service: NoveltyReadService, receipt: string, signal: AbortSignal) {
+/**
+ * How the index reads the service: `attempts` at a time, and at most `perMinute` requests sent in any minute by this
+ * process for one account. The service allows an account 600 research requests a minute, shared by all of its commands
+ * on every machine; a tenth is left for the others. A request the service refuses is sent again only after the wait
+ * it asks for (`LaunchService`), which this count does not add to.
+ */
+export const noveltyIndexReads = Object.freeze({ attempts: 4, perMinute: 540 });
+export type NoveltyIndexReads = {
+  attempts?: number;
+  perMinute?: number;
+  /** Milliseconds on a monotonic clock, and a wait (tests replace the clock). */
+  now?: () => number;
+  sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+};
+
+/** Each account's requests this process sent in the last minute, on the monotonic clock: every index shares them. */
+const sentByAccount = new Map<string, number[]>();
+/** At most `perMinute` requests in any 60 seconds: a request past that waits until the oldest leaves the minute. */
+function pacedService(service: NoveltyReadService, reads: NoveltyIndexReads, account: string): NoveltyReadService {
+  const perMinute = reads.perMinute ?? noveltyIndexReads.perMinute;
+  const now = reads.now ?? (() => performance.now());
+  const sleep = reads.sleep ?? ((milliseconds, signal) => delay(milliseconds, undefined, { signal }));
+  // A test's own clock keeps its own count.
+  let sent: number[] = [];
+  if (!reads.now) {
+    sent = sentByAccount.get(account) ?? [];
+    sentByAccount.set(account, sent);
+  }
+  const take = async (signal: AbortSignal) => {
+    for (;;) {
+      signal.throwIfAborted();
+      const at = now();
+      while (sent.length && sent[0]! <= at - 60_000) sent.shift();
+      if (sent.length < perMinute) {
+        sent.push(at);
+        return;
+      }
+      await sleep(sent[0]! + 60_000 - at, signal);
+    }
+  };
+  return {
+    call: (async (...args: Parameters<LaunchService['call']>) => {
+      await take(args[4]);
+      return service.call(...args);
+    }) as LaunchService['call'],
+    async getContent(request, receipt, signal) {
+      await take(signal);
+      return service.getContent(request, receipt, signal);
+    },
+  };
+}
+
+/**
+ * `work` for each item, `width` at a time, its results in the items' order. The first failure stops the others (their
+ * signal aborts) and is thrown once every one has stopped, so nothing is still reading when the caller goes on.
+ */
+async function inOrder<T, R>(
+  items: readonly T[],
+  width: number,
+  signal: AbortSignal,
+  work: (item: T, signal: AbortSignal) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  const stop = new AbortController();
+  const abort = () => stop.abort(signal.reason);
+  if (signal.aborted) abort();
+  else signal.addEventListener('abort', abort, { once: true });
+  let next = 0;
+  let failure: { error: unknown } | null = null;
+  const lane = async () => {
+    while (!failure && next < items.length) {
+      const at = next++;
+      try {
+        results[at] = await work(items[at]!, stop.signal);
+      } catch (error) {
+        if (!failure) {
+          failure = { error };
+          stop.abort(error);
+        }
+      }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(width, items.length)) }, lane));
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+  if (failure) throw (failure as { error: unknown }).error;
+  return results;
+}
+
+/** The account's attempt list, a page of references at a time, in the service's order. */
+async function* noveltyAttemptPages(service: NoveltyReadService, receipt: string, signal: AbortSignal) {
   let after: string | null = null;
-  const seen = new Set<string>();
   do {
     const page: LaunchResponse<'listNoveltyAttempts'> = await service.call(
       'listNoveltyAttempts',
@@ -403,13 +493,20 @@ export async function* readNoveltyAttempts(service: NoveltyReadService, receipt:
     if (after && page.next && page.next <= after)
       throw new LaunchServiceError('INVALID_RESPONSE', null, 'listNoveltyAttempts');
     after = page.next;
-    for (const ref of page.attempts) {
+    yield page.attempts;
+  } while (after !== null);
+}
+
+/** Authoritative account attempts without writing or requiring a local run index. */
+export async function* readNoveltyAttempts(service: NoveltyReadService, receipt: string, signal: AbortSignal) {
+  const seen = new Set<string>();
+  for await (const refs of noveltyAttemptPages(service, receipt, signal))
+    for (const ref of refs) {
       const attempt = await readArtifactJson(service, receipt, ref, noveltyAttemptSchema, signal);
       if (seen.has(attempt.attemptId)) throw new LaunchServiceError('INVALID_RESPONSE', null, 'listNoveltyAttempts');
       seen.add(attempt.attemptId);
       yield attempt;
     }
-  } while (after !== null);
 }
 
 /**
@@ -428,6 +525,8 @@ export class NoveltyIndex {
   private readonly claimedGuests: ReadonlySet<string>;
   private claimIndexPending: boolean;
   private readonly onClaimIndexReady: (() => Promise<void>) | undefined;
+  /** Attempts read at a time. */
+  private readonly width: number;
   /** #179 W8g: this command has read the service's attempt list into the index already (`refresh` reads it once). */
   private backfilled = false;
   constructor(
@@ -438,13 +537,16 @@ export class NoveltyIndex {
     indexHome?: string,
     claimedGuests: readonly string[] = [],
     claimIndexPending = false,
-    onClaimIndexReady?: () => Promise<void>
+    onClaimIndexReady?: () => Promise<void>,
+    reads: NoveltyIndexReads = {}
   ) {
     if (indexHome !== undefined && !path.isAbsolute(indexHome)) throw new NoveltyIndexError('unsafe');
     this.file = noveltyIndexFile(indexHome === undefined ? env : { HOME: indexHome });
     this.lockRoot = runIndexRoot(this.file);
     this.participantId = participantId;
-    this.service = service;
+    // Every read this index makes stays inside the service's request budget, counted with the account's other indexes.
+    this.service = pacedService(service, reads, participantId);
+    this.width = reads.attempts ?? noveltyIndexReads.attempts;
     this.receipt = receipt;
     this.claimedGuests = new Set(claimedGuests);
     this.claimIndexPending = claimIndexPending;
@@ -641,6 +743,65 @@ export class NoveltyIndex {
     });
   }
 
+  /**
+   * The attempts on one CH number the service lists as this account's (`verify CH-N`, `novelty CH-N`), each read by its
+   * ID into an index that already holds the account's attempts: one made on another machine costs the reads of that
+   * attempt, not of the whole account. The listing gave the target that number now, so the rows are numbered.
+   * Null where this cannot stand in for `refresh`, which reads every row again: the index holds none of the account's
+   * rows, rows an older client wrote that a full read completes, or a claimed guest's; an attempt the service now puts
+   * on another number; a row of this index on the same target under another number or no longer listed (it was read
+   * before the target changed, so only a full read brings it up to date); a row on another target that still holds
+   * this number; or a publication receipt that cannot be read.
+   */
+  async addTargetAttempts(
+    target: string,
+    attemptIds: readonly string[],
+    paths: ReadonlyMap<string, string>,
+    signal: AbortSignal
+  ): Promise<NoveltyIndexEntry[] | null> {
+    return this.locked(signal, async () => {
+      const previous = (await this.readAll(true)) ?? [];
+      const own = previous.filter((entry) => entry.participantId === this.participantId);
+      if (this.claimIndexPending || !own.length || own.some((entry) => entry.verified === null)) return null;
+      const missing = [...new Set(attemptIds)].filter((id) => !own.some((entry) => entry.attemptId === id));
+      if (previous.some((entry) => missing.includes(entry.attemptId))) throw new NoveltyIndexError('corrupt');
+      if (!missing.length) return own;
+      const read = await inOrder(missing, this.width, signal, async (attemptId, lane) => {
+        const { attempt: ref } = await this.service.call(
+          'readNoveltyAttempt',
+          { attemptId },
+          undefined,
+          this.receipt,
+          lane
+        );
+        const attempt = await readArtifactJson(this.service, this.receipt, ref, noveltyAttemptSchema, lane);
+        if (attempt.attemptId !== attemptId)
+          throw new LaunchServiceError('INVALID_RESPONSE', null, 'readNoveltyAttempt');
+        return attempt.problem.target === target ? this.withChecks(attempt, paths.get(attemptId) ?? null, lane) : null;
+      });
+      const added = read.filter((entry): entry is NoveltyIndexEntry => entry !== null);
+      const targets = new Set(added.map((entry) => entry.problem.targetId));
+      if (
+        added.length !== read.length ||
+        targets.size !== 1 ||
+        own.some((entry) =>
+          targets.has(entry.problem.targetId)
+            ? entry.unlistedAt || entry.problem.target !== target
+            : !entry.unlistedAt && entry.problem.target === target
+        )
+      )
+        return null;
+      const { receipts, unreadable } = await retainedPublications(this.lockRoot, this.participantId, signal);
+      if (unreadable.size) return null;
+      for (const entry of added) {
+        const history = receipts.get(entry.attemptId);
+        if (history?.length) entry.published = [...history].sort(publicationOrder);
+      }
+      await this.write([...previous, ...added], signal);
+      return [...own, ...added];
+    });
+  }
+
   /** Resolve compact publication IDs against all retained identities, not only current rows. */
   async publicationAttemptIds(signal: AbortSignal) {
     return this.locked(signal, async () => {
@@ -759,32 +920,36 @@ export class NoveltyIndex {
     const { receipts, unreadable } = await retainedPublications(this.lockRoot, this.participantId, signal);
     if (unreadable.size) reportPublicationProblems?.(unreadable.size);
     const attempts: NoveltyIndexEntry[] = [];
-    for await (const attempt of readNoveltyAttempts(this.service, this.receipt, signal)) {
-      const old = previousEntries.get(attempt.attemptId);
-      const checked = await this.withChecks(
-        attempt,
-        paths.get(attempt.attemptId) ?? old?.resultsPath ?? null,
-        signal,
-        old
-      );
-      const { numberedAt: _unconfirmed, ...unnumbered } = checked;
-      const entry: NoveltyIndexEntry = !automatic
-        ? checked
-        : old?.unlistedAt
-          ? { ...unnumbered, unlistedAt: old.unlistedAt }
-          : // A number confirmed before is kept only while the service gives the target the same one.
-            old?.numberedAt && old.problem.target === checked.problem.target
-            ? checked
-            : unnumbered;
-      const history = receipts.get(attempt.attemptId);
-      if (history?.length) {
-        const records = new Map(entry.published?.map((record) => [record.githubRepositoryId, record]));
-        for (const record of history) records.set(record.githubRepositoryId, record);
-        entry.published = [...records.values()].sort(publicationOrder);
+    const seen = new Set<string>();
+    // A page of attempts is read `width` at a time; the rows keep the service's order.
+    const pages = noveltyAttemptPages(this.service, this.receipt, signal);
+    for await (const refs of pages)
+      for (const { attempt, old, checked } of await inOrder(refs, this.width, signal, async (ref, lane) => {
+        const attempt = await readArtifactJson(this.service, this.receipt, ref, noveltyAttemptSchema, lane);
+        const old = previousEntries.get(attempt.attemptId);
+        const resultsPath = paths.get(attempt.attemptId) ?? old?.resultsPath ?? null;
+        return { attempt, old, checked: await this.withChecks(attempt, resultsPath, lane, old) };
+      })) {
+        if (seen.has(attempt.attemptId)) throw new LaunchServiceError('INVALID_RESPONSE', null, 'listNoveltyAttempts');
+        seen.add(attempt.attemptId);
+        const { numberedAt: _unconfirmed, ...unnumbered } = checked;
+        const entry: NoveltyIndexEntry = !automatic
+          ? checked
+          : old?.unlistedAt
+            ? { ...unnumbered, unlistedAt: old.unlistedAt }
+            : // A number confirmed before is kept only while the service gives the target the same one.
+              old?.numberedAt && old.problem.target === checked.problem.target
+              ? checked
+              : unnumbered;
+        const history = receipts.get(attempt.attemptId);
+        if (history?.length) {
+          const records = new Map(entry.published?.map((record) => [record.githubRepositoryId, record]));
+          for (const record of history) records.set(record.githubRepositoryId, record);
+          entry.published = [...records.values()].sort(publicationOrder);
+        }
+        attempts.push(entry);
+        previousEntries.delete(attempt.attemptId);
       }
-      attempts.push(entry);
-      previousEntries.delete(attempt.attemptId);
-    }
     // A hidden or unavailable server attempt no longer offers a candidate. Its
     // private GitHub receipts still belong in the participant's local history.
     for (const old of previousEntries.values())

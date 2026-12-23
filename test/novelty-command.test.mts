@@ -391,9 +391,15 @@ const runOthers = async (
     doi,
     yes = false,
     entries = [early],
+    remote = [],
+    lookupFails = false,
     refuse,
     opens = false,
   }: {
+    /** Attempts only the service has (made on another machine): a lookup by ID or a full read takes them in. */
+    remote?: NoveltyIndexEntry[];
+    /** The lookup by ID fails (the service no longer returns a listed attempt). */
+    lookupFails?: boolean;
     /** Whether the account's own results folder may be opened (the own check then goes on to the service). */
     opens?: boolean;
     /** The service operation that refuses this sign-in (FORBIDDEN). */
@@ -410,6 +416,9 @@ const runOthers = async (
   const found: unknown[] = [];
   const called: string[] = [];
   const opened: string[] = [];
+  // The IDs each lookup asked for, and how many full reads of the account there were.
+  const lookups: string[][] = [];
+  let refreshes = 0;
   const options = {
     commandName: 'ch',
     signal,
@@ -434,7 +443,15 @@ const runOthers = async (
     index: {
       readNumbered: async () => entries,
       rebuild: async () => assert.fail('An existing index is not rebuilt.'),
-      refresh: async () => entries,
+      refresh: async () => {
+        refreshes++;
+        return [...entries, ...remote];
+      },
+      addTargetAttempts: async (_target: string, ids: readonly string[]) => {
+        lookups.push([...ids]);
+        if (lookupFails) throw new LaunchServiceError('NOT_FOUND', null, 'readNoveltyAttempt');
+        return [...entries, ...remote.filter(({ attemptId }) => ids.includes(attemptId))];
+      },
       upsert: async () => assert.fail('Another participant’s result is never written to this machine’s run index.'),
     },
     root: await mkdtemp(path.join(os.tmpdir(), 'ch-novelty-others-')),
@@ -470,7 +487,7 @@ const runOthers = async (
   } as unknown as Parameters<typeof runNoveltyCommand>[1];
   try {
     const code = await runNoveltyCommand({ selector, yes, ...(doi && { doi }) }, options);
-    return { code, shown, asked, found, called, opened };
+    return { code, shown, asked, found, called, opened, lookups, refreshes };
   } finally {
     await rm(options.root, { recursive: true, force: true });
   }
@@ -693,9 +710,11 @@ test('HB31: novelty CH-N lists the public results with their last checks and off
     [ran.code, ran.shown, ran.opened],
     [3, ["Couldn't read the public results on CH-40."], [early.attemptId]]
   );
-  // --doi is added only to the account's own result: nothing of others' is listed.
-  ran = await runOthers('CH-40', { others: {}, yes: true, doi: '10.5281/zenodo.42' });
+  // --doi is added only to the account's own result: nothing of others' is listed (the listing is read only to find
+  // the account's own results).
+  ran = await runOthers('CH-40', { others: { list: async () => listed }, yes: true, doi: '10.5281/zenodo.42' });
   assert.deepEqual([ran.code, ran.opened], [3, [early.attemptId]]);
+  assert.ok(!ran.shown.some((line) => line.startsWith('Public results')));
   // A number that moved says so before another problem's results are listed.
   const moved = { ...early, problem: { ...early.problem, target: 'CH-220193' }, formerTargets: ['CH-40'] };
   ran = await runOthers('CH-40', { others: {}, entries: [moved] });
@@ -929,4 +948,68 @@ test('HB32: a paper row the contract refuses is not sent alone, and rows that do
   // No room at all: nothing is sent.
   const over = { lookups: [...lookups, row('x'.repeat(room + 1))], lean: [] };
   assert.deepEqual(sentPapers(over, [read]), over);
+});
+
+test('novelty CH-N reads a result of its own made on another machine by its ID, not the whole account', async () => {
+  // The index holds the account's attempts made here, none on CH-40.
+  const elsewhere = { ...later, problem: { ...later.problem, target: 'CH-41', targetId: fixtureId(556) } };
+  const own = othersTarget({
+    runNumber: 123,
+    own: true,
+    attemptId: early.attemptId,
+    resultRevisionId: early.eligibleResultId!,
+  });
+  const other = othersTarget({ runNumber: 124 });
+  const away = { entries: [elsewhere], remote: [early], yes: true };
+  // Only the service has the account's attempt: the listing names it, and it is read by its ID.
+  let ran = await runOthers('CH-40', {
+    ...away,
+    others: { list: async () => ({ results: [other, own], more: false }) },
+  });
+  assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [[early.attemptId]], 0]);
+  // --doi shows no listing, but reads it to find the account's own results all the same.
+  ran = await runOthers('CH-40', {
+    ...away,
+    others: { list: async () => ({ results: [other, own], more: false }) },
+    doi: '10.5281/zenodo.42',
+  });
+  assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [[early.attemptId]], 0]);
+  assert.ok(!ran.shown.some((line) => line.startsWith('Public results')));
+  // Where the listing cannot tell, the whole account is read, as before: more results than it shows, ...
+  ran = await runOthers('CH-40', { ...away, others: { list: async () => ({ results: [other, own], more: true }) } });
+  assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [], 1]);
+  // ... a lookup that fails, ...
+  ran = await runOthers('CH-40', {
+    ...away,
+    lookupFails: true,
+    others: { list: async () => ({ results: [other, own], more: false }) },
+  });
+  assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [[early.attemptId]], 1]);
+  // ... or a listing that cannot be read, which says so once, where the listing would have been shown.
+  ran = await runOthers('CH-40', {
+    ...away,
+    others: {
+      list: async () => {
+        throw new TransportError('timeout');
+      },
+    },
+  });
+  assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [], 1]);
+  assert.deepEqual(ran.shown, ["Couldn't read the public results on CH-40."]);
+  // An attempt this index holds with another result to check than the listing's was read before it changed: the
+  // missing one listed beside it is not taken in by ID.
+  const missing = { ...early, attemptId: fixtureId(558) };
+  const listedMissing = othersTarget({
+    runNumber: 125,
+    own: true,
+    attemptId: missing.attemptId,
+    resultRevisionId: early.eligibleResultId!,
+  });
+  ran = await runOthers('CH-40', {
+    entries: [elsewhere, { ...early, eligibleResultId: fixtureId(557) }],
+    remote: [missing],
+    others: { list: async () => ({ results: [other, listedMissing, own], more: false }) },
+    yes: true,
+  });
+  assert.deepEqual([ran.lookups, ran.refreshes], [[], 0]);
 });

@@ -55,6 +55,7 @@ import {
   NoveltyIndex,
   needsFidelityRereview,
   noveltyIndexFile,
+  type NoveltyIndexReads,
   verificationCandidates,
 } from '../src/launch/novelty-index.ts';
 import { verifyMarkdown } from '../src/launch/verify-output.ts';
@@ -3080,4 +3081,177 @@ test('go-v2.66 (Batch D3): an unread source that may settle the claim stands bes
   );
   assert.equal(clear.title, 'No earlier record found');
   assert.ok(!clear.rows.includes(line));
+});
+
+/**
+ * An account of `count` attempts, each on its own CH number, served page by page with no checks; `extra` are attempts
+ * the service holds that this machine's index does not (made on another machine). Every request is counted, and the
+ * attempt reads in flight at once are measured.
+ */
+async function account(t: TestContext, count: number, reads?: NoveltyIndexReads) {
+  const stamp = reads?.now;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-run-index-account-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const content = new Map<string, Buffer>();
+  const ref = (value: unknown) => {
+    const id = randomUUID();
+    const bytes = Buffer.from(JSON.stringify(value));
+    content.set(id, bytes);
+    return { id, byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  };
+  const attempts: NoveltyAttempt[] = Array.from({ length: count }, (_, i) => makeAttempt(1000 + i, 3000 + i));
+  const refs = new Map(attempts.map((attempt) => [attempt.attemptId, ref(attempt)]));
+  // `sent`: each request's time as it reached the service (on the test's clock, where it gives one); `broken`: the
+  // content an attempt's read gets damaged.
+  const state = { requests: 0, reading: 0, mostAtOnce: 0, sent: [] as number[], broken: null as string | null };
+  const json = (value: object) => ({
+    body: Buffer.from(JSON.stringify({ protocol: 'go-v2', ...value })),
+    status: 200,
+    mediaType: 'application/json',
+    requestIdHeader: null,
+  });
+  const stub: HttpClient = {
+    async request(url, _, requestSignal) {
+      requestSignal.throwIfAborted();
+      state.requests++;
+      if (stamp) state.sent.push(stamp());
+      const p = url.pathname.split('/');
+      if (p[2] === 'artifacts') {
+        const offset = Number(url.searchParams.get('offset'));
+        const body = Buffer.from(content.get(p[3]!)!.subarray(offset, offset + Number(url.searchParams.get('bytes'))));
+        if (p[3] === state.broken) body[0] = 0;
+        return { ...json({}), body, mediaType: 'application/octet-stream' };
+      }
+      // An attempt's checks: none. Its novelty-check list is where its read is measured, each taking a different time
+      // so that reads finish out of order.
+      if (p[5] === 'checks') {
+        if (p[2] === 'novelty') {
+          state.reading++;
+          state.mostAtOnce = Math.max(state.mostAtOnce, state.reading);
+          await new Promise((resolve) => setTimeout(resolve, 5 + (state.requests % 7)));
+          state.reading--;
+        }
+        return json({ checks: [], next: null });
+      }
+      if (p[4]) return json({ attempt: refs.get(p[4]) });
+      const after = url.searchParams.get('after');
+      const listed = [...refs.keys()].sort().filter((id) => !after || id > after);
+      const page = listed.slice(0, 40);
+      return json({ attempts: page.map((id) => refs.get(id)), next: listed.length > 40 ? page.at(-1)! : null });
+    },
+  };
+  const service = new LaunchService(LOCAL_DEVELOPMENT, stub);
+  // Each account is its own participant, so its requests are counted apart from another test's.
+  const participant = randomUUID();
+  const makeIndex = () =>
+    new NoveltyIndex({ HOME: home }, participant, service, 'a'.repeat(43), undefined, [], false, undefined, reads);
+  /** An attempt the service holds that the index does not yet. */
+  const add = (attempt: NoveltyAttempt) => refs.set(attempt.attemptId, ref(attempt));
+  const contentOf = (attemptId: string) => refs.get(attemptId)!.id;
+  return { file: noveltyIndexFile({ HOME: home }), attempts, state, makeIndex, add, contentOf };
+}
+
+test('a full read takes four attempts at a time, in the service’s order, and stays inside the request budget', async (t) => {
+  const a = await account(t, 90);
+  const rows = await a.makeIndex().rebuild(new Map(), t.signal);
+  assert.deepEqual(
+    rows.map(({ attemptId }) => attemptId),
+    a.attempts.map(({ attemptId }) => attemptId).sort()
+  );
+  assert.equal(a.state.mostAtOnce, 4);
+  // At most `perMinute` requests reach the service in any minute: past that, a request waits until the oldest leaves
+  // the minute. A wait moves the clock to when it ends.
+  let clock = 0;
+  const paced = await account(t, 12, {
+    perMinute: 10,
+    now: () => clock,
+    sleep: async (milliseconds) => {
+      const until = clock + milliseconds;
+      await new Promise((resolve) => setImmediate(resolve));
+      clock = Math.max(clock, until);
+    },
+  });
+  await paced.makeIndex().rebuild(new Map(), t.signal);
+  const { sent } = paced.state;
+  // 12 attempts: the list, and for each its content and two check lists.
+  assert.equal(sent.length, 1 + 12 * 3);
+  assert.ok(sent.at(-1)! >= 3 * 60_000, String(sent.at(-1)));
+  for (const at of sent)
+    assert.ok(sent.filter((other) => other > at - 60_000 && other <= at).length <= 10, String(sent));
+  // A read that fails stops the others and writes nothing.
+  const failing = await account(t, 20);
+  failing.state.broken = failing.contentOf(failing.attempts[5]!.attemptId);
+  await assert.rejects(failing.makeIndex().rebuild(new Map(), t.signal));
+  await assert.rejects(fs.stat(failing.file), { code: 'ENOENT' });
+  assert.ok(failing.state.requests < 1 + 20 * 3, String(failing.state.requests));
+});
+
+test('a CH number’s attempts made on another machine are read by their IDs, at a cost that does not grow with the account', async (t) => {
+  const cost = async (size: number) => {
+    const a = await account(t, size);
+    const index = a.makeIndex();
+    await index.rebuild(new Map(), t.signal);
+    // Made on another machine, on CH-77.
+    const remote = { ...makeAttempt(9001, 77), completedAt: '2026-02-01T00:00:00.000Z' };
+    a.add(remote);
+    const before = a.state.requests;
+    const rows = await index.addTargetAttempts('CH-77', [remote.attemptId], new Map(), t.signal);
+    assert.ok(rows);
+    assert.equal(rows.length, size + 1);
+    const added = rows.at(-1)!;
+    assert.equal(added.attemptId, remote.attemptId);
+    // The listing gave the target that number now, so the row selects it.
+    assert.ok(added.numberedAt);
+    assert.deepEqual(attemptsForTarget(rows, 'CH-77').entries, [added]);
+    assert.deepEqual(await index.read(), rows);
+    // An attempt the index holds already reads nothing.
+    const after = a.state.requests;
+    assert.deepEqual(await index.addTargetAttempts('CH-77', [remote.attemptId], new Map(), t.signal), rows);
+    assert.equal(a.state.requests, after);
+    return after - before;
+  };
+  // The attempt's read, its content, and its two check lists: the same for 100 attempts as for 10.
+  assert.equal(await cost(100), 4);
+  assert.equal(await cost(10), 4);
+});
+
+test('a lookup by ID leaves the index as it was where only a full read can tell', async (t) => {
+  const a = await account(t, 3);
+  const remote = makeAttempt(9001, 77);
+  // No index on this machine yet: the full read makes it.
+  assert.equal(await a.makeIndex().addTargetAttempts('CH-77', [remote.attemptId], new Map(), t.signal), null);
+  await assert.rejects(fs.stat(a.file), { code: 'ENOENT' });
+  const index = a.makeIndex();
+  await index.rebuild(new Map(), t.signal);
+  // Made on another machine.
+  a.add(remote);
+  const before = await fs.readFile(a.file, 'utf8');
+  // The service puts the attempt on another number now.
+  assert.equal(await index.addTargetAttempts('CH-78', [remote.attemptId], new Map(), t.signal), null);
+  assert.equal(await fs.readFile(a.file, 'utf8'), before);
+  // A row on another target still holds the number.
+  const rows = (await fs.readFile(a.file, 'utf8'))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  rows[0].problem.target = 'CH-77';
+  const held = rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  await fs.writeFile(a.file, held, { mode: 0o600 });
+  assert.equal(await index.addTargetAttempts('CH-77', [remote.attemptId], new Map(), t.signal), null);
+  assert.equal(await fs.readFile(a.file, 'utf8'), held);
+  // A row of this index on the same target under another number was read before the target changed.
+  rows[0].problem.target = 'CH-3000';
+  rows[0].problem.targetId = remote.problem.targetId;
+  const stale = rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  await fs.writeFile(a.file, stale, { mode: 0o600 });
+  assert.equal(await index.addTargetAttempts('CH-77', [remote.attemptId], new Map(), t.signal), null);
+  assert.equal(await fs.readFile(a.file, 'utf8'), stale);
+  rows[0].problem.targetId = a.attempts[0]!.problem.targetId;
+  // A row an older client wrote without its verification history.
+  rows[0].problem.target = 'CH-3000';
+  rows[1].verified = null;
+  const older = rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  await fs.writeFile(a.file, older, { mode: 0o600 });
+  assert.equal(await index.addTargetAttempts('CH-77', [remote.attemptId], new Map(), t.signal), null);
+  assert.equal(await fs.readFile(a.file, 'utf8'), older);
 });

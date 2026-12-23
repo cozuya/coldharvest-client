@@ -185,7 +185,20 @@ command reads that list into the index once, as `sync` does but never replacing 
 anything; `verify` and `novelty` do the same for their own result found by a run number, and for an all-digit prefix before
 they read the prefix as a run number. That read keeps a row whose target is no longer public so, and leaves a number this index
 has not confirmed (a new row's, or a target's changed number) for the catalog to confirm, as for a row not yet
-numbered. An attempt made on another machine is then
+numbered. For a `CH-N` given to `verify` or `novelty` (not with a supplied proof or `--again`; `novelty --doi` reads
+the listing without showing it), the problem's public results the command lists anyway come first: the account's own
+results there that the index lacks are read by their IDs and appended to the index under its lock, numbered by that
+listing, so one made on another machine costs the reads of that attempt rather than of the whole account. Otherwise
+the command goes on exactly as before (the full read when the number names no indexed attempt): the listing cannot
+be read or shows only some results (`more`); a listed attempt this index holds under another number, no longer listed
+or with another result to check (read before it changed); the index cannot take rows that way (none of the account's
+rows, rows an older client wrote, a claimed guest's, an attempt the service now puts on another number, another
+target's row on that number, an unreadable publication receipt); the lookup fails; or the number then names none of
+the account's attempts. A listing that cannot be read says so where it would have been shown. Only imported history
+can hold two attempts on one run, and the listing names only the newer. A full read takes four attempts at a time in
+the service's order; a failed read stops the others and writes nothing. An account's index reads in one process send
+at most 540 requests in any minute, a tenth below the service's per-account budget; a refused request is sent again
+after the wait the service asks for. An attempt made on another machine is then
 selected as if made here (one with no results folder here is verified from its published result). A selector still
 naming nothing says why: none of your attempts is on that CH number, matches that prefix or has that ID, on this
 machine or on the service (`verify` adds that another participant's result is named by its run number, or, under a

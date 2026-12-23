@@ -36,7 +36,14 @@ import type { LocalUi } from '../ui/local.ts';
 import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
 import { adapterOf, launchRequest } from './engine.ts';
 import { nextNoveltyRepair, type NoveltyTurn } from './novelty-repair.ts';
-import { attemptsForTarget, targetSelectorLine, type NoveltyIndex, type NoveltyIndexEntry } from './novelty-index.ts';
+import {
+  attemptsForTarget,
+  NoveltyIndexError,
+  targetSelectorLine,
+  type NoveltyIndex,
+  type NoveltyIndexEntry,
+} from './novelty-index.ts';
+import { TransportError } from '../http.ts';
 import { noveltyLookups, noveltySearchGuidance } from './novelty-lookups.ts';
 import { politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { unreadAddresses } from './novelty-unread.ts';
@@ -82,6 +89,7 @@ import {
   writeOthersReport,
   type NoveltyOthers,
   type NoveltyTarget,
+  type NoveltyTargets,
 } from './novelty-others.ts';
 
 type FrozenInput = z.infer<typeof noveltyTaskInputSchema>;
@@ -577,7 +585,65 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
   // prefix, as for verify.
   const runOnly =
     !!selection.selector && /^[1-9][0-9]*$/u.test(selection.selector) && !isVerificationPrefix(selection.selector);
-  if (indexed && selection.selector && !runOnly && namesNoAttempt(entries, selection.selector))
+  // A CH number's public results, read once: the listing `novelty CH-N` shows, and the lookup below. What it says when
+  // it cannot be read waits for where the listing is shown (`said`), and is said once.
+  let listing: { selector: string; listed: NoveltyTargets | null; said: string[] } | undefined;
+  const listedFor = async (selector: string) => {
+    if (listing?.selector !== selector) {
+      const said: string[] = [];
+      const quiet = { ...options, ui: { line: async (line: string) => void said.push(line) } };
+      listing = { selector, listed: await listNoveltyOthers(selector, quiet), said };
+    }
+    return listing.listed;
+  };
+  // As for verify: a CH number's own results the service lists, missing from this machine's index, are read by their
+  // IDs rather than the whole account again, where the listing is complete and the number then names an attempt. A
+  // listed attempt this index holds otherwise (another number, no longer listed, or another result) is brought up to
+  // date only by the full read, and a lookup that fails goes on as before it was tried. --doi shows no listing, but
+  // the lookup reads it all the same; a number that moved, or cannot be trusted yet, says so before any listing is read.
+  const lookUp = async (selector: string) => {
+    if (!/^CH-/u.test(selector)) return false;
+    const numbered = attemptsForTarget(entries, selector);
+    if (numbered.renumbered || numbered.uncertain) return false;
+    const listed = await listedFor(selector);
+    if (!listed || listed.more) return false;
+    const own = listed.results.filter((row) => row.own);
+    for (const row of own) {
+      const held = entries.find(({ attemptId }) => attemptId === row.attemptId);
+      if (
+        held &&
+        (held.unlistedAt || held.problem.target !== selector || held.eligibleResultId !== row.resultRevisionId)
+      )
+        return false;
+    }
+    if (own.some((row) => !entries.some(({ attemptId }) => attemptId === row.attemptId))) {
+      const ids = own.map(({ attemptId }) => attemptId);
+      const added = await index
+        .addTargetAttempts(selector, ids, await options.localPaths(), signal)
+        .catch((error: unknown) => {
+          if (
+            signal.aborted ||
+            !(
+              error instanceof LaunchServiceError ||
+              error instanceof TransportError ||
+              error instanceof NoveltyIndexError
+            )
+          )
+            throw error;
+          return null;
+        });
+      if (!added) return false;
+      entries = added;
+    }
+    return !namesNoAttempt(entries, selector);
+  };
+  if (
+    indexed &&
+    selection.selector &&
+    !runOnly &&
+    !(await lookUp(selection.selector)) &&
+    namesNoAttempt(entries, selection.selector)
+  )
     entries = await index.refresh(await options.localPaths(), signal);
   // #92 B4: the consent question names the routes that will run (enabled here and offered by the service), read
   // only once an attempt is selected; exactly those routes are then dispatched.
@@ -632,10 +698,10 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     }
   }
   // --doi applies to the account's own attempt only, so others' results are neither listed nor offered with it.
-  const listed =
-    selection.selector && /^CH-/u.test(selection.selector) && !selection.doi
-      ? await listNoveltyOthers(selection.selector, options)
-      : null;
+  const lists = !!selection.selector && /^CH-/u.test(selection.selector) && !selection.doi;
+  const listed = lists ? await listedFor(selection.selector!) : null;
+  // A listing that could not be read says so here, where it would have been shown.
+  if (lists) for (const line of listing?.said.splice(0) ?? []) await ui.line(line);
   if (listed?.results.length)
     for (const line of noveltyListingLines(selection.selector!, listed, options.commandName)) await ui.line(line);
   // #179 W8g, HB31: a CH number none of the account's attempts is on says so, and what of others' can be checked.

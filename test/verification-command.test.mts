@@ -377,6 +377,10 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
   // again; `refreshes` counts those reads.
   const remote: (typeof index)[] = [];
   let refreshes = 0;
+  // A CH number's own attempts the listing names, read by their IDs: the IDs each lookup asked for, and whether the
+  // index can take them in that way (null: only a full read can tell).
+  const lookups: string[][] = [];
+  const lookup = { refused: false, fails: false };
   // The results folder each index refresh was asked to record (null: keep the one it names).
   const upserts: (string | null)[] = [];
   // HW-C2: the public proof file of the result's research snapshot, and the snapshot's manifest.
@@ -406,7 +410,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     },
     targetMissing: false,
     /** go-v2.66 (A2): what `listVerificationTargets` answers for CH-40; 'missing' is NOT_FOUND. */
-    listed: 'missing' as 'missing' | 'forbidden' | { targetNo?: number; results: object[]; more: boolean },
+    listed: 'missing' as 'missing' | 'forbidden' | 'offline' | { targetNo?: number; results: object[]; more: boolean },
     listings: [] as string[],
     queries: [] as string[],
     heartbeats: [] as string[],
@@ -481,6 +485,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
       const listing = /^\/v2\/verify\/targets\/([^/]+)\/results$/.exec(url.pathname);
       if (listing) {
         lease.listings.push(decodeURIComponent(listing[1]!));
+        if (lease.listed === 'offline') throw new TransportError('timeout');
         if (lease.listed === 'missing' || lease.listed === 'forbidden')
           return {
             ...json({
@@ -762,6 +767,16 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
           entries.push(...remote.splice(0));
           return entries;
         }),
+      addTargetAttempts: async (_target: string, ids: readonly string[]) => {
+        lookups.push([...ids]);
+        if (lookup.fails) throw new LaunchServiceError('NOT_FOUND', null, 'readNoveltyAttempt');
+        if (lookup.refused) return null;
+        for (const entry of remote.filter(({ attemptId }) => ids.includes(attemptId))) {
+          remote.splice(remote.indexOf(entry), 1);
+          entries.push(entry);
+        }
+        return entries;
+      },
       upsert: async (_attemptId: string, recorded: string | null) => {
         if (fixtureOptions.foreign) assert.fail('Another participant’s result is not indexed.');
         upserts.push(recorded);
@@ -989,6 +1004,8 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     entries,
     remote,
     refreshes: () => refreshes,
+    lookups,
+    lookup,
     root,
     resultsPath,
     upserts,
@@ -13233,4 +13250,93 @@ test('a redraft after a check whose usage was only partly measured goes on to it
       assert.deepEqual(f.prompts, []);
       assert.equal(await spendIsMinimum(path.dirname(f.state.lastDirectory)), true);
     });
+});
+
+test('verify CH-N reads a result of its own made on another machine by its ID, not the whole account', async (t) => {
+  const f = await fixture(t);
+  f.options.routes = [];
+  f.options.targetResults = true;
+  const own = {
+    ...f.lease.target,
+    own: true,
+    available: true,
+    refusal: null,
+    runNumber: 17,
+    targetNo: 40,
+    outcome: 'standard_met',
+    resultRevisionId: f.index.eligibleResultId!,
+  };
+  // The index holds the account's attempts made here, none on CH-40; the attempt on it was made on another machine.
+  const elsewhere = {
+    ...f.index,
+    attemptId: fixtureId(777),
+    problem: { ...f.index.problem, target: 'CH-41', targetId: fixtureId(778) },
+  };
+  const away = () => {
+    f.remote.push(...f.entries.splice(0).filter((entry) => entry !== elsewhere));
+    f.entries.push(elsewhere);
+  };
+  away();
+  f.lease.listed = { results: [own], more: false };
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.ok(f.shown.includes(warning), f.shown.join('\n'));
+  assert.deepEqual(f.lookups, [[f.index.attemptId]]);
+  assert.equal(f.refreshes(), 0);
+  // The listing shown is the one the lookup read.
+  assert.deepEqual(f.lease.listings, ['CH-40']);
+  // Indexed now: the listing is read once more for the command, and nothing else is.
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes(), f.lease.listings.length], [1, 0, 2]);
+  // Where the listing cannot tell, the whole account is read as before: more results than it shows, ...
+  away();
+  f.lease.listed = { results: [own], more: true };
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [1, 1]);
+  // ... no listing at all, ...
+  away();
+  f.lease.listed = 'missing';
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [1, 2]);
+  // ... a listing that cannot be read, which says so once, where the listing would have been shown, ...
+  away();
+  f.lease.listed = 'forbidden';
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [1, 3]);
+  assert.equal(f.shown.filter((line) => line === "Couldn't read the public results on CH-40.").length, 1);
+  // ... the same when the service cannot be reached for it, ...
+  away();
+  f.lease.listed = 'offline';
+  f.shown.length = 0;
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.deepEqual([f.lookups.length, f.refreshes()], [1, 4]);
+  assert.equal(f.shown.filter((line) => line === "Couldn't read the public results on CH-40.").length, 1);
+  // ... an index that can take nothing in by ID, ...
+  away();
+  f.lease.listed = { results: [own], more: false };
+  f.lookup.refused = true;
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [2, 5]);
+  // ... a lookup that fails, ...
+  f.lookup.refused = false;
+  f.lookup.fails = true;
+  away();
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [3, 6]);
+  // ... or a number that still names none of the account's attempts (one with no result to check is not listed).
+  f.lookup.fails = false;
+  away();
+  f.lease.listed = { results: [], more: false };
+  assert.equal(await f.run('CH-40', true), EXIT.setup);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [3, 7]);
+  // An attempt this index holds with another result to check than the listing's was read before it changed: nothing
+  // is taken in by ID, and the number that names it reads nothing more, as before.
+  f.entries.push(...f.remote.splice(0));
+  const held = f.entries.find(({ attemptId }) => attemptId === f.index.attemptId)!;
+  f.entries[f.entries.indexOf(held)] = { ...held, eligibleResultId: fixtureId(779) };
+  f.remote.push({ ...f.index, attemptId: fixtureId(780) });
+  f.lease.listed = { results: [own, { ...own, attemptId: fixtureId(780), runNumber: 18 }], more: false };
+  await f.run('CH-40', true);
+  assert.deepEqual([f.lookups.length, f.refreshes()], [3, 7]);
+  assert.equal(f.startBodies.length, 0);
 });

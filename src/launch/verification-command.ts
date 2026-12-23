@@ -93,8 +93,10 @@ import { readableVerificationStatement } from './verification-statement-text.ts'
 import { sanitizeTerminalText, terminalShowsVerbatim } from '../text.ts';
 import type { LocalUi } from '../ui/local.ts';
 import { readArtifactBytes, readArtifactJson } from './artifacts.ts';
+import { TransportError } from '../http.ts';
 import {
   attemptsForTarget,
+  NoveltyIndexError,
   targetSelectorLine,
   checkPublished,
   judgeDisagreed,
@@ -305,6 +307,7 @@ type Options = {
   origin?: string;
   receipt: string;
   index: Pick<NoveltyIndex, 'file' | 'readForVerification' | 'refresh' | 'upsert'> &
+    Partial<Pick<NoveltyIndex, 'addTargetAttempts'>> &
     Partial<Pick<NoveltyIndex, 'read'>>;
   localPaths: () => Promise<ReadonlyMap<string, string>>;
   resultsPathAllowed?: (location: string | null, attemptId: string) => Promise<boolean>;
@@ -816,8 +819,12 @@ async function publicResults(selector: string, options: Options): Promise<Public
       throw new LaunchServiceError('INVALID_RESPONSE', null, 'listVerificationTargets');
     return { results, more };
   } catch (error) {
-    if (!(error instanceof LaunchServiceError)) throw error;
-    if (error.code !== 'NOT_FOUND') await options.ui.line("Couldn't read the public results on " + selector + '.');
+    // The listing is optional: a failed read (the network included, though not a cancellation) leaves the account's
+    // own attempts, as for novelty.
+    if (!(error instanceof LaunchServiceError || error instanceof TransportError) || options.signal.aborted)
+      throw error;
+    if (!(error instanceof LaunchServiceError) || error.code !== 'NOT_FOUND')
+      await options.ui.line("Couldn't read the public results on " + selector + '.');
     return null;
   }
 }
@@ -4878,8 +4885,70 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   // read again. A selector that names none of the indexed attempts reads it once, as `sync` does, before anything is
   // said about it. A run number is looked up on the service anyway: the attempt it turns out to be is read then.
   let refreshed = false;
+  // A CH number's public results, read once: the listing `verify CH-N` shows, and the lookup below.
+  // What it says when it cannot be read waits for where the listing is shown (`said`), and is said once.
+  let listing: { selector: string; listed: PublicResults | null; said: string[] } | undefined;
+  const listedFor = async (selector: string) => {
+    if (listing?.selector !== selector) {
+      const said: string[] = [];
+      const quiet = { ...options, ui: { ...ui, line: async (line: string) => void said.push(line) } };
+      listing = { selector, listed: await publicResults(selector, quiet), said };
+    }
+    return listing.listed;
+  };
+  // A CH number's own results the service lists, missing from this machine's index (made on another machine), are read
+  // by their IDs rather than the whole account again. True when that stands in for the full read: the listing is
+  // complete, and the number then names an attempt (an own attempt with no result to check is not listed, so a number
+  // that still names none is read in full). Everything verify can offer on it is then indexed: an own result to check,
+  // and an unfinished check saved here, which is offered only for the result the attempt has to check. A listed attempt
+  // this index holds otherwise (another number, no longer listed, or another result to check) was read before it
+  // changed, and only the full read brings it up to date. A lookup that fails goes on as before it was tried.
+  const lookUp = async (selector: string) => {
+    if (!options.index.addTargetAttempts || !/^CH-/u.test(selector)) return false;
+    // A number that moved, or cannot be trusted yet, says so before any listing is read.
+    const numbered = attemptsForTarget(entries, selector);
+    if (numbered.renumbered || numbered.uncertain) return false;
+    const listed = await listedFor(selector);
+    if (!listed || listed.more) return false;
+    const own = listed.results.filter((row) => row.own);
+    for (const row of own) {
+      const held = entries.find(({ attemptId }) => attemptId === row.attemptId);
+      if (
+        held &&
+        (held.unlistedAt || held.problem.target !== selector || held.eligibleResultId !== row.resultRevisionId)
+      )
+        return false;
+    }
+    if (own.some((row) => !entries.some(({ attemptId }) => attemptId === row.attemptId))) {
+      const paths = await options.localPaths();
+      const ids = own.map(({ attemptId }) => attemptId);
+      // A lookup that fails is not a failed read: the step ends, and the full read follows as before.
+      const added = await reading(() =>
+        options.index.addTargetAttempts!(selector, ids, paths, signal).catch((error: unknown) => {
+          if (
+            signal.aborted ||
+            !(
+              error instanceof LaunchServiceError ||
+              error instanceof TransportError ||
+              error instanceof NoveltyIndexError
+            )
+          )
+            throw error;
+          return null;
+        })
+      );
+      if (!added) return false;
+      entries = added;
+    }
+    return !namesNoAttempt(entries, selector);
+  };
   const refreshFor = async (selector: string | null, always = false) => {
-    if (refreshed || !selector || (!always && !namesNoAttempt(entries, selector))) return;
+    if (refreshed || !selector) return;
+    if (!always && !selection.proof && (await lookUp(selector))) {
+      refreshed = true;
+      return;
+    }
+    if (!always && !namesNoAttempt(entries, selector)) return;
     refreshed = true;
     const paths = await options.localPaths();
     entries = await options.index.refresh(paths, signal, reading);
@@ -4965,10 +5034,10 @@ export async function runVerificationCommand(selection: Selection, options: Opti
   }
   // go-v2.66 (A2): `verify CH-N` lists the problem's public results with the Lean on record for each, and offers
   // another participant's that can be checked now. A supplied proof, and a redo, are only of the account's own results.
-  const listed =
-    numbered && /^CH-/u.test(selection.selector!) && !selection.proof && !selection.again
-      ? await publicResults(selection.selector!, options)
-      : null;
+  const lists = !!numbered && /^CH-/u.test(selection.selector!) && !selection.proof && !selection.again;
+  const listed = lists ? await listedFor(selection.selector!) : null;
+  // A listing that could not be read says so here, where it would have been shown.
+  if (lists) for (const line of listing?.said.splice(0) ?? []) await ui.line(line);
   if (listed?.results.length) for (const line of publicResultLines(selection, listed, options)) await ui.line(line);
   // A result that now refuses a new check is still offered where this verifier's saved finish of it waits to be
   // delivered, as naming its run does.
