@@ -1699,10 +1699,8 @@ test('installed verify delivers a paid proof with a new project digest after reu
   );
 });
 
-test('VF: installed verify re-reviews a pass approved before the fidelity review and inherits its proof', {
-  timeout: 8 * 60_000,
-  skip: installedLean ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to the pinned Lean fixture.',
-}, async (t) => {
+/** A pass approved before the fidelity review, re-reviewed with this verdict; the blind judge says `faithful`. */
+const rereviewsLegacyPass = (verdict: 'faithful' | 'stronger') => async (t: TestContext) => {
   await withLaunchCoupled(
     t,
     async (f) => {
@@ -1713,16 +1711,15 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
       const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
       const [attempt] = (await index.read())!;
       assert.ok(attempt?.eligibleResultId);
-      await client.scenario(
-        recordVerificationScenario({
-          header: 'module\nimport Mathlib.Data.Nat.Basic\n',
-          type: '(List.range 20).length = 20',
-          proof: 'by decide',
-          summary: 'The list has twenty entries.',
-          hypotheses: 'None.',
-          moduleSyntax: true,
-        })
-      );
+      const scenario = recordVerificationScenario({
+        header: 'module\nimport Mathlib.Data.Nat.Basic\n',
+        type: '(List.range 20).length = 20',
+        proof: 'by decide',
+        summary: 'The list has twenty entries.',
+        hypotheses: 'None.',
+        moduleSyntax: true,
+      });
+      await client.scenario(scenario);
       const verify = () => client.run(['verify', attempt.attemptId, '--yes'], { timeoutMs: 150_000 });
       assert.match(await verify(), /Model review · matches the problem as stated/);
       const passed = (await index.read())![0]!.verified!.at(-1)!;
@@ -1817,16 +1814,41 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
         },
         new AbortController().signal
       );
+      if (verdict === 'stronger') {
+        const { verify_review: review } = scenario.launchRoles as Record<string, any>;
+        review.submissions = review.submissions.map((output: object) => ({ ...output, ...syntheticFidelity(verdict) }));
+        review.research = review.submissions[0];
+        await client.scenario(scenario);
+      }
       const dispatches = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
       const output = await verify();
-      assert.match(
-        output,
-        /Re-reviewing the statement of check[\s\S]*Its proof stands unchanged[\s\S]*Model review · matches the problem as stated/
+      assert.match(output, /Re-reviewing the statement of check[\s\S]*Its proof stands unchanged/);
+      assert.ok(
+        output.includes(
+          'Model review · ' +
+            (verdict === 'stronger'
+              ? 'proves more than asked; the problem’s claim follows from it'
+              : 'matches the problem as stated')
+        ),
+        output
       );
       const rereviewed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(rereviewed.rereviewedFrom, historicalId);
       assert.equal(rereviewed.inheritedProof, true);
-      assert.equal(rereviewed.review?.targetVerdict, 'faithful');
+      assert.equal(rereviewed.review?.targetVerdict, verdict);
+      // The service's own record: it accepted the pass with the label that confirms it.
+      const accepted = await launchTransaction(f.store, async (session: unknown) =>
+        readLaunchJson(
+          f.store,
+          verificationCheckSchema,
+          (await requireLaunch(f.store, 'verification_checks', rereviewed.id, session)).record,
+          session
+        )
+      );
+      assert.deepEqual(
+        [accepted.status, accepted.fidelity?.label],
+        ['passed', verdict === 'stronger' ? 'stronger' : 'matches']
+      );
       assert.notEqual(rereviewed.review?.executionId, passed.review?.executionId);
       assert.deepEqual(rereviewed.proofExecutions, passed.proofExecutions);
       assert.deepEqual(rereviewed.statementExecution, passed.statementExecution);
@@ -1846,7 +1868,20 @@ test('VF: installed verify re-reviews a pass approved before the fidelity review
     // The publication below names a novelty check, which the policy then offers.
     { ...pricedVerificationFixture, noveltyCheck: true }
   );
-});
+};
+
+for (const [name, verdict] of [
+  ['VF: installed verify re-reviews a pass approved before the fidelity review and inherits its proof', 'faithful'],
+  ['go-v2.78 (CH-124317): installed verify confirms a re-review by its label where the two checks differ', 'stronger'],
+] as const)
+  test(
+    name,
+    {
+      timeout: 8 * 60_000,
+      skip: installedLean ? false : 'Set COLDHARVEST_TEST_LEAN_ROOT to the pinned Lean fixture.',
+    },
+    rereviewsLegacyPass(verdict)
+  );
 
 test('go-v2.52: installed verify passes a stronger statement whose catalog claim follows, proving more than asked', {
   timeout: 6 * 60_000,
