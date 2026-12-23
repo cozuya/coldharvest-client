@@ -53,7 +53,7 @@ README (usually `pnpm start`) and wait until it reports it is ready on `http://1
 | `ch` | The `ColdHarvest — LOCAL DEVELOPMENT` welcome; exit 0. |
 | `ch login` | Saves a labelled development receipt from the fixed local service; interactive first setup follows. This is not GitHub/OAuth login. |
 | `ch setup` | Chooses provider access, then the work type (only while several are active) and fields, then the default provider, stores keys locally and records disclosures. Requires an interactive terminal and local login. An interactive `go` finishes missing setup inline, including a guided install of a missing native harness (#134); a guest whose settings were never saved is asked every first-run question again. |
-| `ch go [path]` | Missing/expired login stops offline with exit 3. Configured accounts start the bounded initial research workflow; once a run exists its results folder is written at `path`, or as `coldharvest-<target-no>-<run>` in the current directory. With `--yes` or `--json` it asks nothing, even in a terminal: the terms and the provider choice stop it for a person (`needs_terms`, `needs_provider`), and only `--accept-terms` accepts (README, Non-interactive use). |
+| `ch go [path] [--slot N]` | Missing/expired login stops offline with exit 3. Configured accounts start the bounded initial research workflow; once a run exists its results folder is written at `path`, or as `coldharvest-<target-no>-<run>` in the current directory. With `--yes` or `--json` it asks nothing, even in a terminal: the terms and the provider choice stop it for a person (`needs_terms`, `needs_provider`), and only `--accept-terms` accepts (README, Non-interactive use). |
 | `ch run <CH-number or problem ID> [--slot N] [--fresh] [--yes] [--hint <text>] [--hint-file <path>]` | Solves the catalog problem you name: any number in the catalog. Before anything starts it says whether your current models already tried it in this configuration, and warns if it is rated 5 stars, resolved elsewhere or settled, already has a proof on record, has a flagged statement or is a duplicate. With a warning it asks "Run anyway?" in a terminal; outside one a repeat is only warned about, and any other warning starts nothing unless you add `--yes`, which answers Yes. In a terminal it then asks whether the solvers should know anything: an idea, an approach, or a path to one text file (up to 100 KB). `--hint` and `--hint-file` give it without asking. The hint is published with the run, goes to every solver and critic labelled as a human suggestion that may be wrong, and the end card says the run was hinted; a hinted repeat is not asked "Run anyway?" (a 5-star problem still is). Press Enter to continue without a new hint. With go-v2.59, `go` and `run` can use earlier public research and suggestions on the same problem. `--fresh` skips that history and subfield lessons for this attempt. |
 | `ch helpers refresh --due` or `ch helpers refresh --subfield KEY` | Administrators can bootstrap or retry due subfields using a subscription. |
 | `ch close [--slot N]` | Discards the latest open attempt in the selected slot after confirmation. A provider call already dispatched may still run. |
@@ -106,16 +106,24 @@ The package is ESM. `tsconfig.json` is the strict no-emit typecheck for `src/`, 
 ### Commands in this build
 
 Omit `--slot` for the default slot. On a server that enables parallel runs for an allowlisted admin,
-`ch run CH-42 --slot 2` selects a separate slot. Use `ch resume --slot 2` or `ch close --slot 2` for that
-attempt. Numbered slots range from 2 to the server's configured limit, at most 32. Reducing the limit
-blocks new starts in those slots and leaves existing work recoverable. For a numbered attempt with
-an existing results folder, `ch sync --path <folder>` selects it by its recorded identity.
-If the first write failed or you need a new copy after reusing a slot, use
-`ch sync --path <new-folder> --attempt <full-attempt-ID>`. Use the ID printed on the failed
-export. The attempt must be in the signed-in account's local history. Add `--relocate` to make
-this its recorded folder. Without an ID or a matching folder, sync selects the latest
-default-slot attempt. A standalone `ch check` reads
-the newest default-slot plan. Numbered runs offer a route check when they start.
+`ch run CH-42 --slot 2` or (go-v2.78) `ch go --slot 2` selects a separate slot. Use `ch resume --slot 2` or
+`ch close --slot 2` for that attempt. A GO in a slot keeps it throughout: its later cycles, the GO it starts again
+after a known result, and the run on a candidate chosen with `--choose` (`ch run CH-N --slot 2`). The commands it
+prints to type again name the slot, also when `ch resume --slot 2` ends it. The service leaves out of its menu the
+targets the owner's other open attempts selected. Without a signed-in account, or as a guest, a slotted command
+stops before anything is sent. A slot the service does not offer the account (slots off, not the configured owner
+or an admin, or past the limit) starts nothing: `Slot N isn't available to this account on this service.` When a
+`go` or `run` is refused because an attempt is already open in its slot, the client says it may be running on
+another machine, then (to a signed-in account that is not a guest) that the next slot number starts another beside
+it if the account can use numbered slots, then `resume` (here, when this machine started that attempt; otherwise on
+the machine that did), and `close` last, which discards that attempt and any work running elsewhere. Numbered slots
+range from 2 to the server's configured limit, at most 32. Reducing the limit blocks new starts in those slots and
+leaves existing work recoverable. For a numbered attempt with an existing results folder, `ch sync --path <folder>`
+selects it by its recorded identity. If the first write failed or you need a new copy after reusing a slot, use `ch
+sync --path <new-folder> --attempt <full-attempt-ID>`. Use the ID printed on the failed export. The attempt must be
+in the signed-in account's local history. Add `--relocate` to make this its recorded folder. Without an ID or a
+matching folder, sync selects the latest default-slot attempt. A standalone `ch check` reads the newest default-slot
+plan. Numbered runs offer a route check when they start.
 
 | Command | Behavior | Exit |
 | --- | --- | --- |
@@ -124,7 +132,7 @@ the newest default-slot plan. Numbered runs offer a route check when they start.
 | `ch login` | Save an explicit LOCAL DEVELOPMENT receipt/settings. First interactive setup records consent and provider choices. | 0, 3, 4, 130 |
 | `ch setup` | Configure the work type, fields, modes/default and protected local keys (the seed inventory is always used); no quota or balance probe. | 0, 3, 130 |
 | `ch logout` | Remove the active local receipt, retaining provider keys and research. The contract has no server revocation endpoint. | 0, 3 |
-| `ch go [path]` | Check login/setup offline, then run selection, novelty, independent solves and required critiques. The scout ranks a menu of catalogued open problems from the seed inventory; when none is left for the selection, the attempt ends saying so plainly (widen your fields with `ch setup`), and nothing searches the internet instead. Once the ranking is in, `Next: CH-N title` names the candidate it puts next and the attempt starts on it without a question; `ch go --choose` asks first when prompts are interactive (Start, or Show other candidates) and otherwise starts it without asking. Write the results folder at the path (or `coldharvest-<target-no>-<run>` here) at the end of an attempt with a run. | 0, 2, 3, 4, 130 |
+| `ch go [path] [--slot N]` | Check login/setup offline, then run selection, novelty, independent solves and required critiques. The scout ranks a menu of catalogued open problems from the seed inventory; when none is left for the selection, the attempt ends saying so plainly (widen your fields with `ch setup`), and nothing searches the internet instead. Once the ranking is in, `Next: CH-N title` names the candidate it puts next and the attempt starts on it without a question; `ch go --choose` asks first when prompts are interactive (Start, or Show other candidates) and otherwise starts it without asking. Write the results folder at the path (or `coldharvest-<target-no>-<run>` here) at the end of an attempt with a run. | 0, 2, 3, 4, 130 |
 | `ch run <CH-number or problem ID> [--slot N] [--fresh] [--yes] [--hint <text>] [--hint-file <path>]` | Read the run preview (earlier attempts by this configuration of current models, and the go-v2.50 warnings: resolved, settled, unlisted, a proof on record, 5 stars, a flagged statement, a duplicate) before anything is allocated, print its warnings, and ask before starting when interactive (`--yes` answers); outside a terminal a warning other than a repeat starts nothing without `--yes`. Ask for an optional human hint (text or one text file, published with the run; `--hint`/`--hint-file` give it, and a hint that cannot be sent starts nothing); a hinted repeat is not asked about. Then run novelty, independent solves and critiques on that problem, each solve and critique given the current hint. With go-v2.59, preparation and solve can also receive earlier unverified suggestions alongside the research. | 0, 2, 3, 4, 130 |
 | `ch close [--slot N]` | Close the latest open attempt in the selected slot after confirmation. Late receipts remain evidence only. Works across machines once the active lease is released. | 0, 3, 4, 130 |
 | `ch resume [--now] [--slot N]` | Reconcile the latest invocation in the selected slot, transfer retained work and continue only safely recoverable tasks. Takes no ID or path. An attempt paused at a subscription usage limit waits for the reset the provider stated, printing the time left and starting nothing; `--now` tries sooner. | 0, 3, 4, 130 |

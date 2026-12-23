@@ -111,6 +111,11 @@ or Codex in `coldharvest setup` uses npm; without it, install them with their ow
 If you know of an earlier paper, add its public DOI to the search with `coldharvest novelty CH-40 --doi 10.1234/example.1`.
 Replace the example with your problem number and the paper’s DOI. The search report tells you when reviewers could only access a summary or did not cite the DOI directly.
 
+If a start says an attempt is already open, it may be running on another machine. `coldharvest resume` continues it
+on the machine that started it; `coldharvest close` discards it, including any work running elsewhere. If the service lets your account run
+attempts in parallel, add `--slot N` (2–32) to `go` or `run` to start another beside it, and give the same `--slot N`
+to `resume` and `close` for that attempt.
+
 `coldharvest --help` lists every option.
 
 ## Non-interactive use

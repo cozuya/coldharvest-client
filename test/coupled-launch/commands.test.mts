@@ -802,7 +802,15 @@ test('an exhausted search asks before it continues, and a refused output is show
       assert.match(go.output, /waiting for your decision/);
       // A new start while this attempt is open is refused, and never hides the open attempt from `resume`.
       const second = await c.run({ kind: 'go', path: 'results' });
-      assert.deepEqual([second.code, /Another attempt is still open/.test(second.output)], [EXIT.setup, true]);
+      assert.deepEqual(
+        [second.code, /An attempt is already open, and it may be running on another machine\./.test(second.output)],
+        [EXIT.setup, true]
+      );
+      // go-v2.78: a signed-in account is offered the next slot before resume, and close comes last.
+      assert.match(
+        second.output,
+        /If your account can use numbered slots, add --slot 2 to start another beside it\.[\s\S]*resume to continue that attempt here\. [^\n]*close discards it, including any work running elsewhere\./
+      );
       assert.match(second.output, /Results folder for this attempt:/);
       assert.equal((await c.newest()).startRejected, true);
       // Deciding later changes nothing; the search still waits.
@@ -3101,6 +3109,86 @@ test('#157: go --choose asks about the next candidate after ranking; another one
     assert.equal(await resultsFolderWorkflow(destination), runEntry.workflow!.id);
     assert.equal(dispatched.length, calls);
   });
+});
+
+test('go-v2.78: go --slot runs a GO beside an open one, keeps its slot in the run it hands off to, and is refused past the limit', {
+  timeout: 360000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      f.store.access = {
+        prelaunch: false,
+        signupsPaused: false,
+        parallelRunOwner: { participantId: f.account.participant.id, maxSlots: 2 },
+      };
+      await f.restart();
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      // The default slot's GO finds nothing in its cycles and waits for a decision: it stays open.
+      let ranked = false;
+      c.native.state.scenario = (task) => {
+        const scenario = roleScenario(task);
+        if (task.profile.role !== 'scout') return scenario;
+        if (ranked) {
+          const research = rankedScout(2);
+          return { ...scenario, research, submissions: [research] };
+        }
+        const research = scenario.research as Record<string, any>;
+        return { research: { ...research, outcome: { kind: 'no_target', reason: 'Synthetic: nothing suitable.' } } };
+      };
+      const open = await c.run({ kind: 'go', path: null });
+      assert.equal(open.code, EXIT.ok, open.output);
+      assert.match(open.output, /waiting for your decision/);
+      // A plain go is refused: the open attempt may be running elsewhere, a slot is offered, and close comes last.
+      const again = await c.run({ kind: 'go', path: null });
+      assert.equal(again.code, EXIT.setup, again.output);
+      assert.match(
+        again.output,
+        /An attempt is already open, and it may be running on another machine\.\n[\s\S]*If your account can use numbered slots, add --slot 2 to start another beside it\.\n[\s\S]*Run ch resume to continue that attempt here\. ch close discards it, including any work running elsewhere\./
+      );
+      // go --slot 2 --choose runs beside it; the run on the other candidate starts in slot 2 too.
+      ranked = true;
+      const destination = path.join(f.scratch, 'slot-2-results');
+      const go = await c.run(
+        { kind: 'go', path: destination, choose: true, slot: 2 },
+        {
+          nextCandidate: async (candidates, nextRank) =>
+            candidates.find((candidate) => candidate.rank !== nextRank)!.targetNo!,
+        }
+      );
+      assert.equal(go.code, EXIT.ok, go.output);
+      assert.equal(go.output.match(/Started in slot 2\./g)?.length, 2, go.output);
+      const entries = (await c.journal()).invocations;
+      const goEntry = entries.findLast((entry) => entry.command === 'go')!;
+      const runEntry = entries.at(-1)!;
+      assert.equal(runEntry.command, 'run');
+      for (const entry of [goEntry, runEntry])
+        assert.ok(entry.startRequest && 'slot' in entry.startRequest && entry.startRequest.slot === 2);
+      const other = goEntry.switchTo!;
+      assert.match(go.output, new RegExp(`Starting CH-${other} instead\\.`));
+      assert.equal(runEntry.destination, destination);
+      // The default slot's GO is untouched and still waits.
+      const waiting = await c.run({ kind: 'resume' });
+      assert.match(waiting.output, /waiting for your decision/);
+      // Past the service's limit (two slots, the default one included), a GO and a run start nothing.
+      for (const command of [
+        { kind: 'go', path: null, slot: 3 },
+        { kind: 'run', target: other, fresh: false, yes: true, slot: 3 },
+      ] as const) {
+        const refused = await c.run(command);
+        assert.equal(refused.code, EXIT.setup, refused.output);
+        assert.match(
+          refused.output,
+          /Slot 3 isn't available to this account on this service\. Nothing was started\. Run it again without --slot or with a lower slot\./
+        );
+        assert.equal((await c.newest()).startRejected, true);
+      }
+    },
+    // #157: every cycle ranks a menu of up to 60 seed inventory parts and an answered part is not offered again.
+    { inventory: 250 }
+  );
 });
 
 test('#156 B4: go --choose interrupted at its Next question asks it again on resume; a switch there names the run', {

@@ -41,6 +41,8 @@ export type Command =
       // `--provider NAME` (repeatable): the providers the person chose, for a setup that has none saved; `--yes` never
       // chooses one by itself. go-v2.63: naming some of the saved providers uses only those, for this run.
       readonly providers?: readonly CommandProvider[];
+      // go-v2.78: `--slot N` (2-32): the owner's GO in a numbered slot, beside the attempt in the default slot.
+      readonly slot?: number;
     }
   // A new attempt on one existing catalog target (number or canonical ID), never a search. `fresh` asks for
   // an attempt that is given none of the earlier attempts' findings.
@@ -296,7 +298,7 @@ function operands(
       if (choose) return 'The go command accepts --choose only once.';
       choose = true;
     } else if (
-      (command === 'run' || command === 'resume' || command === 'close') &&
+      (command === 'go' || command === 'run' || command === 'resume' || command === 'close') &&
       (arg === '--slot' || arg.startsWith('--slot='))
     ) {
       if (slot !== undefined) return `The ${command} command accepts --slot only once.`;
@@ -527,6 +529,7 @@ function commandFor(
         ...(acceptTerms ? { acceptTerms: true as const } : {}),
         ...(json ? { json: true as const } : {}),
         ...(providers.length ? { providers } : {}),
+        ...(slot !== undefined && { slot }),
       });
     }
     case 'alias': {

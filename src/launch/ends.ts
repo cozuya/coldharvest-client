@@ -89,15 +89,15 @@ export function endReason(reason: string): string {
 
 /**
  * #157: a GO that ranks the seed inventory and finds nothing to rank ends without searching instead. It is said
- * plainly, with the step that can help (`name` is the command to type).
+ * plainly, with the step that can help (`name` is the command to type; `slot`, go-v2.78, the GO's ` --slot N`).
  */
-const nothingLeft: Readonly<Record<string, (name: string) => string>> = {
-  inventory_exhausted: (name) =>
-    `Nothing left to research: no eligible open problem in your fields is left in the seed inventory for this attempt. Widen your fields with \`${name} setup\`, then run \`${name} go\` again.`,
-  inventory_work_types: (name) =>
-    `Nothing to research: the selected work type has no seed inventory. Choose open problems with \`${name} setup\` (or \`${name} go --work-type open_problem\`), then run \`${name} go\` again.`,
-  inventory_unreadable: (name) =>
-    `Attempt ended without a research result: the seed inventory for your fields could not be read. Try \`${name} go\` again later.`,
+const nothingLeft: Readonly<Record<string, (name: string, slot: string) => string>> = {
+  inventory_exhausted: (name, slot) =>
+    `Nothing left to research: no eligible open problem in your fields is left in the seed inventory for this attempt. Widen your fields with \`${name} setup\`, then run \`${name} go${slot}\` again.`,
+  inventory_work_types: (name, slot) =>
+    `Nothing to research: the selected work type has no seed inventory. Choose open problems with \`${name} setup\` (or \`${name} go${slot} --work-type open_problem\`), then run \`${name} go${slot}\` again.`,
+  inventory_unreadable: (name, slot) =>
+    `Attempt ended without a research result: the seed inventory for your fields could not be read. Try \`${name} go${slot}\` again later.`,
 };
 /** The parts of a workflow its end is said from; `tasks` (in creation order, as the service lists them) is optional. */
 type Ended = Pick<LaunchWorkflow, 'command' | 'status' | 'closeReason'> & {
@@ -125,20 +125,27 @@ export const nothingLeftToRank = (workflow: Pick<Ended, 'status' | 'closeReason'
  * and they can be spelled out (#179); without it a one-off selection is told to repeat its selection, since a bare
  * `go` would scout the saved fields instead.
  */
-export function endLine(workflow: Ended, name = 'coldharvest', oneOff = false, again?: string): string {
+export function endLine(
+  workflow: Ended,
+  name = 'coldharvest',
+  oneOff = false,
+  again?: string,
+  /** go-v2.78: a GO in a numbered slot is named again in it (` --slot N`). */
+  slot = ''
+): string {
   const what =
     workflow.command === 'seed' ? 'Collection' : workflow.command === 'recritique' ? 'Re-critique' : 'Attempt';
   const reason = workflow.closeReason;
-  const goAgain = goAgainText(name, oneOff, again);
+  const goAgain = goAgainText(name, oneOff, again, slot);
   if (scoutFailed(workflow))
     return `${what} ended without a research result: the menu scout failed, and no eligible problem was left to offer this attempt. Run ${goAgain} again to start a new attempt.`;
   // #189: a one-off selection is never broadened, and its own options, not the settings, are what to change.
   if (oneOff && workflow.status === 'completed' && reason === 'inventory_exhausted')
-    return `Nothing eligible matches your selection: no open problem in the selected fields and subfields is left in the seed inventory for this attempt. Nothing else was searched. Run \`${name} go\` with a wider selection.`;
+    return `Nothing eligible matches your selection: no open problem in the selected fields and subfields is left in the seed inventory for this attempt. Nothing else was searched. Run \`${name} go${slot}\` with a wider selection.`;
   if ((oneOff || again) && workflow.status === 'completed' && reason === 'inventory_unreadable')
     return `Attempt ended without a research result: the seed inventory for ${oneOff ? 'the selected' : 'your'} fields could not be read. Try ${goAgain} again later.`;
   if (workflow.status === 'completed' && reason !== null && Object.hasOwn(nothingLeft, reason))
-    return nothingLeft[reason]!(name);
+    return nothingLeft[reason]!(name, slot);
   // go-v2.55: the plan refused the run's model (Mythos 5.2); this client has recorded it, so the same command again is
   // staged on the fallback.
   if (reason === 'model_unavailable') return modelUnavailableLine('claude-mythos-5-2');
@@ -187,8 +194,8 @@ export function preparationKnownResult(output: unknown): KnownResultCitation | u
  * The `go` to type again, quoted: with the options it was given when they can be spelled out (`again`), else with its
  * one-off selection kept, since a bare `go` would scout the saved fields instead.
  */
-export const goAgainText = (name: string, oneOff: boolean, again?: string) =>
-  again ? `\`${again}\`` : oneOff ? `\`${name} go\` with the same selection` : `\`${name} go\``;
+export const goAgainText = (name: string, oneOff: boolean, again?: string, slot = '') =>
+  again ? `\`${again}\`` : oneOff ? `\`${name} go${slot}\` with the same selection` : `\`${name} go${slot}\``;
 /**
  * go-v2.64 (run 50): a GO's run that its preparation found already settled: the target, what settles it (the source's
  * title, else its address, and where in it), and that nothing was solved. `name` is the command to type. 0.1.25: a GO
@@ -200,13 +207,17 @@ export function settledLine(
   name = 'coldharvest',
   oneOff = false,
   again?: string,
-  restarting = false
+  restarting = false,
+  /** go-v2.78: the GO's ` --slot N`. */
+  slot = ''
 ): string {
   const what = sanitizeTerminalText(known.title ?? known.url, { maxLength: 300 });
   const where = sanitizeTerminalText(known.locator, { maxLength: 200 });
   const settled = `${targetNo ? `CH-${targetNo}` : 'This target'} is already settled: ${what}, ${where}. Nothing was solved`;
   // The GO is named again as `endLine` names it: with its own options, or its one-off selection kept.
-  return restarting ? `${settled}.` : `${settled}; run ${goAgainText(name, oneOff, again)} again for another pick.`;
+  return restarting
+    ? `${settled}.`
+    : `${settled}; run ${goAgainText(name, oneOff, again, slot)} again for another pick.`;
 }
 /** 0.1.25: how many times one `go` command starts a new GO on its own after one ended on a known result. */
 export const maxGoRestarts = 2;

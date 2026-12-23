@@ -291,7 +291,10 @@ prints "Time limit reached after <elapsed>. Your work is saved: run ch resume fo
 or ch close to finish here."; when it did not (no extension left, an older plan), it says "time limit reached, and
 this attempt has no extensions left." and scheduling goes on. A stop that only ran during `resume`'s own reconciliation
 ends the command the same way, whatever `--now` said. A start refused by an open paused attempt says
-why it paused (usage limit, Ctrl-C, time limit, unknown outcome, lapsed lease) with the same resume/close choice.
+why it paused (usage limit, Ctrl-C, time limit, unknown outcome, lapsed lease). For `go` and `run` (go-v2.78) the
+lines say the open attempt may be running on another machine, offer the next numbered slot to a signed-in account
+that is not a guest, then `resume` (here, when this machine started it; otherwise on the machine that did), and
+`close` last; other starts keep the resume/close choice.
 
 ### Server restarts and lapsed leases (server #164, client-go 164a)
 

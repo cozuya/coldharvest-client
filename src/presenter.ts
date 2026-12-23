@@ -96,6 +96,7 @@ export function presentHelp(context: CliContext): void {
     '                       narrows its field to the subfields named; other fields count whole.',
     '                       It starts the top-ranked candidate at once; --choose asks first when',
     '                       prompts are interactive (Start, or Show other candidates).',
+    '                       Owner-only parallel GOs: add --slot N (2–32, subject to server settings).',
     '                       Non-interactive use (scripts, CI, agents): with --yes or --json it asks',
     '                       nothing, even in a terminal. --yes fills missing setup with stated defaults;',
     '                       it never accepts the Terms or chooses providers. --provider openai|anthropic',

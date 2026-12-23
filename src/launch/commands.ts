@@ -105,6 +105,7 @@ import {
   type NoveltyCheck,
   type NoveltyLane,
   subfieldDiscipline,
+  maxRunSlot,
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import type { CliContext, OutputStream } from '../context.ts';
@@ -350,6 +351,8 @@ export type LaunchCommand =
       acceptTerms?: true;
       json?: true;
       providers?: readonly ClientProvider[];
+      /** go-v2.78: see `Command` in src/args.ts. */
+      slot?: number;
     }
   | {
       kind: 'run';
@@ -605,6 +608,38 @@ export function retainedOnlyRecovery(
   return { line: `Use ${sync} to ${action}, or ${name} close to discard the open attempt.`, next };
 }
 
+/**
+ * go-v2.78 (owner, 2026-12-23): a `go` or `run` refused because an attempt is already open in its slot. That attempt is
+ * as often as not running on another machine, so the lines say so first; then, to an account that may use numbered
+ * slots (signed in, not a guest: whether the service offers them is its own to say), the next slot; then `resume`;
+ * and `close` last, which would discard work running elsewhere.
+ */
+export function openAttemptLines(
+  name: string,
+  slot: number | undefined,
+  paused: string | null,
+  mayUseSlots: boolean,
+  /** Whether this machine started that attempt (only there can `resume` continue it); null when unknown. */
+  here: boolean | null
+): string[] {
+  const where = slot === undefined ? '' : ` in slot ${slot}`;
+  const option = slot === undefined ? '' : ` --slot ${slot}`;
+  const next = (slot ?? 1) + 1;
+  return [
+    paused
+      ? `An attempt is already open${where}. It is paused: ${paused}`
+      : `An attempt is already open${where}, and it may be running on another machine.`,
+    ...(mayUseSlots && next <= maxRunSlot
+      ? [
+          `If your account can use numbered slots, ${slot === undefined ? 'add' : 'use'} --slot ${next}${slot === undefined ? '' : ' instead'} to start another beside it.`,
+        ]
+      : []),
+    `${here ? `Run ${name} resume${option} to continue that attempt here.` : `Run ${name} resume${option} on the machine that started it to continue it there.`} ${name} close${option} discards it, including any work running elsewhere.`,
+  ];
+}
+/** go-v2.78: a numbered slot the service does not offer this account (slots off, not its owner or an admin, past its limit). */
+export const slotRefusedLine = (slot: number) =>
+  `Slot ${slot} isn't available to this account on this service. Nothing was started. Run it again without --slot${slot > 2 ? ' or with a lower slot' : ''}.`;
 /** U1b (go-v2.33): a solve stopped at its time limit, with one more session held for `resume`. */
 export const timeLimitLine = (limit: { elapsedMs: number; deadlineMs: number }, name: string, slotOption = '') =>
   `Time limit reached after ${remaining(limit.elapsedMs)}. Your work is saved: run ${name} resume${slotOption} for one more ` +
@@ -976,7 +1011,9 @@ export async function launchCommand(
   // #192 (W5): the GO is closed; until the run reports its own end, the next step is that run.
   // go-v2.63: the providers named for the GO are named for its run too.
   const named = command.kind === 'go' && command.providers?.length ? command.providers : null;
-  const runCommand = `${context.commandName} run CH-${next.run}${(named ?? []).map((provider) => ' --provider ' + provider).join('')}`;
+  // go-v2.78: and a GO in a numbered slot starts its run in that slot.
+  const goSlot = command.kind === 'go' ? command.slot : undefined;
+  const runCommand = `${context.commandName} run CH-${next.run}${goSlot === undefined ? '' : ` --slot ${goSlot}`}${(named ?? []).map((provider) => ' --provider ' + provider).join('')}`;
   options.summary?.({ next: runCommand });
   if (options.signal.aborted) {
     await new LocalUi(context).line(`Interrupted: CH-${next.run} was not started. Run ${runCommand} to start it.`);
@@ -984,7 +1021,13 @@ export async function launchCommand(
   }
   return continueDeclined(
     await launchOnce(
-      { kind: 'run', target: next.run, fresh: false, ...(named && { providers: named }) },
+      {
+        kind: 'run',
+        target: next.run,
+        fresh: false,
+        ...(goSlot !== undefined && { slot: goSlot }),
+        ...(named && { providers: named }),
+      },
       context,
       options,
       {},
@@ -1016,7 +1059,7 @@ export function busyJournalStep(name: string, attempted: boolean, handoffRun?: n
     attempted
       ? `run ${name} resume${slotOption} to reconcile retained work`
       : handoffRun !== undefined
-        ? `run ${name} run CH-${handoffRun} in the directory where its results folder should be made`
+        ? `run ${name} run CH-${handoffRun}${slotOption} in the directory where its results folder should be made`
         : 'run the same command again'
   }.`;
 }
@@ -1274,7 +1317,8 @@ async function launchAttempt(
   // out (it could not be shown exactly); the advice then says to repeat the options.
   const selected = () => {
     if (command.kind !== 'go') return '';
-    const choose = command.choose ? ' --choose' : '';
+    // go-v2.78: a GO in a numbered slot is typed again in that slot.
+    const choose = (command.slot === undefined ? '' : ` --slot ${command.slot}`) + (command.choose ? ' --choose' : '');
     const options = [
       ...(command.workTypes ?? []).map((key) => ['--work-type', key] as const),
       ...(command.fields ?? []).map((key) => ['--field', key] as const),
@@ -2286,7 +2330,7 @@ async function launchAttempt(
     }
     if (handoff && account?.accountId !== handoff.accountId) {
       await ui.line(
-        `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${ownProviders()} to start it.`
+        `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${slotOption}${ownProviders()} to start it.`
       );
       return EXIT.setup;
     }
@@ -2302,7 +2346,9 @@ async function launchAttempt(
     let guest = await accounts.guestState();
     // An owner slot cannot use a guest identity. Stop before creating a guest or probing providers.
     if (slot !== undefined && (!account?.receipt || guest?.participantId === account.accountId)) {
-      await ui.line(`Sign in to the owner account with ${name} login to use numbered slots.`);
+      const line = `Sign in to the owner account with ${name} login to use numbered slots.`;
+      summary({ message: line, next: `${name} login` });
+      await ui.line(line);
       return EXIT.setup;
     }
     // #156 E2-5: `target` is admin-only, and a guest is never an admin: with no signed-in account, or a guest active,
@@ -3849,7 +3895,7 @@ async function launchAttempt(
               : null;
           if (answer !== true) {
             await ui.line(
-              `Nothing was started. Run ${name} run CH-${command.target}${answer === null ? ' --yes' : ''}${ownProviders()} to start it${answer === null ? ' anyway' : ''}.`
+              `Nothing was started. Run ${name} run CH-${command.target}${slotOption}${answer === null ? ' --yes' : ''}${ownProviders()} to start it${answer === null ? ' anyway' : ''}.`
             );
             return EXIT.ok;
           }
@@ -4065,7 +4111,7 @@ async function launchAttempt(
           await ui.line(refused);
           await ui.path(handoff.destination);
           await ui.line(
-            `CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${ownProviders()} in the directory where its results folder should be made.`
+            `CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${slotOption}${ownProviders()} in the directory where its results folder should be made.`
           );
           return EXIT.usage;
         }
@@ -4200,7 +4246,7 @@ async function launchAttempt(
         command.kind === 'go'
           ? // #157: a GO always ranks the seed inventory, whatever an earlier setup chose; the service ends it when
             // none is left (no internet search instead).
-            { ...base, scouting, targetSource: 'inventory' as const }
+            { ...base, scouting, targetSource: 'inventory' as const, ...(slot !== undefined && { slot }) }
           : command.kind === 'seed'
             ? { ...base, scouting: null, count: command.count }
             : command.kind === 'recritique'
@@ -4428,7 +4474,7 @@ async function launchAttempt(
     // #157 D: the one startup hint for picking a candidate, for a GO that will rank, in a terminal where a question
     // could be asked.
     if (command.kind === 'go' && !command.choose && !endedAtStart && (options.nextCandidate || ui.interactive()))
-      await ui.line(`The top pick starts automatically. To choose next time, use ${name} go --choose`);
+      await ui.line(`The top pick starts automatically. To choose next time, use ${name} go${slotOption} --choose`);
     // A selected attempt is shown what is on record for its target before any model works on it: earlier
     // attempts and findings, and whether this attempt is given them. #67 H02: an attempt the service already
     // ended at its start (a target that cannot be solved) is not shown a preview of work it will not do; its
@@ -5353,6 +5399,24 @@ async function launchAttempt(
           );
           return EXIT.setup;
         }
+        if (command.kind === 'go' || command.kind === 'run') {
+          // Only the machine that started the open attempt holds what `resume` needs to continue it.
+          const here = open
+            ? await session.journal.entry(session.accountId, open.invocationId).then(
+                (entry) => entry !== null,
+                () => null
+              )
+            : null;
+          // A lapsed lease is the machine running the attempt, which need not be this one.
+          const paused =
+            open?.status === 'paused' && open.pauseReason === 'lease_expired'
+              ? 'the machine running it stopped reporting to the service before the attempt finished.'
+              : why;
+          const lines = openAttemptLines(name, startSlot, paused, !guestResearch, here);
+          summary({ message: lines[0]!, next: here ? `${name} resume${startSlotOption}` : null });
+          for (const line of lines) await ui.line(line);
+          return EXIT.setup;
+        }
         await ui.line(
           why
             ? `Another attempt is paused: ${why} Your work is saved: run ${name} resume${startSlotOption} to continue it, or ${name} close${startSlotOption} to end it.`
@@ -5361,6 +5425,20 @@ async function launchAttempt(
         return EXIT.setup;
       }
       if (nonInteractiveClosed(error)) return closedToNonInteractive(error);
+      // go-v2.78: the service offers numbered slots only to its configured owner, an admin, up to its ceiling.
+      // A refusal with the service's own reason (a blocked address, prelaunch access) keeps its words below.
+      if (
+        error.code === 'FORBIDDEN' &&
+        error.retryAfterSeconds == null &&
+        serviceWords(error) === null &&
+        startSlot !== undefined &&
+        (command.kind === 'go' || command.kind === 'run')
+      ) {
+        const line = slotRefusedLine(startSlot);
+        summary({ outcome: 'refused', refusal: { code: error.code, message: line }, next: null });
+        await ui.line(line);
+        return EXIT.setup;
+      }
       if (command.kind === 'recritique' && error.code === 'FORBIDDEN' && error.retryAfterSeconds == null) {
         await ui.line('Re-critique is for admins, and this account is not one. Nothing was started.');
         return EXIT.setup;
@@ -5788,7 +5866,7 @@ async function launchAttempt(
         );
         if (chosen !== undefined && stop.workflow.status === 'closed') {
           await ui.outro(
-            `This attempt was closed for CH-${chosen}. Next: ${name} run CH-${chosen}${keepProviders('run', await attemptNarrowedTo(stop.workflow, { transfer, signal }))} to start it.`
+            `This attempt was closed for CH-${chosen}. Next: ${name} run CH-${chosen}${slotOption}${keepProviders('run', await attemptNarrowedTo(stop.workflow, { transfer, signal }))} to start it.`
           );
           return EXIT.ok;
         }
@@ -5976,7 +6054,7 @@ async function launchAttempt(
         // start, with its own allowances and the account's current routes.
         if (command.kind === 'resume') {
           await ui.outro(
-            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target}${keepProviders('run', await attemptNarrowedTo(closed, { transfer, signal }))} to start it.`
+            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target}${slotOption}${keepProviders('run', await attemptNarrowedTo(closed, { transfer, signal }))} to start it.`
           );
           return signal.aborted ? EXIT.interrupted : EXIT.ok;
         }
@@ -5988,7 +6066,7 @@ async function launchAttempt(
         // An interrupt after the close starts nothing new; the handoff is published only once it is complete.
         if (signal.aborted) {
           await ui.line(
-            `Interrupted: CH-${target} was not started. Run ${name} run CH-${target}${keepProviders('run')} to start it.`
+            `Interrupted: CH-${target} was not started. Run ${name} run CH-${target}${slotOption}${keepProviders('run')} to start it.`
           );
           return EXIT.interrupted;
         }
@@ -6900,9 +6978,15 @@ async function launchAttempt(
         ? !!(command.fields?.length || command.subfields?.length)
         : workflow.command === 'go' &&
           !!(sent as { scouting?: { subfields?: unknown[] } } | null)?.scouting?.subfields?.length;
+    // go-v2.78: a GO in a numbered slot is named again in it, also when `resume --slot N` ends it.
+    const goSlotOption = workflow.command === 'go' ? slotOption : '';
     const again =
-      command.kind === 'go' && repeat && !repeat.includes(' with the same ') ? name + ' go' + repeat : undefined;
-    const ended = endLine(workflow, name, oneOff, again);
+      command.kind === 'go' && repeat && !repeat.includes(' with the same ')
+        ? name + ' go' + repeat
+        : command.kind !== 'go' && goSlotOption && !oneOff
+          ? `${name} go${goSlotOption}`
+          : undefined;
+    const ended = endLine(workflow, name, oneOff, again, goSlotOption);
     // R2: a re-critique reports its verdict, never a result headline of its own.
     const researched = !endedWithoutResearch(workflow) && workflow.command !== 'recritique';
     // A target whose standard is a disproof says "Refuted as stated". The card is read for that word only; a read
@@ -7199,12 +7283,12 @@ async function launchAttempt(
       if (restarting)
         span!.settled = {
           number: resultTarget?.targetNo ?? null,
-          again: goAgainText(name, oneOff, again),
+          again: goAgainText(name, oneOff, again, goSlotOption),
           command: again ?? (oneOff ? null : `${name} go`),
           accountId: at!.session.accountId,
         };
       if (known && workflow.command === 'go' && workflow.closeReason === 'known_result')
-        title = settledLine(resultTarget?.targetNo ?? null, known, name, oneOff, again, restarting);
+        title = settledLine(resultTarget?.targetNo ?? null, known, name, oneOff, again, restarting, goSlotOption);
       // #193: each model whose safety check refused a solve of this attempt, with the target. With no result, it is the
       // card's title in place of an end that names no reason; any other end keeps its own title.
       const refusedLines = [
@@ -7564,7 +7648,7 @@ async function launchAttempt(
           attempted
             ? { command: `${name} resume${slotOption}`, resume: true }
             : handoff?.run !== undefined
-              ? { command: `${name} run CH-${handoff.run}${ownProviders()}`, resume: false }
+              ? { command: `${name} run CH-${handoff.run}${slotOption}${ownProviders()}`, resume: false }
               : undefined
         )
       );
