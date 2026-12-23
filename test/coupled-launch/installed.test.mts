@@ -6,7 +6,7 @@ import { PrivateStoreError } from '../../src/persistence/private-store.ts';
 // Mongo. Only the provider boundary is synthetic (the native executables on PATH), and setup is answered in a
 // real terminal (a PTY from util-linux `script`). A test-only preload points the client's fixed
 // http://127.0.0.1:3030 at the fixture's port and refuses every other connection.
-import { readArtifactBytes } from '../../src/launch/artifacts.ts';
+import { readArtifactBytes, readArtifactJson } from '../../src/launch/artifacts.ts';
 import { PublicationRouteCheckStore, verificationRoutePass } from '../../src/launch/route-check.ts';
 import { fixtureToolchain } from '../helpers/toolchain.mts';
 import { syntheticPdf } from '../helpers/synthetic-pdf.mts';
@@ -22,9 +22,11 @@ import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import {
   breakRecordWorkType,
+  noveltyContextSchema,
   postSolveNoveltyOutputSchema,
   refuteClaimWorkType,
   researchContractRevision,
+  screeningLeadLookup,
   solveOutputSchema,
   standingRecordScreenSchema,
   verificationCheckSchema,
@@ -1699,6 +1701,49 @@ test('installed verify delivers a paid proof with a new project digest after reu
   );
 });
 
+/** A novelty check started, delivered and finished through the service, with no provider call. */
+async function finishedNoveltyCheck(
+  f: LaunchFixture,
+  account: NonNullable<Awaited<ReturnType<LaunchAccounts['active']>>>,
+  attemptId: string,
+  resultRevisionId: string
+) {
+  const receipt = account.receipt!;
+  // go-v2.66: a start carries the leads of the attempt's accepted screen, as the contract's own row.
+  const { context } = await f.service.call('readNoveltyContext', { attemptId }, undefined, receipt, f.signal);
+  const { screeningLeads } = await readArtifactJson(f.service, receipt, context, noveltyContextSchema, f.signal);
+  const screened = screeningLeadLookup(screeningLeads ?? []);
+  const started = await f.service.call(
+    'startNoveltyCheck',
+    {},
+    {
+      ...launchMutation(randomUUID()),
+      attemptId,
+      resultRevisionId,
+      routes: account.settings.preferences.providers,
+      lookupInput: { lookups: screened ? [screened] : [], lean: [] },
+    },
+    receipt,
+    f.signal
+  );
+  for (const lane of started.lanes)
+    await f.service.call(
+      'deliverNoveltyCheck',
+      { checkId: started.id },
+      {
+        ...launchMutation(randomUUID()),
+        provider: lane.profile.model.provider,
+        output: outputFixtures().novelty_check,
+        failure: null,
+        spendMicrousd: 1,
+      },
+      receipt,
+      f.signal
+    );
+  await f.service.call('finishNoveltyCheck', { checkId: started.id }, launchMutation(randomUUID()), receipt, f.signal);
+  return started;
+}
+
 /** A pass approved before the fidelity review, re-reviewed with this verdict; the blind judge says `faithful`. */
 const rereviewsLegacyPass = (verdict: 'faithful' | 'stronger') => async (t: TestContext) => {
   await withLaunchCoupled(
@@ -1726,41 +1771,7 @@ const rereviewsLegacyPass = (verdict: 'faithful' | 'stronger') => async (t: Test
       assert.equal(passed.review?.targetVerdict, 'faithful');
       // A publication names a novelty check as well as its pass: one finished through the service, as the publish
       // case below does, which the sync after the legacy pass brings into the index.
-      const receipt = account.receipt!;
-      const started = await f.service.call(
-        'startNoveltyCheck',
-        {},
-        {
-          ...launchMutation(randomUUID()),
-          attemptId: attempt.attemptId,
-          resultRevisionId: attempt.eligibleResultId,
-          routes: account.settings.preferences.providers,
-          lookupInput: { lookups: [], lean: [] },
-        },
-        receipt,
-        f.signal
-      );
-      for (const lane of started.lanes)
-        await f.service.call(
-          'deliverNoveltyCheck',
-          { checkId: started.id },
-          {
-            ...launchMutation(randomUUID()),
-            provider: lane.profile.model.provider,
-            output: outputFixtures().novelty_check,
-            failure: null,
-            spendMicrousd: 1,
-          },
-          receipt,
-          f.signal
-        );
-      await f.service.call(
-        'finishNoveltyCheck',
-        { checkId: started.id },
-        launchMutation(randomUUID()),
-        receipt,
-        f.signal
-      );
+      const started = await finishedNoveltyCheck(f, account, attempt.attemptId, attempt.eligibleResultId);
       // The same pass as it was recorded before go-v2.42: no fidelity review (as the server's pre-upgrade fixture).
       const load = async (module: string) => import(pathToFileURL(path.join(f.server.root, module)).href);
       const [{ documentBase, insertLaunch, launchTransaction, requireLaunch }, { readLaunchJson, writeLaunchJson }] =
@@ -2786,41 +2797,7 @@ async function installedPublish(t: TestContext, reuse: boolean) {
       assert.equal(await dispatches(), providerCalls);
 
       const receipt = account.receipt!;
-      const started = await f.service.call(
-        'startNoveltyCheck',
-        {},
-        {
-          ...launchMutation(randomUUID()),
-          attemptId: attempt.attemptId,
-          resultRevisionId: attempt.eligibleResultId,
-          routes: account.settings.preferences.providers,
-          lookupInput: { lookups: [], lean: [] },
-        },
-        receipt,
-        f.signal
-      );
-      for (const lane of started.lanes) {
-        await f.service.call(
-          'deliverNoveltyCheck',
-          { checkId: started.id },
-          {
-            ...launchMutation(randomUUID()),
-            provider: lane.profile.model.provider,
-            output: outputFixtures().novelty_check,
-            failure: null,
-            spendMicrousd: 1,
-          },
-          receipt,
-          f.signal
-        );
-      }
-      await f.service.call(
-        'finishNoveltyCheck',
-        { checkId: started.id },
-        launchMutation(randomUUID()),
-        receipt,
-        f.signal
-      );
+      const started = await finishedNoveltyCheck(f, account, attempt.attemptId, attempt.eligibleResultId);
       await client.run(['sync']);
       const novelty = (await index.read())![0]!.noveltyCheck.at(-1)!;
       assert.equal(novelty.id, started.id);
