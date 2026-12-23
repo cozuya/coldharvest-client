@@ -9,6 +9,7 @@ import {
   type verifyStatementOutputSchema,
   type VerificationLane,
   type verifyManifestSchema,
+  verifyAssignedRoute,
   withRefusedReceipts,
 } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
@@ -318,13 +319,12 @@ export async function verificationObservations(
         )
     )
   );
-  // go-v2.74: a review its model declined was planned on that model, as this one is; the fallback's first call says so,
-  // which a retry leaves behind.
-  const planned = ({ review, retriedExecutions }: (typeof history)[number]) =>
-    review?.refusedBy?.route ??
-    retriedExecutions?.find(({ phase, receipt }) => phase === 'review' && receipt.refusedBy)?.receipt.refusedBy
-      ?.route ??
-    review?.route;
+  // go-v2.74: a review its model declined was planned on that model, as this one is. go-v2.77: and one that ended at the
+  // output cap, at that effort. The review's first call says so, which a retry leaves behind.
+  const planned = ({ review, retriedExecutions }: (typeof history)[number]) => {
+    const first = retriedExecutions?.find(({ phase }) => phase === 'review')?.receipt ?? review;
+    return first && verifyAssignedRoute(first);
+  };
   const comparable = history.filter(
     (check) =>
       check.toolchain?.lean === 'v' + verificationLeanPin.version &&
@@ -369,7 +369,7 @@ export async function verificationObservations(
       continue;
     }
     if (!matchesVerificationPins(manifest, check.toolchain!.toolchainSha256, planning.pin)) continue;
-    // go-v2.74: with the calls a model declined, whose spend the check's total holds.
+    // go-v2.74: with the calls a model declined (go-v2.77: and the capped ones), whose spend the check's total holds.
     const phases = withRefusedReceipts(
       [
         check.statementExecution,

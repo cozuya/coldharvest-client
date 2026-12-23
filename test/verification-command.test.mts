@@ -24,6 +24,7 @@ import {
   targetCardSchema,
   verifyManifestSchema,
   verificationTypeDigest,
+  nextLowerEffort,
   type Hint,
   type VerificationCheck,
   type VerificationLane,
@@ -3194,6 +3195,81 @@ test('#193: a fresh review and judge Opus 5.6 declines are done by the fallback,
   assert.ok(!f.state.checkpointBodies[0]!.includes('req_synthetic'));
   const paths = await publishedPaths(f);
   for (const { executionId } of f.requests) assert.ok(paths.includes('evidence/phase-' + executionId + '.json'));
+});
+
+test('HB33: a review and judge that hit the output cap are done once more one effort lower, where the session can say so', async (t) => {
+  for (const lowerEffortRetry of [true, false]) {
+    const f = await fixture(t);
+    f.state.reviewSpend = 100;
+    f.options.lowerEffortRetry = lowerEffortRetry;
+    await judgeUnavailablePass(f);
+    const { effort } = f.lanes.review.profile.model;
+    const create = f.options.executor;
+    f.options.executor = (...args) => {
+      const native = create(...args);
+      return {
+        ...native,
+        async dispatchLaunch(prepared, ...rest) {
+          const result = await native.dispatchLaunch(prepared, ...rest);
+          const { launch, model } = prepared.request.task;
+          if (model.effort !== effort || !['verify_review', 'verify_backjudge'].includes(launch.outputRole))
+            return result;
+          const capped = { ...result, state: 'unknown', failure: 'output_limit', research: null };
+          // Its process is confirmed stopped, as the adapter says of a session that ended.
+          const profile = { ...result.profile, control: { localProcess: 'stopped' } };
+          return { ...capped, profile, launch: { outputCapped: true } } as never as typeof result;
+        },
+      };
+    };
+    f.budgetReplies.push('');
+    const code = await f.run(f.index.attemptId);
+    const ran = f.requests.map(({ task }) => [task.launch.outputRole, task.model.effort]);
+    const said = f.shown.filter((line) => / hit its output limit on /u.test(line));
+    const finish = JSON.parse(f.state.finishBodies[0]!);
+    if (!lowerEffortRetry) {
+      // As before go-v2.77: the review returned nothing, and the check ends there.
+      assert.deepEqual([ran, said], [[['verify_review', effort]], []], f.shown.join('\n'));
+      assert.deepEqual([finish.status, finish.review.limitedBy], ['incomplete', undefined]);
+      continue;
+    }
+    assert.equal(code, EXIT.ok, f.shown.join('\n'));
+    const lower = nextLowerEffort(effort);
+    assert.deepEqual(ran, [
+      ['verify_review', effort],
+      ['verify_review', lower],
+      ['verify_backtranslate', effort],
+      ['verify_backjudge', effort],
+      ['verify_backjudge', lower],
+    ]);
+    assert.equal(said.length, 2, f.shown.join('\n'));
+    assert.equal(finish.status, 'passed', finish.cause);
+    // Each capped call is on the receipt of the call that did its step, in the checkpoint and in the finish.
+    const [cappedReview, , , cappedJudge] = f.requests.map(({ executionId }) => executionId);
+    for (const { review, backTranslation } of [finish, JSON.parse(f.state.checkpointBodies[0]!)]) {
+      assert.deepEqual([review.route.effort, review.limitedBy.route.effort], [lower, effort]);
+      assert.equal(review.limitedBy.executionId, cappedReview);
+      assert.deepEqual(
+        [backTranslation.translation.route.effort, backTranslation.translation.limitedBy],
+        [effort, undefined]
+      );
+      assert.equal(backTranslation.judge.limitedBy.executionId, cappedJudge);
+    }
+    const { review, backTranslation } = finish;
+    const billed = [
+      review,
+      review.limitedBy,
+      backTranslation.translation,
+      backTranslation.judge,
+      backTranslation.judge.limitedBy,
+    ];
+    assert.equal(
+      finish.spendMicrousd,
+      billed.reduce((sum, { spendMicrousd }) => sum + spendMicrousd, 0)
+    );
+    assert.equal(finish.refusalDetails, undefined);
+    const paths = await publishedPaths(f);
+    for (const { executionId } of f.requests) assert.ok(paths.includes('evidence/phase-' + executionId + '.json'));
+  }
 });
 
 /** The paths of the files the fixture's delivered check published. */
@@ -9287,6 +9363,93 @@ test('a verdict accepted before the provider flags the next request stands, thro
       /stoppedAfterAnswer|refusal|flagged/u
     );
     assert.match(await fs.readFile(path.join(directory, 'backjudge-receipt.json'), 'utf8'), /"stoppedAfterAnswer"/u);
+  }
+});
+
+test('HB33: a call that ended at the provider’s output cap is made once more one effort lower, through either native adapter', async (t) => {
+  const answer = { kind: 'verify_backjudge', verdict: 'different', reason: 'Synthetic judge.' };
+  const statement = {
+    declaration: 'main',
+    relativePath: 'Main.lean',
+    elaboratedType: 'True',
+    typeSha256: await verificationTypeDigest('True'),
+    source: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
+    origin: { kind: 'written' as const },
+  };
+  const good = publicationPhase('judged', answer);
+  const codexEnd = (message: object) => ({
+    ...good,
+    submissions: [],
+    mode: 'policy_rejection',
+    errorBeforeTerminal: message,
+  });
+  for (const [judge, end, again, failure = 'output_limit'] of [
+    ['anthropic', { ...good, submissions: [], cappedResponses: 4 }, true],
+    ['openai', codexEnd({ message: 'Incomplete response returned, reason: max_output_tokens' }), true],
+    // The session's own room, not one response's: the same input at a lower effort would not fit either.
+    ['openai', codexEnd({ message: 'Out of room.', codexErrorInfo: 'sessionBudgetExceeded' }), false],
+    // An answer was accepted before the cap: it stands, and one that can no longer be read back is not asked for again.
+    ['anthropic', { ...good, cappedResponses: 1 }, false, null],
+    ['anthropic', { ...good, cappedResponses: 1, damageSubmitted: true }, false],
+    ['anthropic', { ...good, cappedResponses: 1, damageSubmitted: 'unreadable' }, false],
+  ] as [string, object, boolean, null?][]) {
+    const f = await fixture(t, { formalizer: judge === 'openai' ? 'anthropic' : 'openai' });
+    const directory = await fs.mkdtemp(path.join(path.dirname(f.resultsPath), 'native-cap-'));
+    const native = await nativeBinaries(directory);
+    const lane = structuredClone(backTranslationLanes(f.lanes.review as never).judge);
+    assert.equal(lane.profile.model.provider, judge);
+    lane.profile.model.capabilities = ['isolated_context', 'structured_output', 'files'];
+    const { effort } = lane.profile.model;
+    const lines: string[] = [];
+    await native.setScenario({ launchRoles: { verify_backjudge: { ...good, cases: [{ effort, scenario: end }] } } });
+    const result = await runVerificationPhase(
+      { phase: 'backjudge', context: f.context, statement, translation: 'Synthetic.' },
+      lane,
+      {},
+      {
+        directory,
+        evidenceDirectory: directory,
+        executor: (_task, root) => new SubscriptionExecutor({ ...native, root }),
+        checkId: fixtureId(9),
+        contextRef: { id: fixtureId(8), sha256: 'a'.repeat(64), byteLength: 1 },
+        targetVersionId: fixtureId(4),
+        remainingMicrousd: 50_000_000,
+        spendMinimumLabels: true,
+        lowerEffortRetry: true,
+        report: async (line) => void lines.push(line),
+        signal: t.signal,
+      }
+    );
+    const label = JSON.stringify([judge, again, result, lines]);
+    assert.equal((await native.audit()).filter((entry) => entry.kind === 'dispatch').length, again ? 2 : 1, label);
+    if (!again) {
+      assert.deepEqual([result.failure, result.refused], [failure, []], label);
+      assert.deepEqual(result.output, failure === null ? answer : null, label);
+      continue;
+    }
+    assert.equal(result.failure, null, label);
+    assert.deepEqual(result.output, answer, label);
+    assert.equal(result.receipt.route.effort, nextLowerEffort(effort), label);
+    const [capped] = result.refused;
+    assert.equal(result.refused.length, 1, label);
+    assert.deepEqual(
+      [capped!.receipt.route.effort, capped!.continuedBy, 'outputCapped' in capped!],
+      [effort, result.receipt.executionId, true],
+      label
+    );
+    assert.match(
+      lines.join('\n'),
+      / hit its output limit on the back-translation check at \w+ effort · trying once more at /u
+    );
+    const root = path.join(directory, 'backjudge', capped!.receipt.executionId);
+    const { outcome } = JSON.parse(await fs.readFile(path.join(root, 'outcome.json'), 'utf8'));
+    assert.deepEqual([outcome.failure, outcome.launch.outputCapped], ['output_limit', true], label);
+    // What the capped session used is kept, as the minimum a failed session's always is; this Codex turn reported none.
+    // Neither holds anything up.
+    const { spendMicrousd, spendMinimum } = capped!.receipt;
+    if (judge === 'openai') assert.equal(spendMicrousd, null, label);
+    else assert.deepEqual([spendMicrousd! > 0, spendMinimum], [true, true], label);
+    assert.equal(await spendIsMinimum(directory), false, label);
   }
 });
 

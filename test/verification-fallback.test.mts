@@ -15,6 +15,8 @@ import {
   verificationReceipts,
   verificationResultSchema,
   verificationTypeDigest,
+  verifyRefusalHolds,
+  withRefusedReceipts,
   type VerificationLane,
   type VerifyRefusalDetail,
 } from '@coldharvest/contracts/go-v2';
@@ -30,12 +32,15 @@ import {
 import {
   borrowedRefusals,
   fallbackLane,
+  isDeclined,
+  laneReaches,
   recordedFinish,
   refusalDetails,
   refusedSpend,
   refusedSpends,
   type RefusedStep,
   withoutRefusals,
+  withRefusedBy,
   withSpendMinimum,
 } from '../src/launch/verification-fallback.ts';
 import {
@@ -53,6 +58,7 @@ import {
 import type { VerificationToolchain } from '../src/launch/verification-toolchain.ts';
 import { parseLaunchResearch, type LaunchRequest } from '../src/providers/types.ts';
 import { usageLedgerFormat } from '../src/providers/usage-ledger.ts';
+import { proofScratchUnavailable } from '../src/launch/verification-scratch.ts';
 import { writeCapture } from './helpers/capture-fixture.mts';
 import { writeUsageReport } from './helpers/launch-native.mts';
 
@@ -167,11 +173,18 @@ type Call = {
   /** The Lean files a proof round leaves in its workspace, by path. */
   files?: Record<string, string>;
   category?: string | null;
-  failure?: 'rate_limited' | 'transport' | 'invalid_output';
+  /** HB33: every response ended at the provider's output cap, with nothing accepted (`answered`: an answer was). */
+  capped?: true | 'answered';
+  /** `output_limit` alone is a session out of room or a local bound. */
+  failure?: 'rate_limited' | 'transport' | 'invalid_output' | 'output_limit';
   /** What the call used; null when the provider never reported it. */
   spend?: number | null;
   /** The usage report has a gap: the amount is a minimum. */
   minimum?: boolean;
+  /** The adapter could not confirm that the session's process stopped. */
+  running?: true;
+  /** Nothing was sent: the route cannot run it, or a proof's scratch folder could not be prepared. */
+  unsent?: 'route' | 'scratch';
   /** Runs once the call has ended, before its result is saved. */
   then?: () => void;
 };
@@ -212,6 +225,7 @@ function scripted(script: Call[]) {
   const requests: LaunchRequest[] = [];
   /** The Lean files each call's workspace starts from. */
   const starts: Record<string, string>[] = [];
+  const efforts = () => requests.map(({ task }) => task.model.effort);
   const executor = ((_task: unknown, root: string, sources: readonly VerificationSource[] = []) => ({
     async prepareLaunch(request: LaunchRequest) {
       const directory = path.join(root, request.executionId);
@@ -224,12 +238,13 @@ function scripted(script: Call[]) {
       models.push(request.task.model.modelId);
       requests.push(request);
       starts.push(Object.fromEntries(sources.map(({ relativePath, bytes }) => [relativePath, bytes.toString('utf8')])));
-      const spend = call.spend === undefined ? 100 : call.spend;
+      const spend = call.unsent ? null : call.spend === undefined ? 100 : call.spend;
       if (spend !== null)
         await writeUsageReport(
           directory,
           {
-            ...(call.minimum && { accounting: 'lower_bound', reasons: ['failed_terminal'] }),
+            // A capped session reports all its usage, and failed: the amount is a minimum all the same.
+            ...((call.minimum || call.capped) && { accounting: 'lower_bound', reasons: ['failed_terminal'] }),
             estimateMicrousd: {
               ordinaryInput: spend,
               cacheRead: 0,
@@ -243,9 +258,10 @@ function scripted(script: Call[]) {
       const { provider, modelId, effort } = request.task.model;
       // Claude Code's capture keeps the project's files under its scratch root.
       const root = provider === 'anthropic' ? 'scratch/' : '';
-      const failure = call.refused ? 'refusal' : (call.failure ?? null);
+      const unsent = call.unsent && (call.unsent === 'scratch' ? 'storage' : 'unsupported_capability');
+      const failure = call.refused ? 'refusal' : call.capped ? 'output_limit' : (unsent ?? call.failure ?? null);
       call.then?.();
-      const answered = call.refused === 'answered';
+      const answered = call.refused === 'answered' || call.capped === 'answered';
       const answer = call.answer ?? answers[request.task.launch.outputRole]!;
       return {
         identity: {
@@ -258,12 +274,15 @@ function scripted(script: Call[]) {
           effectiveModel: modelId,
           effectiveEffort: effort,
         },
-        state: failure ? 'unknown' : 'returned',
+        state: unsent ? 'rejected_before_execution' : failure ? 'unknown' : 'returned',
         failure,
+        ...(call.unsent === 'scratch' && { detail: proofScratchUnavailable }),
         usage: null,
         observedTools: [],
         directory,
-        responseTerminal: true,
+        // Claude Code binds no terminal frame to a session its output cap ended.
+        ...(!call.capped && { responseTerminal: true }),
+        ...(call.capped && { profile: { control: { localProcess: call.running ? 'unknown' : 'stopped' } } }),
         research: failure && !answered ? null : parseLaunchResearch(request.task.launch, answer),
         ...(call.files && {
           computation: await writeCapture(
@@ -271,22 +290,25 @@ function scripted(script: Call[]) {
             Object.entries(call.files).map(([name, text]) => ({ path: root + name, bytes: Buffer.from(text) }))
           ),
         }),
-        ...(call.refused && {
+        ...((call.refused || call.capped) && {
           launch: {
             requests: 1,
             harnessRetries: 0,
             issues: [],
             terminalStatus: null,
             outputCaptured: true,
-            refusals: [
-              {
-                category: call.category === undefined ? 'cryptanalysis' : call.category,
-                explanation,
-                continued: false,
-              },
-            ],
-            refusalRequestIds: [requestId],
-            refusedBeforeOutput: call.refused === 'before',
+            ...(call.capped && { outputCapped: true }),
+            ...(call.refused && {
+              refusals: [
+                {
+                  category: call.category === undefined ? 'cryptanalysis' : call.category,
+                  explanation,
+                  continued: false,
+                },
+              ],
+              refusalRequestIds: [requestId],
+              refusedBeforeOutput: call.refused === 'before',
+            }),
             ...(answered && {
               submitted: true,
               submissions: call.provisional
@@ -303,7 +325,7 @@ function scripted(script: Call[]) {
     },
     cancel() {},
   })) as never;
-  return { executor, models, requests, starts };
+  return { executor, models, requests, starts, efforts };
 }
 
 const context = {
@@ -368,8 +390,10 @@ async function step(
     within,
     repair,
     remaining = 10_000_000,
+    admittedFloor,
     editions,
     checked = false,
+    limits = true,
   }: {
     mode?: Mode;
     fallback?: boolean;
@@ -379,8 +403,12 @@ async function step(
     within?: string;
     /** The statement is checked by Lean before it is submitted, as in a real check. */
     checked?: boolean;
+    /** The session can record a capped call. */
+    limits?: boolean;
     /** What the check's stop leaves the step. */
     remaining?: number;
+    /** The check's largest call before the step. */
+    admittedFloor?: number;
     editions?: () => Promise<{ linkedUrl: string; edition: string; url: string }[]>;
     /** The statement's display repair: the draft it refused is still waiting for another. */
     repair?: object;
@@ -416,7 +444,7 @@ async function step(
     }[phase]
   );
   if (codex) onCodex(lane, mode);
-  const { executor, models, requests } = scripted(script);
+  const { executor, models, requests, efforts } = scripted(script);
   const lines: string[] = [];
   const declines = fallbackLane(lane);
   const again = (signal: AbortSignal = t.signal, recoverOnly = false) =>
@@ -426,6 +454,7 @@ async function step(
       executor,
       recoverOnly,
       ...(declines && { fallback: declines }),
+      lowerEffortRetry: limits,
       ...(editions && { archivedCitationEditions: editions }),
       ...((repair || checked) && {
         statementCheck: {
@@ -446,11 +475,12 @@ async function step(
       contextRef: { id: fixtureId(7), sha256: 'a'.repeat(64), byteLength: 1 },
       targetVersionId: fixtureId(4),
       remainingMicrousd: remaining,
+      ...(admittedFloor && { admittedFloorMicrousd: admittedFloor }),
       spendMinimumLabels: true,
       signal,
     });
   const declinedLines = () => lines.filter((line) => line.includes(' declined '));
-  return { directory, models, requests, lines, declinedLines, again };
+  return { directory, models, requests, efforts, lines, declinedLines, again };
 }
 
 /** Every file under `directory`, by its path from there. */
@@ -477,7 +507,7 @@ test('#193: a verify step Opus 5.6 declines, before or partway through its outpu
       // A refusal is not a failed step: nothing is recorded as retried.
       assert.equal(result.earlier, null, name);
       assert.equal(result.refused.length, 1, name);
-      const [declined] = result.refused;
+      const [declined] = result.refused.filter(isDeclined);
       assert.equal(declined!.receipt.route.modelId, opus, name);
       assert.equal(declined!.receipt.spendMicrousd, 40, name);
       assert.notEqual(declined!.receipt.executionId, result.receipt.executionId, name);
@@ -607,12 +637,14 @@ test('#193: a verify step both models decline ends as a refusal, with neither as
     assert.equal(result.receipt.route.modelId, fable, phase);
     // The second is the step's own receipt, so no call continued it.
     assert.deepEqual(
-      result.refused.map(({ receipt, continuedBy, refusal }) => [
-        receipt.route.modelId,
-        continuedBy,
-        refusal.category,
-        refusal.beforeOutput,
-      ]),
+      result.refused
+        .filter(isDeclined)
+        .map(({ receipt, continuedBy, refusal }) => [
+          receipt.route.modelId,
+          continuedBy,
+          refusal.category,
+          refusal.beforeOutput,
+        ]),
       [
         [opus, result.receipt.executionId, 'cryptanalysis', true],
         [fable, null, null, false],
@@ -777,7 +809,328 @@ test('go-v2.74: a lane’s fallback is the same lane with only its model replace
   }
 });
 
-const route = (modelId: string, effort: 'low' | 'max' = 'max') => ({
+/** The steps that start at max; the planning estimate is at low, below which there is nothing. */
+const lowerable = phases.filter((phase) => phase !== 'estimate');
+test('go-v2.77: a saved review stands on its lane’s route, or where its declined and capped calls took it', () => {
+  const { review } = lanesFor();
+  const declined = declinedCall('review', 23, 13);
+  const capped = cappedCall('review', 24, 13);
+  const reached = (steps: RefusedStep[]) =>
+    [route(opus), route(opus, 'xhigh'), route(fable), route(fable, 'xhigh'), route(opus, 'low')].map((at) =>
+      laneReaches(review, 'review', steps, at)
+    );
+  assert.deepEqual(reached([]), [true, false, false, false, false]);
+  assert.deepEqual(reached([declined]), [false, false, true, false, false]);
+  assert.deepEqual(reached([capped]), [true, true, false, false, false]);
+  assert.deepEqual(reached([declined, capped]), [false, false, true, true, false]);
+  // Another phase's calls say nothing of the review.
+  assert.deepEqual(reached([cappedCall('statement', 25, 12)]), [true, false, false, false, false]);
+});
+
+const noReceipts = {
+  estimate: null,
+  statementExecution: null,
+  review: null,
+  proofExecutions: [],
+};
+const cappedLine = (phase: Phase, model = 'Opus 5.6') =>
+  `${model} hit its output limit on ${stepNames[phase]} at max effort · trying once more at xhigh`;
+/** Each call another one followed, as [model, effort, what ended it], and whether the step's own receipts name it. */
+const followed = (refused: readonly RefusedStep[]) =>
+  refused.map((step) => [
+    step.receipt.route.modelId,
+    step.receipt.route.effort,
+    isDeclined(step) ? 'declined' : 'capped',
+  ]);
+
+test('HB33: a verify step that ends at the output cap with nothing accepted is done once more, one effort lower', async (t) => {
+  for (const phase of lowerable) {
+    const run = await step(t, phase, [{ capped: true, spend: 40 }, { spend: 100 }]);
+    const result = await run.again();
+    assert.deepEqual(run.models, [opus, opus], phase);
+    assert.deepEqual(run.efforts(), ['max', 'xhigh'], phase);
+    // The same step, from the same input.
+    assert.equal(run.requests[1]!.user, run.requests[0]!.user, phase);
+    assert.equal(run.requests[1]!.system, run.requests[0]!.system, phase);
+    assert.equal(result.failure, null, phase);
+    assert.ok(result.output, phase);
+    assert.deepEqual(result.receipt.route, route(opus, 'xhigh'), phase);
+    assert.equal(result.receipt.spendMicrousd, 100, phase);
+    assert.equal(result.earlier, null, phase);
+    const [capped] = result.refused;
+    assert.deepEqual(
+      result.refused,
+      [
+        {
+          phase,
+          outputCapped: true,
+          receipt: { ...capped!.receipt, route: route(opus), spendMicrousd: 40 },
+          continuedBy: result.receipt.executionId,
+        },
+      ],
+      phase
+    );
+    assert.deepEqual(run.lines, [cappedLine(phase)], phase);
+    // A continued check keeps what it did, and says nothing twice.
+    const restored = await run.again();
+    assert.equal(run.models.length, 2, phase);
+    assert.deepEqual([restored.receipt, restored.refused], [result.receipt, result.refused], phase);
+    assert.equal(run.lines.filter((line) => line === cappedLine(phase)).length, 1, phase);
+    const progress = await savedVerificationProgress(run.directory);
+    assert.equal(progress.unknownSpend, false, phase);
+    if (phase !== 'backjudge' && phase !== 'backtranslate') assert.equal(progress.spentMicrousd, 140, phase);
+  }
+});
+
+test('HB33: a step capped again ends as an output limit always has, with the first call beside it', async (t) => {
+  for (const phase of lowerable) {
+    const run = await step(t, phase, [{ capped: true }, { capped: true }]);
+    const result = await run.again();
+    assert.deepEqual(run.efforts(), ['max', 'xhigh'], phase);
+    assert.deepEqual(
+      [result.failure, result.output, result.receipt.route.effort],
+      ['output_limit', null, 'xhigh'],
+      phase
+    );
+    assert.deepEqual(
+      result.refused.map(({ receipt, continuedBy }) => [receipt.route.effort, continuedBy]),
+      [['max', result.receipt.executionId]],
+      phase
+    );
+    assert.deepEqual((await run.again()).refused, result.refused, phase);
+    assert.equal(run.models.length, 2, phase);
+  }
+});
+
+test('HB33: nothing else is done again at a lower effort', async (t) => {
+  const ends = async (phase: Phase, call: Call, options: Parameters<typeof step>[3] = {}) => {
+    const run = await step(t, phase, [call], options);
+    const result = await run.again();
+    assert.deepEqual([run.models.length, result.refused], [1, []], phase);
+    return { ...result, lines: run.lines };
+  };
+  for (const phase of phases) {
+    // A session out of room, or this client's own bound; and a session that cannot record a capped call.
+    assert.equal((await ends(phase, { failure: 'output_limit' })).failure, 'output_limit', phase);
+    assert.equal((await ends(phase, { capped: true }, { limits: false })).failure, 'output_limit', phase);
+    // One whose process may still be running: another call beside it could be paid for twice.
+    assert.equal((await ends(phase, { capped: true, running: true })).failure, 'output_limit', phase);
+    // An answer accepted before the cap is the step's.
+    const answered = await ends(phase, { capped: 'answered' });
+    assert.deepEqual([answered.failure, !!answered.output], [null, true], phase);
+  }
+  // Nothing is below low.
+  assert.equal((await ends('estimate', { capped: true })).failure, 'output_limit');
+});
+
+test('HB33: usage a capped session never reported holds up an API key’s step only', async (t) => {
+  for (const phase of lowerable) {
+    const run = await step(t, phase, [{ capped: true, spend: null }, {}], { checked: phase === 'statement' });
+    const result = await run.again();
+    assert.deepEqual([result.failure, run.efforts()], [null, ['max', 'xhigh']], phase);
+    assert.equal(result.refused[0]!.receipt.spendMicrousd, null, phase);
+    // Its phase file is published with the check, as a measured call's is.
+    const id = result.refused[0]!.receipt.executionId;
+    assert.ok(
+      (await files(run.directory)).some((name) => name.startsWith('phase-' + id)),
+      phase
+    );
+  }
+  const lowered = { ...checkResult(), statementExecution: { ...receipt(12), route: route(opus, 'xhigh') } };
+  const capped = { ...cappedCall('statement', 22, 12), receipt: receipt(22, null) } as RefusedStep;
+  const sent = withRefusedBy(lowered as never, [capped]) as Sent;
+  assert.deepEqual([sent['spendMicrousd'], sent['spendMinimum']], [600, true]);
+  assert.deepEqual(sent['statementExecution'].limitedBy, receipt(22, null));
+});
+
+test('HB33: a capped step is done again only with room for another call like it', async (t) => {
+  const call = { capped: true, spend: 6_000_000 } as const;
+  const short = await step(t, 'review', [call], { remaining: 11_999_999 });
+  const result = await short.again();
+  assert.deepEqual([short.models.length, result.failure, result.refused], [1, 'output_limit', []]);
+  assert.deepEqual(short.lines, [
+    'Opus 5.6 hit its output limit on the statement review at max effort. This check has no room left to try it again at xhigh.',
+  ]);
+  // The step ends there, so its usage is a minimum the next proof round asks about; not so once it goes on.
+  assert.equal(await spendIsMinimum(short.directory), true);
+  const enough = await step(t, 'review', [call, {}], { remaining: 12_000_000 });
+  const done = await enough.again();
+  assert.deepEqual([done.failure, enough.efforts()], [null, ['max', 'xhigh']]);
+  assert.equal(done.refused[0]!.receipt.spendMinimum, true);
+  assert.equal(await spendIsMinimum(enough.directory), false);
+  // Nor may it use the room the step's own admission left for a call as large as the check's largest so far.
+  const small = { capped: true, spend: 1_000_000 } as const;
+  const floor = { admittedFloor: 6_000_000 };
+  const below = await step(t, 'statement', [small], { ...floor, remaining: 6_999_999 });
+  assert.deepEqual([(await below.again()).failure, below.lines.length], ['output_limit', 1]);
+  const above = await step(t, 'statement', [small, {}], { ...floor, remaining: 7_000_000 });
+  assert.deepEqual([(await above.again()).failure, above.efforts()], [null, ['max', 'xhigh']]);
+  // A failed session's amount is only a minimum, which an API key's never settles on: the step ends as it always has.
+  const key = await step(t, 'review', [call], { mode: 'api_key' });
+  const unknown = await key.again();
+  assert.deepEqual([key.models.length, unknown.receipt.spendMicrousd, unknown.refused, key.lines], [1, null, [], []]);
+});
+
+test('HB33: a try at a lower effort that was never sent is no call of the step: the capped one stays its own', async (t) => {
+  for (const phase of lowerable)
+    for (const [before, moved, earlier] of [
+      [[], [], null],
+      [[{ refused: 'before' }], [[opus, 'max', 'declined']], null],
+      [[{ failure: 'transport' }], [], 'transport'],
+    ] as [Call[], string[][], string | null][]) {
+      const run = await step(t, phase, [...before, { capped: true }, { unsent: 'route' }]);
+      const label = phase + ' ' + JSON.stringify(before);
+      const result = await run.again();
+      assert.deepEqual(run.efforts().at(-1), 'xhigh', label);
+      const capped = run.requests.at(-2)!;
+      assert.deepEqual([result.failure, result.receipt.executionId], ['output_limit', capped.executionId], label);
+      assert.equal(result.receipt.route.effort, 'max', label);
+      assert.deepEqual(followed(result.refused), moved, label);
+      assert.ok(
+        result.refused.every(({ continuedBy }) => continuedBy === capped.executionId),
+        label
+      );
+      assert.equal(result.earlier?.failure ?? null, earlier, label);
+      // What it used is only a minimum, which nothing after it places: the next proof round asks first.
+      assert.equal(result.receipt.spendMinimum, true, label);
+      assert.equal(await spendIsMinimum(run.directory), true, label);
+      assert.equal(run.lines.at(-1), 'The try at xhigh effort was not sent: unsupported_capability.', label);
+      // From what was saved, the same again, and nothing more is sent or said of it.
+      const said = run.lines.filter((line) => line.includes('was not sent')).length;
+      const restored = await run.again();
+      assert.deepEqual([restored.receipt, restored.refused], [result.receipt, result.refused], label);
+      assert.equal(run.models.length, before.length + 2, label);
+      assert.equal(run.lines.filter((line) => line.includes('was not sent')).length, said, label);
+    }
+});
+
+test('HB33: a lower-effort call that was sent stays the step’s though its own retry was not', async (t) => {
+  for (const phase of lowerable) {
+    const run = await step(t, phase, [{ capped: true }, { failure: 'transport', spend: 70 }, { unsent: 'route' }]);
+    for (const result of [await run.again(), await run.again()]) {
+      const [capped, paid, unsent] = run.requests.map(({ executionId }) => executionId);
+      assert.deepEqual([result.failure, result.receipt.executionId], ['unsupported_capability', unsent], phase);
+      const { executionId, spendMicrousd, route: at } = result.earlier!.receipt;
+      assert.deepEqual([executionId, spendMicrousd, at.effort], [paid, 70, 'xhigh'], phase);
+      assert.deepEqual(followed(result.refused), [[opus, 'max', 'capped']], phase);
+      assert.deepEqual([result.refused[0]!.receipt.executionId, result.refused[0]!.continuedBy], [capped, paid], phase);
+    }
+    assert.equal(run.models.length, 3, phase);
+  }
+});
+
+test('HB33: the lower effort reads the citation editions the capped draft was given, not those of a failed one before it', async (t) => {
+  let looked = 0;
+  const f = await step(t, 'statement', [{ failure: 'transport' }, { capped: true }, {}], {
+    editions: async () => [
+      {
+        linkedUrl: 'https://arxiv.org/abs/2611.00001',
+        edition: 'v' + ++looked,
+        url: 'https://arxiv.org/abs/2611.00001v1',
+      },
+    ],
+  });
+  assert.equal((await f.again()).failure, null);
+  assert.deepEqual(
+    f.requests.map((request) => proofInput(request).archivedCitationEditions[0].edition),
+    ['v1', 'v2', 'v2']
+  );
+});
+
+test('HB33: a cap and a refusal each move a step once, in either order, beside its one retry', async (t) => {
+  const scenarios: [string, Call[], string[], ReturnType<typeof followed>][] = [
+    // The lower effort's call follows the refusal rule: the fallback goes on at that effort.
+    [
+      'capped, declined',
+      [{ capped: true }, { refused: 'before' }, {}],
+      [`${opus} max`, `${opus} xhigh`, `${fable} xhigh`],
+      [
+        [opus, 'max', 'capped'],
+        [opus, 'xhigh', 'declined'],
+      ],
+    ],
+    [
+      'declined, capped',
+      [{ refused: 'before' }, { capped: true }, {}],
+      [`${opus} max`, `${fable} max`, `${fable} xhigh`],
+      [
+        [opus, 'max', 'declined'],
+        [fable, 'max', 'capped'],
+      ],
+    ],
+    [
+      'failed, capped',
+      [{ failure: 'transport' }, { capped: true }, {}],
+      [`${opus} max`, `${opus} max`, `${opus} xhigh`],
+      [[opus, 'max', 'capped']],
+    ],
+    [
+      'capped, failed',
+      [{ capped: true }, { failure: 'transport' }, {}],
+      [`${opus} max`, `${opus} xhigh`, `${opus} xhigh`],
+      [[opus, 'max', 'capped']],
+    ],
+    [
+      'capped, failed, declined',
+      [{ capped: true }, { failure: 'transport' }, { refused: 'before' }, {}],
+      [`${opus} max`, `${opus} xhigh`, `${opus} xhigh`, `${fable} xhigh`],
+      [
+        [opus, 'max', 'capped'],
+        [opus, 'xhigh', 'declined'],
+      ],
+    ],
+  ];
+  for (const phase of lowerable)
+    for (const [name, script, ran, moved] of scenarios) {
+      const label = phase + ': ' + name;
+      const run = await step(t, phase, script);
+      const result = await run.again();
+      assert.deepEqual(
+        run.requests.map(({ task: { model } }) => model.modelId + ' ' + model.effort),
+        ran,
+        label
+      );
+      assert.equal(result.failure, null, label);
+      assert.deepEqual(followed(result.refused), moved, label);
+      // Each is named by the first of the step's own receipts after it, and the contract accepts that order.
+      const own = [...(result.earlier ? [result.earlier.receipt] : []), result.receipt];
+      const retried = own.map((receipt) => ({ phase: phase as 'review', failure: 'transport' as const, receipt }));
+      const sent = withRefusedBy(
+        { ...noReceipts, retriedExecutions: retried, spendMicrousd: null } as never,
+        result.refused
+      ) as { retriedExecutions: { receipt: RefusedStep['receipt'] }[] };
+      const receipts = sent.retriedExecutions.map(({ receipt }) => receipt);
+      assert.ok(receipts.every(verifyRefusalHolds), label);
+      assert.equal(withRefusedReceipts(receipts).length, ran.length, label);
+      if (name === 'capped, failed')
+        assert.deepEqual(
+          receipts.map(({ limitedBy }) => limitedBy?.route.effort),
+          ['max', undefined],
+          label
+        );
+      // From what was saved, the same again.
+      const restored = await run.again();
+      assert.deepEqual([restored.receipt, restored.refused], [result.receipt, result.refused], label);
+      assert.equal(run.models.length, ran.length, label);
+      const progress = await savedVerificationProgress(run.directory);
+      if (phase === 'statement' || phase === 'review')
+        assert.deepEqual([progress.spentMicrousd, progress.unknownSpend], [ran.length * 100, false], label);
+    }
+});
+
+test('HB33: a step interrupted after the cap goes on at the lower effort; one that only recovers starts nothing', async (t) => {
+  const stop = new AbortController();
+  const run = await step(t, 'review', [{ capped: true, spend: 40, then: () => stop.abort() }, {}]);
+  await assert.rejects(run.again(stop.signal), { name: 'AbortError' });
+  assert.deepEqual(run.efforts(), ['max']);
+  const recovered = await run.again(t.signal, true);
+  assert.deepEqual([recovered.failure, recovered.refused, run.models.length], ['output_limit', [], 1]);
+  const result = await run.again();
+  assert.deepEqual([result.failure, run.efforts()], [null, ['max', 'xhigh']]);
+  assert.equal(result.refused[0]!.continuedBy, result.receipt.executionId);
+});
+
+const route = (modelId: string, effort: 'low' | 'xhigh' | 'max' = 'max') => ({
   provider: 'anthropic' as const,
   mode: 'subscription' as const,
   modelId,
@@ -805,6 +1158,14 @@ const declinedCall = (
   },
   receipt: { ...receipt(id, spendMicrousd), route: route(opus, phase === 'estimate' ? 'low' : 'max'), ...extra },
   continuedBy: continuedBy === null ? null : fixtureId(continuedBy),
+});
+
+/** HB33: a call of `phase` at max that ended at the output cap. */
+const cappedCall = (phase: RefusedStep['phase'], id: number, continuedBy: number, modelId = opus): RefusedStep => ({
+  phase,
+  outputCapped: true,
+  receipt: receipt(id, 40, modelId),
+  continuedBy: fixtureId(continuedBy),
 });
 
 const trueSha256 = await verificationTypeDigest('True');
@@ -1012,6 +1373,63 @@ test('go-v2.74: each declined call goes on the receipt of the call that did its 
   // Nothing declined: the result is the one the service has always had.
   const plain = await delivered(t, checkResult(), []);
   assert.deepEqual([asSent(plain.finish), plain.details], [asSent(checkResult()), undefined]);
+});
+
+test('go-v2.77: each capped call goes on the first of its step’s receipts after it, and into the total', async (t) => {
+  const result = checkResult(14);
+  const lowered = <R extends object>(own: R, modelId = opus): R => ({
+    ...own,
+    route: route(modelId, 'xhigh'),
+  });
+  // The statement’s, the review’s, the judge’s and the proof’s; the translation’s was then declined at the lower effort.
+  const { translation, judge } = result.backTranslation;
+  const capped = {
+    ...result,
+    statementExecution: lowered(result.statementExecution),
+    review: lowered(result.review),
+    backTranslation: {
+      ...result.backTranslation,
+      translation: lowered(translation, fable),
+      judge: lowered(judge as unknown as typeof translation),
+    },
+    proofExecutions: result.proofExecutions.map((own) => lowered(own)),
+  };
+  const steps = [
+    cappedCall('statement', 22, 12),
+    cappedCall('review', 23, 13),
+    cappedCall('backtranslate', 24, 14),
+    declinedCall('backtranslate', 27, 14, 40, { route: route(opus, 'xhigh') }),
+    cappedCall('backjudge', 25, 15),
+    cappedCall('proof', 26, 16),
+  ];
+  const { finish, checkpoint, details, manifest } = await delivered(t, capped, steps);
+  for (const sent of [finish, checkpoint!])
+    assert.deepEqual(
+      [
+        sent['statementExecution'],
+        sent['review'],
+        sent['backTranslation'].translation,
+        sent['backTranslation'].judge,
+      ].map((own) => own.limitedBy),
+      [22, 23, 24, 25].map((id) => receipt(id, 40))
+    );
+  assert.deepEqual(finish['proofExecutions'][0].limitedBy, receipt(26, 40));
+  assert.deepEqual(finish['proofExecutions'][0].route, route(opus, 'xhigh'));
+  assert.equal(carried(finish['backTranslation'].translation)?.['executionId'], fixtureId(27));
+  assert.equal(finish['spendMicrousd'], 600 + 6 * 40);
+  // Only a refusal has a private half.
+  assert.deepEqual(
+    details?.map(({ executionId }) => executionId),
+    [fixtureId(27)]
+  );
+  assert.deepEqual(
+    manifest.filter((name) => name.includes('/phase-')).sort(),
+    [11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27].map(phaseFile).sort()
+  );
+  // As this machine keeps the record: its own receipts alone.
+  assert.deepEqual(asSent(withoutRefusals({ ...finish, spendMicrousd: 600 } as Sent)), asSent(capped));
+  // A borrowed one is another check's, with nothing private to leave out.
+  assert.deepEqual(borrowedRefusals(steps.slice(0, 1)), steps.slice(0, 1));
 });
 
 test('go-v2.74: a refused call’s unreported spend counts as 0 and makes the total a minimum, never unknown', async (t) => {
@@ -1256,6 +1674,8 @@ async function approved(
     judge?: (directory: string) => Promise<ReturnType<typeof receipt>>;
     /** The proof's lane is an OpenAI model's on this route. */
     codex?: Mode;
+    /** The session can record a capped call. */
+    limits?: boolean;
   } = {}
 ) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'ch-verify-proof-'));
@@ -1270,7 +1690,7 @@ async function approved(
   const lanes = lanesFor();
   if (extra.codex) onCodex(lanes.proof, extra.codex);
   const fallback = fallbackLane(lanes.proof);
-  const { executor, models, requests, starts } = scripted(script);
+  const { executor, models, requests, starts, efforts } = scripted(script);
   const lines: string[] = [];
   const { checklist, targetNote } = answers.verify_review as { checklist: object; targetNote: string };
   // The service requires the back-translation's phase files, so a proof is not paid for without them.
@@ -1328,10 +1748,11 @@ async function approved(
       lane: lanes.proof,
       ...(fallback && { fallback }),
       spendMinimumLabels: true,
+      lowerEffortRetry: extra.limits ?? true,
       installation: { directory, bin: directory, packages: directory, evidence } as VerificationToolchain,
       executor,
     });
-  return { directory, models, requests, starts, lines, run };
+  return { directory, models, requests, starts, efforts, lines, run };
 }
 /** The task input a proof round's request carries. */
 const proofInput = ({ user }: LaunchRequest) => JSON.parse(user.split('Task input (JSON):\n')[1]!.split('\n')[0]!);
@@ -1505,6 +1926,151 @@ test('#193: a proof interrupted between the refusal and the fallback goes on wit
     saved.refusedSteps.map((step: RefusedStep) => [step.receipt.executionId, step.continuedBy]),
     [[saved.proofExecutions[0].executionId, null]]
   );
+});
+
+test('HB33: a proof round that ends at the output cap is done again one effort lower, from the same files', async (t) => {
+  // With files that do not pass, or with none. A capped round's work stays in its own folder either way.
+  for (const files of [round('partial').files, undefined]) {
+    const proof = await approved(t, [
+      round('first'),
+      { capped: true, spend: 40, ...(files && { files }) },
+      round('second'),
+      { failure: 'invalid_output' },
+    ]);
+    const result = await proof.run();
+    assert.ok('pending' in result, proof.lines.join('\n'));
+    assert.deepEqual(proof.models, [opus, opus, opus, opus]);
+    // Each round starts at the lane's effort: only the capped one's second try is lower.
+    assert.deepEqual(proof.efforts(), ['max', 'max', 'xhigh', 'max']);
+    assert.deepEqual(proof.starts[2], proof.starts[1]);
+    const inputs = proof.requests.map(proofInput);
+    assert.deepEqual(inputs[2].projectFiles, inputs[1].projectFiles);
+    assert.deepEqual(inputs[2].previousCheck, inputs[1].previousCheck);
+    const line = 'Opus 5.6 hit its output limit on the proof at max effort · trying once more at xhigh';
+    assert.equal(proof.lines.filter((text) => text === line).length, 1, proof.lines.join('\n'));
+    const { finish, details } = await send(t, proof.directory, result.pending);
+    const rounds = finish['proofExecutions'] as Sent[];
+    assert.deepEqual(
+      rounds.map((sent) => [sent['route'].effort, sent['limitedBy']?.route.effort, sent['limitedBy']?.spendMicrousd]),
+      [
+        ['max', undefined, undefined],
+        ['xhigh', 'max', 40],
+        ['max', undefined, undefined],
+      ]
+    );
+    assert.deepEqual([finish['spendMicrousd'], details], [6 * 100 + 40, undefined]);
+    assert.equal(finish['formalizer'].effort, 'max');
+    // From what was saved, a check stopped before its delivery decides the same, and says it once.
+    await fs.rm(path.join(proof.directory, 'delivery.json'));
+    const again = await proof.run();
+    assert.ok('pending' in again, proof.lines.join('\n'));
+    assert.deepEqual(again.pending.refusedSteps, result.pending.refusedSteps);
+    assert.deepEqual(again.pending.proofExecutions, result.pending.proofExecutions);
+    assert.equal(proof.lines.filter((text) => text === line).length, 1);
+    assert.equal(proof.models.length, 4);
+  }
+});
+
+test('HB33: a proof round capped again, or by a session that cannot record it, ends the proof as it always has', async (t) => {
+  for (const [script, efforts, limits] of [
+    [[{ capped: true }, { capped: true }], ['max', 'xhigh'], true],
+    [[{ capped: true }], ['max'], false],
+    // A session out of room, or this client's own bound.
+    [[{ failure: 'output_limit' }], ['max'], true],
+  ] as [Call[], string[], boolean][]) {
+    const proof = await approved(t, script, { limits });
+    const result = await proof.run();
+    assert.ok('pending' in result, proof.lines.join('\n'));
+    assert.deepEqual(proof.efforts(), efforts);
+    assert.equal(result.pending.status, 'incomplete');
+    assert.match(result.pending.cause!, /^Formalizer stopped: output_limit/u);
+    const { finish } = await send(t, proof.directory, result.pending);
+    assert.equal(finish['proofExecutions'].length, 1);
+    assert.equal(finish['proofExecutions'][0].limitedBy?.route.effort, efforts.length === 2 ? 'max' : undefined);
+  }
+});
+
+test('HB33: a proof round that was to do a capped one again and was never sent leaves that to the next, or ends there', async (t) => {
+  // Local storage is mended, and verify is run again: the round after is the one at the lower effort.
+  const mended = await approved(t, [{ capped: true }, { unsent: 'scratch' }, { failure: 'invalid_output' }]);
+  assert.ok('code' in (await mended.run()), mended.lines.join('\n'));
+  const result = await mended.run();
+  assert.ok('pending' in result, mended.lines.join('\n'));
+  assert.deepEqual(mended.efforts(), ['max', 'xhigh', 'xhigh']);
+  const [first, , last] = mended.requests.map(({ executionId }) => executionId);
+  const { finish } = await send(t, mended.directory, result.pending);
+  const [only, ...more] = finish['proofExecutions'] as Sent[];
+  assert.deepEqual([only!['executionId'], only!['limitedBy'].executionId, more], [last, first, []]);
+
+  // A route that cannot run it: the capped round is the check's own, at the effort it really ran at.
+  const refused = await approved(t, [{ capped: true }, { unsent: 'route' }]);
+  const ended = await refused.run();
+  assert.ok('pending' in ended, refused.lines.join('\n'));
+  assert.match(ended.pending.cause!, /^Formalizer stopped: unsupported_capability/u);
+  const rounds = (await send(t, refused.directory, ended.pending)).finish['proofExecutions'] as Sent[];
+  assert.deepEqual(
+    rounds.map((sent) => [sent['executionId'], sent['route'].effort, sent['limitedBy']]),
+    [[refused.requests[0]!.executionId, 'max', undefined]]
+  );
+});
+
+test('HB33: a capped proof round and a declined one are both done again, in either order', async (t) => {
+  for (const [script, ran] of [
+    [
+      [{ capped: true }, { refused: 'before' }, round('first'), { failure: 'invalid_output' }],
+      [`${opus} max`, `${opus} xhigh`, `${fable} xhigh`, `${fable} max`],
+    ],
+    [
+      [{ refused: 'before' }, { capped: true }, round('first'), { failure: 'invalid_output' }],
+      [`${opus} max`, `${fable} max`, `${fable} xhigh`, `${fable} max`],
+    ],
+  ] as [Call[], string[]][]) {
+    const proof = await approved(t, script);
+    const result = await proof.run();
+    assert.ok('pending' in result, proof.lines.join('\n'));
+    assert.deepEqual(
+      proof.requests.map(({ task: { model } }) => model.modelId + ' ' + model.effort),
+      ran
+    );
+    const { finish } = await send(t, proof.directory, result.pending);
+    const rounds = finish['proofExecutions'] as Sent[];
+    assert.deepEqual(
+      rounds.map((sent) => [!!sent['limitedBy'], !!carried(sent)]),
+      [
+        [true, true],
+        [false, false],
+      ]
+    );
+    assert.equal(finish['spendMicrousd'], 3 * 100 + 4 * 100);
+  }
+});
+
+test('HB33: a capped proof round the cap or an interruption stops there goes on from it, or is the check’s own', async (t) => {
+  const stop = new AbortController();
+  const proof = await approved(t, [{ capped: true, then: () => stop.abort() }, { failure: 'invalid_output' }]);
+  assert.deepEqual(await proof.run(stop.signal), { code: EXIT.interrupted });
+  assert.ok('pending' in (await proof.run()), proof.lines.join('\n'));
+  assert.deepEqual(proof.efforts(), ['max', 'xhigh']);
+
+  // With --yes no more room can be asked for: the pause keeps the round as the check's own.
+  const paused = await approved(
+    t,
+    [round('first'), { capped: true, spend: 6_000_000, files: round('partial').files }],
+    {
+      cap: 10_000_000,
+    }
+  );
+  assert.ok('code' in (await paused.run()), paused.lines.join('\n'));
+  assert.deepEqual(paused.efforts(), ['max', 'max']);
+  const saved = JSON.parse(await fs.readFile(path.join(paused.directory, 'cap-pause.json'), 'utf8'));
+  assert.deepEqual([saved.proofExecutions.length, saved.refusedSteps], [2, undefined]);
+  assert.equal(saved.spendMicrousd, 4 * 100 + 6_000_000);
+  // A repair of that check starts from the round before it, whose files it was delivered with.
+  await fs.rename(path.join(paused.directory, 'cap-pause.json'), path.join(paused.directory, 'delivery.json'));
+  const source = (await sourceAuditStop(paused.directory))?.sources.find(
+    ({ relativePath }) => relativePath === 'Verification.lean'
+  );
+  assert.match(String(source?.bytes), /-- first/u);
 });
 
 test('a proof round whose answer was accepted before the stop is judged by its files, with neither a fallback nor a refusal', async (t) => {

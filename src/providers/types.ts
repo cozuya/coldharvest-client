@@ -794,9 +794,8 @@ export interface HarnessProvenance {
   readonly preparedVersion: string;
   readonly initializedVersion: string | null;
 }
-// Classification never grants retry permission. Even an auth/rate error may follow earlier tool
-// work; dispatch certainty is tracked separately and unknown work is never blindly repeated.
-export function classifyFailure(value: unknown): FailureKind {
+/** The texts of a provider error that can say what failed. */
+function failureParts(value: unknown): string[] {
   // Native result envelopes also contain research and numeric usage. Only error fields can
   // classify failure; 401/429 tokens or elapsed milliseconds are not HTTP statuses.
   const parts: string[] = [];
@@ -828,6 +827,22 @@ export function classifyFailure(value: unknown): FailureKind {
     }
   };
   visit(value, 0);
+  return parts;
+}
+const statesOutputCap = (parts: readonly string[]) =>
+  parts.some(
+    (part) => part === 'max_output_tokens' || part === 'Incomplete response returned, reason: max_output_tokens'
+  );
+/**
+ * HB33: whether a provider error is its cap on one response's output. A session or context out of room, and this
+ * client's own capture bounds, are `output_limit` too, and are not.
+ */
+export const isOutputCap = (value: unknown) =>
+  classifyFailure(value) === 'output_limit' && statesOutputCap(failureParts(value));
+// Classification never grants retry permission. Even an auth/rate error may follow earlier tool
+// work; dispatch certainty is tracked separately and unknown work is never blindly repeated.
+export function classifyFailure(value: unknown): FailureKind {
+  const parts = failureParts(value);
   const text = parts.join('\n');
   // Bare "refused" also appears in connection errors; it is not a model-policy signal.
   // A policy signal takes precedence even when the same envelope also has a retryable HTTP status.
@@ -839,12 +854,7 @@ export function classifyFailure(value: unknown): FailureKind {
     return 'refusal';
   if (parts.includes('error_max_turns')) return 'turn_limit';
   if (parts.includes('max_uses_exceeded')) return 'tool_limit';
-  if (
-    parts.some(
-      (part) => part === 'max_output_tokens' || part === 'Incomplete response returned, reason: max_output_tokens'
-    )
-  )
-    return 'output_limit';
+  if (statesOutputCap(parts)) return 'output_limit';
   if (/error_max_structured_output_retries/.test(text)) return 'invalid_output';
   // K4: a request refused for its length is neither a capability nor a transport fault: the same input fails again.
   if (/prompt_too_long|prompt is too long|input_too_large|request_too_large/i.test(text)) return 'input_too_large';
@@ -971,6 +981,8 @@ export const launchOutcomeSchema = z.strictObject({
    */
   unknownFrames: z.number().int().min(1).optional(),
   transportRetries: z.number().int().min(1).optional(),
+  /** HB33: the session ended at the provider's cap on one response's output, not at another `output_limit`. */
+  outputCapped: z.literal(true).optional(),
   /**
    * #67 H01: each model response the provider's safeguards stopped, with the category and explanation the
    * provider gave, and whether the harness then continued the session. Present only when one was seen.

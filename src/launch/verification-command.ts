@@ -210,6 +210,7 @@ import {
 import {
   borrowedRefusals,
   fallbackLane,
+  laneReaches,
   refusedSpend,
   refusedSpends,
   type RefusedStep,
@@ -277,6 +278,8 @@ type VerificationOutcome = number | { code: number; unsettledProof: true } | { c
 type Options = {
   /** go-v2.28: the session can deliver a receipt labelled a spend minimum (its login revision supports it). */
   spendMinimumLabels?: boolean;
+  /** go-v2.77 (HB33): the session can record a step's call that ended at the output cap (`limitedBy`). */
+  lowerEffortRetry?: boolean;
   /** #192 W8b (go-v2.61): the session can record a check of a supplied proof. */
   suppliedProofs?: boolean;
   /** go-v2.66: the session can start a check with a hint, and finish one. */
@@ -1577,17 +1580,10 @@ async function continueApproved(
   if (supplied && !options.suppliedProofs) throw new VerificationDraftError(suppliedSession(options.commandName));
   if (!supplied) checkLanes(scope.draft.lanes, options, start.routes, true);
   const { lanes } = scope.draft;
-  // #193: a review its lane's model declined is the fallback's.
-  const declined = approval.refusedSteps?.some(({ phase }) => phase === 'review');
-  const reviewer = ((declined && fallbackLane(lanes.review)) || lanes.review).profile.model;
-  const { provider, mode, modelId, effort } = approval.review.route;
   // Independence belongs to the original statement draft and review. Only the proof author changes on reuse.
   if (
     !approval.reusedApprovalFrom &&
-    (provider !== reviewer.provider ||
-      mode !== reviewer.mode ||
-      modelId !== reviewer.modelId ||
-      effort !== reviewer.effort)
+    !laneReaches(lanes.review, 'review', approval.refusedSteps ?? [], approval.review.route)
   )
     throw new VerificationDraftError('The saved review differs from the pinned route.');
   if (options.onStatementCheckpoint) {
@@ -3125,7 +3121,8 @@ async function prepareStatement(
   const formalizerRoute = supplied ? null : { provider, mode, modelId, effort };
   const retriedExecutions: NonNullable<Parameters<typeof stageVerificationDelivery>[1]['retriedExecutions']> = [];
   const retryReceipts = () => retriedExecutions.map(({ receipt }) => receipt);
-  // #193: the calls a model declined. The cap counts them; the check's receipts and total take them in when it is sent.
+  // #193: the calls a model declined (HB33: or that ended at the output cap) and another call of their step followed.
+  // The cap counts them; the check's receipts and total take them in when it is sent.
   const refusedSteps: RefusedStep[] = [];
   const history = () => ({
     ...(retriedExecutions.length ? { retriedExecutions } : {}),
@@ -3513,6 +3510,7 @@ async function prepareStatement(
             fallback: fallbackLane(statementLane),
             statementCheck: { toolchain: installation, sources: previousSources },
             remainingMicrousd,
+            admittedFloorMicrousd: Math.max(0, ...spent.map((amount) => amount ?? 0)),
             ...(informalProof.length && {
               archivedCitationEditions: () => archivedCitationEditions(informalProof, signal, options.lookup),
             }),
@@ -4106,6 +4104,13 @@ async function prepareStatement(
             },
           }),
           remainingMicrousd: reviewCap - spentBeforeReview,
+          admittedFloorMicrousd: Math.max(
+            0,
+            ...retryReceipts().map(({ spendMicrousd }) => spendMicrousd),
+            ...refusedSpends(refusedSteps),
+            checkpoint.estimate?.spendMicrousd ?? 0,
+            statementExecution?.spendMicrousd ?? 0
+          ),
           beforeDispatch: async (directory, previousSpend = 0) => {
             await options.sessionBudget?.admit(
               Math.max(

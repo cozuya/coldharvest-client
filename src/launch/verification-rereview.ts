@@ -90,7 +90,8 @@ export async function rereviewInputs(
   } catch {
     return null;
   }
-  // go-v2.74: with the calls a model declined for them (`refusedBy`): the service counts their files as carried too.
+  // go-v2.74: with the calls a model declined for them (`refusedBy`; go-v2.77: and the capped ones, `limitedBy`): the
+  // service counts their files as carried too.
   const executions = (receipts: readonly (VerifyReceipt | null)[]) =>
     withRefusedReceipts(receipts.filter((item) => item !== null)).map(({ executionId }) => executionId);
   const carried = new Set(executions([prior.statementExecution, ...prior.proofExecutions]));

@@ -2715,9 +2715,13 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `ca1ad33db58d8fece4b16aad9c4d93ef91dccd43`, tree
-`8f7e59d242c94d98a6a86de27d96de3f8bcd4cbc`, whose contract the client vendors. It serves go-v2.76
-(`vendor/contracts-source.json`): a novelty check's start may freeze the public record of each paper it read
+The current launch coupled pin is `553ead55850e1f1fd5fbbeec08a222a79715c107`, tree
+`39070f1163f4652c5c36e4f1b59cef90fd208c90`, whose contract the client vendors. It serves go-v2.77
+(`vendor/contracts-source.json`): a verify step whose call ended at the provider's output cap may be done once more one
+effort lower, and the receipt that did the step says so (`limitedBy`, HB33). A session signed in before go-v2.77 cannot
+record such a call, so nothing is done again under one. The server is deployed before a client that vendors it is
+released. Before it was `ca1ad33db58d8fece4b16aad9c4d93ef91dccd43`, tree
+`8f7e59d242c94d98a6a86de27d96de3f8bcd4cbc`, which serves go-v2.76 (`vendor/contracts-source-go-v2.76.json`): a novelty check's start may freeze the public record of each paper it read
 (`lookupInput.papers`, HB32), and a run page's earlier proof refuses publication (`page_prior_found`). Before it was
 `3c9fefc5638369f9ba84843194f86809495bbf71`, tree `af91fe06d6abeaaa296a8038ebd956bf15dda509`, which serves go-v2.75
 (`vendor/contracts-source-go-v2.75.json`): a participant may run a novelty check of another participant's public result, found
@@ -2819,6 +2823,23 @@ known. The provider's request IDs and explanation stay in the 0600 receipt and g
 declined call's phase file is published with the check's when this machine has it; a missing one is no error. A re-review
 that keeps an earlier proof keeps its receipts as recorded and carries their declined calls' files too. A policy whose
 lanes name no fallback behaves as before. `src/launch/verification-fallback.ts` holds all of it that touches the wire.
+
+HB33 (go-v2.77): a step whose call ended at the provider's own output cap (Claude Code's `max_output_tokens` after its
+resumes, Codex's incomplete response for the same reason) with no accepted answer is done once more, from the same input,
+on the same provider and model at the next lower effort. A line says so ("Opus 5.6 hit its output limit on the statement
+review at max effort · trying once more at xhigh"). It is one move per step, beside the step's one refusal fallback and its
+one retry, in either order; a second cap ends the step as an output limit always has. Nothing else that is called
+`output_limit` is done again: a full context, a session or client limit, or an answer `submit` accepted before the cap,
+which stands. The next step starts at its lane's effort again. The retry runs in
+`<phase>-lower-effort/` beside the capped call, whose receipt goes on the receipt of the call that did the step
+(`limitedBy`) and into the total and the cap, and whose phase file is published with the check's. The retry starts only once the capped
+session's process is confirmed stopped, and only when the cap has room for the larger of the capped call and what the
+step's own admission kept free (the check's largest call so far, at least the usual reserve); without room a line says
+that and the step ends. An API key's step also waits for a known amount. A retry that was never sent is no call of the
+check: the capped one stays the step's own, at the effort it really ran at.
+A capped proof round's files go to Lean first; only when they are missing, unusable or do not pass is the round done again,
+as the next round, one effort lower and from the same starting files. The policy's own efforts never change.
+
 With `--yes`, verification reuses a matching approval and spends its cap on the new proof. The drafting cap is $15 API-equivalent. Existing cap-only policies keep
 the original frontier drafting lane until the owner activates a new revision.
 An already paid draft keeps the model and evidence it was bound to. The recorded

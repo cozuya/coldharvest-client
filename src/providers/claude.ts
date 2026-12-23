@@ -54,6 +54,7 @@ import {
   harnessVersionPattern,
   withHarness,
   classifyFailure,
+  isOutputCap,
   archivalUsage,
   outputSchema,
   providerLimits,
@@ -693,6 +694,11 @@ export async function dispatchClaude(
     else native.stop(reason);
     emit({ kind: 'stop', reason });
   };
+  /** HB33: the kind of a stated error, noting the cap on one response's output when it is what ends the session. */
+  const ended = (error: unknown): FailureKind => {
+    if (run.launch && !run.failure && isOutputCap(error)) run.launch.outputCapped = true;
+    return classifyFailure(error);
+  };
   const observeModel = (model: unknown) => {
     if (typeof model !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(model)) throw new ProviderError('invalid_output');
     run.identity = { ...run.identity, effectiveModel: model };
@@ -985,7 +991,7 @@ export async function dispatchClaude(
               ? before
                 ? 'input_too_large'
                 : 'output_limit'
-              : classifyFailure(message.error);
+              : ended(message.error);
             // #156 K4-6: after output too, the harness's end reason names a length refusal whatever the words.
             if (
               run.launch &&
@@ -1274,7 +1280,7 @@ export async function dispatchClaude(
           // R1b: the harness's terminal status names the cause before any aggregate usage is consulted. A refused
           // end has been stopped once, as a refusal: no second stop is reported for the same frame.
           else if (!(message.subtype === 'success' && message.is_error === false))
-            stop(classifyFailure(message), undefined, false);
+            stop(ended(message), undefined, false);
         }
         // Keep received research even when the final model-usage report exposes a replacement.
         if (message.structured_output !== undefined) run.returned = message.structured_output;
@@ -1341,7 +1347,7 @@ export async function dispatchClaude(
         if (record(message.rate_limit_info).status === 'rejected') stop('allowance_exhausted');
       } else if (message.type === 'error') {
         // #179 W8j: a standalone error frame is followed by the harness's own result frame, as an assistant one is.
-        const failure = classifyFailure(message);
+        const failure = ended(message);
         stop(failure, undefined, false, !(failure === 'refusal' && stopOnSafetyRefusal(launch)));
       } else if (message.type === 'stream_event') {
         // R4: a streamed model event is provider output, like a complete assistant frame.

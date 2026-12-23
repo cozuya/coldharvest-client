@@ -21,6 +21,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import {
   combinedNoveltyVerdict,
+  nextLowerEffort,
   noveltyCheckSchema,
   sourceKey,
   verificationCheckSchema,
@@ -2331,6 +2332,31 @@ test('estimate calibration uses observed comparable passes from the same formali
     (await verificationObservations([{ ...row, verified: [retried] }], context, check.formalizer!, planning)).samples,
     [{ sameTarget: true, elapsedMs: 72, spendMicrousd: 4 }]
   );
+  // go-v2.77: so is one whose review ended at the output cap and was done again one effort lower, before or after that.
+  const { refusedBy: call } = declined.review;
+  const { category: _category, beforeOutput: _beforeOutput, ...limitedBy } = call;
+  const lowerRoute = (route: typeof review.route) => ({ ...route, effort: nextLowerEffort(route.effort)! });
+  for (const [again, sample] of [
+    [
+      { ...review, route: lowerRoute(review.route), limitedBy },
+      { elapsedMs: 67, spendMicrousd: 4 },
+    ],
+    [
+      {
+        ...review,
+        route: lowerRoute(declined.review.route),
+        limitedBy: { ...limitedBy, route: declined.review.route },
+        refusedBy: { ...call, executionId: fixtureId(522) },
+      },
+      { elapsedMs: 74, spendMicrousd: 4 },
+    ],
+  ] as const) {
+    const capped = { ...measured, review: again, spendMicrousd: measured.spendMicrousd! + 1 };
+    assert.deepEqual(
+      (await verificationObservations([{ ...row, verified: [capped] }], context, check.formalizer!, planning)).samples,
+      [{ sameTarget: true, ...sample }]
+    );
+  }
   const unavailable = await verificationObservations([row], context, check.formalizer!, {
     ...planning,
     readManifest: async () => null,

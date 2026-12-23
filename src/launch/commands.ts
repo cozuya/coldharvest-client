@@ -89,6 +89,7 @@ import {
   supportsFidelityLabel,
   supportsSuppliedProof,
   supportsProofHint,
+  supportsVerifyOutputLimit,
   supportsVerifyTargetResults,
   supportsNoveltyByOthers,
   supportsNoveltyPapers,
@@ -3483,6 +3484,8 @@ async function launchAttempt(
             ...standalone,
             // go-v2.28: only a session negotiated at go-v2.28 or later may deliver a labelled spend minimum.
             spendMinimumLabels: supportsSpendMinimum(currentAccount.sessionRevision ?? null),
+            // go-v2.77 (HB33): a step that ended at the output cap is done once more only where the session can say so.
+            lowerEffortRetry: supportsVerifyOutputLimit(currentAccount.sessionRevision ?? null),
             // #192 W8b: a saved supplied check continues only under a session that can record it.
             suppliedProofs: supportsSuppliedProof(currentAccount.sessionRevision ?? null),
             // go-v2.66: a hinted check starts, or continues, only under a session that can record its hint.

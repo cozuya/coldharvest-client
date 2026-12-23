@@ -44,6 +44,7 @@ if (launch && scenario.launchRoles) {
   if (launch.outputRole === 'novelty_check') prepared = snapshot;
   const request = snapshot.request;
   const match = chosen.cases?.find((entry) => (!entry.provider || entry.provider === request.task.model.provider)
+    && (!entry.effort || entry.effort === request.task.model.effort)
     && (!entry.includes || request.user.includes(entry.includes)));
   if (match) chosen = { ...chosen, ...match.scenario };
   const context = launch.context;
@@ -737,6 +738,26 @@ if (provider === 'claude') {
         break;
       }
       if (attempt.valid) scenario.research = attempt.input;
+    }
+    // Shape only, from Claude Code 2.1.352 on Fable 5.2 at max effort (CH-185250, 2026-12-22): each response is all
+    // thinking up to the output cap, the harness asks the model to resume three times, then states the cap as an error.
+    if (scenario.cappedResponses) {
+      for (let i = 0; i < scenario.cappedResponses; i++) {
+        const message = { id: `capped_msg_${i}`, model: scenario.model, type: 'message', role: 'assistant', stop_reason: null };
+        const input = { input_tokens: 2, cache_creation_input_tokens: 32366 + 78 * i, cache_read_input_tokens: i ? 7642 : 0 };
+        const event = (value) => out({ ...common, type: 'stream_event', event: value });
+        event({ type: 'message_start', message: { ...message, content: [], usage: { ...input, output_tokens: 8 } } });
+        event({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } });
+        out({ ...common, type: 'assistant', message: { ...message, content: [{ type: 'thinking', thinking: '', signature: 'synthetic' }], usage: { ...input, output_tokens: 8 } } });
+        event({ type: 'content_block_stop', index: 0 });
+        event({ type: 'message_delta', delta: { stop_reason: 'max_tokens', stop_sequence: null }, usage: { ...input, output_tokens: 128000, output_tokens_details: { thinking_tokens: 128000 } } });
+        event({ type: 'message_stop' });
+        if (i < scenario.cappedResponses - 1) out({ ...common, type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Output token limit hit. Resume directly.' }] }, isSynthetic: true });
+      }
+      const output = 128000 * scenario.cappedResponses;
+      out({ ...common, type: 'assistant', message: { id: 'synthetic-cap', model: '<synthetic>', role: 'assistant', type: 'message', stop_reason: 'stop_sequence', stop_sequence: '', usage: { input_tokens: 0, output_tokens: 0 }, content: [{ type: 'text', text: 'API Error: the response exceeded the output token maximum.' }] }, error: 'max_output_tokens', is_api_error_message: true, api_error: 'max_output_tokens', api_error_params: { cut: 'output_limit' } });
+      out({ ...common, type: 'result', subtype: 'success', is_error: true, stop_reason: 'stop_sequence', terminal_reason: 'api_error', result: 'API Error: the response exceeded the output token maximum.', total_cost_usd: 1, usage: { input_tokens: 8, output_tokens: output }, modelUsage: { [scenario.model]: { inputTokens: 8, outputTokens: output, cacheReadInputTokens: 22926, cacheCreationInputTokens: 137262, thinkingTokens: output, costUSD: 1 } } });
+      process.exit(1);
     }
     if (scenario.mode === 'usage_disconnect' || scenario.omitTerminal) process.exit(1);
     if (scenario.genericError) { out({...common, type: 'error', error: scenario.genericError}); process.exit(1); }

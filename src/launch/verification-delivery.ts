@@ -62,7 +62,7 @@ export type VerificationFileIdentity = Omit<VerificationCheckedFile, 'bytes'> & 
 type FileIdentity = VerificationFileIdentity;
 type Pending = Omit<Result, 'manifest' | 'checker'> & {
   unapprovedReview?: true | undefined;
-  /** #193: the steps a model declined; kept on this machine. */
+  /** #193, HB33: the calls a model declined and the capped ones; kept on this machine. */
   refusedSteps?: RefusedStep[] | undefined;
   checker: VerificationLocalResult['checker'] | null;
   /** go-v2.42 (VF): the recorded checker of the earlier passing check an inherited proof carries. */
@@ -198,7 +198,7 @@ const pendingSchema = z.strictObject({
   /** go-v2.57: the statement's fidelity label, from the recorded review and judge verdicts. */
   fidelity: verificationResultSchema.shape.fidelity,
   unapprovedReview: z.literal(true).optional(),
-  /** #193: the steps a model declined, with the provider's private request IDs; the wire is `withRefusedBy`. */
+  /** #193, HB33: the declined calls, with the provider's private request IDs, and the capped ones (`withRefusedBy`). */
   refusedSteps: z.array(refusedStepSchema).optional(),
   status: verificationResultSchema.shape.status,
   cause: verificationResultSchema.shape.cause,
@@ -230,7 +230,7 @@ const capStops = new Set([
   'The evidence limit cannot admit another proof round.',
 ]);
 const roundVerdict = z.object({ cause: z.string().nullable(), checker: z.object({ sourceAudit: z.string() }) });
-const roundEnd = z.object({ failure: z.string().nullable() });
+const roundEnd = z.object({ failure: z.string().nullable(), outputCapped: z.literal(true).optional() });
 
 /**
  * #156 (V 1, 9): the one rule for whether a check's final record can seed a proof repair. It must be unpassed and
@@ -284,13 +284,12 @@ export async function sourceAuditStop(
       const round = path.join(directory, 'proof-' + number);
       // A round the cap stopped before admission was never dispatched; the last dispatched round decides.
       const names = await fs.readdir(round).catch(() => [] as string[]);
-      if (!names.includes('checked.json')) {
-        if (!names.includes('proof-receipt.json')) continue;
-        // #193: nor does a round its model declined, whose files are never checked: the fallback starts from the round
-        // before it.
-        const end = await readVerificationJson(round, 'proof-receipt.json', roundEnd).catch(() => null);
-        if (end?.failure === 'refusal') continue;
-      }
+      if (!names.includes('checked.json') && !names.includes('proof-receipt.json')) continue;
+      // #193: nor does a round its model declined, whose files are never checked: the fallback starts from the round
+      // before it. HB33: so does the round after a capped one, which is there exactly when that is done again.
+      const end = await readVerificationJson(round, 'proof-receipt.json', roundEnd).catch(() => null);
+      if (end?.failure === 'refusal' && !names.includes('checked.json')) continue;
+      if (end?.outputCapped && rounds.includes(number + 1)) continue;
       const verdict = await readVerificationJson(round, 'checked.json', roundVerdict).catch(() => null);
       if (verdict?.checker.sourceAudit === 'forbidden' && sourceAuditCause(verdict.cause)) cause = verdict.cause;
       break;
@@ -395,7 +394,8 @@ export async function stageVerificationDelivery(
   // published them with its own check). One that is missing here is named now rather than refused at finish. A judge
   // that returned no verdict (never sent, or unusable) may have no evidence and is delivered as it stands.
   const required = requiredBackTranslationEvidence(result);
-  // go-v2.74: and those of the calls a model declined, last. One this machine does not have is not an error.
+  // go-v2.74: and those of the calls a model declined, last (go-v2.77: and the capped ones). One this machine does not
+  // have is not an error.
   for (const receipt of withRefusedReceipts(
     verificationReceipts(withRefusedBy(result, result.refusedSteps)).receipts
   )) {

@@ -71,6 +71,7 @@ import {
   withHarness,
   ProviderError,
   classifyFailure,
+  isOutputCap,
   codexTurnInputChars,
   outputSchema,
   providerLimits,
@@ -938,6 +939,8 @@ export interface NativeRun extends NativeControl {
     unknownFrames?: number;
     /** #57 R3c: retry notices of the harness's own transport retries. Counted, never a reason to stop. */
     transportRetries?: number;
+    /** HB33: the provider's cap on one response's output ended the session (see `isOutputCap`). */
+    outputCapped?: true;
     /** #67 H01: each model response the provider's safeguards stopped, in order (see `LaunchRefusal`). */
     refusals?: LaunchRefusal[];
     /** #193: the request IDs of the refused requests, each once (private; never uploaded). */
@@ -1314,6 +1317,10 @@ export async function dispatchCodex(
     if (awaitEnd) rpc.process.stopAfterStatement(kind, statedFailureDrain.ms);
     else rpc.process.stop(kind);
     emit({ kind: 'stop', reason: kind });
+  };
+  /** HB33: before the stop it is the cause of. */
+  const noteOutputCap = (error: unknown) => {
+    if (run.launch && !run.failure && isOutputCap(error)) run.launch.outputCapped = true;
   };
   const setTurn = (id: unknown) => {
     const valid = nativeId(id);
@@ -1745,6 +1752,7 @@ export async function dispatchCodex(
         }
       } else if (method === 'error') {
         const failure = beforeOutput(classifyFailure(params.error), params.error);
+        if (params.willRetry !== true) noteOutputCap(params.error);
         // A refusal Codex would retry is stopped at once, before the request is made again. One it will not retry has
         // ended the turn: the completed turn that follows is waited for, as after any other such error (#179).
         if (failure === 'refusal' && stopOnSafetyRefusal(launch))
@@ -1769,9 +1777,10 @@ export async function dispatchCodex(
         setTurn(turn.id);
         if (run.launch && typeof turn.status === 'string' && /^[a-z0-9_]{1,100}$/.test(turn.status))
           run.launch.terminalStatus = turn.status;
-        if (turn.status !== 'completed')
+        if (turn.status !== 'completed') {
+          noteOutputCap(turn.error);
           stop(beforeOutput(classifyFailure(turn.error ?? turn.status), turn.error), undefined, false);
-        else if (!uncountedCommand) run.completed = true;
+        } else if (!uncountedCommand) run.completed = true;
         complete();
       } else if (method === 'account/rateLimits/updated') {
         // U1c: the latest report of a used-up window is when a usage stop can resume.

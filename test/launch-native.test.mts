@@ -562,6 +562,8 @@ test('a length refusal after the model has produced output is the session out of
     signal()
   );
   assert.equal(late.failure, 'output_limit');
+  // HB33: that is not the cap on one response, so nothing does it again at a lower effort.
+  assert.equal(late.launch!.outputCapped, undefined);
   const claude = await nativeFixture(roots, 'anthropic');
   Object.assign(claude.scenario, { terminalStatus: 'error_during_execution', terminalError: 'Prompt is too long' });
   await claude.setScenario();
@@ -570,6 +572,7 @@ test('a length refusal after the model has produced output is the session out of
     signal()
   );
   assert.equal(ended.failure, 'output_limit');
+  assert.equal(ended.launch!.outputCapped, undefined);
 });
 
 test('anthropic: a returned value that imitates a receipt is read as model output, never trusted', async () => {

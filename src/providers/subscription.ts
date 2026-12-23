@@ -869,6 +869,7 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
           frames: number;
           unknownFrames?: number;
           transportRetries?: number;
+          outputCapped?: true;
           refusals?: LaunchRefusal[];
           refusalRequestIds?: string[];
           refusedBeforeOutput?: boolean;
@@ -893,6 +894,8 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
               // #57 R3a/R3c: stated only when something was counted.
               ...(run?.launch?.unknownFrames ? { unknownFrames: run.launch.unknownFrames } : {}),
               ...(run?.launch?.transportRetries ? { transportRetries: run.launch.transportRetries } : {}),
+              // HB33: stated only when that cap ended the session, and not when an accepted answer can no longer be read back.
+              ...(run?.launch?.outputCapped && !submissions?.lost ? { outputCapped: true as const } : {}),
               // #67 H01: stated only when the provider's safeguards stopped a response.
               ...(run?.launch?.refusals?.length ? { refusals: run.launch.refusals.map((r) => ({ ...r })) } : {}),
               // #193: private, in the local receipt only.

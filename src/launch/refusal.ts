@@ -34,7 +34,11 @@ export function providerRefusal(sessions: readonly Pick<LaunchExecutionOutcome, 
  * request, which the model makes only to end its turn, can be flagged although the answer was not.
  */
 export const answeredBeforeRefusal = (outcome: LaunchExecutionOutcome) =>
-  outcome.failure === 'refusal' &&
+  outcome.failure === 'refusal' && submittedAnswer(outcome);
+/** HB33: the same of a session whose later response ended at the provider's output cap. */
+export const answeredBeforeCap = (outcome: LaunchExecutionOutcome) =>
+  outcome.failure === 'output_limit' && outcome.launch?.outputCapped === true && submittedAnswer(outcome);
+const submittedAnswer = (outcome: LaunchExecutionOutcome) =>
   outcome.state !== 'rejected_before_execution' &&
   outcome.launch?.submitted === true &&
   !!outcome.launch.submissions?.accepted &&

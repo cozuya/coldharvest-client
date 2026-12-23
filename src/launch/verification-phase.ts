@@ -62,12 +62,16 @@ import { proofScratchUnavailable, VerificationProofSetupError } from './verifica
 import { stagedResultInstruction, type StagedResultFile } from './verification-inputs.ts';
 import { redraftInstruction } from './verification-redraft.ts';
 import { approvedMainFile, sourceEvidenceInstruction } from './verification-submit-audit.ts';
-import { answeredBeforeRefusal, onlyRefusedRequestUnmeasured, providerRefusal } from './refusal.ts';
+import { answeredBeforeCap, answeredBeforeRefusal, onlyRefusedRequestUnmeasured, providerRefusal } from './refusal.ts';
 import {
+  cappedNoRoomLine,
+  cappedStepLine,
+  lowerEffortLane,
   noRoomLine,
-  refusalContinues,
   refusedStepLine,
+  stepContinues,
   stepRefusalSchema,
+  type DeclinedStep,
   type RefusedStep,
 } from './verification-fallback.ts';
 import type { VerificationToolchain } from './verification-toolchain.ts';
@@ -125,6 +129,8 @@ type PhaseOptions = {
   beforeDispatch?: (preparedDirectory: string, previousSpend?: number) => Promise<void>;
   /** The largest phase cost observed so far in the check, which an operational retry's reserve also covers. */
   reserveFloorMicrousd?: number;
+  /** HB33: the check's largest earlier call, which this step's own admission left room for; a lower-effort try must too. */
+  admittedFloorMicrousd?: number;
   /** go-v2.28: the session was negotiated at a revision that can deliver a receipt labelled a spend minimum. */
   spendMinimumLabels?: boolean;
   /** go-v2.43 (VF2): the blind back-translation's input has no context to name the target version. */
@@ -135,6 +141,8 @@ type PhaseOptions = {
    * does not make the check's own spend a minimum. Neither under a policy that names no fallback.
    */
   refusal?: 'record' | 'continues';
+  /** HB33: a call that ends at the output cap is followed by another, so its usage is placed as a declined call's is. */
+  outputCap?: 'continues';
 };
 
 class ProofReplacementRequired extends VerificationProofSetupError {}
@@ -298,6 +306,8 @@ const receiptSchema = z.strictObject({
     .optional(),
   recommendedMicrousd: z.number().int().positive().nullable().optional(),
   spendMinimum: z.literal(true).optional(),
+  /** HB33: the call ended at the provider's cap on one response's output, with nothing accepted. */
+  outputCapped: z.literal(true).optional(),
   /** #193: why the provider declined the call, with its private request IDs. */
   refusal: stepRefusalSchema.optional(),
   /** Why the provider stopped the session after its answer was accepted. The answer stands; this record is local only. */
@@ -524,11 +534,12 @@ export async function savedVerificationProgress(directory: string) {
    */
   const add = async (name: string, at: string, phase: VerificationPhaseInput['phase'], reused = true) => {
     const found = await addCall(name, at, phase, reused);
-    // #193: a step its first model declined goes on beside it, with a retry of its own.
-    const fallback = fallbackDirectory(at, phase);
-    if (await exists(fallback)) {
-      await addCall(name, fallback, phase, reused);
-      const retry = path.join(fallback, phase + '-operational-retry');
+    // #193: a step its first model declined goes on beside it, with a retry of its own. HB33: so does a capped one, and
+    // either may follow the other.
+    for (const next of [fallbackDirectory(at, phase), lowerEffortDirectory(at, phase)]) {
+      if (!(await exists(next))) continue;
+      await add(name, next, phase, reused);
+      const retry = path.join(next, phase + '-operational-retry');
       if (await exists(retry)) await addCall(name, retry, phase, reused);
     }
     return found;
@@ -669,17 +680,20 @@ export async function historicalReviewAttempt(directory: string) {
 /** #193: where a declined step goes on, beside the declined call, so a continued check finds the choice already made. */
 const fallbackDirectory = (directory: string, phase: VerificationPhaseInput['phase']) =>
   path.join(directory, phase + '-fallback');
+/** HB33: where a capped step is done once more at a lower effort, beside the capped call in the same way. */
+const lowerEffortDirectory = (directory: string, phase: VerificationPhaseInput['phase']) =>
+  path.join(directory, phase + '-lower-effort');
 
 /** #193: a declined call of `phase`, as this machine's records keep it. */
 export function refusedStep(
   phase: VerificationPhaseInput['phase'],
   { refusal, receipt }: Pick<z.infer<typeof receiptSchema>, 'refusal' | 'receipt'>,
   continuedBy: string | null = null
-): RefusedStep {
+): DeclinedStep {
   return { phase, refusal: refusal ?? { category: null, beforeOutput: false }, receipt, continuedBy };
 }
 
-/** The citation editions the first call of `phase` was given, from its saved request. */
+/** The citation editions the call of `phase` in `options.directory` was given, from its saved request. */
 async function givenCitationEditions(options: PhaseOptions, phase: VerificationPhaseInput['phase']) {
   const { directory } = await locateVerificationPhase(options.directory, phase, options.evidenceDirectory);
   const saved = await readPhaseDispatch(directory, phase, true);
@@ -688,53 +702,143 @@ async function givenCitationEditions(options: PhaseOptions, phase: VerificationP
 
 /**
  * One step of a check. #193: with a `fallback` lane, a step its first model declines is done again there, from the same
- * input, and `refused` keeps the declined call; a fallback that is declined too ends the step as a refusal always has.
- * The declined call is not an operational failure: the step still has its one retry, unless it was already used.
+ * input. HB33: with `lowerEffortRetry`, one that ended at the provider's output cap with nothing accepted is done once
+ * more by the same model, one effort lower. Each happens at most once, in either order, and `refused` keeps the calls
+ * another one followed, each with the first of the step's own receipts after it. A fallback that is declined too, and a
+ * second capped call, end the step as they always have. Neither move is an operational failure: the step still has its
+ * one retry, unless it was already used.
  */
 export async function runVerificationPhase(
   input: VerificationPhaseInput,
   lane: VerificationPhaseLane,
   extra: Readonly<Record<string, unknown>>,
-  options: PhaseOptions & { fallback?: VerificationPhaseLane | undefined }
-) {
-  const { fallback, ...own } = options;
-  if (!fallback) return { ...(await runRetriedPhase(input, lane, extra, own)), refused: [] as RefusedStep[] };
-  const { phase } = input;
-  const first = await runRetriedPhase(input, lane, extra, { ...own, refusal: 'continues' });
-  if (first.failure !== 'refusal') return { ...first, refused: [] as RefusedStep[] };
-  const directory = fallbackDirectory(own.directory, phase);
-  const evidenceDirectory = own.evidenceDirectory ?? own.directory;
-  const begun = (await exists(directory)) && (await translationStarted(directory, phase, evidenceDirectory));
-  const spent = first.receipt.spendMicrousd ?? 0;
-  const earlier = first.earlier?.receipt.spendMicrousd ?? 0;
-  const left = own.remainingMicrousd - spent - earlier;
-  const reserveFloorMicrousd = Math.max(spent, earlier, own.reserveFloorMicrousd ?? 0);
-  // An API key's stop is real money, so a fallback starts there only with the room a retry needs. (A subscription's step
-  // was admitted before its first call, and the fallback finishes it.)
-  const room =
-    begun || lane.profile.model.mode !== 'api_key' || left >= Math.max(reserveFloorMicrousd, routeReserveMicrousd);
-  // A recovery only reconciles a fallback that may have run; it never starts one.
-  const continues = refusalContinues(first.receipt);
-  if (!continues || !room || (own.recoverOnly && !begun)) {
-    if (continues && !room && !own.recoverOnly) await own.report?.(noRoomLine(fallback));
-    if (first.spendMinimum) await markSpendMinimum(evidenceDirectory);
-    return { ...first, refused: [refusedStep(phase, first)] };
+  options: PhaseOptions & {
+    fallback?: VerificationPhaseLane | undefined;
+    /** go-v2.77: the session can record a capped call. */
+    lowerEffortRetry?: boolean | undefined;
   }
-  own.signal.throwIfAborted();
-  if (!begun) await own.report?.(refusedStepLine(refusedStep(phase, first), fallback));
-  await privateDirectory(directory, true);
-  // The step was admitted under the cap before its first call, and this finishes that step: the next one's admission
-  // counts what the declined call spent.
-  const { beforeDispatch, apiRetryRoom } = own;
-  // The citation editions the declined call was given: another lookup could find others.
-  const given = own.archivedCitationEditions && (await givenCitationEditions(own, phase));
-  const second = await runRetriedPhase(
-    input,
-    fallback,
-    extra,
-    {
+) {
+  const { fallback, lowerEffortRetry = false, ...own } = options;
+  const { phase } = input;
+  const evidenceDirectory = own.evidenceDirectory ?? own.directory;
+  let current = lane;
+  /** What the step may still do: go on with another model, and be done once more at a lower effort. */
+  let otherModel = fallback;
+  let lowers = lowerEffortRetry;
+  let leg: PhaseOptions = {
+    ...own,
+    ...(fallback && { refusal: 'continues' as const }),
+    ...(lowers && { outputCap: 'continues' as const }),
+  };
+  let earlier: Awaited<ReturnType<typeof runRetriedPhase>>['earlier'] = null;
+  const refused: RefusedStep[] = [];
+  let waiting: ((continuedBy: string) => RefusedStep)[] = [];
+  /** The step as it stood at its capped call, until a call after it is sent. */
+  let atCap: (() => ReturnType<typeof settledAs>) | undefined;
+  const settledAs = (
+    result: Awaited<ReturnType<typeof runRetriedPhase>>,
+    before: typeof earlier,
+    calls: RefusedStep[]
+  ) => ({ ...result, earlier: before, refused: calls });
+  const follow = ({ executionId }: PhaseReceipt) => {
+    refused.push(...waiting.map((call) => call(executionId)));
+    waiting = [];
+  };
+  /** What each call another one followed used. */
+  const spends: number[] = [];
+  const total = () => spends.reduce((sum, amount) => sum + amount, 0);
+  for (;;) {
+    const result = await runRetriedPhase(input, current, extra, leg, earlier === null);
+    if (result.earlier) {
+      ({ earlier } = result);
+      follow(earlier.receipt);
+    }
+    // HB33: a try the provider refused to start is no call of the step: the capped one stays its own, and a minimum it
+    // left is the step's. One that was sent, and only its own retry was not, is.
+    if (atCap && result.unsent && !result.interrupted && !result.earlier) {
+      if (!('restored' in result))
+        await own.report?.(
+          'The try at ' +
+            result.receipt.route.effort +
+            ' effort was not sent: ' +
+            (result.detail ?? result.failure) +
+            '.'
+        );
+      const capped = atCap();
+      if (capped.spendMinimum) await markSpendMinimum(evidenceDirectory);
+      return capped;
+    }
+    if (!result.unsent || result.earlier) atCap = undefined;
+    const settled = () => {
+      follow(result.receipt);
+      if (fallback && result.failure === 'refusal') refused.push(refusedStep(phase, result));
+      return settledAs(result, earlier, refused);
+    };
+    const { receipt } = result;
+    const declined = result.failure === 'refusal';
+    // A capped call its step ends with is a minimum like any other.
+    const unplaced = async () => {
+      if ((declined ? !!otherModel : result.outputCapped && lowers) && result.spendMinimum)
+        await markSpendMinimum(evidenceDirectory);
+    };
+    const next = declined ? otherModel : result.outputCapped && lowers ? lowerEffortLane(current) : undefined;
+    if (!next) {
+      await unplaced();
+      return settled();
+    }
+    const directory = (declined ? fallbackDirectory : lowerEffortDirectory)(leg.directory, phase);
+    const begun = (await exists(directory)) && (await translationStarted(directory, phase, evidenceDirectory));
+    const spent = receipt.spendMicrousd ?? 0;
+    const failed = earlier?.receipt.spendMicrousd ?? 0;
+    const left = own.remainingMicrousd - total() - spent - failed;
+    const reserveFloorMicrousd = Math.max(...spends, spent, failed, own.reserveFloorMicrousd ?? 0);
+    // An API key's stop is real money, so a fallback starts there only with the room a retry needs. (A subscription's
+    // step was admitted before its first call, and the fallback finishes it.) A lower effort is a retry on either.
+    const admitted = declined ? 0 : (own.admittedFloorMicrousd ?? 0);
+    const room =
+      begun ||
+      (declined && lane.profile.model.mode !== 'api_key') ||
+      left >= Math.max(reserveFloorMicrousd, admitted, routeReserveMicrousd);
+    const { effort } = next.profile.model;
+    // A recovery only reconciles a call that may have run; it never starts one.
+    const continues = stepContinues(receipt);
+    if (!continues || !room || (own.recoverOnly && !begun)) {
+      if (continues && !room && !own.recoverOnly)
+        await own.report?.(declined ? noRoomLine(next) : cappedNoRoomLine(phase, receipt, effort));
+      await unplaced();
+      return settled();
+    }
+    own.signal.throwIfAborted();
+    if (!begun)
+      await own.report?.(
+        declined ? refusedStepLine(refusedStep(phase, result), next) : cappedStepLine(phase, receipt, effort)
+      );
+    await privateDirectory(directory, true);
+    if (!declined) {
+      const [calls, before] = [[...refused, ...waiting.map((call) => call(receipt.executionId))], earlier];
+      atCap = () => settledAs(result, before, calls);
+    }
+    waiting.push((continuedBy) =>
+      declined ? refusedStep(phase, result, continuedBy) : { phase, outputCapped: true, receipt, continuedBy }
+    );
+    spends.push(spent);
+    current = next;
+    if (declined) otherModel = undefined;
+    else {
+      lowers = false;
+      // A model that declines the lower effort's call hands it on at that effort.
+      otherModel &&= lowerEffortLane(otherModel);
+    }
+    // The step was admitted under the cap before its first call, and this finishes that step: the next one's admission
+    // counts what these calls spent.
+    const { beforeDispatch, apiRetryRoom } = own;
+    // The citation editions this call was given: another lookup could find others, as its own retry's may have.
+    const ran = result.earlier ? path.join(leg.directory, phase + '-operational-retry') : leg.directory;
+    const given = own.archivedCitationEditions && (await givenCitationEditions({ ...own, directory: ran }, phase));
+    leg = {
       ...own,
-      refusal: 'record',
+      ...(fallback && { refusal: otherModel ? ('continues' as const) : ('record' as const) }),
+      ...(lowers && { outputCap: 'continues' as const }),
       directory,
       evidenceDirectory,
       remainingMicrousd: Math.max(0, left),
@@ -742,23 +846,13 @@ export async function runVerificationPhase(
       ...(given && { archivedCitationEditions: async () => given }),
       ...(beforeDispatch && {
         beforeDispatch: (prepared: string, previousSpend = 0) =>
-          beforeDispatch(prepared, Math.max(previousSpend, spent)),
+          beforeDispatch(prepared, Math.max(previousSpend, ...spends)),
       }),
       ...(apiRetryRoom && {
-        apiRetryRoom: (root: string, priorSpend: number) => apiRetryRoom(root, priorSpend + spent),
+        apiRetryRoom: (root: string, priorSpend: number) => apiRetryRoom(root, priorSpend + total()),
       }),
-    },
-    first.earlier === null
-  );
-  const { executionId } = second.earlier?.receipt ?? second.receipt;
-  return {
-    ...second,
-    earlier: first.earlier ?? second.earlier,
-    refused: [
-      refusedStep(phase, first, executionId),
-      ...(second.failure === 'refusal' ? [refusedStep(phase, second)] : []),
-    ],
-  };
+    };
+  }
 }
 
 async function runRetriedPhase(
@@ -1206,7 +1300,8 @@ async function runVerificationPhaseOnce(
     identity.requestedEffort === effort &&
     (identity.effectiveModel === null || identity.effectiveModel === modelId) &&
     (identity.effectiveEffort === null || identity.effectiveEffort === effort);
-  const accepted = returned && (completedSubmission(returned) || answeredBeforeRefusal(returned));
+  const accepted =
+    returned && (completedSubmission(returned) || answeredBeforeRefusal(returned) || answeredBeforeCap(returned));
   const output =
     ((returned?.state === 'returned' && !returned.failure) || accepted) &&
     matchingRoute &&
@@ -1371,6 +1466,20 @@ async function runVerificationPhaseOnce(
     return settled && complete ? ('none' as const) : ('unconfirmed' as const);
   })();
   const operationalFailure = output && accepted ? null : returned?.failure;
+  // HB33: the harness stated the cap as the session's end, after its own resumes, and its process is confirmed stopped,
+  // so nothing of it still runs beside another call. (Claude Code's stream binds no terminal frame to such an end, so
+  // none is asked for.)
+  const capped =
+    matchingRoute &&
+    (!usesNativeHarness(profile) || control?.localProcess === 'stopped') &&
+    !safetyStop &&
+    failure === null &&
+    operationalFailure === 'output_limit' &&
+    returned?.launch?.outputCapped === true &&
+    output === null &&
+    // An answer `submit` accepted that could not be used is no reason to ask for another.
+    !returned.launch.submissions?.accepted &&
+    !partialStatementDraft;
   const result = {
     ...(matchingRoute &&
       !safetyStop &&
@@ -1397,14 +1506,16 @@ async function runVerificationPhaseOnce(
     detail: detail ?? returned?.detail ?? null,
     recommendedMicrousd: recommendedMicrousd ?? null,
     ...(spent.minimum && receipt.spendMicrousd !== null && { spendMinimum: true as const }),
+    ...(capped && { outputCapped: true as const }),
     ...(safetyStop && options.refusal && { refusal: stepRefusal(returned) }),
     ...(answered && { stoppedAfterAnswer: stepRefusal(returned) }),
   };
   // The pause a minimum asks for before the next proof round is for usage nobody can place. It is not made for a step
-  // that goes on with another model, nor for an answer whose session is missing only the refused request after it: on a
-  // subscription alone, since an API key's amount is money.
+  // that goes on with another model or at a lower effort, nor for an answer whose session is missing only the refused
+  // request after it: on a subscription alone, since an API key's amount is money.
   const placed =
     (safetyStop && options.refusal === 'continues') ||
+    (capped && options.outputCap === 'continues') ||
     (answered &&
       mode === 'subscription' &&
       !!directory &&
@@ -1416,8 +1527,12 @@ async function runVerificationPhaseOnce(
     directory &&
     !unsent &&
     returned?.state !== 'rejected_before_execution' &&
-    // A draft whose spend is unknown may still be reconciled, and its output with it; a declined one is over.
-    (!statementCheck || receipt.spendMicrousd !== null || (safetyStop && !!options.refusal))
+    // A draft whose spend is unknown may still be reconciled, and its output with it; a declined one is over, and so is
+    // a capped one that another call follows.
+    (!statementCheck ||
+      receipt.spendMicrousd !== null ||
+      (safetyStop && !!options.refusal) ||
+      (capped && !!options.outputCap))
   ) {
     // These are the model-facing research messages before native runtime controls are added.
     // Never read prepared adapter state, credentials, or the wire transcript into public evidence.

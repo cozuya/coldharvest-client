@@ -1762,9 +1762,16 @@ test('go-v2.66 (CH-5741): installed verify records a judge its provider refused;
       // The review approves; the blind judge's provider refuses the call (the reviewer's route, Claude here).
       const roles = scenario.launchRoles as Record<string, any>;
       roles.verify_backjudge = { ...roles.verify_backjudge, mode: 'refusal', refusalUsage: true };
+      // HB33 (go-v2.77): the review's first call ends at the output cap, and it is done once more one effort lower.
+      const capped = { effort: 'high', scenario: { submissions: [], cappedResponses: 1 } };
+      roles.verify_review = { ...roles.verify_review, cases: [capped] };
       await client.scenario(scenario);
       // A refused session's spend is only a minimum, so with --yes the check pauses before its proof (V1).
       const paused = await client.run(['verify', attempt.attemptId, '--yes'], { code: 3, timeoutMs: 150_000 });
+      assert.match(
+        paused,
+        / hit its output limit on the statement review at high effort · trying once more at medium\n/
+      );
       assert.match(paused, /Judge unavailable \(provider refusal\)/);
       assert.match(paused, /Run verify interactively to start proof attempt 1\./);
       const output = await client.run(['verify', attempt.attemptId], {
@@ -1784,6 +1791,10 @@ test('go-v2.66 (CH-5741): installed verify records a judge its provider refused;
       assert.equal(passed.backTranslation?.judge?.verdict, null);
       // The record says why, so the service never reads the missing verdict as a disagreement.
       assert.equal(passed.backTranslation?.judge?.stopped, 'provider_refusal');
+      // The service holds both review calls, each at its real effort, and the check's total counts them.
+      const { route, limitedBy } = passed.review!;
+      assert.deepEqual([route.effort, limitedBy?.route], ['medium', { ...route, effort: 'high' }]);
+      assert.ok(limitedBy!.spendMicrousd! > 0 && passed.spendMicrousd! > limitedBy!.spendMicrousd!);
       const run = await f.collection('runs').findOne({});
       const { readPublicRunDetail } = await import(
         pathToFileURL(path.join(f.server.root, 'packages/db/src/accounts/public-run-detail.ts')).href
