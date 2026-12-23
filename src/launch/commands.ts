@@ -2685,8 +2685,8 @@ async function launchAttempt(
       if (!namedProviders.every((provider) => saved.includes(provider)))
         return providerChoice(saved, 'saved', [], signal);
       if (saved.length === namedProviders.length) return null;
-      // A start takes a subset by this client's revision; a check, by the revision its session was signed in under.
-      const revision = command.kind === 'verify' ? (current.sessionRevision ?? null) : researchContractRevision;
+      // A start takes a subset by this client's revision; a check, by the revision its requests are served under.
+      const revision = command.kind === 'verify' ? (service.revisionFor(current) ?? null) : researchContractRevision;
       if (!supportsProviderSubset(revision)) return providerChoice(saved, 'stale', [], signal);
       const used = new Set<string>(namedProviders);
       narrowed = used;
@@ -2959,7 +2959,7 @@ async function launchAttempt(
       const paths = localResultPaths(invocations);
       // N2b: a session signed in before go-v2.29 is never handed a check only the current rules accept, so its sync
       // leaves pending checks unsettled and says its novelty history is incomplete; the next current sync restores it.
-      const staleSession = !supportsResultHeadline(account.sessionRevision ?? null);
+      const staleSession = !supportsResultHeadline(service.revisionFor(account) ?? null);
       if (staleSession)
         await ui.line(
           `This sign-in was made by an earlier version of ${name}: novelty checks made under the current rules are left out of this sync, and pending ones are kept. Run ${name} login, then ${name} ${retry()} again.`
@@ -3205,7 +3205,7 @@ async function launchAttempt(
       const currentAccount = account;
       // N2b (go-v2.29): the server never hands a session signed in before go-v2.29 a check that only the current
       // rules accept, so a check run or published through it could vanish from its own history. Sign in again first.
-      if (command.kind !== 'verify' && !supportsResultHeadline(currentAccount.sessionRevision ?? null)) {
+      if (command.kind !== 'verify' && !supportsResultHeadline(service.revisionFor(currentAccount) ?? null)) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot read back current novelty checks. Run ${name} login, then ${name} ${command.kind} again. Nothing was started.`
         );
@@ -3213,7 +3213,10 @@ async function launchAttempt(
       }
       // go-v2.43 (VF2): the service starts and delivers verification checks only for a session signed in since
       // go-v2.43, which back-translates statements. A saved check stays on this machine until then.
-      if (command.kind === 'verify' && !supportsVerificationBackTranslation(currentAccount.sessionRevision ?? null)) {
+      if (
+        command.kind === 'verify' &&
+        !supportsVerificationBackTranslation(service.revisionFor(currentAccount) ?? null)
+      ) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot verify with back-translated statements. Run ${name} login, then ${name} verify again. Nothing was started.`
         );
@@ -3225,8 +3228,8 @@ async function launchAttempt(
       // go-v2.72: nor one the service would refuse a `stronger` label only go-v2.72's rule gives, after the review ran.
       if (
         command.kind === 'verify' &&
-        (!supportsFidelityLabel(currentAccount.sessionRevision ?? null) ||
-          !supportsDroppedHypotheses(currentAccount.sessionRevision ?? null))
+        (!supportsFidelityLabel(service.revisionFor(currentAccount) ?? null) ||
+          !supportsDroppedHypotheses(service.revisionFor(currentAccount) ?? null))
       ) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot record current statement reviews. Run ${name} login, then ${name} verify again. Nothing was started.`
@@ -3238,7 +3241,7 @@ async function launchAttempt(
       if (
         command.kind === 'verify' &&
         command.proof?.length &&
-        !supportsSuppliedProof(currentAccount.sessionRevision ?? null)
+        !supportsSuppliedProof(service.revisionFor(currentAccount) ?? null)
       ) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot record a check of a supplied proof. Run ${name} login, then ${name} verify again. Nothing was started.`
@@ -3249,8 +3252,8 @@ async function launchAttempt(
       // through an older sign-in would read as an out-of-date client. Sign in again first.
       if (
         command.kind === 'publish' &&
-        (!supportsFidelityLabel(currentAccount.sessionRevision ?? null) ||
-          !supportsDroppedHypotheses(currentAccount.sessionRevision ?? null))
+        (!supportsFidelityLabel(service.revisionFor(currentAccount) ?? null) ||
+          !supportsDroppedHypotheses(service.revisionFor(currentAccount) ?? null))
       ) {
         await ui.line(
           `This sign-in was made by an earlier version of ${name}, which cannot read back current Lean checks. Run ${name} login, then ${name} publish again. Nothing was started.`
@@ -3563,21 +3566,21 @@ async function launchAttempt(
               ),
             ...standalone,
             // go-v2.28: only a session negotiated at go-v2.28 or later may deliver a labelled spend minimum.
-            spendMinimumLabels: supportsSpendMinimum(currentAccount.sessionRevision ?? null),
+            spendMinimumLabels: supportsSpendMinimum(service.revisionFor(currentAccount) ?? null),
             // go-v2.77 (HB33): a step that ended at the output cap is done once more only where the session can say so.
-            lowerEffortRetry: supportsVerifyOutputLimit(currentAccount.sessionRevision ?? null),
+            lowerEffortRetry: supportsVerifyOutputLimit(service.revisionFor(currentAccount) ?? null),
             // #192 W8b: a saved supplied check continues only under a session that can record it.
-            suppliedProofs: supportsSuppliedProof(currentAccount.sessionRevision ?? null),
+            suppliedProofs: supportsSuppliedProof(service.revisionFor(currentAccount) ?? null),
             // go-v2.66: a hinted check starts, or continues, only under a session that can record its hint.
-            proofHints: supportsProofHint(currentAccount.sessionRevision ?? null),
+            proofHints: supportsProofHint(service.revisionFor(currentAccount) ?? null),
             // go-v2.66 (A2): `verify CH-N` lists the problem's public results only where the session can read them.
-            targetResults: supportsVerifyTargetResults(currentAccount.sessionRevision ?? null),
+            targetResults: supportsVerifyTargetResults(service.revisionFor(currentAccount) ?? null),
             // go-v2.66 (CH-5741): a refused blind check's record says so only where the session can record it.
-            blindStops: supportsBlindStopCause(currentAccount.sessionRevision ?? null),
+            blindStops: supportsBlindStopCause(service.revisionFor(currentAccount) ?? null),
             // go-v2.78: a re-review starts, or continues, only where the session can record the label that confirms it.
-            rereviewLabels: supportsRereviewLabel(currentAccount.sessionRevision ?? null),
+            rereviewLabels: supportsRereviewLabel(service.revisionFor(currentAccount) ?? null),
             // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.
-            providerSubsets: supportsProviderSubset(currentAccount.sessionRevision ?? null),
+            providerSubsets: supportsProviderSubset(service.revisionFor(currentAccount) ?? null),
             privateTexts: [
               receipt,
               ...Object.values(currentAccount.keys).filter((key): key is string => typeof key === 'string'),
@@ -3619,9 +3622,9 @@ async function launchAttempt(
           ...standalone,
           root: noveltyRoot,
           // HB32 (go-v2.76): the check reads open PDFs where the session's start freezes each paper's public record.
-          ...(supportsNoveltyPapers(currentAccount.sessionRevision ?? null) && { papers: {} }),
+          ...(supportsNoveltyPapers(service.revisionFor(currentAccount) ?? null) && { papers: {} }),
           // HB31 (go-v2.75): another participant's public result, only for a session that can check one.
-          ...(supportsNoveltyByOthers(currentAccount.sessionRevision ?? null) && {
+          ...(supportsNoveltyByOthers(service.revisionFor(currentAccount) ?? null) && {
             others: {
               find: (query, current) => service.call('findNoveltyTarget', {}, undefined, receipt, current, query),
               list: (targetRef, current) =>
@@ -3834,7 +3837,7 @@ async function launchAttempt(
         !notices.ordinaryOnly &&
         !handoff?.fallback &&
         !handoff?.declinedSkip
-          ? solveOnlyRoutes(routes, account.modelAccess, account.sessionRevision)
+          ? solveOnlyRoutes(routes, account.modelAccess, service.revisionFor(account))
           : ordinaryRoutes(routes);
       if (command.kind === 'run' && namesSolveOnly(sentRoutes) && anyDeclined(account.solveRefusals)) {
         // A target that cannot be read is tried on Opus 5.6: a refusal kept here never stops a start on its own.
@@ -3939,7 +3942,7 @@ async function launchAttempt(
                   client,
                   routes: sentRoutes,
                   // go-v2.55: the preview names the model the start would pin.
-                  ...modelAccessBody(account.modelAccess, account.sessionRevision),
+                  ...modelAccessBody(account.modelAccess, service.revisionFor(account)),
                 },
                 receipt,
                 signal
@@ -4238,7 +4241,7 @@ async function launchAttempt(
         settings: { baseRevision: settingsRevision, change: null },
         routes: sentRoutes,
         // go-v2.55: what this machine's probe found, so the service stages Mythos 5.2 only for a plan that has it.
-        ...modelAccessBody(account.modelAccess, account.sessionRevision),
+        ...modelAccessBody(account.modelAccess, service.revisionFor(account)),
         // go-v2.61 (#192): journaled with the start, so a replay says what the first send said.
         interaction,
       };
@@ -6848,7 +6851,15 @@ async function launchAttempt(
         ...at,
         workflow,
         destination,
-        verificationHistory: !signedIn || supportsFidelityLabel(signedIn.sessionRevision ?? null),
+        verificationHistory:
+          !signedIn ||
+          supportsFidelityLabel(
+            at.session.service.revisionFor({
+              // These reads are signed with the attempt's own receipt, which another sign-in may have replaced here.
+              receipt: at.session.receipt,
+              sessionRevision: signedIn.receipt === at.session.receipt ? signedIn.sessionRevision : undefined,
+            }) ?? null
+          ),
         lockRoot: resultsLocks,
         noveltyRoot: path.join(
           path.dirname(launchJournalRoot(context.env, context.profile)),

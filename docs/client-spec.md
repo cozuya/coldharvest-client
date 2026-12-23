@@ -101,7 +101,7 @@ them). It says so on a line and in `go --json`'s summary (`providerSubset: {used
 saved choice; `go`'s run of another candidate keeps them, and `resume` keeps the routes the invocation started with. A
 provider named that is not set up stops with `needs_provider`, whose providers say which have a harness installed here
 (`installedHere`, a local version check). The service takes a start's subset by the client's revision, and a check's by
-its session's: a `verify` whose session was signed in before go-v2.63 stops and asks for a new sign-in. Setup finished
+the revision it serves the check under: a `verify` served below go-v2.63 stops and asks for a new sign-in. Setup finished
 inline for such a command checks harnesses, asks for keys and checks model access only for the providers named; a named
 one this machine cannot run stops it before anything is saved. Every command printed to be typed again keeps the
 `--provider` options, and `resume` of an attempt that ran on some of the providers names them in its next `run`. A new
@@ -115,6 +115,12 @@ route it needs is named by its own cause (left out by `--provider`, set up but n
 without a terminal and without `--yes`, the one attempt a selector names is taken without the attempt picker: a saved
 check of it says what it needs as with `--yes`, and nothing new starts (the command to type again names the attempt).
 The `Preparing the check…` step audits the installed Lean toolchain only for a check its harnesses let go on.
+
+A client updated on a machine that is already signed in needs no new sign-in (go-v2.79): it names its own contract
+revision on every signed-in request, a service that serves that revision to clients serves the request under it, and
+the client goes by the revision each reply names. The sign-in itself is not changed, and an older client beside it
+keeps working as before. With a service from before go-v2.79, or one that does not serve this client's revision, the
+sign-in's own stays in force, and what this document says an older sign-in cannot do holds.
 
 go-v2.64 (run 50): a screen may report a known result, a result a full-text source proves that settles the target
 although it states it differently, as one `known_result` material lead with its reformulation (the known statement,

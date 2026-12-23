@@ -3708,47 +3708,23 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
         });
         await client.scenario(scenario);
       };
-      // N2b: a sign-in made before go-v2.29 cannot read back current checks, so it is asked to sign in again first.
+      // go-v2.79: a sign-in made before go-v2.29 (as this machine and the service both have it) is served under this
+      // client's own revision, so every novelty check and sync below runs without a new sign-in.
       const accountFile = launchAccountFile(client.env);
-      const saved = await fs.readFile(accountFile, 'utf8');
-      const stale = JSON.parse(saved);
-      for (const entry of stale.accounts) entry.sessionRevision = 'go-v2.28';
-      await fs.writeFile(accountFile, JSON.stringify(stale), { mode: 0o600 });
-      const audited = (await client.audits()).length;
-      assert.match(
-        await client.run(['novelty', attempt.problem.target, '--yes'], { code: 3 }),
-        /earlier version of \S+, which cannot read back current novelty checks\. Run \S+ login, then \S+ novelty again\. Nothing was started\./
-      );
-      assert.equal((await client.audits()).length, audited);
-      // VF2 (go-v2.43): a sign-in from before back-translation is asked to sign in again before verify starts.
-      for (const entry of stale.accounts) entry.sessionRevision = 'go-v2.42';
-      await fs.writeFile(accountFile, JSON.stringify(stale), { mode: 0o600 });
-      assert.match(
-        await client.run(['verify', attempt.problem.target, '--yes'], { code: 3 }),
-        /earlier version of \S+, which cannot verify with back-translated statements\. Run \S+ login, then \S+ verify again\. Nothing was started\./
-      );
-      assert.equal((await client.audits()).length, audited);
-      // go-v2.52: nor can a sign-in the service would refuse a catalog-claim assessment from; go-v2.57: nor one that
-      // cannot read back a labelled check; go-v2.72: nor one it would refuse that rule's `stronger` label from.
-      for (const revision of ['go-v2.51', 'go-v2.56', 'go-v2.71']) {
-        for (const entry of stale.accounts) entry.sessionRevision = revision;
-        await fs.writeFile(accountFile, JSON.stringify(stale), { mode: 0o600 });
-        assert.match(
-          await client.run(['verify', attempt.problem.target, '--yes'], { code: 3 }),
-          /earlier version of \S+, which cannot record current statement reviews\. Run \S+ login, then \S+ verify again\. Nothing was started\./
+      const aged = JSON.parse(await fs.readFile(accountFile, 'utf8'));
+      for (const entry of aged.accounts) entry.sessionRevision = 'go-v2.28';
+      await fs.writeFile(accountFile, JSON.stringify(aged), { mode: 0o600 });
+      const sessions = await f
+        .collection('sessions')
+        .updateMany(
+          { clientContractRevision: researchContractRevision },
+          { $set: { clientContractRevision: 'go-v2.28' } }
         );
-        assert.equal((await client.audits()).length, audited);
-      }
-      // go-v2.57: nor publish through one that cannot read back a labelled check (go-v2.72: nor that label).
-      assert.match(
-        await client.run(['publish'], { code: 3 }),
-        /earlier version of \S+, which cannot read back current Lean checks\. Run \S+ login, then \S+ publish again\. Nothing was started\./
-      );
-      assert.equal((await client.audits()).length, audited);
-      await fs.writeFile(accountFile, saved, { mode: 0o600 });
+      assert.ok(sessions.matchedCount > 0);
       await configure('first');
       const output = await client.run(['novelty', attempt.problem.target, '--yes']);
       assert.match(output, /Searching scholarly sources and Lean projects/);
+      assert.doesNotMatch(output, /earlier version of/);
       assert.match(output, /No earlier record found\nCoverage: No earlier work read in full\./);
       // #92 B4: one card, with the readable report in the results folder. #179 W8l: its time in place of its cost.
       assert.match(output, /Reviewing the evidence…/);
@@ -4008,8 +3984,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
         false
       );
     },
-    // A staged publication lane, so publish reaches its sign-in check (#179: the lane is read first).
-    { wallClock: true, noveltyCheck: true, publish: true }
+    { wallClock: true, noveltyCheck: true }
   );
 });
 

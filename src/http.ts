@@ -15,6 +15,8 @@ export interface HttpReply {
   readonly requestIdHeader: string | null;
   // go-v2.30: the X-ColdHarvest-Contract response header as sent (the server's newest revision); untrusted.
   readonly contractHeader?: string | null;
+  // go-v2.79: the X-ColdHarvest-Served-Contract header (the revision a signed-in request was served under); untrusted.
+  readonly servedContractHeader?: string | null;
   // go-v2.54 (#164): the X-ColdHarvest-Maintenance header (a scheduled window, `startsAt/endsAt`); untrusted.
   readonly maintenanceHeader?: string | null;
   // The bounded response body as raw bytes; callers validate it before trusting any content.
@@ -316,6 +318,7 @@ export function createNodeHttpClient(
               mediaType: type ? (type.split(';')[0]?.trim().toLowerCase() ?? null) : null,
               requestIdHeader: header(response.headers['x-request-id']),
               contractHeader: header(response.headers['x-coldharvest-contract']),
+              servedContractHeader: header(response.headers['x-coldharvest-served-contract']),
               maintenanceHeader: header(response.headers['x-coldharvest-maintenance']),
               body: new Uint8Array(Buffer.concat(chunks)),
             });

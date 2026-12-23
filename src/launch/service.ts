@@ -18,6 +18,7 @@ import {
   researchOperations,
   researchContractRevision,
   researchProtocolVersion,
+  storedContractRevisionSchema,
   transportBytesDigest,
   transportLimits,
   type ResearchErrorCode,
@@ -429,6 +430,8 @@ export class LaunchService {
   private throttleTold = false;
   private maintenanceTold = false;
   private outdatedTold = false;
+  /** go-v2.79: the contract revision the service last said it served each receipt's requests under. */
+  private readonly served = new Map<string, string>();
   constructor(profile: BuildProfile, client?: HttpClient, options: LaunchServiceOptions = {}) {
     this.options = options;
     requireLaunchProfile(profile);
@@ -439,6 +442,17 @@ export class LaunchService {
     this.client = client ?? createNodeHttpClient({ timeoutMs: 10000, maxBodyBytes: transportLimits.chunkBytes });
     // The server holds a wait for up to 60 seconds; its own transport deadline is 65.
     this.waiting = client ?? createNodeHttpClient({ timeoutMs: 70000, maxBodyBytes: transportLimits.jsonBytes });
+  }
+  /**
+   * go-v2.79: the contract revision this receipt's requests are served under, which decides what this client may send
+   * and expect: the last one a reply named, else (none yet, or an older service) the one it was signed in under.
+   */
+  revisionFor(account: { readonly receipt: string | null; readonly sessionRevision?: string | undefined }) {
+    return (account.receipt === null ? undefined : this.served.get(account.receipt)) ?? account.sessionRevision;
+  }
+  /** The headers of a signed-in request: its receipt, and (go-v2.79) this client's own contract revision. */
+  private signedIn(receipt: string): Record<string, string> {
+    return { authorization: `Bearer ${receipt}`, [researchHeaders.clientContract]: researchContractRevision };
   }
   async call<K extends LaunchOperation>(
     operation: K,
@@ -487,12 +501,13 @@ export class LaunchService {
         headers: {
           accept: 'application/json',
           ...(message.body === null ? {} : { 'content-type': 'application/json' }),
-          ...(!login && receipt !== null ? { authorization: `Bearer ${receipt}` } : {}),
+          ...(!login && receipt !== null ? this.signedIn(receipt) : {}),
         },
       },
       signal,
       advisoryOperations.has(operation),
-      resendUntil
+      resendUntil,
+      login ? null : receipt
     );
     try {
       return decodeLaunchMessage(message, reply);
@@ -518,10 +533,15 @@ export class LaunchService {
     signal: AbortSignal,
     /** go-v2.53 (#162): an optional read is sent once; a refused budget is its answer, waited on and told of by no one. */
     advisory = false,
-    resendUntil?: number
+    resendUntil?: number,
+    /** go-v2.79: the receipt this request is signed with, whose served revision its reply may name. */
+    receipt: string | null = null
   ): Promise<HttpReply> {
     for (let retry = 0; ; retry++) {
       const reply = await client.request(url, message, signal);
+      // A reply that names none (the site's own, an older service) leaves the last one in place.
+      const served = storedContractRevisionSchema.safeParse(reply.servedContractHeader);
+      if (receipt !== null && served.success) this.served.set(receipt, served.data);
       if (!this.maintenanceTold && this.options.maintenance) {
         // Told once it has been said: a window far ahead, or a reply before any work, is said on a later reply.
         const window = parseMaintenanceHeader(reply.maintenanceHeader ?? null);
@@ -630,13 +650,16 @@ export class LaunchService {
         headers: {
           accept: 'application/json',
           'content-type': 'application/octet-stream',
-          authorization: `Bearer ${receipt}`,
+          ...this.signedIn(receipt),
           ...(authority === undefined ? {} : { [researchHeaders.authority]: authority }),
           [researchHeaders.sha256]: sha256,
           ...wire.headers,
         },
       },
-      signal
+      signal,
+      false,
+      undefined,
+      receipt
     );
     try {
       if (reply.body.byteLength > operation.maxResponseBytes) throw new LaunchServiceError('MESSAGE_TOO_LARGE');
@@ -675,9 +698,12 @@ export class LaunchService {
         method: 'GET',
         body: null,
         maxResponseBytes: operation.maxResponseBytes,
-        headers: { accept: 'application/octet-stream', authorization: `Bearer ${receipt}` },
+        headers: { accept: 'application/octet-stream', ...this.signedIn(receipt) },
       },
-      signal
+      signal,
+      false,
+      undefined,
+      receipt
     );
     try {
       if (reply.status !== operation.successStatus) throw serviceFailure(reply);

@@ -3111,6 +3111,98 @@ test('#157: go --choose asks about the next candidate after ranking; another one
   });
 });
 
+test('go-v2.79: an older sign-in is asked to sign in again only by a service that serves it under its own revision', {
+  timeout: 120000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      assert.equal((await c.run({ kind: 'login' })).code, EXIT.ok);
+      // A service from before go-v2.79: it neither reads this client's revision nor names the one it served.
+      const declared: (string | undefined)[] = [];
+      const older: NonNullable<LaunchOptions['httpClient']> = {
+        request: async (url, message, signal) => {
+          const { 'x-coldharvest-client-contract': own, ...headers } = message.headers;
+          if (headers.authorization) declared.push(own);
+          return { ...(await f.http.request(url, { ...message, headers }, signal)), servedContractHeader: null };
+        },
+      };
+      let held: string = researchContractRevision;
+      const age = async (revision: string) => {
+        const file = JSON.parse(await fs.readFile(c.accountFile, 'utf8'));
+        for (const entry of file.accounts) entry.sessionRevision = revision;
+        await fs.writeFile(c.accountFile, JSON.stringify(file), { mode: 0o600 });
+        // The field is the service's own: the update must find both sessions, the fixture's and this client's, as they
+        // were signed in or last aged.
+        const aged = await f
+          .collection('sessions')
+          .updateMany({ clientContractRevision: held }, { $set: { clientContractRevision: revision } });
+        assert.equal(aged.matchedCount, 2);
+        held = revision;
+      };
+      const selection = { selector: null, yes: true } as const;
+      // What each reply of this service named, past the client's own reading of it.
+      const named = new Set<string | null | undefined>();
+      const watched: NonNullable<LaunchOptions['httpClient']> = {
+        request: async (url, message, signal) => {
+          const reply = await f.http.request(url, message, signal);
+          if (message.headers.authorization) named.add(reply.servedContractHeader);
+          return reply;
+        },
+      };
+      for (const [revision, command, said, nothing] of [
+        [
+          'go-v2.28',
+          { kind: 'novelty', ...selection },
+          /cannot read back current novelty checks\. Run ch login, then ch novelty again/,
+          /Nothing to check\. No completed attempt has a supported solve\./,
+        ],
+        [
+          'go-v2.42',
+          { kind: 'verify', ...selection },
+          /cannot verify with back-translated statements\. Run ch login, then ch verify again/,
+          /Nothing to verify/,
+        ],
+        [
+          'go-v2.56',
+          { kind: 'verify', ...selection },
+          /cannot record current statement reviews\. Run ch login, then ch verify again/,
+          /Nothing to verify/,
+        ],
+        [
+          'go-v2.71',
+          { kind: 'verify', ...selection },
+          /cannot record current statement reviews\. Run ch login, then ch verify again/,
+          /Nothing to verify/,
+        ],
+        [
+          'go-v2.71',
+          { kind: 'publish' },
+          /cannot read back current Lean checks\. Run ch login, then ch publish again/,
+          /Nothing to publish\./,
+        ],
+      ] as const) {
+        await age(revision);
+        const refused = await c.run(command, { httpClient: older });
+        assert.equal(refused.code, EXIT.setup, refused.output);
+        assert.match(refused.output, said);
+        // The same sign-in, on this service: nothing asks for a new one, and the saved revision is left as it was.
+        const served = await c.run(command, { httpClient: watched });
+        assert.equal(served.code, EXIT.ok, served.output);
+        assert.match(served.output, nothing);
+        assert.doesNotMatch(served.output, /earlier version of|ch login/, revision);
+        assert.equal((await c.accounts.active())!.sessionRevision, revision);
+      }
+      assert.ok(declared.length > 0);
+      assert.deepEqual([...new Set(declared)], [researchContractRevision]);
+      assert.deepEqual([...named], [researchContractRevision]);
+      assert.deepEqual(await c.native.audits(), []);
+    },
+    { publish: true }
+  );
+});
+
 test('go-v2.78: go --slot runs a GO beside an open one, keeps its slot in the run it hands off to, and is refused past the limit', {
   timeout: 360000,
 }, async (t) => {

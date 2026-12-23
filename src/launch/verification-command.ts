@@ -297,7 +297,7 @@ type PublicResult = PublicResults['results'][number];
 type OfferedResult = PublicResult & { savedDelivery?: true };
 type VerificationOutcome = number | { code: number; unsettledProof: true } | { code: number; redraft: Redraft };
 type Options = {
-  /** go-v2.28: the session can deliver a receipt labelled a spend minimum (its login revision supports it). */
+  /** go-v2.28: the session can deliver a receipt labelled a spend minimum (the revision it is served under supports it). */
   spendMinimumLabels?: boolean;
   /** go-v2.77 (HB33): the session can record a step's call that ended at the output cap (`limitedBy`). */
   lowerEffortRetry?: boolean;

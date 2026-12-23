@@ -392,6 +392,16 @@ participant would update for, never the service's own revision); a newer one tha
 run pnpm install:local in your checkout" (a release build: "run npm i -g coldharvest"). It never changes what the
 command does.
 
+**An updated client on an older sign-in (go-v2.79).** Every signed-in request names this client's contract revision
+(`x-coldharvest-client-contract`), and each reply names the revision the service served it under
+(`x-coldharvest-served-contract`): this client's, when the service serves it and it is above the sign-in's, else the
+sign-in's. `LaunchService.revisionFor` keeps the last one per receipt, for the process alone, and every gate on what a
+sign-in can record or read back uses it; until a reply names one, it is the saved sign-in's. A reply without the
+header (a sign-in, the site's own 503, a service from before go-v2.79), or naming a revision this client does not
+know, changes nothing. So where this document says what a sign-in made before some revision cannot do, that holds only
+with a service from before go-v2.79 or one that does not serve this client's revision. A start's own body still names
+its revision, and a journaled request is replayed with the same bytes under the current header.
+
 ### Verifying another participant's result (go-v2.40, HW-C2)
 
 `ch verify <run number>` (or `<result ID>`) names a result by its public run; a selector that is one of the account's

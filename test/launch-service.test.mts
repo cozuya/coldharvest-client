@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
-import { researchOperations, transportLimits } from '@coldharvest/contracts/go-v2';
+import { researchContractRevision, researchOperations, transportLimits } from '@coldharvest/contracts/go-v2';
 import type { HttpClient, HttpReply } from '../src/http.ts';
 import {
   decodeLaunchMessage,
@@ -251,6 +251,80 @@ test('authentication and content headers follow the operation', async () => {
     [`http://127.0.0.1:3030/v2/workflows/${workflow.id}`, 'GET', `Bearer ${receipt}`, undefined]
   );
   assert.equal('x-ch-protocol' in sent[0]!.headers, false);
+});
+
+test('go-v2.79: every signed-in request names this client’s revision; the last one a reply served it under decides', async () => {
+  const workflow = workflowFixture();
+  let served: string | undefined;
+  let status = 200;
+  const bytes = Buffer.from('content');
+  const artifact = {
+    id: randomUUID(),
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    byteLength: bytes.byteLength,
+    availability: 'upload_pending',
+    receivedBytes: bytes.byteLength,
+    mediaType: 'text/plain',
+  };
+  const { service: s, sent } = service(({ url }) => ({
+    ...(url.pathname.includes('/artifacts/') || url.pathname.includes('/content')
+      ? json(200, { protocol: 'go-v2', artifact })
+      : json(status, status === 200 ? { protocol: 'go-v2', workflow } : {})),
+    servedContractHeader: served ?? null,
+  }));
+  const read = (as = receipt) => s.call('getWorkflow', { workflowId: workflow.id }, undefined, as, signal);
+  const account = { receipt, sessionRevision: 'go-v2.74' };
+  // Until a reply names one (or from an older service, always), the sign-in's own revision holds.
+  assert.equal(s.revisionFor(account), 'go-v2.74');
+  await read();
+  assert.equal(s.revisionFor(account), 'go-v2.74');
+  assert.equal(s.revisionFor({ receipt, sessionRevision: undefined }), undefined);
+  served = researchContractRevision;
+  await read();
+  assert.equal(s.revisionFor(account), researchContractRevision);
+  // It is this receipt's alone: another sign-in in the same process is not served by it.
+  assert.equal(s.revisionFor({ receipt: 'z'.repeat(43), sessionRevision: 'go-v2.74' }), 'go-v2.74');
+  // A refusal names it too; an answer that names none (the site's own 503) or one unknown here changes nothing.
+  status = 403;
+  served = 'go-v2.76';
+  await assert.rejects(read());
+  assert.equal(s.revisionFor(account), 'go-v2.76');
+  status = 503;
+  for (served of [undefined, 'go-v9.9', 'garbage']) {
+    await assert.rejects(read());
+    assert.equal(s.revisionFor(account), 'go-v2.76', String(served));
+  }
+  // Uploads and content reads are signed-in requests as well.
+  served = 'go-v2.77';
+  const sha256 = artifact.sha256;
+  await s.putVerificationChunk(
+    { params: { checkId: randomUUID(), artifactId: artifact.id, offset: '0' }, headers: { sha256 }, body: bytes },
+    receipt,
+    signal
+  );
+  assert.equal(s.revisionFor(account), 'go-v2.77');
+  served = 'go-v2.78';
+  await s
+    .getContent({ params: { artifactId: artifact.id }, query: { offset: '0', bytes: '7' } } as never, receipt, signal)
+    .catch(() => undefined);
+  assert.equal(s.revisionFor(account), 'go-v2.78');
+  assert.ok(sent.length >= 8);
+  for (const { headers } of sent) assert.equal(headers['x-coldharvest-client-contract'], researchContractRevision);
+  // A sign-in is not a signed-in request: it carries neither the receipt nor the revision header.
+  const login = service(() => ({ ...json(500, {}), servedContractHeader: 'go-v2.79' }));
+  await assert.rejects(
+    login.service.call(
+      'devLogin',
+      {},
+      {
+        ...launchMutation(randomUUID()),
+        client: { name: 'coldharvest', version: '0.0.0', contractRevision: researchContractRevision },
+      },
+      null,
+      signal
+    )
+  );
+  assert.equal('x-coldharvest-client-contract' in login.sent[0]!.headers, false);
 });
 
 test('go-v2.73: every chunk travels compressed under its own digest, unless that would pass the size of a request', async () => {
