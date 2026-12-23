@@ -550,23 +550,14 @@ function commandFor(
       const selector = positionals[0] ?? null;
       const catalog = selector !== null && /^CH-[1-9][0-9]{0,28}$/i.test(selector);
       const prefix = selector !== null && isVerificationPrefix(selector);
-      // HW-C2: verify also takes another participant's result by its public run number (or result ID).
-      const run =
-        first === 'verify' &&
-        selector !== null &&
-        /^[1-9][0-9]{0,15}$/.test(selector) &&
-        Number.isSafeInteger(Number(selector));
+      // HW-C2: verify (and HB31: novelty) also takes another participant's result by its public run number (or
+      // result ID).
+      const run = selector !== null && /^[1-9][0-9]{0,15}$/.test(selector) && Number.isSafeInteger(Number(selector));
       if (
         positionals.length > 1 ||
         (selector !== null && !catalog && !prefix && !run && !idSchema.safeParse(selector).success)
       )
-        return fail(
-          'Usage: ' +
-            first +
-            (first === 'verify'
-              ? ' [CH-number, attempt ID or prefix, run number or result ID] [--yes].'
-              : ' [CH-number, attempt ID or prefix] [--yes].')
-        );
+        return fail('Usage: ' + first + ' [CH-number, attempt ID or prefix, run number or result ID] [--yes].');
       if (first === 'verify' && yes && !selector) return fail('Usage: verify <CH-number or attempt ID> --yes');
       // #179: a pass is redone only for the one result named, never picked from a list.
       if (again && !selector) return fail('Usage: verify <CH-number or attempt ID> --again');

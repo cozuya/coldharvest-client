@@ -18,7 +18,7 @@
     "README.md",
     "LICENSE",
     "NOTICE",
-    "vendor/coldharvest-contracts-go-v2.74.tgz"
+    "vendor/coldharvest-contracts-go-v2.75.tgz"
   ],
   "scripts": {
     "build": "node scripts/build.mts",
@@ -51,7 +51,7 @@
   "dependencies": {
     "@clack/core": "1.6.0",
     "@clack/prompts": "1.9.0",
-    "@coldharvest/contracts": "file:vendor/coldharvest-contracts-go-v2.74.tgz",
+    "@coldharvest/contracts": "file:vendor/coldharvest-contracts-go-v2.75.tgz",
     "@xmldom/xmldom": "0.9.12",
     "@zip.js/zip.js": "2.25.0",
     "get-east-asian-width": "1.7.0",

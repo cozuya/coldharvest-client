@@ -157,6 +157,7 @@ test('help lists accurate syntax and separate alias commands', () => {
     '  alias remove         Remove only ColdHarvest’s own ch shortcut.',
     '  novelty [CH-number, attempt ID or prefix] [--doi <id>] [--formalizer openai|anthropic] [--yes]',
     '                       --doi adds a paper for review. Its identifier becomes public.',
+    '  novelty <run number or result ID> [--formalizer openai|anthropic] [--yes]',
     '  verify [CH-number, attempt ID or prefix] [--formalizer openai|anthropic] [--yes]',
     '  verify <run number or result ID> [--formalizer openai|anthropic] [--yes]',
     '  sync [--path <directory> [--attempt <ID>]] [--relocate]',

@@ -133,10 +133,14 @@ test('verify takes an optional exact catalog label or attempt ID and --yes', () 
   assert.match(usageError(['run', 'CH-1', '--choose']), /Unknown option/);
   for (const name of ['setup', 'logout']) assert.deepEqual(command([name]), { kind: name });
   assert.match(usageError(['verify', '1', '2']), /Usage: verify/);
-  // HW-C2: a public run number selects another participant's result; novelty takes no run number.
+  // HW-C2: a public run number selects another participant's result; HB31: for novelty too.
   assert.deepEqual(command(['verify', '123']), { kind: 'verify', selector: '123', yes: false });
-  assert.match(usageError(['novelty', '123']), /Usage: novelty/);
+  assert.deepEqual(command(['novelty', '123', '--yes']), { kind: 'novelty', selector: '123', yes: true });
   assert.match(usageError(['verify', '0123']), /Usage: verify/);
+  assert.match(
+    usageError(['novelty', '0123']),
+    /Usage: novelty \[CH-number, attempt ID or prefix, run number or result ID\]/
+  );
   assert.match(usageError(['verify', '--yes']), /Usage: verify/);
   assert.match(usageError(['verify', 'CH-40', '--yes', '--yes']), /only once/);
   assert.match(usageError(['verify', '--path=']), /Unknown option/);

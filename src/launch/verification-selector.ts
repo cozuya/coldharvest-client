@@ -1,3 +1,6 @@
+import { idSchema, verifyTargetQuerySchema } from '@coldharvest/contracts/go-v2';
+import { sanitizeTerminalText } from '../text.ts';
+
 /** Prefixes omit the UUID's separators so every extra character narrows the selection. */
 export const isVerificationPrefix = (value: string) => /^[a-f0-9]{8,32}$/iu.test(value);
 
@@ -83,6 +86,69 @@ export function noAttemptLine(selector: string): string {
   return isVerificationPrefix(selector)
     ? 'This prefix matches none of your attempts, on this machine or on the service. Check the ID or use a full attempt ID.'
     : 'None of your attempts has this ID, on this machine or on the service.';
+}
+
+/**
+ * HW-C2 (verify), HB31 (novelty): the public result a selector names for the service to look up: a run number, or a
+ * result ID that is none of this account's attempts. An all-digit prefix of 8 or more digits that names one of the
+ * account's attempts is that attempt, unless it is a run chosen from a `CH-N` listing (`byRun`). Null: the selector
+ * is the account's own (an attempt ID, a prefix or a CH number).
+ */
+export function publicResultQuery(
+  selector: string,
+  entries: readonly { attemptId: string }[],
+  byRun = false
+): { run: string } | { result: string } | null {
+  if (
+    verifyTargetQuerySchema.safeParse({ run: selector }).success &&
+    (byRun || !isVerificationPrefix(selector) || !verificationPrefixMatches(entries, selector).length)
+  )
+    return { run: selector };
+  return idSchema.safeParse(selector).success && !entries.some((entry) => entry.attemptId === selector)
+    ? { result: selector }
+    : null;
+}
+
+/** HW-C2, HB31: what checking another participant's result asks of the account, in the command's own words. */
+export function othersResultsSignInLine(command: 'verify' | 'novelty', commandName: string) {
+  return (
+    (command === 'verify'
+      ? "Verifying other participants' results"
+      : "Checking other participants' results for prior work") +
+    ' needs a signed-in account. Run ' +
+    commandName +
+    ' login'
+  );
+}
+
+type ListedResult = { runNumber: number; own: boolean; solver: { label: string } };
+
+/**
+ * go-v2.66 (A2), HB31: the listing `verify CH-N` and `novelty CH-N` show before anything is chosen, newest run first.
+ * `detail` is what the command says about each run; `older` is the command that names an unlisted run.
+ */
+export function publicResultLines<T extends ListedResult>(
+  selector: string,
+  listed: { results: readonly T[]; more: boolean },
+  detail: (row: T) => string,
+  older: string,
+  /** The sign-in line, when a run listed is refused to this session. */
+  signIn: string | null
+): string[] {
+  return [
+    'Public results on ' + selector + ', newest run first:',
+    ...listed.results.map(
+      (row) =>
+        '  Run ' +
+        row.runNumber +
+        ' · ' +
+        (row.own ? 'yours' : 'solved by ' + sanitizeTerminalText(row.solver.label, { maxLength: 64 })) +
+        ' · ' +
+        detail(row)
+    ),
+    ...(listed.more ? ['  Older runs are not listed; name one by its run number: ' + older] : []),
+    ...(signIn ? [signIn] : []),
+  ];
 }
 
 export function verificationHintSelector(

@@ -419,6 +419,41 @@ checked, or the problem has no public result, the "Nothing to verify" line says 
 older session or a listing that cannot be read (said in one line) keeps the earlier behaviour. "Earlier checks of
 CH-N" stays local: the listing carries no check of its own.
 
+### Checking another participant's result for prior work (HB31, go-v2.75)
+
+`ch novelty <run number>` (or `<result ID>`) names another participant's public result, by the same selector rules as
+`verify` (`publicResultQuery` in `verification-selector.ts`, shared by both): an attempt ID, prefix or `CH-N` of the
+account's own keeps its own path, and the solver's own run continues as the solver's check. Before anything is spent
+the terminal says whose result it is ("Run N · CH-M · solved by X"), the newest novelty check on it with its date and
+checker ("by you" when the service marks it the reader's, `mine`; "(no usable report)" when no provider returned one)
+or that none is on record, and that the check is public and credited to the reader on the run page (the reader's handle
+as the service gives it, `you`). A usable check on record is not repeated unasked: the consent question
+says the run already has one, and `--yes` accepts. A guest or hidden participant (`not_allowed`, or `FORBIDDEN` from the lookup, the
+context or the start, which decide whatever a listing said) gets verify's sentence in novelty's words, and nothing
+starts. A sign-in made before go-v2.75 (`supportsNoveltyByOthers`), or one the service
+answers `PROTOCOL_UNSUPPORTED`, is told to sign in again for a run number, or for a result ID that is none of its attempts, before anything is
+read.
+
+The inputs are the run's public record alone: the service's novelty context, with no `--doi` (refused in one line) and
+no unread sources from this machine's earlier checks. Its pending journal is this checker's own, under the novelty
+root; nothing is written to the run index or a results folder. The readable report goes to
+`<novelty root>/others/<attemptId>/novelty-<check ID>.md`, published whole, with the check's local notes; a
+check finished by `sync` (its pending journal marks it `others`) gets it there too, and without any local copy the
+card says the service stored the report. Once the check is stored the client reads the target again
+(`findNoveltyTarget` by result) and the closing card adds the run's novelty (`runNovelty`: the status of the result the run page shows, which on a run with
+several results may not be the one checked) in the website's words ("No
+earlier record found", "Earlier record found", "Related work", "Novelty search incomplete", "Stale check", "Novelty
+not checked", with " (corrected)" after an administrator's correction) and whom it is credited to. What a contributor's
+check does to it is the service's to decide: a contributor's readable proof of the same or a stronger result always
+counts, and its "nothing found" counts only while the owner has no usable report. Corrections are administrators' alone,
+on the service; the client has no path for them.
+
+`ch novelty CH-N` lists the problem's public results, newest run first, each with its newest novelty check, and offers
+another participant's result that can be checked now beside the account's own attempt; chosen, it is looked up again by
+its run number, and a newer result than the one listed starts nothing. With `--yes` the account's own attempt is checked
+as before; with none, the command asks for a run number. An older session, a problem that is not public, or a listing
+that cannot be read (said in one line) keeps the earlier behaviour.
+
 ### Statement fidelity reviews and back-translation (go-v2.42/go-v2.43, VF, VF2)
 
 The statement review also judges the Lean statement against the catalog problem, not only the claim: a
@@ -2618,10 +2653,13 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `f2cc6e63bb861ca86a619ecc28e8f5d6f9d01f57`, tree
-`91963492442692a828cd42d4a39cadd7ef27c68d`. It is `26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a`, whose contract
-the client vendors, plus a change to the run page. It serves go-v2.74 (`vendor/contracts-source.json`): a
-verify lane may name the model its declined step goes on with (`refusalFallback`), and the check's receipts, checkpoint
+The current launch coupled pin is `3c9fefc5638369f9ba84843194f86809495bbf71`, tree
+`af91fe06d6abeaaa296a8038ebd956bf15dda509`, whose contract the client vendors. It serves go-v2.75
+(`vendor/contracts-source.json`): a participant may run a novelty check of another participant's public result, found
+by run number or result ID (`findNoveltyTarget`) or listed by problem (`listNoveltyTargets`), credited to the checker
+(HB31). Before it was `f2cc6e63bb861ca86a619ecc28e8f5d6f9d01f57`, tree `91963492442692a828cd42d4a39cadd7ef27c68d`:
+`26dbe5b1b2422a9154c6f0f281fbbc3199c6a75a`, which serves go-v2.74 (`vendor/contracts-source-go-v2.74.json`), plus a
+change to the run page. There a verify lane may name the model its declined step goes on with (`refusalFallback`), and the check's receipts, checkpoint
 and finish say which call was declined (`refusedBy`, and privately `refusalDetails`). The server is deployed, and its
 policy published, before a client that vendors it is released. Before it was
 `3a3f69fe32de89b304bb72811661c6595bd6741d`, tree

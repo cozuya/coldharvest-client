@@ -427,7 +427,13 @@ export function noveltyTitle(check: Pick<NoveltyCheck, 'input' | 'providers'>, c
 
 export function noveltyCard(
   check: NoveltyCheck,
-  extras: { readonly time: string | null; readonly report: string | null; readonly target?: string | null }
+  extras: {
+    readonly time: string | null;
+    readonly report: string | null;
+    readonly target?: string | null;
+    /** HB31: another participant's run and its novelty label after this check, as the service decides it. */
+    readonly run?: { readonly number: number; readonly label: string } | null;
+  }
 ): Card {
   const headline = checkNoveltyHeadline(check);
   const [contractTitle, ...lines] = noveltyHeadlineLines(headline);
@@ -463,6 +469,8 @@ export function noveltyCard(
   else if (outcome === 'clear') rows.push('The search cannot establish novelty.');
   if (outcome === 'labelled') rows.push(labelledRow(check));
   for (const value of findingSummaries(check)) rows.push({ label: 'Findings', value });
+  if (extras.run)
+    rows.push({ label: 'Run ' + extras.run.number, value: sanitizeTerminalText(extras.run.label, { maxLength: 120 }) });
   if (extras.time) rows.push({ label: 'Time', value: extras.time });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
   const tone = outcome === 'clear' && !limited && !paperLimit && !singleProvider && !unread.length ? 'info' : 'warning';

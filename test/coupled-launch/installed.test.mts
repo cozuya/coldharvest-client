@@ -48,6 +48,7 @@ import { resultsFolderName, resultsFolderWorkflow } from '../../src/launch/resul
 import { acquirePathLock } from '../../src/persistence/path-lock.ts';
 import { runIndexRoot } from '../../src/persistence/run-index-file.ts';
 import { NoveltyIndex, noveltyIndexFile } from '../../src/launch/novelty-index.ts';
+import { runNoveltyLabel } from '../../src/launch/novelty-others.ts';
 import { launchMutation } from '../../src/launch/service.ts';
 import {
   addDiscipline,
@@ -1354,6 +1355,117 @@ test('HW-C2: installed verify <run> checks another participant’s public candid
     },
     // Both lanes priced: an OpenAI formalizer with the Anthropic reviewer.
     pricedVerificationFixture
+  );
+});
+
+// HB31 (go-v2.75): a participant checks another's listed public result for earlier work by its run number, from the
+// public record only. The check is stored as theirs and credited to them; nothing reaches the solver's results folder or
+// this machine's run index, and the report goes in the checker's own folder.
+test('HB31: installed novelty <run> checks another participant’s public result, credited to the checker', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const client = await recoveryClient(f, path.join(f.scratch, 'novelty-lookups.log'));
+      assert.match(await client.run(['go']), ended);
+      const me = f.account.participant.id;
+      const history = await f
+        .collection('invocation_history')
+        .findOne({ ownerParticipantId: me, runId: { $ne: null } });
+      assert.ok(history?.runId);
+      const run = (await f.collection('runs').findOne({ _id: history.runId }))!;
+      // The run becomes another participant's public result.
+      const owner = (await f.collection('participants').findOne({ _id: me }))!;
+      const solverId = randomUUID();
+      await f.collection('participants').insertOne({
+        ...owner,
+        _id: solverId,
+        handle: 'novelty-solver',
+        handleKey: 'novelty-solver',
+        githubUserId: '434343',
+        identityKind: 'github_account',
+        roles: ['participant'],
+      });
+      await f.collection('runs').updateOne({ _id: run._id }, { $set: { ownerParticipantId: solverId } });
+      await f
+        .collection('invocation_history')
+        .updateMany({ runId: run._id }, { $set: { ownerParticipantId: solverId } });
+      await f.collection('results').updateMany({ runId: run._id }, { $set: { outcome: 'standard_met' } });
+      const other = owner.defaultProvider === 'openai' ? 'anthropic' : 'openai';
+      // What the check must leave alone: every results folder here, and this machine's run index.
+      const tree = async (folder: string): Promise<string[]> =>
+        (await fs.readdir(folder, { recursive: true, withFileTypes: true }))
+          .filter((entry) => entry.isFile())
+          .map((entry) => path.join(entry.parentPath, entry.name));
+      const snapshot = async () => {
+        const files = await tree(client.cwd);
+        const index = await fs.readFile(noveltyIndexFile(client.env), 'utf8').catch(() => null);
+        return { files: await Promise.all(files.map(async (file) => [file, await fs.readFile(file, 'utf8')])), index };
+      };
+      const before = await snapshot();
+      const output = await client.run(['novelty', String(run.runNumber), '--formalizer', other, '--yes']);
+      // Before anything is spent: whose result it is, its last check, and that this one is public and credited.
+      const lines = output.replace(/[│╮╯]/gu, ' ').replace(/\s+/gu, ' ');
+      assert.match(output, new RegExp('Run ' + run.runNumber + ' · CH-\\d+ · solved by novelty-solver'));
+      assert.match(output, /No novelty check on record\./);
+      assert.ok(output.includes('This check will be public: run ' + run.runNumber + '’s page credits it to you ('));
+      const check = await f.collection('novelty_checks').findOne({ attemptId: history.workflowId });
+      assert.equal(check?.ownerParticipantId, me);
+      assert.equal(await f.collection('novelty_checks').countDocuments(), 1);
+      // The card names the run's novelty as the service decides it now, in the website's words (a one-provider "none
+      // found" reads there as no earlier record found, where the card's own headline asks for a second report).
+      const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const { target } = await f.service.call('findNoveltyTarget', {}, undefined, account.receipt!, f.signal, {
+        run: String(run.runNumber),
+      });
+      assert.deepEqual([target.own, target.attemptId, target.newest?.by.mine], [false, history.workflowId, true]);
+      const label = runNoveltyLabel(target);
+      assert.ok(label);
+      assert.ok(lines.includes('Run ' + run.runNumber + ': ' + label), lines);
+      // The report is in this checker's own folder for that result; results folders and the run index are untouched.
+      const root = path.join(path.dirname(launchJournalRoot(client.env)), 'novelty-checks', account.accountId);
+      const reports = await fs.readdir(path.join(root, 'others', history.workflowId));
+      assert.equal(reports.length, 1);
+      assert.match(reports[0]!, /^novelty-.+\.md$/);
+      assert.deepEqual(await snapshot(), before);
+      // Checked again without --yes, it says the newest check was the reader's and asks first, with No as the answer
+      // given by default; nothing runs.
+      const audited = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
+      const again = await client.run(['novelty', String(run.runNumber), '--formalizer', other], {
+        answers: [['already has a novelty check. Check it for earlier work again', '\r']],
+      });
+      assert.match(again, /Newest novelty check \d{4}-\d{2}-\d{2} by you/);
+      assert.match(again, /Novelty check skipped/);
+      assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, audited);
+      assert.equal(await f.collection('novelty_checks').countDocuments(), 1);
+      // A check whose delivery failed is finished by `sync`, which writes its readable report beside the first.
+      const blocked = client.env.CH_TEST_NOVELTY_MUTATION_BLOCK!;
+      await fs.writeFile(blocked, 'deliver');
+      const failed = await client.run(['novelty', String(run.runNumber), '--formalizer', other, '--yes'], { code: 4 });
+      assert.match(failed, /evidence was retained.*sync.*without running providers/);
+      await fs.unlink(blocked);
+      await fs.unlink(blocked + '.observed');
+      const dispatched = (await client.audits()).filter(({ kind }) => kind === 'dispatch').length;
+      const synchronized = await client.run(['sync']);
+      assert.match(synchronized, /Recovered a stored novelty check/);
+      assert.match(synchronized, /Full report/);
+      assert.equal((await client.audits()).filter(({ kind }) => kind === 'dispatch').length, dispatched);
+      assert.equal((await fs.readdir(path.join(root, 'others', history.workflowId))).length, 2);
+      const checks: { _id: string; ownerParticipantId: string }[] = await f
+        .collection('novelty_checks')
+        .find({ attemptId: history.workflowId })
+        .toArray();
+      assert.deepEqual(
+        checks.map(({ ownerParticipantId }) => ownerParticipantId),
+        [me, me]
+      );
+      // Neither check reaches this machine's run index.
+      const index = await fs.readFile(noveltyIndexFile(client.env), 'utf8').catch(() => '');
+      assert.ok(checks.every(({ _id }) => !index.includes(String(_id))));
+      await assert.rejects(fs.stat(client.env.CH_TEST_NETWORK_MARKER), { code: 'ENOENT' });
+    },
+    { wallClock: true, noveltyCheck: true }
   );
 });
 

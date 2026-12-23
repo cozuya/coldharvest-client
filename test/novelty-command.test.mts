@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { fixtureId, outputFixtures } from '@coldharvest/contracts/go-v2/fixtures';
 import { parseArguments } from '../src/args.ts';
 import { outputIssues } from '../src/launch/output.ts';
@@ -11,6 +13,10 @@ import { leanCheckedRevision, runNoveltyCommand, selectNoveltyAttempt } from '..
 import type { NoveltyIndexEntry } from '../src/launch/novelty-index.ts';
 import { PromptCancelled } from '../src/ui/local.ts';
 import { verificationHintSelector } from '../src/launch/verification-selector.ts';
+import { runNoveltyLabel, type NoveltyOthers, type NoveltyTarget } from '../src/launch/novelty-others.ts';
+import { noveltyCard } from '../src/launch/novelty-report.ts';
+import { LaunchServiceError } from '../src/launch/service.ts';
+import { TransportError } from '../src/http.ts';
 
 const entry = (number: number, completedAt: string, eligible = true): NoveltyIndexEntry => {
   const resultRevisionId = fixtureId(number + 10);
@@ -335,7 +341,9 @@ test('#179 W8g: novelty reads the service’s attempt list once before a selecto
   // Still missing once the list is read: the line says why.
   assert.deepEqual(await run('CH-78', [elsewhere]), {
     code: 0,
-    shown: ['Nothing to check. None of your attempts is on CH-78, on this machine or on the service.'],
+    shown: [
+      'Nothing to check. None of your attempts is on CH-78, on this machine or on the service. To check another participant’s result for prior work, name it by its run number: ch novelty <run number>',
+    ],
     opened: [],
     refreshes: 1,
   });
@@ -347,6 +355,382 @@ test('#179 W8g: novelty reads the service’s attempt list once before a selecto
     opened: [],
     refreshes: 1,
   });
+});
+
+// HB31: another participant's public result, as the service's lookup describes it.
+const othersTarget = (over: Partial<NoveltyTarget> = {}): NoveltyTarget => ({
+  own: false,
+  attemptId: fixtureId(90),
+  resultRevisionId: fixtureId(91),
+  runNumber: 123,
+  targetNo: 40,
+  outcome: 'standard_met',
+  solver: { label: 'other-solver', handle: 'other-solver' },
+  available: true,
+  refusal: null,
+  newest: null,
+  runNovelty: { status: 'not_checked', corrected: false, by: null },
+  ...over,
+});
+/** The reader, as the service names them. */
+const you = { label: 'Me', handle: 'me-handle' };
+type OthersFake = {
+  find?: (query: { run: string } | { result: string }, signal: AbortSignal) => Promise<NoveltyTarget>;
+  list?: () => Promise<{ results: NoveltyTarget[]; more: boolean }>;
+};
+const runOthers = async (
+  selector: string,
+  {
+    others,
+    answers = {},
+    doi,
+    yes = false,
+    entries = [early],
+    refuse,
+    opens = false,
+  }: {
+    /** Whether the account's own results folder may be opened (the own check then goes on to the service). */
+    opens?: boolean;
+    /** The service operation that refuses this sign-in (FORBIDDEN). */
+    refuse?: string;
+    others?: OthersFake | null;
+    answers?: { confirm?: boolean | null; choose?: string | null };
+    doi?: string;
+    yes?: boolean;
+    entries?: NoveltyIndexEntry[];
+  }
+) => {
+  const shown: string[] = [];
+  const asked: string[] = [];
+  const found: unknown[] = [];
+  const called: string[] = [];
+  const opened: string[] = [];
+  const options = {
+    commandName: 'ch',
+    signal,
+    localPaths: async () => new Map(),
+    routes: [{ provider: 'openai', mode: 'subscription' }],
+    ui: {
+      ...silent,
+      line: async (message: string) => void shown.push(message),
+      confirm: async (question: string) => {
+        asked.push(question);
+        if (answers.confirm === undefined) assert.fail('unexpected confirmation: ' + question);
+        return answers.confirm;
+      },
+      choose: async (question: string, choices: { value: string; label: string; hint?: string }[]) => {
+        asked.push(
+          question + ' ' + choices.map(({ label, hint }) => label + (hint ? ' (' + hint + ')' : '')).join(' | ')
+        );
+        if (answers.choose === undefined) assert.fail('unexpected choice: ' + question);
+        return answers.choose;
+      },
+    },
+    index: {
+      readNumbered: async () => entries,
+      rebuild: async () => assert.fail('An existing index is not rebuilt.'),
+      refresh: async () => entries,
+      upsert: async () => assert.fail('Another participant’s result is never written to this machine’s run index.'),
+    },
+    root: await mkdtemp(path.join(os.tmpdir(), 'ch-novelty-others-')),
+    service: {
+      call: async (operation: string) => {
+        called.push(operation);
+        if (operation === refuse) throw new LaunchServiceError('FORBIDDEN');
+        if (operation === 'listNoveltyLanes')
+          return {
+            lanes: [{ profile: { model: { provider: 'openai', mode: 'subscription', modelId: 'gpt-6-luna' } } }],
+          };
+        assert.fail('nothing is read or started here: ' + operation);
+      },
+    },
+    resultsPathAllowed: async (_location: string | null, attemptId: string) => {
+      opened.push(attemptId);
+      return opens;
+    },
+    refreshResults: async () => assert.fail('Another participant’s result has no results folder here.'),
+    ...(others !== null && {
+      others: {
+        // The service's replies: each names the reader too.
+        list: async (targetRef: string) => {
+          if (!others?.list) assert.fail('nothing is listed');
+          return { targetNo: Number(targetRef.replace(/^CH-/u, '')), ...(await others.list()), you };
+        },
+        find: async (query: { run: string } | { result: string }) => {
+          found.push(query);
+          return { target: others?.find ? await others.find(query, signal) : othersTarget(), you };
+        },
+      } satisfies NoveltyOthers,
+    }),
+  } as unknown as Parameters<typeof runNoveltyCommand>[1];
+  try {
+    const code = await runNoveltyCommand({ selector, yes, ...(doi && { doi }) }, options);
+    return { code, shown, asked, found, called, opened };
+  } finally {
+    await rm(options.root, { recursive: true, force: true });
+  }
+};
+
+test('HB31: novelty takes another participant’s result by its run number: whose it is, its last check and the credit come before any spend', async () => {
+  // Nothing on record: the ordinary question, naming the run.
+  let ran = await runOthers('123', { answers: { confirm: false } });
+  assert.equal(ran.code, 0);
+  assert.deepEqual(ran.found, [{ run: '123' }]);
+  assert.deepEqual(ran.shown, [
+    'Run 123 · CH-40 · solved by other-solver',
+    'No novelty check on record.',
+    'This check will be public: run 123’s page credits it to you (me-handle).',
+    'Novelty check skipped.',
+  ]);
+  assert.deepEqual(ran.asked, ['Check run 123 (CH-40) for earlier work with OpenAI (subscription)?']);
+  // Nothing but the lanes is read: no context, no start, no results folder.
+  assert.deepEqual(ran.called, ['listNoveltyLanes']);
+  assert.deepEqual(ran.opened, []);
+  // A usable check on record is not repeated unasked; the reader's own is "by you".
+  const newest = {
+    checkedAt: '2026-12-20T10:00:00Z',
+    by: { label: 'someone', handle: 'someone', mine: false },
+    usable: true,
+  };
+  ran = await runOthers('123', {
+    others: { find: async () => othersTarget({ newest }) },
+    answers: { confirm: null },
+  });
+  assert.equal(ran.code, 2);
+  assert.equal(ran.shown[1], 'Newest novelty check 2026-12-20 by someone.');
+  assert.deepEqual(ran.asked, [
+    'Run 123 already has a novelty check. Check it for earlier work again with OpenAI (subscription)?',
+  ]);
+  assert.equal(ran.shown.at(-1), 'Use --yes to confirm this check without an interactive terminal.');
+  ran = await runOthers('123', {
+    others: {
+      find: async () =>
+        othersTarget({ newest: { ...newest, by: { label: 'Me', handle: null, mine: true }, usable: false } }),
+    },
+    answers: { confirm: false },
+  });
+  assert.equal(ran.shown[1], 'Newest novelty check 2026-12-20 by you (no usable report).');
+  assert.match(ran.asked[0]!, /^Check run 123/);
+  // A result ID that is none of the account's attempts is looked up too.
+  ran = await runOthers(fixtureId(91), { answers: { confirm: false } });
+  assert.deepEqual(ran.found, [{ result: fixtureId(91) }]);
+  // --doi adds nothing to another participant's check: its inputs are its public record.
+  ran = await runOthers('123', { doi: '10.1000/example' });
+  assert.equal(ran.code, 2);
+  assert.match(ran.shown.at(-1)!, /^A paper to check \(--doi\) is added only to a check of your own result/);
+  assert.deepEqual(ran.called, []);
+});
+
+test('HB31: another participant’s result refused to this sign-in, missing, or the account’s own', async () => {
+  // An older sign-in reads nothing.
+  let ran = await runOthers('123', { others: null });
+  assert.equal(ran.code, 3);
+  assert.deepEqual(ran.shown, [
+    'This sign-in was made by an earlier version of ch, which cannot check other participants’ results for prior work. Run ch login, then ch novelty again. Nothing was started.',
+  ]);
+  // So does an ID that is none of the account's attempts: it names another participant's result.
+  ran = await runOthers(fixtureId(91), { others: null });
+  assert.deepEqual([ran.code, ran.called], [3, []]);
+  assert.match(ran.shown.join('\n'), /^This sign-in was made by an earlier version of ch, which cannot check other/);
+  // A session the service finds older than go-v2.75 says the same.
+  ran = await runOthers('123', {
+    others: {
+      find: async () => {
+        throw new LaunchServiceError('PROTOCOL_UNSUPPORTED');
+      },
+    },
+  });
+  assert.deepEqual(
+    [ran.code, ran.shown],
+    [
+      3,
+      [
+        'This sign-in was made by an earlier version of ch, which cannot check other participants’ results for prior work. Run ch login, then ch novelty again. Nothing was started.',
+      ],
+    ]
+  );
+  // A guest: verify's sentence, in novelty's words.
+  const guest = "Checking other participants' results for prior work needs a signed-in account. Run ch login";
+  ran = await runOthers('123', {
+    others: { find: async () => othersTarget({ available: false, refusal: 'not_allowed' }) },
+  });
+  assert.deepEqual([ran.code, ran.shown], [3, [guest]]);
+  ran = await runOthers('123', {
+    others: {
+      find: async () => {
+        throw new LaunchServiceError('FORBIDDEN');
+      },
+    },
+  });
+  assert.deepEqual([ran.code, ran.shown], [3, [guest]]);
+  ran = await runOthers('123', {
+    others: { find: async () => othersTarget({ available: false, refusal: 'not_supported' }) },
+  });
+  assert.deepEqual(
+    [ran.code, ran.shown],
+    [0, ['Nothing to check. Run 123 (CH-40) has no result that can be checked for prior work.']]
+  );
+  // The service decides at the check's start: a refused context starts nothing, whatever the lookup said.
+  ran = await runOthers('123', { refuse: 'readNoveltyContext', yes: true });
+  assert.deepEqual([ran.code, ran.shown.at(-1), ran.called], [3, guest, ['readNoveltyContext']]);
+  // The account's own attempt keeps the service's own refusal, as before.
+  await assert.rejects(runOthers(early.attemptId, { refuse: 'readNoveltyContext', yes: true, opens: true }), {
+    code: 'FORBIDDEN',
+  });
+  // A run that is not public; a bare number of a CH the account has an attempt on names that too.
+  ran = await runOthers('40', {
+    others: {
+      find: async () => {
+        throw new LaunchServiceError('NOT_FOUND');
+      },
+    },
+  });
+  assert.deepEqual(
+    [ran.code, ran.shown],
+    [2, ['No public run 40 was found.', 'To check your attempt on CH-40, run ch novelty CH-40']]
+  );
+  // The account's own run is its attempt, checked as any of its own.
+  ran = await runOthers('123', {
+    others: {
+      find: async () =>
+        othersTarget({ own: true, attemptId: early.attemptId, resultRevisionId: early.eligibleResultId! }),
+    },
+    yes: true,
+  });
+  assert.deepEqual([ran.code, ran.opened], [3, [early.attemptId]]);
+});
+
+test('HB31: novelty CH-N lists the public results with their last checks and offers another participant’s', async () => {
+  const listed = {
+    results: [
+      othersTarget({
+        runNumber: 124,
+        newest: {
+          checkedAt: '2026-12-21T00:00:00Z',
+          by: { label: 'someone', handle: null, mine: false },
+          usable: true,
+        },
+      }),
+      othersTarget({
+        runNumber: 123,
+        own: true,
+        attemptId: early.attemptId,
+        solver: { label: 'Me', handle: 'me-handle' },
+      }),
+      othersTarget({ runNumber: 122, available: false, refusal: 'not_supported', attemptId: fixtureId(92) }),
+    ],
+    more: true,
+  };
+  const listing = [
+    'Public results on CH-40, newest run first:',
+    '  Run 124 · solved by other-solver · newest novelty check 2026-12-21 by someone',
+    '  Run 123 · yours · no novelty check on record',
+    '  Run 122 · solved by other-solver · nothing to check · no novelty check on record',
+    '  Older runs are not listed; name one by its run number: ch novelty <run number>',
+  ];
+  // The run chosen is read again, by its run number, before anything else is said.
+  let ran = await runOthers('CH-40', {
+    others: { list: async () => listed, find: async () => listed.results[0]! },
+    answers: { choose: 'run:124', confirm: false },
+  });
+  assert.equal(ran.code, 0);
+  assert.deepEqual(ran.shown.slice(0, 5), listing);
+  assert.match(
+    ran.asked[0]!,
+    /^Check which result for prior work\? Yours · CH-40 · Synthetic target · 2026-01-01 .*\| Run 124 · solved by other-solver \(newest novelty check 2026-12-21 by someone\)$/
+  );
+  assert.deepEqual(ran.found, [{ run: '124' }]);
+  assert.equal(ran.shown[5], 'Run 124 · CH-40 · solved by other-solver');
+  // A newer result than the one listed starts nothing.
+  ran = await runOthers('CH-40', {
+    others: {
+      list: async () => listed,
+      find: async () => ({ ...listed.results[0]!, resultRevisionId: fixtureId(99) }),
+    },
+    answers: { choose: 'run:124' },
+  });
+  assert.deepEqual(
+    [ran.code, ran.shown.at(-1)],
+    [3, 'Run 124 has a newer result than the one listed. Nothing was started. Run ch novelty CH-40 again to see it.']
+  );
+  // The account's own attempt chosen goes on as before.
+  ran = await runOthers('CH-40', { others: { list: async () => listed }, answers: { choose: early.attemptId } });
+  assert.deepEqual([ran.code, ran.opened], [3, [early.attemptId]]);
+  // With --yes the account's own attempt is checked as before; with none of its own, a run is named.
+  ran = await runOthers('CH-40', { others: { list: async () => listed }, yes: true });
+  assert.deepEqual([ran.code, ran.opened], [3, [early.attemptId]]);
+  ran = await runOthers('CH-40', { others: { list: async () => listed }, yes: true, entries: [] });
+  assert.deepEqual(
+    [ran.code, ran.shown.at(-1)],
+    [2, 'Select a result by its run number: ch novelty <run number> --yes']
+  );
+  // An older sign-in lists nothing, and checks its own attempt as before.
+  ran = await runOthers('CH-40', { others: null, yes: true });
+  assert.deepEqual([ran.code, ran.shown, ran.opened], [3, [], [early.attemptId]]);
+  // A listing that cannot be read, the network included, is said once; the account's own attempt goes on.
+  ran = await runOthers('CH-40', {
+    others: {
+      list: async () => {
+        throw new TransportError('timeout');
+      },
+    },
+    yes: true,
+  });
+  assert.deepEqual(
+    [ran.code, ran.shown, ran.opened],
+    [3, ["Couldn't read the public results on CH-40."], [early.attemptId]]
+  );
+  // --doi is added only to the account's own result: nothing of others' is listed.
+  ran = await runOthers('CH-40', { others: {}, yes: true, doi: '10.5281/zenodo.42' });
+  assert.deepEqual([ran.code, ran.opened], [3, [early.attemptId]]);
+  // A number that moved says so before another problem's results are listed.
+  const moved = { ...early, problem: { ...early.problem, target: 'CH-220193' }, formerTargets: ['CH-40'] };
+  ran = await runOthers('CH-40', { others: {}, entries: [moved] });
+  assert.deepEqual([ran.code, ran.shown], [2, ['CH-40 is now CH-220193. Run ch novelty CH-220193']]);
+});
+
+test('HB31: the run’s novelty is named as the service decides it, with whom it is credited to', () => {
+  const label = (runNovelty: NoveltyTarget['runNovelty']) => runNoveltyLabel(othersTarget({ runNovelty }));
+  assert.equal(label({ status: 'no_prior_found', corrected: false, by: null }), 'No earlier record found');
+  assert.equal(
+    label({ status: 'earlier_proof_found', corrected: false, by: { label: 'someone', handle: null, mine: false } }),
+    'Earlier record found · credited to someone'
+  );
+  assert.equal(
+    label({ status: 'earlier_proof_found', corrected: false, by: { label: 'Me', handle: 'me-handle', mine: true } }),
+    'Earlier record found · credited to you'
+  );
+  assert.equal(label({ status: 'related_work', corrected: true, by: null }), 'Related work (corrected)');
+  assert.equal(label({ status: 'incomplete', corrected: false, by: null }), 'Novelty search incomplete');
+  // A run that is not listed has no public novelty to name.
+  assert.equal(label(null), null);
+});
+
+test('HB31: the closing card of another participant’s result names the run’s label as the service gives it', () => {
+  const check = {
+    id: fixtureId(95),
+    checkedAt: '2026-12-22T00:00:00Z',
+    headline: 'No earlier record found',
+    verdict: 'not_found',
+    input: { problem: { sources: [] }, claim: { outcome: 'standard_met' } },
+    providers: [],
+  } as unknown as Parameters<typeof noveltyCard>[0];
+  const card = noveltyCard(check, {
+    time: null,
+    report: null,
+    target: 'CH-40',
+    run: { number: 123, label: 'Earlier work found' },
+  });
+  assert.deepEqual(
+    card.rows.filter((row) => typeof row !== 'string' && row.label === 'Run 123'),
+    [{ label: 'Run 123', value: 'Earlier work found' }]
+  );
+  assert.equal(
+    noveltyCard(check, { time: null, report: null }).rows.some(
+      (row) => typeof row !== 'string' && row.label.startsWith('Run ')
+    ),
+    false
+  );
 });
 
 test('novelty recheck consent identifies the selected solve and its last result without a picker', async () => {

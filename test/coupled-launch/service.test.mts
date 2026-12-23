@@ -27,11 +27,11 @@ const instructionsSchema = z.looseObject({
   submit: z.looseObject({ instructions: z.string(), tool: z.looseObject({ name: z.literal('submit') }) }),
 });
 
-test('real Fastify/Mongo: login, session, registries and a go start speak go-v2.74 and bind every reply', {
+test('real Fastify/Mongo: login, session, registries and a go start speak go-v2.75 and bind every reply', {
   timeout: 120000,
 }, async (t) => {
   await withLaunchCoupled(t, async (f) => {
-    assert.equal(researchContractRevision, 'go-v2.74');
+    assert.equal(researchContractRevision, 'go-v2.75');
     assert.equal(f.account.kind, 'local_development');
     const session = await f.service.call('session', {}, undefined, f.account.receipt, f.signal);
     assert.ok(Date.parse(session.validUntil) > Date.now());
@@ -79,7 +79,7 @@ test('real Fastify/Mongo: login, session, registries and a go start speak go-v2.
     f.failBefore((e) => /\/content$/.test(e.path));
     await assert.rejects(transfer.json(plan, z.unknown(), f.signal), /Synthetic interruption/);
     f.failBefore(null);
-    assert.ok(await transfer.json(plan, z.looseObject({ contractRevision: z.literal('go-v2.74') }), f.signal));
+    assert.ok(await transfer.json(plan, z.looseObject({ contractRevision: z.literal('go-v2.75') }), f.signal));
     // A second read comes from the private store, not the server.
     const reads = f.exchanges.length;
     await transfer.json(task.instructions, instructionsSchema, f.signal);

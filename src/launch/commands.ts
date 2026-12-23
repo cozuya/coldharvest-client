@@ -90,6 +90,7 @@ import {
   supportsSuppliedProof,
   supportsProofHint,
   supportsVerifyTargetResults,
+  supportsNoveltyByOthers,
   supportsBlindStopCause,
   supportsDroppedHypotheses,
   helperRefreshInterval,
@@ -3531,6 +3532,14 @@ async function launchAttempt(
         return await runNoveltyCommand(command, {
           ...standalone,
           root: noveltyRoot,
+          // HB31 (go-v2.75): another participant's public result, only for a session that can check one.
+          ...(supportsNoveltyByOthers(currentAccount.sessionRevision ?? null) && {
+            others: {
+              find: (query, current) => service.call('findNoveltyTarget', {}, undefined, receipt, current, query),
+              list: (targetRef, current) =>
+                service.call('listNoveltyTargets', { targetRef }, undefined, receipt, current),
+            },
+          }),
           defaultProvider: currentAccount.settings.preferences.defaultProvider,
           routes: currentAccount.settings.preferences.providers.filter((route) => usable(currentAccount, route)),
           ...(options.onNoveltyCheck ? { onStored: options.onNoveltyCheck } : {}),

@@ -6,6 +6,9 @@ import {
   isVerificationPrefix,
   namesNoAttempt,
   noAttemptLine,
+  othersResultsSignInLine,
+  publicResultLines as listedResultLines,
+  publicResultQuery,
   verificationHintSelector,
   verificationPrefixMatches,
 } from './verification-selector.ts';
@@ -53,7 +56,6 @@ import {
   researchOperations,
   verifyToolchainSchema,
   verificationContextSchema,
-  idSchema,
   type VerifyTarget,
   verifyTargetQuerySchema,
   verifyTargetsParamsSchema,
@@ -823,29 +825,15 @@ function publicResultDetail(row: PublicResult) {
 
 /** go-v2.66 (A2): the listing `verify CH-N` shows before anything is chosen. */
 function publicResultLines(selection: Selection, listed: PublicResults, options: Options) {
-  const { commandName } = options;
-  const selector = selection.selector!;
-  return [
-    'Public results on ' + selector + ', newest run first:',
-    ...listed.results.map(
-      (row) =>
-        '  Run ' +
-        row.runNumber +
-        ' · ' +
-        (row.own ? 'yours' : 'solved by ' + sanitizeTerminalText(row.solver.label, { maxLength: 64 })) +
-        ' · ' +
-        publicResultDetail(row)
-    ),
-    ...(listed.more
-      ? [
-          '  Older runs are not listed; name one by its run number: ' +
-            runCommandLine(selection, options, '<run number>', false),
-        ]
-      : []),
-    ...(listed.results.some((row) => !row.own && row.refusal === 'not_allowed')
-      ? ["Verifying other participants' results needs a signed-in account. Run " + commandName + ' login']
-      : []),
-  ];
+  return listedResultLines(
+    selection.selector!,
+    listed,
+    publicResultDetail,
+    runCommandLine(selection, options, '<run number>', false),
+    listed.results.some((row) => !row.own && row.refusal === 'not_allowed')
+      ? othersResultsSignInLine('verify', options.commandName)
+      : null
+  );
 }
 
 /** #179: the command to type again in an interactive terminal, or with `--yes`. */
@@ -4562,21 +4550,12 @@ async function findOthersResult(
 ): Promise<VerifyTarget | number | null> {
   const { selector } = selection;
   if (!selector) return null;
-  const run =
-    verifyTargetQuerySchema.safeParse({ run: selector }).success &&
-    (byRun || !isVerificationPrefix(selector) || !verificationPrefixMatches(entries, selector).length);
-  const result = !run && idSchema.safeParse(selector).success && !entries.some((e) => e.attemptId === selector);
-  if (!run && !result) return null;
+  const query = publicResultQuery(selector, entries, byRun);
+  if (!query) return null;
+  const run = 'run' in query;
   const { ui, service, receipt, signal, commandName } = options;
   try {
-    const { target } = await service.call(
-      'findVerificationTarget',
-      {},
-      undefined,
-      receipt,
-      signal,
-      run ? { run: selector } : { result: selector }
-    );
+    const { target } = await service.call('findVerificationTarget', {}, undefined, receipt, signal, query);
     if (run ? String(target.runNumber) !== selector : target.resultRevisionId !== selector)
       throw new LaunchServiceError('INVALID_RESPONSE', null, 'findVerificationTarget');
     if (target.own) return target;
@@ -4604,8 +4583,7 @@ async function findOthersResult(
           ' UTC. Try again after that.'
       );
     else if (target.refusal === 'lean_full') await ui.line(named + ' already has a full Lean check on record.');
-    else if (target.refusal === 'not_allowed')
-      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login');
+    else if (target.refusal === 'not_allowed') await ui.line(othersResultsSignInLine('verify', commandName));
     else await ui.line(named + ' has no candidate proof to verify.');
     return target.refusal === 'lean_full' ? EXIT.ok : target.refusal === 'not_supported' ? EXIT.usage : EXIT.setup;
   } catch (error) {
@@ -4625,7 +4603,7 @@ async function findOthersResult(
       return EXIT.usage;
     }
     if (error.code === 'FORBIDDEN') {
-      await ui.line("Verifying other participants' results needs a signed-in account. Run " + commandName + ' login');
+      await ui.line(othersResultsSignInLine('verify', commandName));
       return EXIT.setup;
     }
     throw error;

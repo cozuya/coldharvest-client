@@ -57,9 +57,22 @@ import {
   isVerificationPrefix,
   namesNoAttempt,
   noAttemptLine,
+  othersResultsSignInLine,
   verificationHintSelector,
   verificationPrefixMatches,
 } from './verification-selector.ts';
+import {
+  findNoveltyOthers,
+  latestCheckText,
+  listNoveltyOthers,
+  noveltyListingLines,
+  othersResultLines,
+  runNoveltyLabel,
+  type FoundNoveltyTarget,
+  writeOthersReport,
+  type NoveltyOthers,
+  type NoveltyTarget,
+} from './novelty-others.ts';
 
 type FrozenInput = z.infer<typeof noveltyTaskInputSchema>;
 type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
@@ -82,6 +95,11 @@ type Options = {
   defaultProvider: string | null;
   routes: readonly Route[];
   onStored?: (check: NoveltyCheck) => void;
+  /**
+   * HB31 (go-v2.75): the service's reads of public results for a novelty check. Absent for a sign-in made before
+   * go-v2.75, which a run number (or another participant's result ID) then says.
+   */
+  others?: NoveltyOthers;
   /** #92 B4: rebuilds the attempt's results folder (which then holds novelty.md); its path, or null. */
   // It returns the folder only when the folder holds this check's novelty.md, not when the participant's copy was kept.
   refreshResults?: (
@@ -100,9 +118,31 @@ type Recovery = Pick<Options, 'root' | 'service' | 'receipt' | 'signal' | 'ui'> 
   readonly index?: Pick<NoveltyIndex, 'readNumbered'>;
 };
 
+/** What a check is of: the account's own attempt, or (HB31) another participant's public result. */
+type Subject = {
+  attemptId: string;
+  resultRevisionId: string;
+  /** The CH number the pending check is saved under. */
+  target: string;
+  /** The problem as this machine's index names it, which the service's context must match; null for another's. */
+  problem: NoveltyIndexEntry['problem'] | null;
+  /** Earlier checks whose unread sources are looked up first: the account's own only (HB31: inputs are public). */
+  earlier: readonly NoveltyCheck[];
+};
+
 const date = (value: string) => value.slice(0, 10);
 const outcome = (value: string) => value.replaceAll('_', ' ');
 const routeMode = (mode: string) => (mode === 'api_key' ? 'API key' : outcome(mode));
+/** #92 B4: the routes a consent question names. */
+function routesUsing(named: readonly Route[]) {
+  const modes = new Set(named.map(({ mode }) => mode));
+  const names = named.map(({ provider, mode }) =>
+    modes.size > 1 ? providerName(provider) + ' (' + routeMode(mode) + ')' : providerName(provider)
+  );
+  return names.length
+    ? ' with ' + names.join(' and ') + (modes.size === 1 ? ' (' + routeMode([...modes][0]!) + ')' : '')
+    : '';
+}
 function attemptDetails(entry: NoveltyIndexEntry) {
   const check = entry.noveltyCheck.at(-1);
   const solve = entry.solves.find(({ resultRevisionId }) => resultRevisionId === entry.eligibleResultId);
@@ -113,14 +153,16 @@ function attemptDetails(entry: NoveltyIndexEntry) {
 
 export async function selectNoveltyAttempt(
   entries: readonly NoveltyIndexEntry[],
-  { selector, yes, doi }: Selection,
+  { selector, yes, doi, formalizer }: Selection,
   ui: Pick<Options['ui'], 'line' | 'choose' | 'confirm'>,
   commandName: string,
   signal: AbortSignal,
   // The routes the question names: read when it is asked (the service's offer can change).
   routes: readonly Route[] | (() => Promise<readonly Route[] | null>),
-  resultsPathAllowed?: Options['resultsPathAllowed']
-): Promise<{ attempt: NoveltyIndexEntry } | { code: number }> {
+  resultsPathAllowed?: Options['resultsPathAllowed'],
+  /** HB31: other participants' results on the `CH-N` named that can be checked now, newest run first. */
+  offered: readonly NoveltyTarget[] = []
+): Promise<{ attempt: NoveltyIndexEntry } | { run: NoveltyTarget } | { code: number }> {
   if (selector && isVerificationPrefix(selector)) {
     const matches = verificationPrefixMatches(entries, selector);
     if (matches.length !== 1) {
@@ -149,6 +191,50 @@ export async function selectNoveltyAttempt(
   if (moved) {
     await ui.line(moved);
     return { code: EXIT.usage };
+  }
+  // HB31: as for verify, with --yes the account's own attempt named is checked; another participant's is named by
+  // its run. Without it, the results listed are offered together.
+  if (offered.length && (!named || !yes)) {
+    // The command suggested keeps the provider named, so following it runs no other.
+    const byRun = commandName + ' novelty <run number>' + (formalizer ? ' --formalizer ' + formalizer : '') + ' --yes';
+    if (yes) {
+      await ui.line('Select a result by its run number: ' + byRun);
+      return { code: EXIT.usage };
+    }
+    const own = named
+      ? [
+          {
+            // An attempt ID never starts with "run:".
+            value: named.attemptId,
+            label: [
+              'Yours',
+              named.problem.target,
+              sanitizeTerminalText(named.problem.title, { maxLength: 32 }),
+              date(named.completedAt),
+            ].join(' · '),
+            hint: Object.values(attemptDetails(named)).filter(Boolean).join(' · '),
+          },
+        ]
+      : [];
+    const choices = [
+      ...own,
+      ...offered.map((row) => ({
+        value: 'run:' + row.runNumber,
+        label: 'Run ' + row.runNumber + ' · solved by ' + sanitizeTerminalText(row.solver.label, { maxLength: 32 }),
+        hint: latestCheckText(row),
+      })),
+    ];
+    const id = await ui.choose('Check which result for prior work?', choices, choices[0]!.value, signal);
+    if (id === null) {
+      await ui.line(
+        named
+          ? 'Use an interactive terminal or ' + commandName + ' novelty <target or attempt ID> --yes'
+          : 'Use an interactive terminal, or select a result by its run number: ' + byRun
+      );
+      return { code: EXIT.usage };
+    }
+    const run = offered.find((row) => id === 'run:' + row.runNumber);
+    if (run) return { run };
   }
   // #179 W8g: by now `runNoveltyCommand` has read the service's attempt list again, so the selector names nothing.
   if (selector !== null && namesNoAttempt(entries, selector)) {
@@ -222,14 +308,10 @@ export async function selectNoveltyAttempt(
       await ui.line('Select a provider interactively, or use --yes with --formalizer openai or --formalizer anthropic');
       return { code: EXIT.usage };
     }
-    const modes = new Set(named.map(({ mode }) => mode));
-    const names = named.map(({ provider, mode }) =>
-      modes.size > 1 ? providerName(provider) + ' (' + routeMode(mode) + ')' : providerName(provider)
+    const consent = await ui.confirm(
+      'Check ' + selected.problem.target + ' for earlier work' + routesUsing(named) + '?',
+      signal
     );
-    const using = names.length
-      ? ' with ' + names.join(' and ') + (modes.size === 1 ? ' (' + routeMode([...modes][0]!) + ')' : '')
-      : '';
-    const consent = await ui.confirm('Check ' + selected.problem.target + ' for earlier work' + using + '?', signal);
     if (consent === null) {
       await ui.line('Use --yes to confirm this check without an interactive terminal.');
       return { code: EXIT.usage };
@@ -406,7 +488,11 @@ export async function syncPendingNovelty(options: Recovery): Promise<boolean> {
                 '.'
             );
             await reportNoveltyTime(options.ui, started);
-            if (result.reportPath) await options.ui.path(result.reportPath, 'Full report');
+            // HB31: a check of another participant's result gets its readable report in the checker's own folder.
+            const report = pending.others
+              ? ((await writeOthersReport(options.root, attemptId, result.check)) ?? result.reportPath)
+              : result.reportPath;
+            if (report) await options.ui.path(report, 'Full report');
             else {
               await options.ui.line(
                 'The service stored the full report. A standalone local copy could not be written.'
@@ -443,7 +529,11 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
   let entries = indexed ?? (await index.rebuild(await options.localPaths(), signal, undefined, false));
   // #179 W8g: an attempt made on another machine is missing from this one's index until the service's attempt list is
   // read again: a selector that names none of the indexed attempts reads it once, as `sync` does (a rebuild just did).
-  if (indexed && selection.selector && namesNoAttempt(entries, selection.selector))
+  // HB31: a run number is looked up on the service anyway; an all-digit prefix of 8 or more digits is also an attempt
+  // prefix, as for verify.
+  const runOnly =
+    !!selection.selector && /^[1-9][0-9]*$/u.test(selection.selector) && !isVerificationPrefix(selection.selector);
+  if (indexed && selection.selector && !runOnly && namesNoAttempt(entries, selection.selector))
     entries = await index.refresh(await options.localPaths(), signal);
   // #92 B4: the consent question names the routes that will run (enabled here and offered by the service), read
   // only once an attempt is selected; exactly those routes are then dispatched.
@@ -463,7 +553,7 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
         [
           ...providers.map(({ provider, modelId }) => ({
             value: provider,
-            label: providerName(provider) + ' · ' + modelId,
+            label: providerName(provider) + ' · ' + sanitizeTerminalText(modelId, { maxLength: 96 }),
           })),
           { value: 'all', label: 'Both providers' },
         ],
@@ -475,6 +565,55 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     confirmed = available.filter(({ provider }) => selected === 'all' || provider === selected);
     return confirmed;
   };
+  // HB31: a run number, or a result ID that is none of this account's attempts, names a public result.
+  const others = await findNoveltyOthers(selection.selector, entries, options);
+  if (typeof others === 'number') return others;
+  if (others?.target.own) {
+    selection = { ...selection, selector: others.target.attemptId };
+    if (indexed && namesNoAttempt(entries, others.target.attemptId))
+      entries = await index.refresh(await options.localPaths(), signal);
+  } else if (others) return checkOthersResult(others, selection, options, running, () => confirmed, started);
+  // HB31: `novelty CH-N` lists the problem's public results, each with its newest novelty check, and offers another
+  // participant's that can be checked now.
+  if (selection.selector && /^CH-/u.test(selection.selector)) {
+    // A number that moved, or cannot be trusted yet, says so before another problem's results are listed.
+    const moved = targetSelectorLine(
+      selection.selector,
+      attemptsForTarget(entries, selection.selector),
+      options.commandName + ' novelty'
+    );
+    if (moved) {
+      await ui.line(moved);
+      return EXIT.usage;
+    }
+  }
+  // --doi applies to the account's own attempt only, so others' results are neither listed nor offered with it.
+  const listed =
+    selection.selector && /^CH-/u.test(selection.selector) && !selection.doi
+      ? await listNoveltyOthers(selection.selector, options)
+      : null;
+  if (listed?.results.length)
+    for (const line of noveltyListingLines(selection.selector!, listed, options.commandName)) await ui.line(line);
+  // #179 W8g, HB31: a CH number none of the account's attempts is on says so, and what of others' can be checked.
+  if (
+    selection.selector &&
+    /^CH-/u.test(selection.selector) &&
+    !attemptsForTarget(entries, selection.selector).entries.length &&
+    !listed?.results.some((row) => !row.own && row.available)
+  ) {
+    await ui.line(
+      'Nothing to check. ' +
+        noAttemptLine(selection.selector) +
+        (!listed
+          ? ' To check another participant’s result for prior work, name it by its run number: ' +
+            options.commandName +
+            ' novelty <run number>'
+          : listed.results.length
+            ? ' No other participant’s result listed on it can be checked now.'
+            : ' It has no public result to check.')
+    );
+    return EXIT.ok;
+  }
   const selected = await selectNoveltyAttempt(
     entries,
     selection,
@@ -482,12 +621,128 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     options.commandName,
     signal,
     running,
-    options.resultsPathAllowed
+    options.resultsPathAllowed,
+    listed?.results.filter((row) => !row.own && row.available) ?? []
   );
   if ('code' in selected) return selected.code;
+  if ('run' in selected) {
+    // The run chosen is read again: its result may have changed since it was listed.
+    const found = await findNoveltyOthers(String(selected.run.runNumber), entries, options, true);
+    if (typeof found === 'number') return found;
+    const target = found?.target;
+    if (!found || !target || target.own || target.attemptId !== selected.run.attemptId)
+      throw new LaunchServiceError('INVALID_RESPONSE', null);
+    if (target.resultRevisionId !== selected.run.resultRevisionId) {
+      await ui.line(
+        'Run ' +
+          target.runNumber +
+          ' has a newer result than the one listed. Nothing was started. Run ' +
+          options.commandName +
+          ' novelty ' +
+          selection.selector +
+          ' again to see it.'
+      );
+      return EXIT.setup;
+    }
+    return checkOthersResult(found, selection, options, running, () => confirmed, started);
+  }
   const { attempt } = selected;
-  const { attemptId, eligibleResultId } = attempt;
-  const resultRevisionId = eligibleResultId!;
+  const result = await runCheck(
+    {
+      attemptId: attempt.attemptId,
+      resultRevisionId: attempt.eligibleResultId!,
+      target: attempt.problem.target,
+      problem: attempt.problem,
+      earlier: attempt.noveltyCheck,
+    },
+    selection,
+    options,
+    () => confirmed,
+    started
+  );
+  if (typeof result === 'number') return result;
+  return reportRecoveredCheck(result, attempt, options, started);
+}
+
+/**
+ * HB31: a novelty check of another participant's public result. Its inputs are the run's public record alone (no
+ * paper of the checker's, nothing from this machine's earlier checks), its report goes to this checker's own folder,
+ * and nothing is written to this machine's run index or to a results folder.
+ */
+async function checkOthersResult(
+  found: FoundNoveltyTarget,
+  selection: Selection,
+  options: Options,
+  running: () => Promise<readonly Route[] | null>,
+  confirmed: () => readonly Route[] | null,
+  started: number
+): Promise<number> {
+  const { ui, signal } = options;
+  const { target } = found;
+  if (selection.doi) {
+    await ui.line(
+      'A paper to check (--doi) is added only to a check of your own result: another participant’s is checked from its public record alone. Nothing was started.'
+    );
+    return EXIT.usage;
+  }
+  for (const line of othersResultLines(found)) await ui.line(line);
+  if (!selection.yes) {
+    const named = await running();
+    if (!named) {
+      await ui.line('Select a provider interactively, or use --yes with --formalizer openai or --formalizer anthropic');
+      return EXIT.usage;
+    }
+    // A usable check on record is not repeated unasked.
+    const consent = await ui.confirm(
+      (target.newest?.usable
+        ? 'Run ' + target.runNumber + ' already has a novelty check. Check it for earlier work again'
+        : 'Check run ' + target.runNumber + ' (CH-' + target.targetNo + ') for earlier work') +
+        routesUsing(named) +
+        '?',
+      signal
+    );
+    if (consent === null) {
+      await ui.line('Use --yes to confirm this check without an interactive terminal.');
+      return EXIT.usage;
+    }
+    if (!consent) {
+      await ui.line('Novelty check skipped.');
+      return EXIT.ok;
+    }
+  }
+  signal.throwIfAborted();
+  const result = await runCheck(
+    {
+      attemptId: target.attemptId,
+      resultRevisionId: target.resultRevisionId,
+      target: 'CH-' + target.targetNo,
+      problem: null,
+      earlier: [],
+    },
+    selection,
+    options,
+    confirmed,
+    started
+  );
+  if (typeof result === 'number') return result;
+  return reportOthersCheck(result, target, options, started);
+}
+
+/** HB31: the service refused a check of another participant's result (one's own keeps the service's own words). */
+const refused = (subject: Subject, error: unknown) =>
+  subject.problem === null && error instanceof LaunchServiceError && error.code === 'FORBIDDEN';
+
+/** The check itself, of the account's own attempt or another participant's result, under its pending journal. */
+async function runCheck(
+  subject: Subject,
+  selection: Selection,
+  options: Options,
+  confirmedRoutes: () => readonly Route[] | null,
+  started: number
+): Promise<NoveltySettlement | number> {
+  const { ui, service, receipt, signal } = options;
+  const { attemptId, resultRevisionId } = subject;
+  const confirmed = confirmedRoutes();
   const result = await lockPendingNovelty(options, attemptId, async (journal) => {
     const cleanupSignal = () => AbortSignal.timeout(15_000);
     const interrupt = async (pending: PendingNovelty) => {
@@ -523,6 +778,10 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
       const { context } = await service.call('readNoveltyContext', { attemptId }, undefined, receipt, signal);
       lookupContext = await readArtifactJson(service, receipt, context, noveltyContextSchema, signal);
     } catch (error) {
+      if (refused(subject, error)) {
+        await ui.line(othersResultsSignInLine('novelty', options.commandName));
+        return EXIT.setup;
+      }
       if (!(error instanceof LaunchServiceError) || error.code !== 'NOT_FOUND') throw error;
       await ui.line('Nothing to check. The selected solve is no longer eligible.');
       return EXIT.ok;
@@ -531,9 +790,15 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
       lookupContext.attempt.attemptId !== attemptId ||
       lookupContext.attempt.eligibleResultId !== resultRevisionId ||
       lookupContext.claim.resultRevisionId !== resultRevisionId ||
-      !sameNoveltyValue(lookupContext.attempt.problem, attempt.problem)
+      (subject.problem && !sameNoveltyValue(lookupContext.attempt.problem, subject.problem)) ||
+      // HB31: another participant's result is saved under the number it was looked up by, which its check must name.
+      lookupContext.attempt.problem.target !== subject.target
     ) {
-      await ui.line('The selected result has changed. Run ' + options.commandName + ' sync and select it again.');
+      await ui.line(
+        subject.problem
+          ? 'The selected result has changed. Run ' + options.commandName + ' sync and select it again.'
+          : 'The selected result has changed. Run ' + options.commandName + ' novelty again to see it as it is now.'
+      );
       return EXIT.setup;
     }
     const { lanes: offered } = await service.call('listNoveltyLanes', {}, undefined, receipt, signal);
@@ -570,7 +835,7 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
         lookupReader,
         selection.doi,
         // go-v2.68 (Batch F): what an earlier check of this attempt could not read is looked up first (latest first).
-        attempt.noveltyCheck
+        subject.earlier
           .toReversed()
           .flatMap((check) =>
             check.providers.flatMap(({ delivery }) =>
@@ -615,7 +880,8 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
         attemptId,
         inputSha256: digest(canonicalTransportJson(frozen)),
         resultRevisionId,
-        target: attempt.problem.target,
+        target: subject.target,
+        ...(subject.problem === null && { others: true as const }),
         originalSourceKeys: noveltyDeliverySourceKeys(frozen.problem),
         lanes: draft.lanes,
         finishKey: randomUUID(),
@@ -711,6 +977,11 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
           cleanupSignal()
         ).catch(() => {});
       }
+      // HB31: the service decides who may start a check (a guest never may, whatever a listing said): nothing started.
+      if (!pending && !signal.aborted && refused(subject, error)) {
+        await ui.line(othersResultsSignInLine('novelty', options.commandName));
+        return EXIT.setup;
+      }
       if (!signal.aborted) {
         if (pending) {
           await reportNoveltyTime(ui, started);
@@ -730,8 +1001,52 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     await ui.line('A novelty check for this attempt is already running here.');
     return EXIT.setup;
   }
-  if (typeof result === 'number') return result;
-  return reportRecoveredCheck(result, attempt, options, started);
+  return result;
+}
+
+/**
+ * HB31: the end of a check of another participant's result: its card names the run's label as the service decides it
+ * (a contributor's prior work counts; its "nothing found" never clears the owner's), and its report is this checker's.
+ */
+async function reportOthersCheck(result: NoveltySettlement, target: NoveltyTarget, options: Options, started: number) {
+  const { signal, ui } = options;
+  if (result.state !== 'stored') {
+    await reportNoveltyTime(ui, started);
+    await reportSettlement(ui, result.state);
+    return signal.aborted ? EXIT.interrupted : result.state === 'expired' ? EXIT.setup : EXIT.ok;
+  }
+  const { check } = result;
+  options.onStored?.(check);
+  const written = await writeOthersReport(options.root, target.attemptId, check);
+  const report = written ? displayPath(written) : result.reportPath ? displayPath(result.reportPath) : null;
+  // The run's novelty as the service decides it now that this check is stored (read again; unread, it is not named).
+  const label = signal.aborted
+    ? null
+    : await options
+        .others!.find({ result: target.resultRevisionId }, signal)
+        .then((current) =>
+          current.target.resultRevisionId === target.resultRevisionId ? runNoveltyLabel(current.target) : null
+        )
+        .catch(() => null);
+  const time = noveltyTimeText(started);
+  const subject = 'CH-' + target.targetNo;
+  const run = label ? { number: target.runNumber, label } : null;
+  if (ui.card) {
+    await ui.card(noveltyCard(check, { time, report, target: subject, run }));
+    // Another participant's result is never in this machine's run index: without a local copy, the service has it.
+    if (!signal.aborted && ui.outro)
+      await ui.outro(
+        report
+          ? noveltyNext(check, options.commandName, String(target.runNumber), report, false, subject)
+          : 'The service stored the full report. A standalone local copy could not be written.'
+      );
+  } else {
+    for (const line of noveltyReportLines(check)) await ui.line(line, headlineLineMaxLength);
+    if (run) await ui.line('Run ' + run.number + ': ' + sanitizeTerminalText(run.label, { maxLength: 120 }));
+    await ui.line('Check time ' + time + '.');
+    if (report) await ui.line('Full report: ' + report);
+  }
+  return signal.aborted ? EXIT.interrupted : EXIT.ok;
 }
 
 async function reportRecoveredCheck(

@@ -29,6 +29,8 @@ import {
   type VerificationCheck,
 } from '@coldharvest/contracts/go-v2';
 import { noveltyDelivery } from '../src/launch/novelty-pending.ts';
+import { writeOthersReport } from '../src/launch/novelty-others.ts';
+import { localNoteName } from '../src/launch/novelty-local-report.ts';
 import type { LocalNoveltyNote } from '../src/launch/novelty-repair.ts';
 import {
   annotatedNovelty,
@@ -143,6 +145,24 @@ const makeCheck = (attempt: NoveltyAttempt, n: number, checkedAt: string): Novel
       },
     },
   ],
+});
+
+test('HB31: a check of another participant’s result keeps its local notes in the checker’s own report', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ch-others-report-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const attempt = makeAttempt(1, 40);
+  const check = makeCheck(attempt, 31, fixtureTime);
+  const folder = path.join(root, check.id);
+  await fs.mkdir(folder, { mode: 0o700 });
+  const note: LocalNoveltyNote = { kind: 'downgrade', note: 'A synthetic local note the public summary left out.' };
+  await fs.writeFile(path.join(folder, localNoteName(check.providers[0]!.delivery)), JSON.stringify(note), {
+    mode: 0o600,
+  });
+  const written = await writeOthersReport(root, attempt.attemptId, check);
+  assert.equal(written, path.join(await fs.realpath(root), 'others', attempt.attemptId, 'novelty-' + check.id + '.md'));
+  assert.match(await fs.readFile(written!, 'utf8'), /A synthetic local note the public summary left out\./);
+  // Written once: a recovery that finds it keeps it.
+  assert.equal(await writeOthersReport(root, attempt.attemptId, check), written);
 });
 
 test('pending checks retain their original source-matching policy across upgrades', () => {

@@ -55,6 +55,8 @@ const pendingSchema = z.strictObject({
    * A check finished by a later command (after an interruption) has none: its time is not known.
    */
   elapsedMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  /** HB31: the check is of another participant's result, so its readable report goes to the checker's `others/`. */
+  others: z.literal(true).optional(),
 });
 const pointerSchema = z.strictObject({ version: z.literal(1), check: pendingSchema.nullable() });
 export type PendingNovelty = z.infer<typeof pendingSchema>;
