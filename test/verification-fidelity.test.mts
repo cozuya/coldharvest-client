@@ -393,7 +393,10 @@ test('panel b1-r2: a dispute between agreeing verdicts names what the review fou
   );
   const unfollowed = review({ verdict: 'matches', target: 'stronger', follows: false });
   assert.equal(verificationFidelityLabel(s, unfollowed, judged('stronger'), []), 'disputed');
-  assert.match(fidelityLine('disputed', unfollowed, judged('stronger'), [], s), /the problem’s claim does not follow/u);
+  assert.match(
+    fidelityLine('disputed', unfollowed, judged('stronger'), [], s),
+    /the review did not confirm that the full answer to the problem follows from it$/u
+  );
   const differs = review({ verdict: 'differs', target: 'faithful' });
   assert.equal(verificationFidelityLabel(s, differs, judged('faithful'), []), 'disputed');
   assert.match(
@@ -559,7 +562,7 @@ test('go-v2.72: a full statement both checks call stronger, whose one issue is t
   assert.equal(verificationFidelityLabel(s, dropped, judged('stronger'), []), 'stronger');
   assert.equal(
     fidelityLine('stronger', dropped, judged('stronger'), [], s),
-    'Lean-checked · proves more than asked; the problem’s claim follows from it'
+    'Lean-checked · proves more than asked; the full answer to the problem follows from it'
   );
   // The agreement rule still refuses the hypotheses issue: a later check drafts the statement afresh.
   const fidelity = { label: 'stronger', unread: [], redraft: null } as never;

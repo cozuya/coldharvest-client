@@ -38,7 +38,7 @@ import {
   UnsafeRunIndexPath,
 } from '../persistence/run-index-file.ts';
 import { readArtifactJson } from './artifacts.ts';
-import { blindCheckUnavailable } from './verification-fidelity.ts';
+import { blindCheckUnavailable, disputedForAnswer } from './verification-fidelity.ts';
 import { LaunchServiceError, type LaunchResponse, type LaunchService } from './service.ts';
 import { TransportError } from '../http.ts';
 import {
@@ -287,19 +287,35 @@ export function judgeDisagreed(
   );
 }
 
-/** No check whose judge is known to have run without the claim's direction. */
+/**
+ * A pass labelled disputed only because its statement review said the answer to the problem does not follow
+ * (`disputedForAnswer`). Re-reviewable as a `judgeDisagreed` pass is: only when that review ran before it was told the
+ * claim's direction, since of a disproof it was then asked about the assertion it refutes; and never a re-review itself.
+ */
+export function reviewDisagreed(check: Parameters<typeof judgeDisagreed>[0]): boolean {
+  return (
+    check.status === 'passed' &&
+    !check.rereviewedFrom &&
+    !!check.manifest &&
+    check.proofExecutions.length > 0 &&
+    disputedForAnswer(check) &&
+    !needsNativeVerificationInventory(check.checker)
+  );
+}
+
+/** No check whose judge or review is known to have run without the claim's direction. */
 export const noDirectionDisputes: ReadonlySet<string> = new Set();
 
 /**
- * The disproof-judge fix: a `judgeDisagreed` pass whose judge ran before it was told the claim's direction, as
- * `withoutDirection` lists them (read from each judge's published phase file). Its frozen statement is reviewed afresh
- * as for `needsJudgeRereview`.
+ * The disproof-judge fix: a `judgeDisagreed` pass whose judge, or a `reviewDisagreed` pass whose review, ran before it was
+ * told the claim's direction, as `withoutDirection` lists them (read from each published phase file). Its frozen
+ * statement is reviewed afresh as for `needsJudgeRereview`.
  */
 export function needsDirectionRereview(
   check: Parameters<typeof judgeDisagreed>[0],
   withoutDirection: ReadonlySet<string>
 ) {
-  return withoutDirection.has(check.id) && judgeDisagreed(check);
+  return withoutDirection.has(check.id) && (judgeDisagreed(check) || reviewDisagreed(check));
 }
 
 /** Whether this very check's proof was published. */
@@ -308,7 +324,7 @@ export const checkPublished = (check: Pick<VerificationCheck, 'id'>, published: 
 
 /**
  * A pass whose statement can be re-reviewed with its proof kept: approved before the fidelity review, its judge was
- * unavailable, or its judge disagreed without the claim's direction. A re-reviewed check has no local approval to publish
+ * unavailable, or its judge or review disagreed without the claim's direction. A re-reviewed check has no local approval to publish
  * from, so a pass never published is one only for those last two, and only when a person is asked (`asks`), who is told.
  */
 export function statementRereviewable(

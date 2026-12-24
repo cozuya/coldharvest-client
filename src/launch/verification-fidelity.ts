@@ -92,16 +92,20 @@ function weakerReason(review: Review | null | undefined, statement: Statement) {
   return review?.targetNote ?? 'the statement review and judge agree';
 }
 
-/** Why a statement both checks found the same is disputed: a checklist issue, a claim that does not follow, or the claim. */
+/**
+ * Why a statement both checks found the same is disputed: a checklist issue, an answer that does not follow, or the claim.
+ * "The full answer to the problem" is a proof of the catalog's assertion or of its negation, whichever the claim gives; no
+ * record says which, so every sentence about `catalogClaim` holds for both.
+ */
 function disputedReason(review: Review) {
   const issues = Object.entries(review.checklist ?? {}).flatMap(([key, item]) =>
     item.verdict === 'issue' ? [key.replace(/[A-Z]/gu, (c) => ' ' + c.toLowerCase())] : []
   );
   if (issues.length) return 'the statement review found issues in ' + issues.join(', ');
   if (review.targetVerdict === 'stronger' && review.catalogClaim?.follows === false)
-    return 'it is stronger than asked, and the problem’s claim does not follow from it';
+    return 'it is stronger than asked, and the review did not confirm that the full answer to the problem follows from it';
   if (review.targetVerdict === 'stronger' && !review.catalogClaim)
-    return 'it is stronger than asked, and whether the problem’s claim follows from it was not assessed';
+    return 'it is stronger than asked, and whether the full answer to the problem follows from it was not assessed';
   return 'the statement review did not match the solve’s claim (' + (review.verdict ?? 'no verdict') + ')';
 }
 
@@ -159,11 +163,11 @@ export function fidelityLine(
           ? prefix + ' · weaker than asked: it proves only the core claim, which the review confirmed'
           : prefix + ' · matches the problem as stated';
     case 'stronger':
-      // The review says the problem's claim follows only when it assessed that; otherwise the judge found it stronger.
+      // The review says the answer follows only when it assessed that; otherwise the judge found it stronger.
       return (
         prefix +
         (review?.catalogClaim?.follows === true
-          ? ' · proves more than asked; the problem’s claim follows from it'
+          ? ' · proves more than asked; the full answer to the problem follows from it'
           : ' · proves more than asked: the independent judge found it stronger than the problem') +
         rests
       );
@@ -298,6 +302,58 @@ export const rereviewMayConfirm = (statement: Statement, review: Review) =>
     translation: { statement: '' },
     judge: { verdict: review.targetVerdict },
   } as VerifyBackTranslation);
+
+/**
+ * Whether the one thing against a stronger statement is that the answer to the problem was not found to follow from it: the
+ * review could end confirmed had it said so.
+ */
+export const onlyAnswerUnconfirmed = (statement: Statement, review: Review) =>
+  review.targetVerdict === 'stronger' &&
+  review.catalogClaim?.follows === false &&
+  rereviewMayConfirm(statement, { ...review, catalogClaim: { ...review.catalogClaim, follows: true } });
+
+/**
+ * A re-review declined for that alone. When its review ran before it was told the claim's direction
+ * (`reviewedWithoutDirection`), a disproof was declined by the question, not by what the statement says.
+ */
+export const declinedForAnswer = (
+  check: Pick<
+    VerificationCheck,
+    'status' | 'rereviewedFrom' | 'statement' | 'review' | 'backTranslation' | 'proofExecutions' | 'checker'
+  >
+) =>
+  check.status === 'failed' &&
+  !!check.rereviewedFrom &&
+  !!check.statement &&
+  !!check.review &&
+  !check.backTranslation &&
+  !check.checker &&
+  !check.proofExecutions.length &&
+  onlyAnswerUnconfirmed(check.statement, check.review);
+
+/**
+ * A pass labelled disputed for that alone: its review said the answer to the problem does not follow, and its label would
+ * count (matches or stronger) had it said it does. Nothing else, such as a judge that disagreed or gave no verdict, may
+ * dispute it. Offered a re-review when that review ran without the claim's direction, as `declinedForAnswer` is.
+ */
+export const disputedForAnswer = ({
+  statement,
+  review,
+  backTranslation,
+  fidelity,
+}: Pick<VerificationCheck, 'statement' | 'review' | 'backTranslation' | 'fidelity'>) =>
+  fidelity?.label === 'disputed' &&
+  !!statement &&
+  review?.targetVerdict === 'stronger' &&
+  review.catalogClaim?.follows === false &&
+  ['matches', 'stronger'].includes(
+    verificationFidelityLabel(
+      statement,
+      { ...review, catalogClaim: { ...review.catalogClaim, follows: true } },
+      backTranslation,
+      fidelity.unread
+    )
+  );
 
 /** A re-review declined before go-v2.78 only because its two model checks differed, where their label counts. */
 export const declinedByAgreement = (

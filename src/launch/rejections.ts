@@ -105,7 +105,7 @@ export const checkWords: Record<Check, string> = {
   verify_fidelity:
     'a statement review must also give targetVerdict, targetNote and every checklist item (quantifiers, domainsAndTypes, hypotheses, boundsAndConstants, edgeCases, junkValues), judged against the catalog problem.',
   verify_catalog_claim:
-    'a statement review must also give catalogClaim: for targetVerdict stronger, whether the catalog problem’s claim follows from the Lean type and from which conjuncts or steps ({follows, note}); null for any other targetVerdict.',
+    'a statement review must also give catalogClaim: for targetVerdict stronger, whether the statement the claim implies for the catalog problem (its assertion, or its whole negation for a disproof) follows from the Lean type and from which conjuncts or steps ({follows, note}); null for any other targetVerdict.',
   preparation_known_result:
     'preparedPrompt may be null only with a knownResult, and only when the task says a known result ends the run; otherwise write the prompt. A knownResult cites its full-text source with role prior_art.',
   verify_scope:

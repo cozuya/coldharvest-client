@@ -26,6 +26,7 @@ import {
   readCitationSources,
 } from './verification-citations.ts';
 import {
+  catalogClaimText,
   checklistLabels,
   provesMoreThanAsked,
   scopedPassLabel,
@@ -35,6 +36,8 @@ import {
 import {
   verificationStatementReusable,
   declinedByAgreement,
+  declinedForAnswer,
+  onlyAnswerUnconfirmed,
   rereviewConfirms,
   rereviewFidelity,
   rereviewMayConfirm,
@@ -48,7 +51,7 @@ import {
   verificationFidelityLabel,
   type Fidelity,
 } from './verification-fidelity.ts';
-import { judgedWithoutDirection, rereviewInputs } from './verification-rereview.ts';
+import { judgedWithoutDirection, rereviewInputs, reviewedWithoutDirection } from './verification-rereview.ts';
 import {
   backTranslationDefinitions,
   backTranslationFailure,
@@ -115,6 +118,7 @@ import {
   needsJudgeRereview,
   needsNativeVerificationInventory,
   noDirectionDisputes,
+  reviewDisagreed,
   statementRereviewable,
   verificationCandidates,
   type NoveltyIndex,
@@ -438,7 +442,8 @@ function candidateDetail({ attempt, lastCheck, judgeRereview, directionRereview,
                 ? ' · Back-translation unavailable'
                 : ' · Judge unavailable') + ': re-review offered'
             : directionRereview
-              ? ' · Judged without the claim’s direction: re-review offered'
+              ? (lastCheck && reviewDisagreed(lastCheck) ? ' · Reviewed' : ' · Judged') +
+                ' without the claim’s direction: re-review offered'
               : '')
   );
 }
@@ -452,16 +457,23 @@ function candidateLabel({ attempt }: Candidate, maxLength = 120) {
 }
 
 /**
- * The disproof-judge fix: `check` alone when its judge disagreed with the approving review before it was told the
- * claim's direction (`needsDirectionRereview`), read from the judge's published phase file; otherwise none.
+ * The disproof-judge fix: `check` alone when its judge disagreed with the approving review, or its review alone disputed
+ * it, before that phase was told the claim's direction (`needsDirectionRereview`), read from its published phase file;
+ * otherwise none. It only decides an optional offer, so a file that cannot be read gives none.
  */
 async function directionDisputes(
   check: NonNullable<NoveltyIndexEntry['verified']>[number] | undefined,
   { service, receipt, signal }: Pick<Options, 'service' | 'receipt' | 'signal'>
 ): Promise<ReadonlySet<string>> {
-  return check && judgeDisagreed(check) && (await judgedWithoutDirection(service, receipt, check, signal))
-    ? new Set([check.id])
-    : noDirectionDisputes;
+  if (!check) return noDirectionDisputes;
+  const without = judgeDisagreed(check)
+    ? await judgedWithoutDirection(service, receipt, check, signal)
+    : reviewDisagreed(check) &&
+      (await reviewedWithoutDirection(service, receipt, check, signal).catch((error: unknown) => {
+        if (signal.aborted) throw error;
+        return false;
+      }));
+  return without ? new Set([check.id]) : noDirectionDisputes;
 }
 
 /** `directionDisputes` of each attempt's latest check of its eligible result. */
@@ -1457,14 +1469,7 @@ async function showReviewIssues(ui: Options['ui'], statement: ReviewedStatement,
   }
   if (review.targetVerdict !== 'faithful')
     await ui.line('Against the catalog problem: ' + review.targetVerdict + ' · ' + review.targetNote, 320);
-  if (review.catalogClaim)
-    await ui.line(
-      'The catalog problem’s claim ' +
-        (review.catalogClaim.follows ? 'follows' : 'does not follow') +
-        ' from it · ' +
-        review.catalogClaim.note,
-      320
-    );
+  if (review.catalogClaim) await ui.line(catalogClaimText(review.catalogClaim) + ' · ' + review.catalogClaim.note, 320);
   for (const item of Object.keys(checklistLabels) as (keyof typeof checklistLabels)[]) {
     const { verdict, reason } = review.checklist![item];
     if (verdict === 'issue') await ui.line(checklistLabels[item] + ': ' + reason, 320);
@@ -1485,7 +1490,9 @@ function unapprovedOutcome(
   /** #179: why the blind check gave no verdict, as this run saw it. */
   blindCause: BlindCheckCause = null
 ): { status: 'failed' | 'incomplete'; cause: string } {
-  if (!verificationReviewApproves(statement, review))
+  // A review that also calls the statement stronger than the solve's claim could still be confirmed (go-v2.72), so where
+  // only the answer to the problem is unconfirmed, the cause names that.
+  if (!verificationReviewApproves(statement, review) && !onlyAnswerUnconfirmed(statement, review))
     return {
       status: declined,
       cause: 'The statement review did not approve this exact claim and scope' + against + ' (' + review.verdict + ').',
@@ -1493,14 +1500,14 @@ function unapprovedOutcome(
   if (!review.targetVerdict)
     return { status: declined, cause: 'The statement review has no fidelity review against the catalog problem.' };
   if (!verificationFidelityApproves(statement, review)) {
-    // go-v2.52: a stronger statement passes only when the catalog problem's claim follows from it.
+    // go-v2.52: a stronger statement passes only when the answer to the catalog problem follows from it.
     const follows =
       review.targetVerdict !== 'stronger'
         ? ''
         : !review.catalogClaim
-          ? ', with no assessment of whether the catalog problem’s claim follows from it'
+          ? ', with no assessment of whether the full answer to the problem follows from it'
           : !review.catalogClaim.follows
-            ? ', and the catalog problem’s claim does not follow from it'
+            ? ', and did not confirm that the full answer to the problem follows from it'
             : review.verdict === 'matches_scoped'
               ? ', which a scoped match cannot be'
               : '';
@@ -2247,21 +2254,29 @@ async function prepareStatement(
   // go-v2.42 (VF): a pass approved before the fidelity review is re-reviewed, never reused; its proof stands if approved.
   // A re-review that stopped without a verdict (an operational stop, not a finding) leaves the pass it re-reviewed
   // available for another re-review. So does one declined only because the two model checks had to agree (before
-  // go-v2.78), where their verdicts give a label that counts.
+  // go-v2.78), where their verdicts give a label that counts; and one declined only because its review did not find the
+  // answer to the problem in the statement, when that review ran before it was told the claim's direction: of a disproof
+  // it was asked whether the refuted assertion follows. A review told the direction gave a finding, so this is once.
+  const undirected =
+    !retained &&
+    !supplied &&
+    last?.resultRevisionId === chosen.resultRevisionId &&
+    declinedForAnswer(last) &&
+    (await reviewedWithoutDirection(options.service, options.receipt, last, signal));
   const rereviewBase =
-    last?.rereviewedFrom && (last.status === 'incomplete' || declinedByAgreement(last))
+    last?.rereviewedFrom && (last.status === 'incomplete' || declinedByAgreement(last) || undirected)
       ? latest.verified?.find((check) => check.id === last.rereviewedFrom)
       : last;
   // #179: `--again` redoes a pass, which is then never re-reviewed; after any other check verify goes on as without it.
   const redo = !!selection.again && last?.status === 'passed' && last.resultRevisionId === chosen.resultRevisionId;
-  // The disproof-judge fix: a pass whose judge disagreed before it was told the claim's direction.
+  // The disproof-judge fix: a pass whose judge or review disagreed before it was told the claim's direction.
   // One that stopped without a verdict was agreed to when it started, so it is taken up again without asking, and without
   // reading again why it was offered: a failed read must never start a full new check in its place.
   const agreed = rereviewBase !== last;
   const asked = rereviewAsked(selection, options) || agreed;
   const withoutDirection =
     !retained && !supplied && !redo && asked && rereviewBase?.resultRevisionId === chosen.resultRevisionId
-      ? agreed && judgeDisagreed(rereviewBase)
+      ? agreed && (judgeDisagreed(rereviewBase) || reviewDisagreed(rereviewBase))
         ? new Set([rereviewBase.id])
         : await directionDisputes(rereviewBase, options)
       : noDirectionDisputes;
@@ -2283,15 +2298,20 @@ async function prepareStatement(
     const unavailable = needsJudgeRereview(rereviewBase) ? disputedByUnavailable(rereviewBase) : null;
     const direction = withoutDirection.has(rereviewBase.id);
     const choice = await ui.choose(
-      'Check ' +
+      (undirected
+        ? 'The last re-review was declined before reviews were told the claim’s direction: of a disproof, it was asked whether the assertion it refutes follows. '
+        : '') +
+        'Check ' +
         rereviewCandidate +
         (unavailable
           ? ' passed Lean, but its independent ' +
             (unavailable === 'judge' ? 'judge' : 'back-translation') +
             ' gave no verdict, so its statement match is unconfirmed. Review the same statement afresh?'
-          : direction
-            ? ' passed Lean, but its independent judge disputed it before judges were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that judge compared it with the assertion it refutes. Review the same statement afresh?'
-            : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?') +
+          : direction && reviewDisagreed(rereviewBase)
+            ? ' passed Lean, but its statement review disputed it before reviews were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that review was asked whether the assertion it refutes follows. Review the same statement afresh?'
+            : direction
+              ? ' passed Lean, but its independent judge disputed it before judges were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that judge compared it with the assertion it refutes. Review the same statement afresh?'
+              : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?') +
         (checkPublished(rereviewBase, latest.published)
           ? ''
           : ' This pass was never published, and publishing needs a full check first after a re-review.'),

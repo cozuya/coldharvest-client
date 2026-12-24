@@ -372,7 +372,7 @@ export async function launchRequest(
     supportsVerificationFidelity(bindings.contractRevision ?? researchContractRevision)
   ) {
     context.requireFidelity = true;
-    // go-v2.52: and, for a stronger Lean type, whether the catalog problem's claim follows from it (null otherwise).
+    // go-v2.52: and, for a stronger Lean type, whether the answer to the catalog problem follows from it (null otherwise).
     if (supportsCatalogClaim(bindings.contractRevision ?? researchContractRevision)) context.requireCatalogClaim = true;
   }
   // Client-go S (go-v2.25): the retrievals a menu scout may make, as its task states them.

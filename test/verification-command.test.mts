@@ -100,6 +100,7 @@ import {
   judgeInstructionBeforeDirection,
   phaseInstructions,
   refutationInstruction,
+  reviewOpeningBeforeDirection,
 } from '../src/launch/verification-phase.ts';
 import { stoppedAsDifferent } from '../src/launch/verification-redraft.ts';
 import {
@@ -2229,7 +2230,9 @@ async function passBeforeFidelity(
   /** Further published files, such as a judge's phase file. */
   extraFiles: (
     artifact: (id: number, content: Buffer) => FixtureArtifact
-  ) => { relativePath: string; artifact: FixtureArtifact }[] = () => []
+  ) => { relativePath: string; artifact: FixtureArtifact }[] = () => [],
+  /** What the review was told, as its published phase file says it. */
+  reviewSystem?: string
 ) {
   const artifacts = new Map<string, Buffer>();
   const artifact = (id: number, content: Buffer) => {
@@ -2293,7 +2296,19 @@ async function passBeforeFidelity(
     },
     {
       relativePath: 'evidence/phase-' + review.executionId + '.json',
-      artifact: artifact(80, phase(review, reviewInput)),
+      artifact: artifact(
+        80,
+        reviewSystem === undefined
+          ? phase(review, reviewInput)
+          : Buffer.from(
+              JSON.stringify({
+                ...JSON.parse(phase(review, reviewInput).toString('utf8')),
+                format: 'coldharvest-verification-phase-v1',
+                phase: 'review',
+                system: reviewSystem,
+              })
+            )
+      ),
     },
     {
       relativePath: 'evidence/phase-' + estimate.executionId + '.json',
@@ -2502,7 +2517,7 @@ test('VF: a re-review with a checklist issue does not approve, and says which it
   assert.equal(f.state.checkpointBodies.length, 0);
 });
 
-test('go-v2.52: a re-review that finds the type stronger passes only when the catalog problem’s claim follows', async (t) => {
+test('go-v2.52: a re-review that finds the type stronger passes only when the answer to the catalog problem follows', async (t) => {
   for (const follows of [true, false]) {
     const catalogClaim = {
       follows,
@@ -2538,10 +2553,12 @@ test('go-v2.52: a re-review that finds the type stronger passes only when the ca
       assert.equal(finish.status, 'failed');
       assert.match(
         finish.cause,
-        /found the Lean statement stronger against the catalog problem, and the catalog problem’s claim does not follow from it/
+        /found the Lean statement stronger against the catalog problem, and did not confirm that the full answer to the problem follows from it/
       );
       assert.ok(
-        f.shown.includes('The catalog problem’s claim does not follow from it · The claim is not among its conjuncts.'),
+        f.shown.includes(
+          'The review did not confirm that the full answer to the catalog problem follows from it · The claim is not among its conjuncts.'
+        ),
         f.shown.join('\n')
       );
     }
@@ -3613,6 +3630,264 @@ test('disproof judge: no re-review without the earlier instruction bound to its 
     );
     assert.deepEqual(f.phases(), [], scenario);
     assert.deepEqual(f.state.finishBodies, [], scenario);
+  }
+});
+
+/**
+ * CH-122584, reduced to its shape: a disproof whose Lean type adds a conclusion. Its pass has no blind back-translation,
+ * and its re-review called the type stronger, with a clean checklist, but said the problem's claim does not follow: "The
+ * affirmative implication as printed does not follow; its negation does."
+ */
+async function rereviewAskedAboutAssertion(
+  f: Awaited<ReturnType<typeof fixture>>,
+  system: string | null,
+  change: { phase?: string; executionId?: string; review?: object } = {}
+) {
+  const reviewId = fixtureId(87);
+  const passed = await passBeforeFidelity(f, undefined, (artifact) =>
+    system === null
+      ? []
+      : [
+          {
+            relativePath: 'evidence/phase-' + reviewId + '.json',
+            artifact: artifact(
+              88,
+              Buffer.from(
+                JSON.stringify({
+                  format: 'coldharvest-verification-phase-v1',
+                  phase: change.phase ?? 'review',
+                  executionId: change.executionId ?? reviewId,
+                  system,
+                  user: 'Synthetic review input.',
+                })
+              )
+            ),
+          },
+        ]
+  );
+  const { route } = passed.prior.review!;
+  const { typeSha256 } = passed.prior.statement!;
+  const receipt = (id: number) => ({ executionId: fixtureId(id), route, elapsedMs: 5, spendMicrousd: 3 });
+  const stronger = fidelity('stronger');
+  const prior = {
+    ...passed.prior,
+    review: {
+      ...passed.prior.review!,
+      ...stronger,
+      catalogClaim: { follows: true, note: 'The settlement follows as a disproof, not as the affirmative conjecture.' },
+    },
+    backTranslation: { typeSha256, translation: { ...receipt(86), statement: null }, judge: null },
+    fidelity: { label: 'disputed', unread: [], redraft: null },
+  } as unknown as typeof passed.prior;
+  const { backTranslation: _none, fidelity: _label, ...rest } = prior;
+  const declined = {
+    ...rest,
+    id: fixtureId(85),
+    checkedAt: '2026-12-23T00:00:00.000Z',
+    status: 'failed',
+    cause: 'The statement review did not approve this exact claim and scope against the catalog problem (stronger).',
+    rereviewedFrom: prior.id,
+    review: {
+      ...receipt(87),
+      typeSha256,
+      verdict: 'stronger',
+      note: 'The full disproof is present, with an extra conclusion.',
+      ...stronger,
+      catalogClaim: {
+        follows: false,
+        note: 'The affirmative implication as printed does not follow; its negation does, which settles the question by disproof.',
+      },
+      ...change.review,
+    },
+    proofExecutions: [],
+    checker: null,
+  } as unknown as typeof prior;
+  f.index.verified = [prior, declined];
+  return { ...passed, prior, declined };
+}
+const settledByDisproof = {
+  verdict: 'stronger',
+  fidelity: {
+    ...fidelity('stronger'),
+    catalogClaim: { follows: true, note: 'The witness gives the whole negation.' },
+  },
+} as FixtureOptions;
+
+test('disproof review: the reviewer is asked about the statement the claim implies, never narrowed to a special case', () => {
+  const { review } = phaseInstructions;
+  assert.match(review, /The claim in the context sets the direction of catalogClaim\./u);
+  assert.match(
+    review,
+    /is the catalog assertion when the claim proves it, and the assertion’s whole negation, under the same hypotheses and scope, when the claim disproves it or gives a counterexample\./u
+  );
+  // The contract's rules and field still say "the catalog problem's claim": the reviewer reads both as that statement.
+  assert.match(
+    review,
+    /Where the output rules and the catalogClaim field ask whether the catalog problem’s claim follows from the Lean type, judge whether that implied statement follows\./u
+  );
+  assert.match(review, /For a disproof, follows is therefore true when the Lean type yields the whole negation/u);
+  assert.match(
+    review,
+    /settles only a special case or needs an added hypothesis, refutes only a stronger variant of the assertion, or gives a witness outside the assertion’s domain, follows is false\./u
+  );
+  assert.ok(!review.includes(reviewOpeningBeforeDirection));
+});
+
+test('CH-122584: a re-review of a disproof declined by the old question is offered again, and keeps its proof once the negation is found to follow', async (t) => {
+  for (const yes of [false, true]) {
+    const f = await fixture(t, settledByDisproof);
+    const { prior } = await rereviewAskedAboutAssertion(
+      f,
+      'Lane text ' + yes + '.\n' + reviewOpeningBeforeDirection + ' to resolve.'
+    );
+    if (!yes) f.budgetReplies.push('');
+    assert.equal(await f.run(f.index.attemptId, yes), EXIT.ok, f.shown.join('\n'));
+    assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+    assert.equal(
+      f.picks.some((choices) => choices[0]?.value === 'rereview'),
+      !yes
+    );
+    const { system } = f.requests.find(({ task }) => task.launch.outputRole === 'verify_review')!;
+    assert.ok(system.includes(phaseInstructions.review));
+    assert.ok(!system.includes(reviewOpeningBeforeDirection));
+    const finish = JSON.parse(f.state.finishBodies[0]!);
+    assert.deepEqual(
+      [finish.rereviewedFrom, finish.status, finish.inheritedProof, finish.fidelity.label],
+      [prior.id, 'passed', true, 'stronger'],
+      finish.cause
+    );
+    assert.deepEqual(finish.proofExecutions, prior.proofExecutions);
+    assert.match(
+      f.shown.join('\n'),
+      /proves more than asked; the full answer to the problem follows from it/u,
+      'the sentence holds for a disproof'
+    );
+    assert.doesNotMatch(f.shown.join('\n'), /problem’s claim/u);
+  }
+});
+
+test('disproof review: one that refutes only a special case is still declined, for that reason, and is not offered again', async (t) => {
+  const note = 'The witness refutes only the bounded case.';
+  const f = await fixture(t, {
+    verdict: 'stronger',
+    fidelity: { ...fidelity('stronger'), catalogClaim: { follows: false, note } },
+  });
+  await rereviewAskedAboutAssertion(f, 'Declined lane.\n' + reviewOpeningBeforeDirection);
+  f.budgetReplies.push('');
+  assert.equal(await f.run(f.index.attemptId), EXIT.setup, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_review'], 'no judge runs, and nothing overrides the reviewer');
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  assert.deepEqual(
+    [finish.status, finish.inheritedProof, finish.review.catalogClaim.follows],
+    ['failed', undefined, false]
+  );
+  assert.equal(
+    finish.cause,
+    'The statement review found the Lean statement stronger against the catalog problem, and did not confirm that the full answer to the problem follows from it.'
+  );
+  assert.ok(
+    f.shown.includes(
+      'The review did not confirm that the full answer to the catalog problem follows from it · ' + note
+    ),
+    f.shown.join('\n')
+  );
+});
+
+test('disproof review: a declined re-review is offered again only where the old question alone declined it', async (t) => {
+  const old = '\n' + reviewOpeningBeforeDirection;
+  const issue = { ...fidelity('stronger', 'The bound is strict.'), catalogClaim: { follows: false, note: 'No.' } };
+  const scenarios: Record<string, [string | null, Parameters<typeof rereviewAskedAboutAssertion>[2]?]> = {
+    'review knew the direction': ['Lane one.\n' + phaseInstructions.review],
+    'no phase file': [null],
+    'another review’s phase file': ['Lane two.' + old, { executionId: fixtureId(84) }],
+    'another phase’s file': ['Lane three.' + old, { phase: 'backjudge' }],
+    'a checklist issue': ['Lane four.' + old, { review: issue }],
+    'a claim that differs': ['Lane five.' + old, { review: { verdict: 'differs' } }],
+  };
+  for (const [scenario, [system, change]] of Object.entries(scenarios)) {
+    const f = await fixture(t, settledByDisproof);
+    await rereviewAskedAboutAssertion(f, system, change);
+    f.budgetReplies.push('');
+    // As before, what follows is a full new check, which would need a Lean toolchain here.
+    await f.run(f.index.attemptId).catch(() => undefined);
+    assert.equal((await f.saved('start.json')).rereviewCandidate, undefined, scenario + '\n' + f.shown.join('\n'));
+    assert.ok(!f.picks.flat().some(({ value }) => value === 'rereview'), scenario);
+  }
+  // A phase file the service could not serve is no answer: no full new check starts in the re-review's place.
+  for (const code of ['STORAGE_UNAVAILABLE', 'NOT_FOUND'] as const) {
+    const f = await fixture(t, settledByDisproof);
+    await rereviewAskedAboutAssertion(f, `Lane six, ${code}.` + old);
+    const getContent = f.options.service.getContent.bind(f.options.service);
+    f.options.service.getContent = async (query, receipt, signal) => {
+      if (query.params.artifactId === fixtureId(88)) throw new LaunchServiceError(code);
+      return getContent(query, receipt, signal);
+    };
+    await assert.rejects(f.run(f.index.attemptId, true), { code });
+    assert.equal(f.startBodies.length, 0);
+    assert.deepEqual(f.phases(), []);
+  }
+});
+
+test('disproof review: a first check disputed only by the old question is offered one re-review, asked first', async (t) => {
+  const old = reviewOpeningBeforeDirection + ' to resolve.';
+  const pass = async (
+    f: Awaited<ReturnType<typeof fixture>>,
+    system: string,
+    { judge = 'stronger', review = {} }: { judge?: string | null; review?: object } = {}
+  ) => {
+    const passed = await passBeforeFidelity(f, undefined, undefined, system);
+    const { route } = passed.prior.review!;
+    const receipt = (id: number) => ({ executionId: fixtureId(id), route, elapsedMs: 5, spendMicrousd: 3 });
+    const prior = {
+      ...passed.prior,
+      review: {
+        ...passed.prior.review!,
+        ...fidelity('stronger'),
+        catalogClaim: { follows: false, note: 'The assertion does not follow; its negation does.' },
+        ...review,
+      },
+      backTranslation: {
+        typeSha256: passed.prior.statement!.typeSha256,
+        translation: { ...receipt(86), statement: 'Synthetic back-translation.' },
+        judge: judge === null ? null : { ...receipt(87), verdict: judge, reason: 'Synthetic.' },
+      },
+      fidelity: { label: 'disputed', unread: [], redraft: null },
+    } as unknown as typeof passed.prior;
+    f.index.verified = [prior];
+    return prior;
+  };
+  const f = await fixture(t, settledByDisproof);
+  const prior = await pass(f, 'First lane.\n' + old);
+  await f.run();
+  assert.match(
+    (f.picks[0]![0] as { hint?: string }).hint ?? '',
+    / · Reviewed without the claim’s direction: re-review offered$/u
+  );
+  f.budgetReplies.push('');
+  assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  assert.ok(f.picks.some((choices) => choices[0]?.value === 'rereview'));
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  assert.deepEqual(
+    [finish.rereviewedFrom, finish.status, finish.inheritedProof, finish.fidelity.label],
+    [prior.id, 'passed', true, 'stronger'],
+    finish.cause
+  );
+  const scenarios: Record<string, [string, Parameters<typeof pass>[2]?, boolean?]> = {
+    'the review knew the direction': ['Lane two.\n' + phaseInstructions.review],
+    'the judge disputed it too': ['Lane three.\n' + old, { judge: 'different' }],
+    'the judge gave no verdict': ['Lane four.\n' + old, { judge: null }],
+    'a checklist issue': [
+      'Lane five.\n' + old,
+      { review: { checklist: fidelity('stronger', 'The bound is strict.').checklist } },
+    ],
+    'under --yes': ['Lane six.\n' + old, {}, true],
+  };
+  for (const [scenario, [system, change, yes]] of Object.entries(scenarios)) {
+    const other = await fixture(t, settledByDisproof);
+    await pass(other, system, change);
+    await (yes ? other.run(null, true) : other.run(other.index.attemptId));
+    assert.ok(!other.picks.flat().some(({ value }) => value === 'rereview'), scenario);
+    assert.deepEqual(other.phases(), [], scenario);
   }
 });
 
@@ -8779,7 +9054,10 @@ test('verification reviews a frozen compiler type and saves only matching approv
       assert.deepEqual(approval.fidelity, { label: 'stronger', unread: [], redraft: null });
       assert.equal(approval.backTranslation.judge.verdict, 'faithful');
       const shown = f.shown.join('\n');
-      assert.match(shown, /Statement fidelity · proves more than asked; the problem’s claim follows from it/);
+      assert.match(
+        shown,
+        /Statement fidelity · proves more than asked; the full answer to the problem follows from it/
+      );
       assert.doesNotMatch(shown, /not approved|Verification stopped before proof/);
     }
   );

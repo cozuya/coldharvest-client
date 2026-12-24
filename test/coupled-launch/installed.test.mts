@@ -1838,7 +1838,7 @@ const rereviewsLegacyPass = (verdict: 'faithful' | 'stronger') => async (t: Test
         output.includes(
           'Model review · ' +
             (verdict === 'stronger'
-              ? 'proves more than asked; the problem’s claim follows from it'
+              ? 'proves more than asked; the full answer to the problem follows from it'
               : 'matches the problem as stated')
         ),
         output
@@ -1933,7 +1933,7 @@ test('go-v2.52: installed verify passes a stronger statement whose catalog claim
       // go-v2.57: labelled stronger; the reviewer's note on how the claim follows stays beside the label.
       assert.match(
         output,
-        /Model review · proves more than asked; the problem’s claim follows from it\n[\s\S]*Proves more than asked: Synthetic: the first conjunct/
+        /Model review · proves more than asked; the full answer to the problem follows from it\n[\s\S]*Proves more than asked: Synthetic: the first conjunct/
       );
       const passed = (await index.read())![0]!.verified!.at(-1)!;
       assert.equal(passed.status, 'passed');
@@ -1945,7 +1945,7 @@ test('go-v2.52: installed verify passes a stronger statement whose catalog claim
       assert.equal(passed.backTranslation?.judge?.verdict, 'stronger');
       const report = await fs.readFile(path.join(attempt.resultsPath!, 'verify.md'), 'utf8');
       assert.match(report, /Proves more than asked/);
-      assert.match(report, /The catalog problem’s claim follows from it/);
+      assert.match(report, /The full answer to the catalog problem follows from it/);
     },
     pricedVerificationFixture
   );

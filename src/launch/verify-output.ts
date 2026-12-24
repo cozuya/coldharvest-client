@@ -133,15 +133,24 @@ export function verificationOutcome(
 }
 
 /**
- * A pass whose review found the statement stronger with the catalog problem's claim following from it. go-v2.57: such a
- * statement may carry another label (the judge disagreed), and one whose claim does not follow can pass too; neither
- * proves more than asked.
+ * A pass whose review found the statement stronger with the answer to the catalog problem following from it. go-v2.57:
+ * such a statement may carry another label (the judge disagreed), and one whose answer does not follow can pass too;
+ * neither proves more than asked.
  */
 export const provesMoreThanAsked = (check: Pick<VerificationCheck, 'status' | 'review' | 'fidelity'>) =>
   check.status === 'passed' &&
   check.review?.targetVerdict === 'stronger' &&
   check.review.catalogClaim?.follows === true &&
   (!check.fidelity || check.fidelity.label === 'stronger');
+
+/**
+ * What a review of a stronger statement said of the answer to the catalog problem, for a proof and a disproof alike. An
+ * earlier review of a disproof was asked about the assertion it refutes, so a `false` is said as what was not confirmed.
+ */
+export const catalogClaimText = ({ follows }: { follows: boolean }) =>
+  follows
+    ? 'The full answer to the catalog problem follows from it'
+    : 'The review did not confirm that the full answer to the catalog problem follows from it';
 
 /** Every check, newest first. */
 export function verifyMarkdown(
@@ -172,7 +181,10 @@ export function verifyMarkdown(
     const fidelity = passedFidelity(check);
     if (fidelity) out.push(fidelity.line + '.', '');
     if (provesMoreThanAsked(check))
-      out.push('Proves more than asked: the catalog problem’s claim follows from the verified Lean statement.', '');
+      out.push(
+        'Proves more than asked: the full answer to the catalog problem follows from the verified Lean statement.',
+        ''
+      );
     if (check.cause) out.push(`Cause: ${check.cause}`, '');
     // go-v2.42 (VF): a re-review judged an earlier check's frozen statement afresh.
     if (check.rereviewedFrom)
@@ -214,12 +226,8 @@ export function verifyMarkdown(
       );
       if (targetVerdict)
         out.push(`Against the catalog problem: ${targetVerdict}` + (targetNote ? ` — ${targetNote}` : ''), '');
-      // go-v2.52: whether the catalog problem's claim follows from a stronger Lean type.
-      if (catalogClaim)
-        out.push(
-          `The catalog problem’s claim ${catalogClaim.follows ? 'follows' : 'does not follow'} from it — ${catalogClaim.note}`,
-          ''
-        );
+      // go-v2.52: whether the answer to the catalog problem follows from a stronger Lean type.
+      if (catalogClaim) out.push(`${catalogClaimText(catalogClaim)} — ${catalogClaim.note}`, '');
       if (checklist)
         out.push(
           'Fidelity checklist:',

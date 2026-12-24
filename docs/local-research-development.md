@@ -501,10 +501,14 @@ record (`ch sync`) sends it. Earlier receipts have none.
 Go-v2.52 lets a statement that proves more than the catalog problem asks pass. A go-v2.52 review also gives
 `catalogClaim` (`requireCatalogClaim`; a submission without it is told `verify_catalog_claim`): for a `stronger`
 type, whether the catalog problem's claim, exactly as asked, follows from it (`follows`) and from which conjuncts or
-steps (`note`); `null` for any other verdict, which the client leaves out of the stored review. The checklist compares
+steps (`note`); `null` for any other verdict, which the client leaves out of the stored review. The review's own
+instruction gives that question the claim's direction (CH-122584): it is asked of the statement the claim implies, which
+is the catalog's assertion for a proof and its whole negation, under the same hypotheses and scope, for a disproof or
+counterexample. Settling only a special case still does not follow. Every sentence about it says "the full answer to the
+problem", since no record says which direction a claim has. The checklist compares
 the items of the asked claim, so an added conclusion is not an issue. An unscoped `matches` review whose type is
-`stronger` approves when the claim follows, the checklist is clean and the back-translation judge also says
-`stronger`; a stronger review without the assessment (every earlier one) or one whose claim does not follow still
+`stronger` approves when that answer follows, the checklist is clean and the back-translation judge also says
+`stronger`; a stronger review without the assessment (every earlier one) or one whose answer does not follow still
 fails, and its cause says so. A passed stronger check is "Proves more than asked" on the end card, in its status line
 and in `verify.md`, which also records the assessment.
 
@@ -565,12 +569,17 @@ a scoped review approved with `weaker`), when that judge ran before it was told 
 the claim’s direction: re-review offered"). The check records no client version, so the client reads the judge's
 published phase file: it must name that judge's execution and hold `judgeInstructionBeforeDirection`, and not
 `refutationInstruction` (a refutation target's judge was told the direction). A missing or unreadable file gives no
-offer and holds up nothing else. Only a person can tell a disproof from a proof, so the offer asks and says which claims
+offer and holds up nothing else. So is a pass whose label is disputed only because its review said the problem's claim
+does not follow, when that review ran before it was told the claim's direction ("Reviewed without the claim’s direction:
+re-review offered"; the label would count had it said the answer follows). Only a person can tell a disproof from a proof, so the offer asks and says which claims
 it concerns: it is never taken under `--yes` or unattended, nor for a hinted, supplied or another participant's check.
-Either of those last two is offered of a pass never published too, but then only where a person is asked, and the
+Either of the last three is offered of a pass never published too, but then only where a person is asked, and the
 question says that publishing needs a full check first after a re-review; under `--yes` or with no terminal to ask in
 such a pass is never offered one. A re-review that stopped without a verdict was agreed to when it started, so `--yes`
-takes it up again. A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
+takes it up again. So was one declined only because its review said the problem's claim does not follow, when that
+review ran before it was told the claim's direction (its published phase file holds `reviewOpeningBeforeDirection`):
+`verify` returns to the pass it re-reviewed, once. If the service cannot serve that file, `verify` stops rather than
+start a full new check. A judge that knew the direction gave a finding, and a check that is itself a re-review is never offered again, so a
 dispute gets one fresh review rather than repeated ones. The re-review: the check starts with no estimate and no re-draft, reads the earlier
 check's review input (type representation, cited sources, informal proof) and files back from the service, and
 reviews the same frozen statement with `rereviewedFrom`, then back-translates it. The archived review input must
@@ -599,7 +608,7 @@ review) is always back-translated and judged, and its verdicts and the judge's b
 - **matches**: a clean checklist, the claim matched (or a scoped match whose citations were all read and confirmed),
   and the reviewer and judge agree it is faithful, or agree a scoped core is weaker by design;
 - **stronger** (stronger than asked): clean, the claim matched, each check says faithful or stronger with at least
-  one stronger, and a stronger reviewer finds the catalog problem's claim follows;
+  one stronger, and a stronger reviewer finds the answer to the catalog problem follows;
 - **weaker**: a cited edition that could not be read (named in `fidelity.unread`), a citation the review did not
   confirm or assess, or both checks finding it weaker;
 - **different**: a check finds it different and neither finds it faithful or stronger;

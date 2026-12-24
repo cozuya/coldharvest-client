@@ -16,6 +16,7 @@ import { citationEditionMatches, citationSources as citationSourcesSchema } from
 import {
   judgeInstructionBeforeDirection,
   refutationInstruction,
+  reviewOpeningBeforeDirection,
   savedVerificationInput,
 } from './verification-phase.ts';
 import { verificationSha256 } from './verification-snapshot.ts';
@@ -133,15 +134,47 @@ export async function rereviewInputs(
   };
 }
 
-const judgePhase = z.object({
+const publishedPhase = z.object({
   format: z.literal('coldharvest-verification-phase-v1'),
-  phase: z.literal('backjudge'),
+  phase: z.enum(['review', 'backjudge']),
   executionId: z.string(),
   system: z.string(),
 });
 
-/** Answers already read in this process, by the manifest's digest and the judge's execution: both are immutable. */
+/** Answers already read in this process, by the manifest's digest and the phase's execution: both are immutable. */
 const directionRead = new Map<string, boolean>();
+
+/**
+ * Whether a check's published phase file, bound to that phase and execution, holds a text that `matches`. False when the
+ * manifest names no such file, or it is bound to another execution or cannot be parsed. A failed read is thrown.
+ */
+async function phaseSystemMatches(
+  service: Pick<LaunchService, 'getContent'>,
+  receipt: string,
+  manifestRef: NonNullable<VerificationCheck['manifest']>,
+  phase: 'review' | 'backjudge',
+  executionId: string,
+  matches: (system: string) => boolean,
+  signal: AbortSignal
+) {
+  const key = manifestRef.sha256 + ':' + executionId;
+  const known = directionRead.get(key);
+  if (known !== undefined) return known;
+  const manifest = await readArtifactJson(service, receipt, manifestRef, verifyManifestSchema, signal);
+  const file = manifest.files.find(({ relativePath }) => relativePath === 'evidence/phase-' + executionId + '.json');
+  let found = false;
+  if (file) {
+    const bytes = await readArtifactBytes(service, receipt, file.artifact, transportLimits.artifactBytes, signal);
+    try {
+      const saved = publishedPhase.parse(JSON.parse(bytes.toString('utf8')));
+      found = saved.phase === phase && saved.executionId === executionId && matches(saved.system);
+    } catch {
+      // Not a phase file this client can read: it identifies nothing.
+    }
+  }
+  directionRead.set(key, found);
+  return found;
+}
 
 /**
  * Whether the back-translation judge of a check ran before it was told the claim's direction. Its published phase file,
@@ -158,32 +191,43 @@ export async function judgedWithoutDirection(
 ) {
   const judge = check.backTranslation?.judge;
   if (!check.manifest || !judge) return false;
-  const key = check.manifest.sha256 + ':' + judge.executionId;
-  const known = directionRead.get(key);
-  if (known !== undefined) return known;
   try {
-    const manifest = await readArtifactJson(service, receipt, check.manifest, verifyManifestSchema, signal);
-    const file = manifest.files.find(
-      ({ relativePath }) => relativePath === 'evidence/phase-' + judge.executionId + '.json'
+    return await phaseSystemMatches(
+      service,
+      receipt,
+      check.manifest,
+      'backjudge',
+      judge.executionId,
+      (system) => system.includes(judgeInstructionBeforeDirection) && !system.includes(refutationInstruction),
+      signal
     );
-    const phase = file
-      ? judgePhase.safeParse(
-          JSON.parse(
-            (await readArtifactBytes(service, receipt, file.artifact, transportLimits.artifactBytes, signal)).toString(
-              'utf8'
-            )
-          )
-        )
-      : null;
-    const found =
-      !!phase?.success &&
-      phase.data.executionId === judge.executionId &&
-      phase.data.system.includes(judgeInstructionBeforeDirection) &&
-      !phase.data.system.includes(refutationInstruction);
-    directionRead.set(key, found);
-    return found;
   } catch (error) {
     if (signal.aborted) throw error;
     return false;
   }
+}
+
+/**
+ * Whether a check's statement review ran before it was told the claim's direction: its published phase file, bound to
+ * that review's execution, holds `reviewOpeningBeforeDirection`. A refutation target's review did too: its instruction
+ * gave a direction to the statement, not to what `catalogClaim` asks. False when the manifest names no such file. Unlike
+ * the judge's, a read the service failed, a named file it does not have included, is thrown: taking it for a no would
+ * start a full new check in the re-review's place.
+ */
+export async function reviewedWithoutDirection(
+  service: Pick<LaunchService, 'getContent'>,
+  receipt: string,
+  check: Pick<VerificationCheck, 'manifest' | 'review'>,
+  signal: AbortSignal
+) {
+  if (!check.manifest || !check.review) return false;
+  return phaseSystemMatches(
+    service,
+    receipt,
+    check.manifest,
+    'review',
+    check.review.executionId,
+    (system) => system.includes(reviewOpeningBeforeDirection),
+    signal
+  );
 }

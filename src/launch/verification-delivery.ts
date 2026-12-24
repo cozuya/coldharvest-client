@@ -1017,12 +1017,14 @@ async function publishVerificationResult(
       // #179 W8l: a cap's recorded cause is said as the stopping point (or API-key stop) it is.
       if (check.cause)
         rows.push({ label: 'Cause', value: shownCause(check.cause, basisPays(verificationSpendBasis(check))) });
-      // go-v2.52: the Lean statement is stronger than the catalog problem, whose claim follows from it (the reviewer's
+      // go-v2.52: the Lean statement is stronger than the catalog problem, whose answer follows from it (the reviewer's
       // note says how, beside any label).
       if (provesMoreThanAsked(check))
         rows.push({
           label: 'Proves more than asked',
-          value: check.review?.catalogClaim?.note ?? 'the catalog problem’s claim follows from the Lean statement',
+          value:
+            check.review?.catalogClaim?.note ??
+            'the full answer to the catalog problem follows from the Lean statement',
         });
       rows.push({ label: 'Time', value: elapsedText(check.elapsedMs) });
       rows.push({
