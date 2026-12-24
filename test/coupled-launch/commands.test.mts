@@ -3888,7 +3888,8 @@ test('run says why it ended when both prior-resolution screens are incomplete (H
     );
     // What stopped it is named from the screen this run delivered, with what to do next.
     assert.match(incomplete.output, /Open lead: Synthetic named unresolved lead\./);
-    assert(incomplete.output.includes(`Run ch run ${targetId} for a new check.`), incomplete.output);
+    // The run was given the problem's ID: the advice names its number, as every other line does.
+    assert.match(incomplete.output, /Run ch run CH-1 for a new check\./);
     // The screen and its one re-screen ran; nothing else did.
     assert.equal((await c.latest()).workflow!.calls.dispatches, 2);
   });

@@ -447,19 +447,20 @@ starts. A sign-in made before go-v2.75 (`supportsNoveltyByOthers`), or one the s
 answers `PROTOCOL_UNSUPPORTED`, is told to sign in again for a run number, or for a result ID that is none of its attempts, before anything is
 read.
 
-The inputs are the run's public record alone: the service's novelty context, with no `--doi` (refused in one line) and
-no unread sources from this machine's earlier checks. Its pending journal is this checker's own, under the novelty
-root; nothing is written to the run index or a results folder. The readable report goes to
-`<novelty root>/others/<attemptId>/novelty-<check ID>.md`, published whole, with the check's local notes; a
-check finished by `sync` (its pending journal marks it `others`) gets it there too, and without any local copy the
-card says the service stored the report. Once the check is stored the client reads the target again
-(`findNoveltyTarget` by result) and the closing card adds the run's novelty (`runNovelty`: the status of the result the run page shows, which on a run with
-several results may not be the one checked) in the website's words ("No
+The inputs are the run's public record, the service's novelty context, and with `--doi` the one paper the checker
+names: it is said to be public before anything is spent, and stands in the check's public input as an unverified lead.
+Nothing else is taken from the checker, and no unread sources from this machine's earlier checks. Its pending journal
+is this checker's own, under the novelty root; nothing is written to the run index or a results folder. The readable
+report goes to `<novelty root>/others/<attemptId>/novelty-<check ID>.md`, published whole, with the check's local
+notes; a check finished by `sync` (its pending journal marks it `others`) gets it there too, and without any local
+copy the card says the service stored the report. Once the check is stored the client reads the target again
+(`findNoveltyTarget` by result) and the closing card adds the run's novelty (`runNovelty`: the status of the result
+the run page shows, which on a run with several results may not be the one checked) in the website's words ("No
 earlier record found", "Earlier record found", "Related work", "Novelty search incomplete", "Stale check", "Novelty
-not checked", with " (corrected)" after an administrator's correction) and whom it is credited to. What a contributor's
-check does to it is the service's to decide: a contributor's readable proof of the same or a stronger result always
-counts, and its "nothing found" counts only while the owner has no usable report. Corrections are administrators' alone,
-on the service; the client has no path for them.
+not checked", with " (corrected)" after an administrator's correction) and whom it is credited to. What a
+contributor's check does to it is the service's to decide: a contributor's readable proof of the same or a stronger
+result always counts, and its "nothing found" counts only while the owner has no usable report. Corrections are
+administrators' alone, on the service; the client has no path for them.
 
 `ch novelty CH-N` lists the problem's public results, newest run first, each with its newest novelty check, and offers
 another participant's result that can be checked now beside the account's own attempt; chosen, it is looked up again by
@@ -1323,13 +1324,29 @@ For entries like “Kourovka Notebook 16.21”, the direct searches retain mathe
 collection name, entry number and up to two explicit cross-references from the question. The reviewers
 also search by number and compare the ranges of any partial results. The existing time and byte limits apply.
 
-Use `ch novelty CH-40 --doi 10.1234/example.1` to ask every selected reviewer to check a particular paper.
-Supply one bare public DOI. Quote it in the shell if it contains punctuation such as parentheses.
-It is recorded in the frozen search input as an unverified source link. It never
-counts as a cited result by itself. If no report cites that DOI directly, or reviewers only saw summaries,
-the search report and publication list that limitation. A pending check retains its original inputs.
-After recovery the client suggests a new check only if the requested DOI was absent from the stored input
-or no check was stored.
+Use `ch novelty CH-40 --doi 10.1234/example.1` to ask every selected reviewer to check a particular paper. Supply one
+bare public DOI. Quote it in the shell if it contains punctuation such as parentheses. It is recorded in the frozen
+search input as an unverified source link. It never counts as a cited result by itself. If no report cites that DOI
+directly, or reviewers only saw summaries, the search report and publication list that limitation. A pending check
+retains its original inputs. After recovery the client suggests a new check only if the requested DOI was absent from
+the stored input or no check was stored. The DOI's address is the first whose open PDF is tried (below), so the
+check's record says whether it opened; a DOI whose address no public row may hold (an older one with a semicolon) is
+not tried. The reviewers are asked to return a material coverage gap at exactly that address when the paper cannot be
+read in full and could change the verdict. `--doi` works for another participant's result as for one's own.
+
+When a check could not read a paper you have, run `ch novelty CH-40 --update`. It reads the result's stored checks
+from the service, offers the papers the newest check to name each could not read in full, and asks for your PDF. In a
+script, name each paper and file: `ch novelty CH-40 --update --paper 10.1234/example.1 --file ~/paper.pdf --pages
+40-62 --yes` (`--pages` is optional and counts from the PDF's first page; `--hide "NAME"` masks a name or any other
+text). A paper no check has named needs `--doi` first. At most three papers are read in one check, open ones included;
+one paper named by two addresses is given once, under both. `novelty-update.ts` holds the questions,
+`supplied-file.ts` the path and the PDF (100 MB at most), and `supplied-paper.ts` the choice of pages.
+`supplied-masks.ts` takes out what this computer can know to be private and the lines that stand on most pages
+(`own-name.ts` finds the person's name): two filters that went by a stamp's wording each let names through and removed
+theorems, so add no rule on wording. `supplied-history.ts` reads what the stored checks made of earlier copies, by the
+service's own rule (`readSuppliedPapers` in its `supplied-papers.ts`): keep the two alike. For a long paper these are
+its title page, abstract and contents, then pages that state a problem in the result's words, then the closest ones
+with their neighbors. A PDF in which a third of the pages or fewer hold text counts as a scan.
 
 The terminal flags a missing second report when two are required for a negative conclusion. The README
 and outreach draft describe the selected search's coverage. The stored verdict, verbatim headline and
@@ -1376,33 +1393,31 @@ seconds, reads at most three Zenodo records and one arXiv request, asks nothing 
 Each change or name is a note in the public summary, or in the local adjustment record (at most 12,000 characters)
 when the summary is full. A record that could not be read again stays as the report gave it. A check recovered by `sync` is looked at the same way (one that runs out of time keeps nothing, and the next `sync` tries again); recovering only a cancelled check's spend reads nothing, since its reports are never sent.
 
-**Open papers' texts.** Where its contract revision freezes each paper's record (HB32, go-v2.76), a check also reads the open
-PDFs of what an earlier check of the result named unread (latest first), then of the material screening leads: at
-most six addresses tried and three texts given, each cut at 40,000 characters (the record says so). Only an https
-address a public row may hold is tried (the contract's `isPublicPaperAddress`: normalized, a public host, no user,
-password, session, token or query beyond a repository's own identifiers), and a PDF address it refuses is not fetched
-(`no_open_pdf`). It finds the PDF
-through the lookups' reader (public addresses, the shared pace, a 25 MiB cap): a Zenodo record's PDF file through the
-files API, an arXiv paper through `export.arxiv.org/pdf/` (at the version the address cites, if any), a PDF address,
-or a landing page's own `citation_pdf_url` or PDF `<link rel="alternate">`, the first a row may hold (no other link is
-followed). A PDF download may take what is left of the reading's 90 seconds; once they are out, the addresses left are
-not tried. The text is extracted in `publish/paper-pdf.ts`'s
-network-free sandbox: Poppler's `pdftotext` under Bubblewrap and `prlimit` on Linux and WSL2, PDFKit under
-`sandbox-exec` on Apple silicon macOS (nothing to install). Before the first paper, one small built-in page shows the
-sandbox starts here. A machine without a working reader says once what to do (the distribution's own install command;
-WSL1 is told to convert; a Bubblewrap that cannot start says so) and the check goes on without the texts, recording no
-paper (no address was tried). A landing page (and a Zenodo record page) is read with parse5's tokenizer alone, one
-linear pass that builds no tree (a tree builder can multiply misnested formatting elements into millions of nodes), and
-the copied-passage check matches a report against the papers in one pass of a suffix automaton, so no page or paper can
-hold a check. A paper not read keeps its reason in
-its record, in the row's words: `download_failed` (a refused or failed fetch, or an address that is not public),
-`no_open_pdf` (a page or Zenodo record that links no PDF), `not_pdf`, `too_large` (past 25 MiB), `withdrawn` (Zenodo
-410), `no_text` (a scan with no text layer, or given pages that hold none), `extract_failed` (an extraction that
-failed, or a text that could not be kept here) and `time_limit` (the reading's 90 seconds ran out, during a download or
-an extraction). An unreadable PDF and an encrypted one are not told
-apart, so `encrypted` is not sent. A sign-in made before go-v2.76 cannot send these records, so its check reads no
-paper: when it has addresses to try, it says how many before any provider starts, with `ch login` as the way to have
-them read, and goes on without them.
+**Open papers' texts.** Where its contract revision freezes each paper's record (HB32, go-v2.76), a check also reads
+the open PDFs of the paper `--doi` names, then of what an earlier check of the result named unread (latest first),
+then of the material screening leads: at most six addresses tried and three texts given, each cut at 40,000 characters
+(the record says so). Only an https address a public row may hold is tried (the contract's `isPublicPaperAddress`:
+normalized, a public host, no user, password, session, token or query beyond a repository's own identifiers), and a
+PDF address it refuses is not fetched (`no_open_pdf`). It finds the PDF through the lookups' reader (public addresses,
+the shared pace, a 25 MiB cap): a Zenodo record's PDF file through the files API, an arXiv paper through
+`export.arxiv.org/pdf/` (at the version the address cites, if any), a PDF address, or a landing page's own
+`citation_pdf_url` or PDF `<link rel="alternate">`, the first a row may hold (no other link is followed). A PDF
+download may take what is left of the reading's 90 seconds; once they are out, the addresses left are not tried. The
+text is extracted in `publish/paper-pdf.ts`'s network-free sandbox: Poppler's `pdftotext` under Bubblewrap and
+`prlimit` on Linux and WSL2, PDFKit under `sandbox-exec` on Apple silicon macOS (nothing to install). Before the first
+paper, one small built-in page shows the sandbox starts here. A machine without a working reader says once what to do
+(the distribution's own install command; WSL1 is told to convert; a Bubblewrap that cannot start says so) and the
+check goes on without the texts, recording no paper (no address was tried). A landing page (and a Zenodo record page)
+is read with parse5's tokenizer alone, one linear pass that builds no tree (a tree builder can multiply misnested
+formatting elements into millions of nodes), and the copied-passage check matches a report against the papers in one
+pass of a suffix automaton, so no page or paper can hold a check. A paper not read keeps its reason in its record, in
+the row's words: `download_failed` (a refused or failed fetch, or an address that is not public), `no_open_pdf` (a
+page or Zenodo record that links no PDF), `not_pdf`, `too_large` (past 25 MiB), `withdrawn` (Zenodo 410), `no_text` (a
+scan with no text layer, or given pages that hold none), `extract_failed` (an extraction that failed, or a text that
+could not be kept here) and `time_limit` (the reading's 90 seconds ran out, during a download or an extraction). An
+unreadable PDF and an encrypted one are not told apart, so `encrypted` is not sent. A sign-in made before go-v2.76
+cannot send these records, so its check reads no paper: when it has addresses to try, it says how many before any
+provider starts, with `ch login` as the way to have them read, and goes on without them.
 
 Another author's text is never published. A paper's public record, one row of the start's `lookupInput.papers` per
 address tried (at most six, three of them read), holds the address as named (`url`), the PDF's address as requested
@@ -2785,10 +2800,15 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `4d4ba7509bf34f90816d1b7dedd39ed368bd81d8`, tree
-`debad62dcebaa81f66a6530564b614c4c246157a`, whose contract the client vendors. It serves go-v2.79
-(`vendor/contracts-source.json`): a signed-in request names the client's own revision and is served under it, so an
-updated client keeps its sign-in. The server is deployed before a client that vendors it is released. Before it was
+The current launch coupled pin is `9d318603f1d92ffac81cb1b471aba8a09ad14221`, tree
+`8b49b463872d12b8d515c4a9679ba2623dc22679`. It serves go-v2.81, exported from
+`7effe8322f81d32419b28f45a46cc4b2bed774cc`
+(`vendor/contracts-source.json`): a novelty check may read a paper a person supplies (`novelty --update`, HB39, go-v2.80,
+which no release vendored), and a statement review is asked whether what the run's claim implies about the problem
+follows, its negation for a disproof (go-v2.81). The server is deployed before a client that vendors it is released. Before it was
+`4d4ba7509bf34f90816d1b7dedd39ed368bd81d8`, tree
+`debad62dcebaa81f66a6530564b614c4c246157a`, which serves go-v2.79 (`vendor/contracts-source-go-v2.79.json`): a signed-in
+request names the client's own revision and is served under it, so an updated client keeps its sign-in. Before it was
 `f6c89db6d56c53f3a01f827600855e00d5277e03`, tree `526db640cccedc5f18a7ef4e0c0b58a3df0f9cd9`, which serves go-v2.78
 (`vendor/contracts-source-go-v2.78.json`): a `go` in an owner-only numbered slot (`go --slot`), and a re-review
 approved by its counting label. Before it was `553ead55850e1f1fd5fbbeec08a222a79715c107`, tree

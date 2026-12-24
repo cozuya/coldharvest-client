@@ -46,12 +46,12 @@ const notAPath = (error: NodeJS.ErrnoException) =>
  * The path as the filesystem will follow it. `..` is never collapsed here: through a linked folder it leads where the
  * filesystem goes, not where the text suggests.
  */
-const expand = (location: string, cwd: string) => {
+export const expand = (location: string, cwd: string) => {
   const home = location === '~' || location.startsWith('~/') ? homedir() + location.slice(1) : location;
   return path.isAbsolute(home) ? home : `${cwd.replace(/\/+$/, '')}/${home}`;
 };
 /** A terminal's dragged-in or copied path: surrounding quotes removed, backslash escapes undone. */
-const unquoted = (value: string) =>
+export const unquoted = (value: string) =>
   /^(['"]).*\1$/s.test(value) && value.length > 1 ? value.slice(1, -1) : value.replace(/\\(.)/g, '$1');
 const textFile = /\.(?:md|markdown|txt|tex|lean|py|rs|c|cpp|hs|json|ya?ml|toml)$/i;
 /**

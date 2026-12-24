@@ -191,11 +191,12 @@ export type OpenLead =
   | { readonly note: string };
 /** An address in a note, with or without its scheme (`math.example.org/q/1`). */
 const noteAddress = /(?:https?:\/\/|(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}\/)[^\s<>"'`{}|\\^]*/giu;
+// Only a host reads the same in any case: a path may name another page in another.
 const bareAddress = (address: string) =>
   address
     .replace(/^https?:\/\//iu, '')
     .replace(/[).,;:\]/]+$/u, '')
-    .toLowerCase();
+    .replace(/^[^/?#]+/u, (host) => host.toLowerCase());
 /**
  * The leads that stopped a run whose check is incomplete, from the last screen it had: the unresolved papers and pages,
  * with what the screen could open of each, then the notes that name another address (a page that would not open may

@@ -66,7 +66,12 @@ const reader = (replies: Record<string, Reply>) => {
   return { read, calls };
 };
 const noDelay = new Map([['zenodo.org', 0]]);
-const check = (output: PostSolveNoveltyOutput, replies: Record<string, Reply>, keys: string[] = []) => {
+const check = (
+  output: PostSolveNoveltyOutput,
+  replies: Record<string, Reply>,
+  keys: string[] = [],
+  supplied: string[] = []
+) => {
   const { read, calls } = reader(replies);
   const announced: string[] = [];
   return checkUnreadSources(
@@ -77,7 +82,8 @@ const check = (output: PostSolveNoveltyOutput, replies: Record<string, Reply>, k
       crawlDelays: noDelay,
       announce: async () => void announced.push('reading'),
     },
-    keys
+    keys,
+    supplied
   ).then((checked) => ({ ...checked, calls, announced }));
 };
 const unreadOf = (output: PostSolveNoveltyOutput) =>
@@ -157,6 +163,14 @@ test('go-v2.68 (Batch F): an unread address is a Zenodo record, an arXiv paper, 
     const named = shape.kind === 'zenodo' || shape.kind === 'arxiv' ? shape.kind + ':' + shape.id : shape.kind;
     assert.equal(named, expected, url);
   }
+});
+
+test('go-v2.80: a gap in a paper the person supplied stays, even where its record was withdrawn', async () => {
+  const output = report([], [gap('https://zenodo.org/records/9100003', 'Pages 41-80 were not given.')]);
+  const gone = { 'https://zenodo.org/records/9100003': { status: 410, html: 'Gone' } };
+  const checked = await check(output, gone, [], ['https://zenodo.org/records/9100003']);
+  assert.deepEqual([checked.output, checked.notes, checked.calls], [output, [], []]);
+  assert.deepEqual(unreadOf((await check(output, gone)).output), []);
 });
 
 test('go-v2.68 (Batch F): withdrawn records and non-sources leave the unread list; read records are named and stay', async () => {

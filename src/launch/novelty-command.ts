@@ -11,18 +11,23 @@ import {
   noveltyOutcome,
   noveltyReportLines,
   noveltyTitle,
+  suppliedPaperLines,
 } from './novelty-report.ts';
 import {
   budgetInstructions,
   canonicalTransportJson,
   modelOutputGrammar,
   eligibleVerificationSolve,
+  noveltyCheckLanes,
+  noveltyCheckSchema,
   noveltyContextSchema,
   noveltyLookupInputSchema,
   noveltyPaperSchema,
   noveltyTaskInputSchema,
+  researchContractRevision,
   submitInstructions,
   submitToolDefinition,
+  suppliedPaperAddresses,
   type NoveltyCheck,
   type NoveltyDelivery,
   type NoveltyLane,
@@ -49,6 +54,7 @@ import { politeReader, readPublicLookup, type LookupReader } from './novelty-htt
 import { unreadAddresses } from './novelty-unread.ts';
 import {
   paperCandidates,
+  paperLimits,
   paperRows,
   readOpenPapers,
   readPaperText,
@@ -78,6 +84,26 @@ import {
   verificationHintSelector,
   verificationPrefixMatches,
 } from './verification-selector.ts';
+import { addressDoi, doiAddress } from './novelty-doi.ts';
+import { attemptNoveltyChecks } from './novelty-history.ts';
+import {
+  keepSuppliedTexts,
+  keptCopies,
+  missesPaper,
+  othersUpdateLine,
+  papersOfCheck,
+  papersToSupply,
+  rememberedLines,
+  rememberedPapers,
+  rememberGiven,
+  suppliedPrivacyLines,
+  suppliedRows,
+  type SuppliedNow,
+  type SuppliedPaper,
+} from './novelty-update.ts';
+import type { DocumentReader, PathPlace } from './supplied-file.ts';
+import { masksOf, type Masks } from './supplied-masks.ts';
+import type { PaperFile } from './supplied-paper.ts';
 import {
   findNoveltyOthers,
   latestCheckText,
@@ -85,6 +111,7 @@ import {
   noveltyListingLines,
   othersResultLines,
   runNoveltyLabel,
+  solverUnchecked,
   type FoundNoveltyTarget,
   writeOthersReport,
   type NoveltyOthers,
@@ -104,7 +131,8 @@ export function sentPapers(lookupInput: LookupInput, rows: readonly unknown[]): 
     const parsed = noveltyPaperSchema.safeParse(row);
     return parsed.success ? [parsed.data] : [];
   });
-  const order = [...papers.filter(({ kind }) => kind === 'read'), ...papers.filter(({ kind }) => kind !== 'read')];
+  const unreadable = ({ kind }: (typeof papers)[number]) => kind === 'unreadable';
+  const order = [...papers.filter((paper) => !unreadable(paper)), ...papers.filter(unreadable)];
   for (let kept = order.length; kept > 0; kept--) {
     const chosen = new Set(order.slice(0, kept));
     const candidate = { ...lookupInput, papers: papers.filter((paper) => chosen.has(paper)) };
@@ -115,7 +143,26 @@ export function sentPapers(lookupInput: LookupInput, rows: readonly unknown[]): 
 /** 0.1.31: said before any provider work by a check whose sign-in is too old to record the papers it would read. */
 export const papersNeedSignInLine = (count: number, commandName: string) =>
   `${count === 1 ? '1 open paper' : `${count} open papers`} won't be read: this sign-in was made by an earlier version of ${commandName}. Run ${commandName} login, then run this check again to read ${count === 1 ? 'it' : 'them'}.`;
-type Selection = { selector: string | null; yes: boolean; formalizer?: string; doi?: string };
+/** `--doi`: said before any provider work, of the account's own result and another participant's alike. */
+const paperToCheckLine = (doi: string) =>
+  'Paper to check · ' + doi + ' · This identifier will be public with the new search.';
+type Selection = {
+  selector: string | null;
+  yes: boolean;
+  formalizer?: string;
+  doi?: string;
+  /** `--update`: the papers named on the command line; empty when they are asked for. */
+  update?: readonly PaperFile[];
+  /** `--hide`: texts to mask in the person's copies before a provider is given them. */
+  hide?: readonly string[];
+};
+/** `--update` where the service cannot record a supplied paper for this sign-in. */
+export const updateUnavailableLine = (commandName: string) =>
+  `The service cannot take your copy of a paper from this sign-in yet. Run ${commandName} login, then try again; if it says the same, the service has not been updated yet. Nothing was started.`;
+/** The options a command suggested in place of this one repeats: `--update`, how papers are named with it, `--hide`. */
+const updateOptions = ({ update, hide }: Pick<Selection, 'update' | 'hide'>) =>
+  (update ? ' --update' + (update.length ? ' --paper <address or DOI> --file <path to the PDF>' : '') : '') +
+  (hide?.length ? ' --hide <text>' : '');
 type Route = { provider: string; mode: string };
 type Options = {
   /** go-v2.68 (Batch F): the reader for public lookups (the public reader unless a test replays it). */
@@ -126,9 +173,17 @@ type Options = {
    * which a check with papers to read then says.
    */
   papers?: { readonly extractor?: PdfExtractor };
+  /** `--update`: set where the session's start can record a paper the person supplies, and where paths are read from. */
+  supply?: PathPlace & {
+    readonly reader?: DocumentReader;
+    /** The person's own full names, to mask on the pages: looked up here, shown to them, and given to nothing else. */
+    readonly names?: () => Promise<readonly string[]>;
+  };
   /** go-v2.53 (#162): the owner's line for how long a part usually takes, or null when the service lists none. */
   stageEstimate?: StageEstimateLine;
-  ui: StageUi & Pick<LocalUi, 'choose' | 'confirm' | 'path'> & Partial<Pick<LocalUi, 'step' | 'card' | 'outro'>>;
+  ui: StageUi &
+    Pick<LocalUi, 'choose' | 'confirm' | 'path'> &
+    Partial<Pick<LocalUi, 'step' | 'card' | 'outro' | 'inputText'>>;
   service: LaunchService;
   receipt: string;
   index: NoveltyIndex;
@@ -199,7 +254,7 @@ function attemptDetails(entry: NoveltyIndexEntry) {
 
 export async function selectNoveltyAttempt(
   entries: readonly NoveltyIndexEntry[],
-  { selector, yes, doi, formalizer }: Selection,
+  { selector, yes, doi, formalizer, update, hide }: Selection,
   ui: Pick<Options['ui'], 'line' | 'choose' | 'confirm'>,
   commandName: string,
   signal: AbortSignal,
@@ -207,7 +262,9 @@ export async function selectNoveltyAttempt(
   routes: readonly Route[] | (() => Promise<readonly Route[] | null>),
   resultsPathAllowed?: Options['resultsPathAllowed'],
   /** HB31: other participants' results on the `CH-N` named that can be checked now, newest run first. */
-  offered: readonly NoveltyTarget[] = []
+  offered: readonly NoveltyTarget[] = [],
+  /** `--update`: asked of the result chosen before the question that starts the check; a code ends the command. */
+  prepare?: (attempt: NoveltyIndexEntry) => Promise<number | null>
 ): Promise<{ attempt: NoveltyIndexEntry } | { run: NoveltyTarget } | { code: number }> {
   if (selector && isVerificationPrefix(selector)) {
     const matches = verificationPrefixMatches(entries, selector);
@@ -242,7 +299,13 @@ export async function selectNoveltyAttempt(
   // its run. Without it, the results listed are offered together.
   if (offered.length && (!named || !yes)) {
     // The command suggested keeps the provider named, so following it runs no other.
-    const byRun = commandName + ' novelty <run number>' + (formalizer ? ' --formalizer ' + formalizer : '') + ' --yes';
+    const byRun =
+      commandName +
+      ' novelty <run number>' +
+      (formalizer ? ' --formalizer ' + formalizer : '') +
+      (doi ? ' --doi <DOI>' : '') +
+      updateOptions({ ...(update && { update }), ...(hide && { hide }) }) +
+      ' --yes';
     if (yes) {
       await ui.line('Select a result by its run number: ' + byRun);
       return { code: EXIT.usage };
@@ -346,7 +409,9 @@ export async function selectNoveltyAttempt(
       .filter(Boolean)
       .join(' · ') + suffix(selected.attemptId)
   );
-  if (doi) await ui.line('Paper to check · ' + doi + ' · This identifier will be public with the new search.');
+  if (doi) await ui.line(paperToCheckLine(doi));
+  const stopped = await prepare?.(selected);
+  if (stopped !== null && stopped !== undefined) return { code: stopped };
   if (!yes) {
     // #92 B4: the question names the routes that will run, instead of a separate line.
     const named = typeof routes === 'function' ? await routes() : routes;
@@ -384,7 +449,10 @@ async function runLane(
   const provider = adapterOf(profile);
   const { signal } = options;
   const executor = options.executor(task, path.join(options.root, task.workflowId, 'executions'));
-  const grammar = modelOutputGrammar(outputRole, provider, profile.model.mode);
+  // go-v2.80: only a check that carries papers a person supplied is asked about them, under exactly their addresses.
+  const suppliedPapers = suppliedPaperAddresses(frozen.papers);
+  const asked = suppliedPapers.length ? { suppliedPapers } : {};
+  const grammar = modelOutputGrammar(outputRole, provider, profile.model.mode, researchContractRevision, asked);
   const artifactIds = [
     ...new Set(
       [...frozen.lean.map(({ url }) => url), ...frozen.lookups.flatMap(({ results }) => results.map(({ url }) => url))]
@@ -401,7 +469,15 @@ async function runLane(
     // but not given.
     const paperTexts: { given: PaperText[]; notGiven: string[] } = { given: [], notGiven: [] };
     for (const row of frozen.papers ?? []) {
-      if (row.kind !== 'read') continue;
+      if (row.kind === 'unreadable') continue;
+      // One supplied text under two addresses is given once, headed by both. Papers the client read are given each.
+      const same =
+        row.kind === 'supplied' ? paperTexts.given.findIndex(({ textSha256 }) => textSha256 === row.textSha256) : -1;
+      if (same >= 0) {
+        const paper = paperTexts.given[same]!;
+        paperTexts.given[same] = { ...paper, also: [...(paper.also ?? []), row.url] };
+        continue;
+      }
       const text = await readPaperText(options.root, row.textSha256);
       if (text === null) paperTexts.notGiven.push(row.url);
       else paperTexts.given.push({ address: row.url, textSha256: row.textSha256, text });
@@ -422,7 +498,7 @@ async function runLane(
         budget: budgetInstructions(profile),
         submit: {
           instructions: submitInstructions,
-          tool: submitToolDefinition(outputRole, provider, profile.model.mode),
+          tool: submitToolDefinition(outputRole, provider, profile.model.mode, researchContractRevision, asked),
         },
         suppliedPolicies: [],
         context: frozen,
@@ -430,7 +506,12 @@ async function runLane(
         grammar,
       },
       executionId,
-      { selectedFieldKeys: [], artifactIds, suppliedFindingIds: frozen.claim.findings?.map((f) => f.findingId) ?? [] },
+      {
+        selectedFieldKeys: [],
+        artifactIds,
+        suppliedFindingIds: frozen.claim.findings?.map((f) => f.findingId) ?? [],
+        suppliedPapers,
+      },
       { outputRole, paperTexts }
     );
     let prepared: LaunchPrepared = await executor.prepareLaunch(request, signal);
@@ -578,9 +659,56 @@ export async function syncPendingNovelty(options: Recovery): Promise<boolean> {
   return incomplete;
 }
 
+/** The result chosen for a check, and how the person names it: in a command, and in a sentence. */
+type Chosen = {
+  readonly attemptId: string;
+  readonly resultRevisionId: string | null;
+  readonly selector: string;
+  readonly result: string;
+};
+/** What is said and asked before the question that starts a check; an exit code when it stops there. */
+type Prepare = (chosen: Chosen, settles: boolean) => Promise<number | null>;
+/** The copies said before the question that starts a check, which are the only ones it is given. */
+type Supply = {
+  readonly supplied: readonly SuppliedPaper[];
+  /** Those from before for this result, as they were at the question. */
+  readonly kept: readonly SuppliedPaper[];
+  readonly masks: Masks;
+};
+
 export async function runNoveltyCommand(selection: Selection, options: Options): Promise<number> {
   const { ui, service, index, receipt, signal } = options;
   const started = performance.now();
+  if (selection.update && !options.supply) {
+    await ui.line(updateUnavailableLine(options.commandName));
+    return EXIT.setup;
+  }
+  // Null while nothing was said: a check was pending then, or this sign-in's checks take no copies.
+  let supply: Supply | null = null;
+  /**
+   * Before the question that starts the check of the result chosen: the papers the person supplies for it (`--update`),
+   * and the copies from before that it is given. A check still pending here is finished first, without either.
+   */
+  const prepare: Prepare | undefined = options.supply
+    ? async (chosen, settles) => {
+        if ((await pendingNoveltyAttempts(options.root)).includes(chosen.attemptId)) return null;
+        const before = async () =>
+          chosen.resultRevisionId ? rememberedPapers(options.root, chosen.resultRevisionId) : [];
+        // The person's name is looked up only where there are pages to look for it in.
+        const wanted = !!selection.update || (await before()).length > 0;
+        const masks = masksOf((wanted && (await options.supply?.names?.())) || [], selection.hide);
+        let now: SuppliedNow = { papers: [], found: [] };
+        if (selection.update) {
+          const asked = await suppliedFor(chosen, selection, options, settles, masks);
+          if (typeof asked === 'number') return asked;
+          now = asked;
+        }
+        const kept = keptCopies(await before(), masks);
+        for (const line of rememberedLines(now, kept, selection.doi ?? null, masks)) await ui.line(line);
+        supply = { supplied: now.papers, kept: kept.papers, masks };
+        return null;
+      }
+    : undefined;
   const indexed = await index.readNumbered(signal);
   let entries = indexed ?? (await index.rebuild(await options.localPaths(), signal, undefined, false));
   // #179 W8g: an attempt made on another machine is missing from this one's index until the service's attempt list is
@@ -603,8 +731,8 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
   // As for verify: a CH number's own results the service lists, missing from this machine's index, are read by their
   // IDs rather than the whole account again, where the listing is complete and the number then names an attempt. A
   // listed attempt this index holds otherwise (another number, no longer listed, or another result) is brought up to
-  // date only by the full read, and a lookup that fails goes on as before it was tried. --doi shows no listing, but
-  // the lookup reads it all the same; a number that moved, or cannot be trusted yet, says so before any listing is read.
+  // date only by the full read, and a lookup that fails goes on as before it was tried. A number
+  // that moved, or cannot be trusted yet, says so before any listing is read.
   const lookUp = async (selector: string) => {
     if (!/^CH-/u.test(selector)) return false;
     const numbered = attemptsForTarget(entries, selector);
@@ -686,7 +814,17 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     selection = { ...selection, selector: others.target.attemptId };
     if (indexed && namesNoAttempt(entries, others.target.attemptId))
       entries = await index.refresh(await options.localPaths(), signal);
-  } else if (others) return checkOthersResult(others, selection, options, running, () => confirmed, started);
+  } else if (others)
+    return checkOthersResult(
+      others,
+      selection,
+      options,
+      running,
+      () => confirmed,
+      started,
+      prepare,
+      () => supply
+    );
   // HB31: `novelty CH-N` lists the problem's public results, each with its newest novelty check, and offers another
   // participant's that can be checked now.
   if (selection.selector && /^CH-/u.test(selection.selector)) {
@@ -701,13 +839,18 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
       return EXIT.usage;
     }
   }
-  // --doi applies to the account's own attempt only, so others' results are neither listed nor offered with it.
-  const lists = !!selection.selector && /^CH-/u.test(selection.selector) && !selection.doi;
+  const lists = !!selection.selector && /^CH-/u.test(selection.selector);
   const listed = lists ? await listedFor(selection.selector!) : null;
   // A listing that could not be read says so here, where it would have been shown.
   if (lists) for (const line of listing?.said.splice(0) ?? []) await ui.line(line);
   if (listed?.results.length)
-    for (const line of noveltyListingLines(selection.selector!, listed, options.commandName)) await ui.line(line);
+    for (const line of noveltyListingLines(
+      selection.selector!,
+      listed,
+      options.commandName,
+      (selection.doi ? ' --doi <DOI>' : '') + updateOptions(selection)
+    ))
+      await ui.line(line);
   // #179 W8g, HB31: a CH number none of the account's attempts is on says so, and what of others' can be checked.
   if (
     selection.selector &&
@@ -736,7 +879,18 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     signal,
     running,
     options.resultsPathAllowed,
-    listed?.results.filter((row) => !row.own && row.available) ?? []
+    listed?.results.filter((row) => !row.own && row.available) ?? [],
+    prepare &&
+      ((attempt) =>
+        prepare(
+          {
+            attemptId: attempt.attemptId,
+            resultRevisionId: attempt.eligibleResultId,
+            selector: selection.selector ?? attempt.attemptId,
+            result: attempt.problem.target,
+          },
+          true
+        ))
   );
   if ('code' in selected) return selected.code;
   if ('run' in selected) {
@@ -758,7 +912,16 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
       );
       return EXIT.setup;
     }
-    return checkOthersResult(found, selection, options, running, () => confirmed, started);
+    return checkOthersResult(
+      found,
+      selection,
+      options,
+      running,
+      () => confirmed,
+      started,
+      prepare,
+      () => supply
+    );
   }
   const { attempt } = selected;
   const result = await runCheck(
@@ -772,15 +935,16 @@ export async function runNoveltyCommand(selection: Selection, options: Options):
     selection,
     options,
     () => confirmed,
-    started
+    started,
+    supply
   );
   if (typeof result === 'number') return result;
   return reportRecoveredCheck(result, attempt, options, started);
 }
 
 /**
- * HB31: a novelty check of another participant's public result. Its inputs are the run's public record alone (no
- * paper of the checker's, nothing from this machine's earlier checks), its report goes to this checker's own folder,
+ * HB31: a novelty check of another participant's public result. Its inputs are the run's public record and, with
+ * `--doi`, one paper the checker names in public (nothing from this machine's earlier checks), its report goes to this checker's own folder,
  * and nothing is written to this machine's run index or to a results folder.
  */
 async function checkOthersResult(
@@ -789,17 +953,27 @@ async function checkOthersResult(
   options: Options,
   running: () => Promise<readonly Route[] | null>,
   confirmed: () => readonly Route[] | null,
-  started: number
+  started: number,
+  prepare: Prepare | undefined,
+  supply: () => Supply | null
 ): Promise<number> {
   const { ui, signal } = options;
   const { target } = found;
-  if (selection.doi) {
-    await ui.line(
-      'A paper to check (--doi) is added only to a check of your own result: another participant’s is checked from its public record alone. Nothing was started.'
-    );
-    return EXIT.usage;
-  }
   for (const line of othersResultLines(found)) await ui.line(line);
+  if (selection.doi) await ui.line(paperToCheckLine(selection.doi));
+  if (prepare) {
+    if (selection.update && !solverUnchecked(target)) await ui.line(othersUpdateLine);
+    const stopped = await prepare(
+      {
+        attemptId: target.attemptId,
+        resultRevisionId: target.resultRevisionId,
+        selector: String(target.runNumber),
+        result: 'Run ' + target.runNumber,
+      },
+      solverUnchecked(target)
+    );
+    if (stopped !== null) return stopped;
+  }
   if (!selection.yes) {
     const named = await running();
     if (!named) {
@@ -836,10 +1010,57 @@ async function checkOthersResult(
     selection,
     options,
     confirmed,
-    started
+    started,
+    supply()
   );
   if (typeof result === 'number') return result;
   return reportOthersCheck(result, target, options, started);
+}
+
+/** `--update`: the papers the person supplies for a check of this result, or the command's exit code. */
+async function suppliedFor(
+  { attemptId, selector, result }: Chosen,
+  selection: Selection,
+  options: Options,
+  settles: boolean,
+  masks: Masks
+): Promise<SuppliedNow | number> {
+  const { ui, service, receipt, signal } = options;
+  const command = options.commandName + ' novelty ' + selector;
+  const [checks, about] = await runStage(ui, 'Reading the earlier checks…', () =>
+    Promise.all([
+      attemptNoveltyChecks(
+        service,
+        receipt,
+        attemptId,
+        (ref) => readArtifactJson(service, receipt, ref, noveltyCheckSchema, signal),
+        signal
+      ),
+      service
+        .call('readNoveltyContext', { attemptId }, undefined, receipt, signal)
+        .then(({ context }) => readArtifactJson(service, receipt, context, noveltyContextSchema, signal)),
+    ])
+  );
+  const { problem } = about.attempt;
+  const asked = await papersToSupply({
+    ...options.supply!,
+    ui,
+    signal,
+    // The service takes a copy only of a paper that a check of this same result could not read.
+    checks: checks.filter(({ resultRevisionId }) => resultRevisionId === about.claim.resultRevisionId),
+    result,
+    subject: [problem.title, problem.statement, about.claim.statement].join('\n'),
+    command,
+    files: selection.update ?? [],
+    yes: selection.yes,
+    settles,
+    reader: options.supply!.reader,
+    masks,
+    stage: (label, work) => runStage(ui, label, work),
+  });
+  if ('code' in asked) return asked.code;
+  for (const line of suppliedPrivacyLines) await ui.line(line);
+  return asked;
 }
 
 /** HB31: the service refused a check of another participant's result (one's own keeps the service's own words). */
@@ -852,7 +1073,8 @@ async function runCheck(
   selection: Selection,
   options: Options,
   confirmedRoutes: () => readonly Route[] | null,
-  started: number
+  started: number,
+  supply: Supply | null
 ): Promise<NoveltySettlement | number> {
   const { ui, service, receipt, signal } = options;
   const { attemptId, resultRevisionId } = subject;
@@ -876,6 +1098,18 @@ async function runCheck(
         const recovered = await journal.settle(prior, signal, true);
         if (selection.doi && (recovered.state !== 'stored' || !requestedPaperIncluded(recovered.check, selection.doi)))
           await ui.line('To include the requested DOI in a new search, run novelty again with --doi.');
+        if (selection.update) {
+          const given = recovered.state === 'stored' ? suppliedPaperAddresses(recovered.check.input.papers) : undefined;
+          await ui.line(
+            !given
+              ? 'That check was started before and has ended without a report. Run novelty again with --update to supply your copy.'
+              : given.length
+                ? 'That check was started before, with your copy of ' +
+                  given.map((url) => sanitizeTerminalText(url, { maxLength: 300 })).join(' and ') +
+                  '. To supply another, run novelty again with --update.'
+                : 'That check was started before, without your copy. Run novelty again with --update to add it.'
+          );
+        }
         return recovered;
       } catch (error) {
         await reportNoveltyTime(ui, started);
@@ -886,6 +1120,21 @@ async function runCheck(
         return EXIT.interrupted;
       }
     }
+
+    // While a check was pending, no paper was asked for (`--update`) and no copy from before was said. Another command
+    // has finished that one since: a new one is given only copies the person was told of, so it starts without none.
+    if (
+      !supply &&
+      options.supply &&
+      (selection.update || (await rememberedPapers(options.root, resultRevisionId)).length)
+    ) {
+      await ui.line(
+        'The check that was pending has finished meanwhile. Nothing was started. Run the command again to ' +
+          (selection.update ? 'add your copy.' : 'check with the copies kept on this computer.')
+      );
+      return EXIT.setup;
+    }
+    const { supplied, kept, masks } = supply ?? { supplied: [], kept: [], masks: masksOf() };
 
     let lookupContext;
     try {
@@ -961,7 +1210,14 @@ async function runCheck(
     );
     // The owner's PDF batch: the open PDFs of what an earlier check could not read, then of the material leads. Their
     // texts stay in this checker's private state; only their records may be published.
-    const open = paperCandidates(earlierUnread, lookupContext.screeningLeads);
+    // A paper the person named is tried before any other, under its lead's own address, so its record says if it opened.
+    const requested = selection.doi ? [doiAddress(selection.doi)] : [];
+    // `--update`: a paper supplied now, or here before for this result, is given in place of any look for it.
+    const own = papersOfCheck(supplied, kept, selection.doi);
+    const ownAddresses = new Set(own.flatMap(({ addresses }) => addresses));
+    const open = paperCandidates([...requested, ...earlierUnread], lookupContext.screeningLeads).filter(
+      (address) => !ownAddresses.has(address)
+    );
     if (!options.papers && open.length) await ui.line(papersNeedSignInLine(open.length, options.commandName));
     const candidates = options.papers ? open : [];
     const records = candidates.length
@@ -973,6 +1229,7 @@ async function runCheck(
               root: options.root,
               extractor: options.papers?.extractor,
               missingReader: (line) => ui.line(line),
+              room: { papers: paperLimits.papers - own.length, attempts: paperLimits.attempts - ownAddresses.size },
             })
           )
         ).records
@@ -980,7 +1237,16 @@ async function runCheck(
     // HB32: the public rows, each checked against the contract before it is sent, and all of them within the lookup
     // input's size (unreadable rows go first when they do not fit). A row not sent gives the checker no text: the
     // lanes give only the texts of the rows the service froze.
-    const sent = sentPapers(lookupInput, paperRows(records));
+    const sent = sentPapers(lookupInput, [...suppliedRows(own), ...paperRows(records)]);
+    // A check the person started for a paper of theirs never runs without it.
+    if (own.length) {
+      const recorded = new Set((sent.papers ?? []).flatMap((row) => (row.kind === 'unreadable' ? [] : [row.url])));
+      if ([...ownAddresses].some((address) => !recorded.has(address))) {
+        await ui.line('The public record of your paper could not be sent. Nothing was started.');
+        return EXIT.setup;
+      }
+      await keepSuppliedTexts(options.root, own);
+    }
     const dropped =
       records.filter(({ reason }) => reason === null).length -
       (sent.papers ?? []).filter(({ kind }) => kind === 'read').length;
@@ -1012,10 +1278,12 @@ async function runCheck(
         throw error;
       });
       draftId = draft.id;
+      if (own.length) await rememberGiven(options.root, resultRevisionId, { now: supplied, given: own, masks });
       const frozen = await readArtifactJson(service, receipt, draft.input, noveltyTaskInputSchema, signal);
       if (
         draft.attemptId !== attemptId ||
-        !sameNoveltyValue(draft.lanes, lanes) ||
+        // go-v2.80: with a supplied paper, the lanes the service freezes state the rules for it as well.
+        !sameNoveltyValue(draft.lanes, noveltyCheckLanes(lanes, sent.papers)) ||
         !sameNoveltyValue(frozen.problem, lookupContext.attempt.problem) ||
         !sameNoveltyValue(frozen.claim, lookupContext.claim) ||
         !sameNoveltyValue(
@@ -1126,6 +1394,22 @@ async function runCheck(
           cleanupSignal()
         ).catch(() => {});
       }
+      // `--update`: the service takes a copy only of a paper a finished check could not read in full, and says so.
+      if (!pending && !signal.aborted && error instanceof LaunchServiceError && error.code === 'BAD_REQUEST') {
+        // The reason names the address (a very long one cut short); its DOI is the one to have looked for first.
+        const reason = error.serverMessage;
+        const refusedAddress = [...ownAddresses]
+          .sort((left, right) => right.length - left.length)
+          .find((address) => reason?.includes(address.slice(0, 500)));
+        if (reason && refusedAddress) {
+          const doi = addressDoi(refusedAddress);
+          await ui.line(sanitizeTerminalText(reason, { maxLength: 1000 }));
+          await ui.line(
+            `To have a check look for a paper first, run ${options.commandName} novelty ${selection.selector ?? attemptId} --doi ${doi ? sanitizeTerminalText(doi, { maxLength: 200 }) : '<DOI>'}`
+          );
+          return EXIT.usage;
+        }
+      }
       // HB31: the service decides who may start a check (a guest never may, whatever a listing said): nothing started.
       if (!pending && !signal.aborted && refused(subject, error)) {
         await ui.line(othersResultsSignInLine('novelty', options.commandName));
@@ -1180,23 +1464,38 @@ async function reportOthersCheck(result: NoveltySettlement, target: NoveltyTarge
   const time = noveltyTimeText(started);
   const subject = 'CH-' + target.targetNo;
   const run = label ? { number: target.runNumber, label } : null;
+  const supply = supplyHint(check, String(target.runNumber), options);
+  const settles = solverUnchecked(target);
   if (ui.card) {
-    await ui.card(noveltyCard(check, { time, report, target: subject, run }));
+    await ui.card(noveltyCard(check, { time, report, target: subject, run, supply: supply.row, settles }));
     // Another participant's result is never in this machine's run index: without a local copy, the service has it.
     if (!signal.aborted && ui.outro)
       await ui.outro(
         report
-          ? noveltyNext(check, options.commandName, String(target.runNumber), report, false, subject)
+          ? noveltyNext(check, options.commandName, String(target.runNumber), report, false, subject, supply.offered)
           : 'The service stored the full report. A standalone local copy could not be written.'
       );
   } else {
     for (const line of noveltyReportLines(check)) await ui.line(line, headlineLineMaxLength);
+    for (const line of suppliedPaperLines(check, settles)) await ui.line('Your copy: ' + line, headlineLineMaxLength);
     if (run) await ui.line('Run ' + run.number + ': ' + sanitizeTerminalText(run.label, { maxLength: 120 }));
+    if (supply.command) await ui.line(supplyLine(supply.command));
     await ui.line('Check time ' + time + '.');
     if (report) await ui.line('Full report: ' + report);
   }
   return signal.aborted ? EXIT.interrupted : EXIT.ok;
 }
+
+/** `--update`: whether this check left a paper unread that matters and can be supplied here, and the command that does. */
+function supplyHint(check: NoveltyCheck, selector: string, options: Options) {
+  const offered = !!options.supply && missesPaper(check);
+  const command = offered ? options.commandName + ' novelty ' + selector + ' --update' : null;
+  const outcome = noveltyOutcome(check);
+  // Where the command is what to do next, the card does not name it too.
+  return { offered, command, row: outcome === 'clear' || outcome === 'labelled' ? command : null };
+}
+const supplyLine = (command: string) =>
+  `If you have a copy of a paper this check could not read in full, run ${command}`;
 
 async function reportRecoveredCheck(
   result: NoveltySettlement,
@@ -1262,8 +1561,12 @@ async function reportRecoveredCheck(
         ? displayPath(index.file)
         : null;
   const time = noveltyTimeText(started);
+  // A paper supplied next is named with the shortest name of this result, read only when there is one to supply.
+  const short = async () => verificationHintSelector(attempt, (await index.read().catch(() => null)) ?? []);
+  const misses = !!options.supply && missesPaper(check);
+  const supply = supplyHint(check, misses ? await short() : attempt.attemptId, options);
   if (ui.card) {
-    await ui.card(noveltyCard(check, { time, report, target: currentTarget }));
+    await ui.card(noveltyCard(check, { time, report, target: currentTarget, supply: supply.row }));
     if (!signal.aborted && ui.outro) {
       // A problem Lean cannot state (another discipline's) is not offered verification; unknown or absent still is.
       const verifiable =
@@ -1271,14 +1574,16 @@ async function reportRecoveredCheck(
         !leanChecked &&
         attempt.solves.some((s) => s.resultRevisionId === check.resultRevisionId && eligibleVerificationSolve(s));
       const needsSelector = verifiable && noveltyOutcome(check) === 'clear';
-      const selector = needsSelector
-        ? verificationHintSelector(attempt, (await index.read().catch(() => null)) ?? [])
-        : attempt.attemptId;
+      const selector = needsSelector || misses ? await short() : attempt.attemptId;
       if (!signal.aborted)
-        await ui.outro(noveltyNext(check, options.commandName, selector, report, verifiable, currentTarget));
+        await ui.outro(
+          noveltyNext(check, options.commandName, selector, report, verifiable, currentTarget, supply.offered)
+        );
     }
   } else {
     for (const line of noveltyReportLines(check)) await ui.line(line, headlineLineMaxLength);
+    for (const line of suppliedPaperLines(check)) await ui.line('Your copy: ' + line, headlineLineMaxLength);
+    if (supply.command) await ui.line(supplyLine(supply.command));
     await ui.line('Check time ' + time + '.');
     if (report) await ui.line('Full report: ' + report);
   }

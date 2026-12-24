@@ -100,6 +100,13 @@ To work on a problem you choose instead, name it: `coldharvest run CH-12`.
 If you know of an earlier paper, add its public DOI to the search with `coldharvest novelty CH-40 --doi 10.1234/example.1`.
 Replace the example with your problem number and the paper’s DOI. The search report tells you when reviewers could only access a summary or did not cite the DOI directly.
 
+If a check could not read a paper that you have as a PDF, run `coldharvest novelty CH-40 --update` and give it your copy.
+The text of the pages you confirm goes only to the AI providers running the check; ColdHarvest never receives the file,
+its name or its full text. The public check names the paper and the pages read, and its report may quote a sentence or two.
+If a long paper was read only in part, run it again: the pages not read yet go first, or name your own with `--pages`.
+Publishers and libraries often print a name on each page. ColdHarvest takes the email addresses it recognizes and your
+own name, as your computer or git has it, out of the text; add `--hide "NAME"` for any other, such as your library's.
+
 If a start says an attempt is already open, it may be running on another machine. `coldharvest resume` continues it
 on the machine that started it; `coldharvest close` discards it, including any work running elsewhere. If the service lets your account run
 attempts in parallel, add `--slot N` (2–32) to `go` or `run` to start another beside it, and give the same `--slot N`

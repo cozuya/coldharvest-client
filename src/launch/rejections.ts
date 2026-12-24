@@ -71,6 +71,8 @@ export const checkWords: Record<Check, string> = {
   novelty_check_verdict_evidence:
     'the verdict must agree with the evidence: an accessible proof of the same or a stronger result takes precedence and means prior_found; otherwise partial evidence means prior_partial, unless a material coverage gap makes the check inconclusive; no_prior_found allows no partial evidence.',
   novelty_check_coverage: 'no_prior_found and prior_partial allow no material coverage gap.',
+  supplied_papers:
+    'suppliedPapers has exactly one entry for each supplied row of the input’s papers, under its exact url; without such a row the report has no suppliedPapers field.',
   resolver_resolved:
     'resolved needs a candidate, no alternatives, and either an offered catalogChoice or retrieved sources.',
   resolver_unresolved:

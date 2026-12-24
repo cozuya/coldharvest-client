@@ -218,28 +218,27 @@ command reads that list into the index once, as `sync` does but never replacing 
 anything; `verify` and `novelty` do the same for their own result found by a run number, and for an all-digit prefix before
 they read the prefix as a run number. That read keeps a row whose target is no longer public so, and leaves a number this index
 has not confirmed (a new row's, or a target's changed number) for the catalog to confirm, as for a row not yet
-numbered. For a `CH-N` given to `verify` or `novelty` (not with a supplied proof or `--again`; `novelty --doi` reads
-the listing without showing it), the problem's public results the command lists anyway come first: the account's own
-results there that the index lacks are read by their IDs and appended to the index under its lock, numbered by that
-listing, so one made on another machine costs the reads of that attempt rather than of the whole account. Otherwise
-the command goes on exactly as before (the full read when the number names no indexed attempt): the listing cannot
-be read or shows only some results (`more`); a listed attempt this index holds under another number, no longer listed
-or with another result to check (read before it changed); the index cannot take rows that way (none of the account's
-rows, rows an older client wrote, a claimed guest's, an attempt the service now puts on another number, another
-target's row on that number, an unreadable publication receipt); the lookup fails; or the number then names none of
-the account's attempts. A listing that cannot be read says so where it would have been shown. Only imported history
-can hold two attempts on one run, and the listing names only the newer. A full read takes four attempts at a time in
-the service's order; a failed read stops the others and writes nothing. An account's index reads in one process send
-at most 540 requests in any minute, a tenth below the service's per-account budget; a refused request is sent again
-after the wait the service asks for. An attempt made on another machine is then
-selected as if made here (one with no results folder here is verified from its published result). A selector still
-naming nothing says why: none of your attempts is on that CH number, matches that prefix or has that ID, on this
+numbered. For a `CH-N` given to `verify` or `novelty` (not with a supplied proof or `--again`), the problem's public
+results the command lists anyway come first: the account's own results there that the index lacks are read by their
+IDs and appended to the index under its lock, numbered by that listing, so one made on another machine costs the reads
+of that attempt rather than of the whole account. Otherwise the command goes on exactly as before (the full read when
+the number names no indexed attempt): the listing cannot be read or shows only some results (`more`); a listed attempt
+this index holds under another number, no longer listed or with another result to check (read before it changed); the
+index cannot take rows that way (none of the account's rows, rows an older client wrote, a claimed guest's, an attempt
+the service now puts on another number, another target's row on that number, an unreadable publication receipt); the
+lookup fails; or the number then names none of the account's attempts. A listing that cannot be read says so where it
+would have been shown. Only imported history can hold two attempts on one run, and the listing names only the newer. A
+full read takes four attempts at a time in the service's order; a failed read stops the others and writes nothing. An
+account's index reads in one process send at most 540 requests in any minute, a tenth below the service's per-account
+budget; a refused request is sent again after the wait the service asks for. An attempt made on another machine is
+then selected as if made here (one with no results folder here is verified from its published result). A selector
+still naming nothing says why: none of your attempts is on that CH number, matches that prefix or has that ID, on this
 machine or on the service (`verify` adds that another participant's result is named by its run number, or, under a
 go-v2.66 session, whether the problem has a public result that can be checked now). HB31: `novelty` takes another
 participant's public result by its run number or result ID too, by the same rules, and `novelty CH-N` lists the
-problem's public results with the newest novelty check on each. A `verify`
-selector that names attempts with nothing to check says which: none has a result review supported against the
-problem as stated, or every one is already Lean-checked.
+problem's public results with the newest novelty check on each. A `verify` selector that names attempts with nothing
+to check says which: none has a result review supported against the problem as stated, or every one is already
+Lean-checked.
 
 #179: `verify <CH-number or attempt ID> --again` runs a full new check of one of the account's own attempts whose
 latest check passed. It is the only way to redo a pass whose evidence is complete, and it is never offered: the line
@@ -341,6 +340,59 @@ published: it stays in the checker's private state and the provider lanes' reque
 paper's public record (addresses, digests, extractor, page and character counts, a cut mark or the reason it was not
 read, and a license). A report's run of more than 80 words copied from a paper is cut after its first 40 before it is
 delivered.
+
+`novelty --update` (go-v2.80) checks a result again with the person's own PDF of a paper an earlier check of it named
+and could not read in full. The person picks the paper, gives the file (a typed, quoted, escaped or `~` path, or a
+Windows path under WSL), and confirms, before anything is spent, the title or opening words found in the file and the
+exact pages to be read. Only whole pages are given, at most 120,000 characters of one paper: a longer one is given by
+its opening pages and those closest to the result, or by the pages the person names. The title page goes with named
+pages when it fits, which is said, because each reviewer first says whether the text is the paper named. A page
+without text (blank or scanned) is left out and named, and its paper never counts as given whole. A file with a page
+longer than that alone (unless other pages were asked for), a scan without text, a file that is no PDF and a paper no
+check named each stop with the reason, and nothing starts. Before anything else is done with a file's text,
+`[removed]` takes the place of every email address it recognizes (one with spaces around its `@` looks as a product of
+matrices does, and one broken before its `@` as a line of code may, unless its host ends as few names in code do:
+these stay); of the person's own full name, in either order, as the system account or git's `user.name` has it (one of
+two words at least; it is only looked for here, and never sent, stored or logged); of each text given with `--hide`
+(repeatable; whole words, in any case, broken over lines or not); and of an IP address on a line that also has an
+email address, a time of day or the word "IP", a numbered part such as `Lemma 3.2.1.4` excepted. A line that stands on
+most pages, three at least, alike but for a page number that counts up at the top or bottom of the page, is deleted;
+the title that the file or the checks give the paper, or a part of it alone on a line, never is, and where the first
+pages do not print such a title by itself, the first page that holds the line keeps it, since it may be the title.
+Nothing is removed for how it is worded, since a stamp and a sentence of the paper can use the same words. The command
+says how many places were masked and how many lines were deleted, and which `--hide` text is on none of the pages.
+Before the question, with `--yes` too, it says that names printed on the pages may go to the AI providers, what it
+removes, the name it looks for included (`Dr Jo Example`, which a stamp may print otherwise), and that `--hide` is for
+any other name; and, where this computer has no full name of the person's or only one with more beside it (`Jo Example
+(ACME)`) and no `--hide` text was found, that their own name may stay. A page of more than 500,000 characters is not
+searched, and never given. The contract's own rules tell each reviewer never to quote or mention a stamp
+(`suppliedPaperRules`). The PDF is read on this machine in the network-free sandbox, in at most 60 seconds. The text
+of the confirmed pages goes to the provider lanes' requests and this checker's private state, from which a later check
+of the same result here is given it again. The service gets the paper's address, the page ranges and counts and the
+text's digest, never the text, the file, its digest, its path or its name. Before the question that starts the check
+the command says what the approved Privacy text says of a supplied paper: who gets the text, what the public page
+shows, and that the public report may quote a sentence or two. It also says that the text is kept on this computer and
+used again by later checks of the result here. No command removes it. A later check names, before its own question,
+each kept copy it will read again, and each it has no room for: one check reads at most three papers, a paper to look
+for with `--doi` included, and a copy left out is the first the next check reads. A kept copy is masked again first,
+so `--hide` (which needs no `--update`) covers it too, and it is kept as it was given. A check reads only the copies
+named before its question: one that another terminal keeps meanwhile waits for the next check. Two files with the same
+text but different numbers of pages do not go into one check. When a check that was pending at the question has
+finished meanwhile, nothing starts with `--update`, or where copies are kept: the command says to run it again. For
+another participant's result whose solver has a usable check, the command first says that what this one finds counts
+on that page with the person's name, and that finding nothing leaves the status and the unread papers as they are.
+
+Each reviewer judges every supplied paper (`suppliedPapers`: the paper named, another paper, or unclear, with a note);
+a report that judges other addresses than the check was given is no report. The end shows each judgment and note, and
+`novelty.md` keeps them. A copy that one reviewer takes for another paper, and none for the paper named, is not used
+again. The service decides what a copy settles; the client reads the stored checks by the same rule to say, before
+anything is spent, when a check cannot settle the paper. A paper that a check missed a part of stays unread until a
+later check is given text that adds to all those checks had: a page none of them gave of a file as long, or the whole
+file once. So pages not read yet go first, a choice that adds nothing says so and names the pages not read, and other
+pages (or another file) become the first answer. A paper of which a provider did not accept a copy stays unread, under
+each of its addresses, until that provider accepts one supplied for it, and the command says to include it. More of a file that was supplied under
+several addresses goes under all of them again. None of this is said when the check cannot settle anything: another
+participant's result whose solver has a usable check.
 
 New native v3 solve inputs include acknowledged client-probed Python availability. Retries retain
 the original input and timestamp; this adds no computation permission or server certification.

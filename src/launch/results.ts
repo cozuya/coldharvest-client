@@ -31,12 +31,12 @@ import {
   refuteClaimWorkType,
   verificationCheckSchema,
   verifyManifestSchema,
-  type NoveltyCheck,
   type VerificationCheck,
   type researchOperations,
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { acquirePathLock, PathLockBusy } from '../persistence/path-lock.ts';
+import { attemptNoveltyChecks } from './novelty-history.ts';
 import type { LaunchSession, LaunchWorkflow } from './session.ts';
 import { computationLogPath } from './solve.ts';
 import type { LaunchTransfer } from './transfer.ts';
@@ -459,7 +459,13 @@ async function writeLockedResultsFolder(options: ResultsOptions): Promise<Result
   files.set('target.md', { bytes: Buffer.from(targetMarkdown(card)) });
   // #92 B4: the attempt's stored novelty checks, readable, with the reports' own words. They are supplementary: a
   // failure to read them never withholds the rest of the folder, and keeps the novelty.md written before.
-  const checks = await attemptNoveltyChecks(session, transfer, workflow.id, signal)
+  const checks = await attemptNoveltyChecks(
+    session.service,
+    session.receipt,
+    workflow.id,
+    (ref) => transfer.json(ref, noveltyCheckSchema, signal),
+    signal
+  )
     .then(async (records) => {
       if (records.length)
         files.set('novelty.md', {
@@ -1108,60 +1114,6 @@ export async function attemptVerificationChecks(
       error instanceof LaunchServiceError &&
       error.code === 'NOT_FOUND' &&
       error.operation === 'listAttemptVerificationChecks'
-    )
-      return [];
-    throw error;
-  }
-  return [...checks.values()];
-}
-
-/**
- * Every novelty check the service stores for an attempt. An attempt the service does not offer for novelty
- * checks (not completed, or no eligible solve) has none.
- */
-async function attemptNoveltyChecks(
-  session: LaunchSession,
-  transfer: LaunchTransfer,
-  attemptId: string,
-  signal: AbortSignal
-): Promise<NoveltyCheck[]> {
-  const checks = new Map<string, NoveltyCheck>();
-  let after: string | null = null;
-  try {
-    do {
-      const page: Awaited<ReturnType<typeof session.service.call<'listAttemptNoveltyChecks'>>> =
-        await session.service.call(
-          'listAttemptNoveltyChecks',
-          { attemptId },
-          undefined,
-          session.receipt,
-          signal,
-          after ? { after } : {}
-        );
-      if (after && page.next && page.next <= after)
-        throw new LaunchServiceError('INVALID_RESPONSE', null, 'listAttemptNoveltyChecks');
-      after = page.next;
-      for (const summary of page.checks) {
-        const { check: ref } = await session.service.call(
-          'readNoveltyCheck',
-          { checkId: summary.id },
-          undefined,
-          session.receipt,
-          signal
-        );
-        const check = await transfer.json(ref, noveltyCheckSchema, signal);
-        if (check.id !== summary.id || check.attemptId !== attemptId)
-          throw new LaunchServiceError('INVALID_RESPONSE', null, 'readNoveltyCheck');
-        checks.set(check.id, check);
-      }
-    } while (after !== null);
-  } catch (error) {
-    // The attempt itself is not offered for novelty checks (not completed, no eligible solve): it has none. A check
-    // that is listed but cannot be read is a failure to read, not an absence.
-    if (
-      error instanceof LaunchServiceError &&
-      error.code === 'NOT_FOUND' &&
-      error.operation === 'listAttemptNoveltyChecks'
     )
       return [];
     throw error;

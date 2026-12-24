@@ -20,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import {
+  participantPaperQuery,
   combinedNoveltyVerdict,
   nextLowerEffort,
   noveltyCheckSchema,
@@ -37,7 +38,6 @@ import type { LocalNoveltyNote } from '../src/launch/novelty-repair.ts';
 import {
   annotatedNovelty,
   exactSourceLookup,
-  participantPaper,
   participantPaperLimit,
   requestedPaperIncluded,
   isOriginalNoveltySource,
@@ -2814,7 +2814,7 @@ test('a requested DOI is only a lead until the check cites the paper', () => {
   const url = 'https://doi.org/10.1234/synthetic.1';
   check.input.lookups.unshift({
     service: 'Source links',
-    query: participantPaper,
+    query: participantPaperQuery,
     hits: 1,
     limitation: null,
     results: [{ title: 'DOI 10.1234/synthetic.1', url, detail: 'Unverified lead for review.' }],

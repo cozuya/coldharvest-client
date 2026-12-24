@@ -540,11 +540,12 @@ test('HB31: novelty takes another participant’s result by its run number: whos
   // A result ID that is none of the account's attempts is looked up too.
   ran = await runOthers(fixtureId(91), { answers: { confirm: false } });
   assert.deepEqual(ran.found, [{ result: fixtureId(91) }]);
-  // --doi adds nothing to another participant's check: its inputs are its public record.
-  ran = await runOthers('123', { doi: '10.1000/example' });
-  assert.equal(ran.code, 2);
-  assert.match(ran.shown.at(-1)!, /^A paper to check \(--doi\) is added only to a check of your own result/);
-  assert.deepEqual(ran.called, []);
+  // --doi names a paper for another participant's check too, and says that the name will be public before anything runs.
+  ran = await runOthers('123', { doi: '10.1000/example', answers: { confirm: false } });
+  assert.ok(
+    ran.shown.includes('Paper to check · 10.1000/example · This identifier will be public with the new search.')
+  );
+  assert.equal(ran.asked.length, 1);
 });
 
 test('HB31: another participant’s result refused to this sign-in, missing, or the account’s own', async () => {
@@ -714,11 +715,11 @@ test('HB31: novelty CH-N lists the public results with their last checks and off
     [ran.code, ran.shown, ran.opened],
     [3, ["Couldn't read the public results on CH-40."], [early.attemptId]]
   );
-  // --doi is added only to the account's own result: nothing of others' is listed (the listing is read only to find
-  // the account's own results).
+  // With --doi the same results are listed, and the command that checks one of others' repeats the option.
   ran = await runOthers('CH-40', { others: { list: async () => listed }, yes: true, doi: '10.5281/zenodo.42' });
   assert.deepEqual([ran.code, ran.opened], [3, [early.attemptId]]);
-  assert.ok(!ran.shown.some((line) => line.startsWith('Public results')));
+  assert.ok(ran.shown.some((line) => line.startsWith('Public results')));
+  assert.ok(ran.shown.some((line) => line.includes('ch novelty <run number> --doi <DOI>')));
   // A number that moved says so before another problem's results are listed.
   const moved = { ...early, problem: { ...early.problem, target: 'CH-220193' }, formerTargets: ['CH-40'] };
   ran = await runOthers('CH-40', { others: {}, entries: [moved] });
@@ -957,7 +958,8 @@ test('HB32: a paper row the contract refuses is not sent alone, and rows that do
 test('0.1.31: a check with open papers to read says so when its sign-in is too old to record them, and starts', async () => {
   const blocked = 'https://papers.example.org/article/1.pdf';
   const lead = 'https://papers.example.org/lead.pdf';
-  const run = async ({ papers, unread, leads }: { papers: boolean; unread: boolean; leads: boolean }) => {
+  type Case = { papers: boolean; unread: boolean; leads: boolean; doi?: string };
+  const run = async ({ papers, unread, leads, doi }: Case) => {
     const shown: string[] = [];
     let sent: { papers?: unknown } | undefined;
     const output = {
@@ -1011,7 +1013,7 @@ test('0.1.31: a check with open papers to read says so when its sign-in is too o
     const root = await mkdtemp(path.join(os.tmpdir(), 'ch-novelty-papers-'));
     try {
       await assert.rejects(
-        runNoveltyCommand({ selector: early.attemptId, yes: true }, {
+        runNoveltyCommand({ selector: early.attemptId, yes: true, ...(doi && { doi }) }, {
           commandName: 'ch',
           signal,
           root,
@@ -1085,6 +1087,20 @@ test('0.1.31: a check with open papers to read says so when its sign-in is too o
   const current = await run({ papers: true, unread: true, leads: false });
   assert.deepEqual(said(current.shown), []);
   assert.equal((current.sent!.papers as unknown[]).length, 1);
+  // The paper named by --doi is tried before any other, under the very address of its lead, and recorded as unread.
+  const doi = '10.1234/(Example)01';
+  const named = await run({ papers: true, unread: true, leads: true, doi });
+  const sent = named.sent as unknown as {
+    papers: { kind: string; url: string }[];
+    lookups: { query: string; results: { url: string }[] }[];
+  };
+  const address = 'https://doi.org/10.1234/%28Example%2901';
+  assert.deepEqual([sent.papers.length, sent.papers[0]!.kind, sent.papers[0]!.url], [3, 'unreadable', address]);
+  assert.equal(sent.lookups.find(({ query }) => query === 'Participant-supplied DOI')?.results[0]?.url, address);
+  // An address no public row may hold (an older DOI's semicolon) is not tried; its lead still names it.
+  const older = await run({ papers: true, unread: true, leads: false, doi: '10.1234/3.0.CO;2-P' });
+  assert.equal((older.sent!.papers as unknown[]).length, 1);
+  assert.match(JSON.stringify(older.sent), /https:\/\/doi\.org\/10\.1234\/3\.0\.CO%3B2-P/);
 });
 
 test('novelty CH-N reads a result of its own made on another machine by its ID, not the whole account', async () => {
@@ -1104,14 +1120,13 @@ test('novelty CH-N reads a result of its own made on another machine by its ID, 
     others: { list: async () => ({ results: [other, own], more: false }) },
   });
   assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [[early.attemptId]], 0]);
-  // --doi shows no listing, but reads it to find the account's own results all the same.
+  // --doi finds the account's own results the same way.
   ran = await runOthers('CH-40', {
     ...away,
     others: { list: async () => ({ results: [other, own], more: false }) },
     doi: '10.5281/zenodo.42',
   });
   assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [[early.attemptId]], 0]);
-  assert.ok(!ran.shown.some((line) => line.startsWith('Public results')));
   // Where the listing cannot tell, the whole account is read, as before: more results than it shows, ...
   ran = await runOthers('CH-40', { ...away, others: { list: async () => ({ results: [other, own], more: true }) } });
   assert.deepEqual([ran.code, ran.opened, ran.lookups, ran.refreshes], [3, [early.attemptId], [], 1]);

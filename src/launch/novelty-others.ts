@@ -160,6 +160,18 @@ export async function listNoveltyOthers(selector: string, options: Lookup): Prom
   }
 }
 
+/**
+ * Whether the solver has no usable novelty check of their own, as the run page's status shows: nobody has checked it, or
+ * another participant is credited for one that found nothing or did not finish, which never counts over the solver's.
+ * Anyone's check then counts in full. False where that cannot be told (a find may stand beside the solver's own check; the
+ * service may give no status): the notice about whose check changes what is then the safe one.
+ */
+export const solverUnchecked = ({ runNovelty }: Pick<NoveltyTarget, 'runNovelty'>) =>
+  !!runNovelty &&
+  !runNovelty.corrected &&
+  (runNovelty.status === 'not_checked' ||
+    (runNovelty.by !== null && (runNovelty.status === 'no_prior_found' || runNovelty.status === 'incomplete')));
+
 /** HB31: the newest novelty check on a result, said before anything is spent ("by you" when it was the reader's). */
 export function latestCheckText(target: Pick<NoveltyTarget, 'newest'>): string {
   const { newest } = target;
@@ -174,13 +186,19 @@ export function latestCheckText(target: Pick<NoveltyTarget, 'newest'>): string {
 }
 
 /** HB31: the listing `novelty CH-N` shows before anything is chosen. */
-export function noveltyListingLines(selector: string, listed: NoveltyTargets, commandName: string): string[] {
+export function noveltyListingLines(
+  selector: string,
+  listed: NoveltyTargets,
+  commandName: string,
+  /** The options the command shown repeats (`--doi <DOI>`, `--update`), each with its leading space. */
+  options = ''
+): string[] {
   return publicResultLines(
     selector,
     listed,
     (row) =>
       (!row.own && !row.available && row.refusal !== 'not_allowed' ? 'nothing to check · ' : '') + latestCheckText(row),
-    commandName + ' novelty <run number>',
+    commandName + ' novelty <run number>' + options,
     listed.results.some((row) => !row.own && row.refusal === 'not_allowed')
       ? othersResultsSignInLine('novelty', commandName)
       : null

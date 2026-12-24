@@ -1,6 +1,7 @@
 import {
   normalizeSourceId,
   legacyNoveltyIssues,
+  participantPaperQuery,
   postSolveNoveltyOutputSchema,
   sourceKey,
   type NoveltyCheck,
@@ -209,12 +210,10 @@ export function noveltyAccessKey(url: string): string {
   return key.startsWith('arxiv:') && key.endsWith('@unversioned') ? key.slice(0, -'@unversioned'.length) : key;
 }
 
-export const participantPaper = 'Participant-supplied DOI';
-
 /** Match the whole recorded identifier. On doi.org even /pdf and /full can be part of the DOI. */
 function participantPaperId(check: NoveltyCheck) {
   // Historical report summaries may omit the lookup list entirely.
-  const lead = check.input.lookups?.find((row) => row.service === 'Source links' && row.query === participantPaper)
+  const lead = check.input.lookups?.find((row) => row.service === 'Source links' && row.query === participantPaperQuery)
     ?.results[0];
   return lead ? recordedIdentifier(lead.url) : null;
 }

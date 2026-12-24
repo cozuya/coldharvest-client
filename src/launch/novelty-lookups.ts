@@ -1,13 +1,13 @@
 import {
   canonicalTransportJson,
   noveltyLookupInputSchema,
+  participantPaperQuery,
   screeningLeadLookup,
   screeningLeadQuery,
 } from '@coldharvest/contracts/go-v2';
 import { doiAddress, doiMetadataLookups } from './novelty-doi.ts';
 import { LookupUnavailable, politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
-import { participantPaper } from './novelty-source.ts';
 import {
   numberedProblemQueries,
   scholarlyLookups,
@@ -29,9 +29,9 @@ export function noveltySearchGuidance(input: {
     guidance.push(
       'In addition to mathematical terms, search the open web by collection name and quoted problem number. Follow explicit cross-references in the question. Search their numbers separately and together, including preprint repositories such as Zenodo and author pages. Check sources for the original proposer and edition before attributing either. Do not infer first publication from a later edition.'
     );
-  if (input.lookups.some((row) => row.service === 'Source links' && row.query === participantPaper))
+  if (input.lookups.some((row) => row.service === 'Source links' && row.query === participantPaperQuery))
     guidance.push(
-      'Open the participant-supplied DOI and assess it explicitly in your sources. It is an unverified lead. If the landing page is unavailable, record that gap and search the web for the bare DOI in quotes to find another copy. Cite the copy actually consulted with its true access level. Continue the independent search.'
+      'Open the participant-supplied DOI and assess it explicitly in your sources. It is an unverified lead. If the landing page is unavailable, search the web for the bare DOI in quotes to find another copy. If you still cannot read the paper in full and it could change the verdict, return a material coverage gap whose url is exactly this lead’s address. Cite the copy actually consulted with its true access level. Continue the independent search.'
     );
   if (input.lookups.some((row) => row.service === 'Source links' && row.query === screeningLeadQuery))
     guidance.push(
@@ -124,7 +124,7 @@ export async function noveltyLookups(
     ? [
         {
           service: 'Source links',
-          query: participantPaper,
+          query: participantPaperQuery,
           hits: 1,
           results: [
             {

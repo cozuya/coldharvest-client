@@ -2,6 +2,7 @@
 import { parseProblemRef, transportLimits, type problemRefSchema } from '@coldharvest/contracts/go-v1';
 import { idSchema, maxRunSlot, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
+import { pageRanges, type PageRange, type PaperFile } from './launch/supplied-paper.ts';
 import { isVerificationPrefix } from './launch/verification-selector.ts';
 import { displayToken } from './text.ts';
 
@@ -72,6 +73,13 @@ export type Command =
       readonly yes: boolean;
       readonly formalizer?: CommandProvider;
       readonly doi?: string;
+      /**
+       * `novelty --update`: the person's own copies of papers earlier checks could not read, as named here (paths from
+       * the working directory); empty when they are asked for.
+       */
+      readonly update?: readonly PaperFile[];
+      /** `novelty --hide TEXT` (repeatable): masked in the person's copies before a provider is given them. */
+      readonly hide?: readonly string[];
       // go-v2.63: `verify --provider NAME` (repeatable): use only these of the saved providers, for this check.
       readonly providers?: readonly CommandProvider[];
       /**
@@ -156,6 +164,8 @@ interface Operands {
   readonly providers: readonly CommandProvider[];
   readonly formalizer?: CommandProvider;
   readonly doi?: string;
+  readonly update?: readonly PaperFile[];
+  readonly hide?: readonly string[];
   readonly workTypes: readonly string[];
   readonly fields: readonly string[];
   readonly subfields: readonly string[];
@@ -166,6 +176,12 @@ interface Operands {
   readonly citations: string | null;
   readonly again: boolean;
 }
+const paperWithoutFile = 'Each --paper needs your PDF of it: --paper <address or DOI> --file <path>.';
+/** The most papers one check's public record names (the contract's). */
+const updatePapers = 6;
+/** The most texts `--hide` takes, and the longest one. */
+const hiddenTexts = 20;
+const hiddenLength = 200;
 /** The most keys one selection may name, and a key's longest length, in the research contract. */
 const SELECTION_KEYS = 100;
 const SELECTION_KEY_LENGTH = 200;
@@ -209,6 +225,9 @@ function operands(
   let declaration: string | null = null;
   let citations: string | null = null;
   let again = false;
+  let update = false;
+  const hide: string[] = [];
+  const papers: { paper: string; file?: string; pages?: readonly PageRange[] }[] = [];
   let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
@@ -238,6 +257,40 @@ function operands(
       )
         return '--doi needs a bare public paper identifier such as 10.1234/example.1. Quote identifiers containing punctuation.';
       doi = value;
+    } else if (command === 'novelty' && arg === '--update') {
+      if (update) return 'The novelty command accepts --update only once.';
+      update = true;
+    } else if (command === 'novelty' && (arg === '--paper' || arg.startsWith('--paper='))) {
+      if (papers.length && papers.at(-1)!.file === undefined) return paperWithoutFile;
+      const value = (arg === '--paper' ? args[++i] : arg.slice('--paper='.length))?.trim();
+      if (
+        !value ||
+        value.length > 2048 ||
+        !(/^(?:doi:\s*)?10\.\d{4,9}\/\S+$/iu.test(value) || (/^https?:\/\/\S+$/iu.test(value) && URL.canParse(value)))
+      )
+        return '--paper needs the address or DOI of a paper an earlier check could not read, such as 10.1234/example.1.';
+      papers.push({ paper: value });
+    } else if (command === 'novelty' && (arg === '--file' || arg.startsWith('--file='))) {
+      const value = arg === '--file' ? args[++i] : arg.slice('--file='.length);
+      const last = papers.at(-1);
+      if (!last || last.file !== undefined) return '--file goes right after the --paper it is a copy of.';
+      if (!value?.trim() || (arg === '--file' && value.startsWith('--'))) return '--file needs the path of a PDF.';
+      last.file = value;
+    } else if (command === 'novelty' && (arg === '--pages' || arg.startsWith('--pages='))) {
+      const last = papers.at(-1);
+      if (!last?.file || last.pages) return '--pages goes right after the --file it is for.';
+      const value = arg === '--pages' ? args[++i] : arg.slice('--pages='.length);
+      const pages = pageRanges(value ?? '');
+      if (!pages) return '--pages needs page numbers such as 40-62, or 3,40-62, counted from the PDF’s first page.';
+      last.pages = pages;
+    } else if (command === 'novelty' && (arg === '--hide' || arg.startsWith('--hide='))) {
+      const value = (arg === '--hide' ? args[++i] : arg.slice('--hide='.length))?.trim();
+      // One letter stands on every page of a paper, as a variable of its own.
+      if (!value || (arg === '--hide' && value.startsWith('--')) || (value.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 2)
+        return '--hide needs the text to take out of your copy, such as a name: at least two letters or digits.';
+      if (value.length > hiddenLength) return `--hide takes at most ${hiddenLength} characters at a time.`;
+      if (hide.length === hiddenTexts) return `The novelty command accepts --hide at most ${hiddenTexts} times.`;
+      if (!hide.includes(value)) hide.push(value);
     } else if (
       (command === 'novelty' || command === 'verify' || command === 'run' || command === 'go') &&
       arg === '--yes'
@@ -367,8 +420,19 @@ function operands(
       return `Unknown option for \`${command}\`: ${displayToken(arg)}`;
     }
   }
+  if (papers.length && papers.at(-1)!.file === undefined) return paperWithoutFile;
+  if (papers.length && !update) return '--paper and --file go with --update.';
+  if (papers.length > updatePapers) return `One check takes at most ${updatePapers} papers with --paper.`;
+  if (update && doi)
+    return 'Use --update for a paper an earlier check could not read, or --doi to have a check look for a new one, not both.';
+  if (update && yes && !papers.length)
+    return '--update --yes needs each paper and your PDF of it: --paper <address or DOI> --file <path>.';
   return {
     positionals,
+    ...(update && {
+      update: papers.map(({ paper, file, pages }) => ({ paper, file: file!, ...(pages && { pages }) })),
+    }),
+    ...(hide.length && { hide }),
     ...(formalizer && { formalizer }),
     ...(doi && { doi }),
     path,
@@ -469,6 +533,8 @@ function commandFor(
     providers,
     formalizer,
     doi,
+    update,
+    hide,
     workTypes,
     fields,
     subfields,
@@ -605,6 +671,8 @@ function commandFor(
         yes,
         ...(formalizer && { formalizer }),
         ...(doi && { doi }),
+        ...(update && { update }),
+        ...(hide && { hide }),
         ...(providers.length ? { providers } : {}),
         ...(proof.length ? { proof } : {}),
         ...(declaration !== null && { declaration }),

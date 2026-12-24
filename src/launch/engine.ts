@@ -126,6 +126,8 @@ export interface TaskBindings {
   suppliedFindingIds?: readonly string[];
   /** For post-solve novelty, the local Lean artifacts named in the frozen lookup receipt. */
   artifactIds?: readonly string[];
+  /** go-v2.80: the addresses of the papers a person supplied for a novelty check, each of which its report judges. */
+  suppliedPapers?: readonly string[];
   /** go-v2.46 (#148): the plan's human hint, given verbatim to every solve and critique input. */
   hint?: Hint | null;
 }
@@ -153,6 +155,7 @@ export function outputContext(task: LaunchTask, instructions: TaskInstructions, 
     offeredTargetIds: offered.success ? offered.data.offeredTargets.map((target) => target.targetId) : [],
     selectedFieldKeys: bindings.selectedFieldKeys,
     ...(bindings.selectedWorkTypeKeys ? { selectedWorkTypeKeys: bindings.selectedWorkTypeKeys } : {}),
+    ...(bindings.suppliedPapers?.length ? { suppliedPapers: bindings.suppliedPapers } : {}),
     ...inventoryOf(task, instructions, bindings.contractRevision),
     ...(task.profile.role === 'scout' &&
       bindings.contractRevision && { requireInventoryTriage: supportsScoutTriage(bindings.contractRevision) }),

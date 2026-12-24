@@ -181,11 +181,34 @@ test('the model-facing role and grammar leave out what only the application know
   assert.equal(readOutput('inline_solve', inlineSolve, context()).valid, true);
 });
 
+test('go-v2.80: a novelty report that does not judge exactly the supplied papers is refused, so a repair can follow', () => {
+  const [a, b] = ['https://example.org/a', 'https://example.org/b'];
+  const judge = (url: string) => ({ url, match: 'named_paper', note: 'Its title says so.' });
+  const issues = (judged: string[] | null, suppliedPapers?: string[]) => {
+    const report = { ...outputFixtures().novelty_check, ...(judged && { suppliedPapers: judged.map(judge) }) };
+    const read = readOutput('novelty_check', report, context(suppliedPapers && { suppliedPapers }));
+    return read.valid ? [] : read.issues.map(({ rule }) => rule);
+  };
+  assert.deepEqual(issues([a, b], [a, b]), []);
+  assert.deepEqual(issues(null), []);
+  for (const [judged, supplied] of [
+    [null, [a]],
+    [[a], [a, b]],
+    [
+      [a, a],
+      [a, b],
+    ],
+    [[a], undefined],
+  ] as const)
+    assert.deepEqual(issues(judged && [...judged], supplied && [...supplied]), ['supplied_papers']);
+});
+
 test("the local grammar projection is the contract's own, for every role, provider and route it projects", async () => {
   const { z } = await import('zod');
   const {
     outputSchemas,
     postSolveNoveltyBeforeHeadlineSchema,
+    postSolveNoveltyGrammarSchema,
     scoutConciseGrammarSchema,
     scoutHistoricalOutputSchema,
     solveBeforeHeadlineSchema,
@@ -237,7 +260,10 @@ test("the local grammar projection is the contract's own, for every role, provid
                 // stronger type, the catalog-claim assessment.
                 role === 'verify_review'
                 ? json(verifyReviewCatalogClaimOutputSchema)
-                : json(outputSchemas[role]);
+                : // go-v2.80: only a check given a paper by a person is asked about it.
+                  role === 'novelty_check'
+                  ? json(postSolveNoveltyGrammarSchema)
+                  : json(outputSchemas[role]);
         assert.deepEqual(
           projectGrammar(current, provider, 'subscription'),
           modelOutputGrammar(role, provider, mode).schema,

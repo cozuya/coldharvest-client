@@ -19,6 +19,7 @@ import {
   preparationKnownResultSchema,
   httpUrlSchema,
   idSchema,
+  judgesSuppliedPapers,
   modelOutputGrammar,
   difficultyAnchors,
   supportsDifficulty,
@@ -838,6 +839,10 @@ export function outputIssues(
       ) ?? [];
     return [
       ...findings,
+      // go-v2.80: a report judges exactly the papers a person supplied for the check, or the service refuses it.
+      ...(judgesSuppliedPapers(context.suppliedPapers ?? [], report)
+        ? []
+        : [{ path: 'suppliedPapers', rule: 'supplied_papers' as const }]),
       ...report.lean.flatMap(({ url }, index) =>
         url.startsWith('/v2/artifacts/') && !supplied.has(url)
           ? [{ path: 'lean.' + index + '.url', rule: 'reference_binding' as const }]

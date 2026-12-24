@@ -19,6 +19,8 @@ import {
   noveltyHeadlineTitle,
 } from './novelty-index.ts';
 import { providerName } from '../ui/names.ts';
+import { wrongCopies } from './supplied-history.ts';
+import { rangesNamed } from './supplied-paper.ts';
 import { continuationStep } from './go-output.ts';
 import type { Card, CardRow, NextAction } from '../ui/card.ts';
 
@@ -439,6 +441,47 @@ export function noveltyTitle(check: Pick<NoveltyCheck, 'input' | 'providers'>, c
     : unreadHeadline;
 }
 
+const matchWords = {
+  named_paper: 'it is the paper',
+  other_paper: 'it is another paper',
+  unclear: 'could not tell whether it is the paper',
+} as const;
+/** go-v2.80: what the reports say of each copy supplied for the check: whose, under which addresses, what, and why. */
+const suppliedVerdicts = (check: NoveltyCheck) =>
+  check.providers.flatMap(({ delivery }) => {
+    const said = new Map<string, { addresses: string[]; match: keyof typeof matchWords; note: string }>();
+    for (const { url, match, note } of delivery.output?.suppliedPapers ?? []) {
+      const same = said.get(match + ' ' + note);
+      if (same) same.addresses.push(url);
+      else said.set(match + ' ' + note, { addresses: [url], match, note });
+    }
+    return [...said.values()].map((verdict) => ({ provider: providerName(delivery.provider), ...verdict }));
+  });
+/**
+ * `--update`: what each reviewer made of the person's copies, with its note (which pages to supply next, when a part it
+ * was not given could matter). `settles`: whether this check can settle an unread paper (another participant's beside
+ * the solver's own cannot); then a copy that a reviewer did not accept as the paper says who has to.
+ */
+export function suppliedPaperLines(check: NoveltyCheck, settles = true): string[] {
+  const verdicts = suppliedVerdicts(check);
+  const short = (address: string) => sanitizeTerminalText(address, { maxLength: 250 });
+  const lines = verdicts.map(({ provider, addresses, match, note }) =>
+    sanitizeTerminalText(`${addresses.map(short).join(' and ')} · ${provider}: ${matchWords[match]}. ${note}`, {
+      maxLength: 2000,
+    })
+  );
+  const objectors = [
+    ...new Set(verdicts.flatMap(({ provider, match }) => (match === 'named_paper' ? [] : [provider]))),
+  ];
+  if (settles && objectors.length)
+    lines.push(
+      `${objectors.join(' and ')} did not accept a copy as the paper it was supplied for, so that paper stays listed as unread until ${objectors.join(' and ')} ${objectors.length === 1 ? 'does' : 'do'}. Include ${objectors.join(' and ')} in the next check.`
+    );
+  if (wrongCopies(check.providers.flatMap(({ delivery }) => delivery.output?.suppliedPapers ?? [])).size)
+    lines.push('A copy that is another paper is not used again.');
+  return lines;
+}
+
 export function noveltyCard(
   check: NoveltyCheck,
   extras: {
@@ -447,6 +490,10 @@ export function noveltyCard(
     readonly target?: string | null;
     /** HB31: another participant's run and its novelty label after this check, as the service decides it. */
     readonly run?: { readonly number: number; readonly label: string } | null;
+    /** `--update`: the command that supplies a paper this check could not read, when one matters and it is not next. */
+    readonly supply?: string | null;
+    /** `--update`: whether this check can settle a paper listed as unread. */
+    readonly settles?: boolean;
   }
 ): Card {
   const headline = checkNoveltyHeadline(check);
@@ -486,12 +533,20 @@ export function noveltyCard(
   for (const value of findingSummaries(check)) rows.push({ label: 'Findings', value });
   if (extras.run)
     rows.push({ label: 'Run ' + extras.run.number, value: sanitizeTerminalText(extras.run.label, { maxLength: 120 }) });
+  for (const value of suppliedPaperLines(check, extras.settles)) rows.push({ label: 'Your copy', value });
+  if (extras.supply) rows.push(supplyRow(extras.supply));
   if (extras.time) rows.push({ label: 'Time', value: extras.time });
   if (extras.report) rows.push({ label: 'Report', value: extras.report, exact: true });
   const tone = outcome === 'clear' && !limited && !paperLimit && !unread.length ? 'info' : 'warning';
   const subject = extras.target ? 'Novelty · ' + extras.target : 'Novelty';
   return { compact: true, subject, tone, title, rows };
 }
+
+/** `--update`: said when a check could not read a paper that matters to it, or was given only a part of it. */
+const supplyRow = (command: string) => ({
+  label: 'Your copy',
+  value: `If you have a paper this check could not read in full, run ${command}`,
+});
 
 /**
  * #92 B4: what to do next after a check: read the earlier work it found, else verify the result. #179 (owner
@@ -503,12 +558,19 @@ export function noveltyNext(
   selector: string,
   report: string | null,
   verifiable = true,
-  target: string | null = null
+  target: string | null = null,
+  /** `--update`: whether a paper that matters went unread and this session can supply it. */
+  supply = false
 ): string | NextAction {
   const outcome = noveltyOutcome(check);
   if (outcome === 'found') return 'Read the earlier work in the report before trying this problem again.';
   if (outcome === 'labelled' && check.verdict === 'prior_found')
     return 'Review the earlier work flagged in ' + (report ?? 'the report');
+  if (outcome !== 'clear' && supply)
+    return {
+      label: 'If you have a copy of a paper this check could not read in full',
+      command: `${command} novelty ${selector} --update`,
+    };
   if (outcome !== 'clear') return { label: 'Search again for earlier work', command: `${command} novelty ${selector}` };
   if (verifiable) return { label: 'Check the proof in Lean', command: `${command} verify ${selector}` };
   if (check.input.claim.outcome === 'partial' && target) return continuationStep(command, target);
@@ -606,6 +668,22 @@ export function noveltyMarkdown(
         out.push('Target source citations are shown separately from earlier work.', '', 'Summary', '');
       }
       out.push(report.summary, '');
+      const copies = suppliedVerdicts({
+        ...check,
+        providers: check.providers.filter((lane) => lane.delivery === delivery),
+      });
+      if (copies.length) {
+        out.push('Supplied papers:', '');
+        for (const { addresses, match, note } of copies) {
+          const row = check.input.papers?.find((paper) => paper.url === addresses[0]);
+          const given =
+            row?.kind === 'supplied'
+              ? ` (${row.pages === row.totalPages ? 'the whole file' : `pages ${rangesNamed(row.pageRanges)} of ${row.totalPages}`} given)`
+              : '';
+          out.push(`- ${addresses.join(' and ')}${given} — ${matchWords[match]}: ${note}`);
+        }
+        out.push('');
+      }
       if (note?.kind === 'downgrade' || note?.kind === 'source_adjustment') out.push(note.note, '');
       if (report.findings?.length) {
         out.push('Findings:', '');

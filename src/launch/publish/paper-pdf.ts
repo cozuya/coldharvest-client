@@ -17,7 +17,7 @@ const execute = promisify(execFile);
 
 /** Extract the first-page byline and a bounded correspondence sample in a network-free sandbox. */
 export const readPaperPdf: PaperPdfReader = async (bytes, signal, includeEntries) => {
-  const byline = await extractPaper(bytes, signal, false);
+  const byline = await extractPaper(bytes, signal, 'byline');
   if (!includeEntries) return byline;
   try {
     return { ...byline, entries: await citedPaperText(bytes, signal) };
@@ -29,7 +29,40 @@ export const readPaperPdf: PaperPdfReader = async (bytes, signal, includeEntries
 
 /** Bounded text from the paper itself for independent review of a cited theorem. */
 export async function citedPaperText(bytes: Buffer, signal: AbortSignal) {
-  return (await extractPaper(bytes, signal, true)).text;
+  return (await extractPaper(bytes, signal, 'citation')).text;
+}
+
+/** A document whose text could not be read whole: too much of it, too slow to read, or none that opens. */
+export class PdfDocumentError extends Error {
+  readonly reason: 'too_long' | 'too_slow' | 'unreadable';
+  constructor(reason: PdfDocumentError['reason']) {
+    super(
+      {
+        too_long: 'The PDF holds too much text to read whole.',
+        too_slow: 'The PDF took too long to read.',
+        unreadable: 'The PDF could not be read.',
+      }[reason]
+    );
+    this.reason = reason;
+  }
+}
+/** A document's text, whole: about ten thousand dense pages. */
+const documentBytes = 32 * 1024 ** 2;
+const documentTimeout = 60_000;
+
+/**
+ * Every page of a PDF, and the title its file states, read in the same network-free sandbox. Whole or not at all: a
+ * caller names pages by their number, so none may be missing.
+ */
+export async function pdfDocument(
+  bytes: Buffer,
+  signal: AbortSignal
+): Promise<{ pages: string[]; title: string | null }> {
+  const { text, title, count } = await extractPaper(bytes, signal, 'document');
+  const pages = text.split('\f');
+  if (pages.at(-1)?.trim() === '') pages.pop();
+  if (!count || pages.length !== count) throw new PdfDocumentError('unreadable');
+  return { pages, title: title?.trim() || null };
 }
 
 // PDFKit ships with macOS. Read a bounded window of pages without loading the
@@ -81,6 +114,15 @@ function run(args) {
     return sample(text, 40000, false);
   }
   if (args[1] === 'citation') return JSON.stringify({text: pages(0, count, 1000000), authors: []});
+  if (args[1] === 'document') {
+    var whole = '';
+    for (var i = 0; i < count; ++i) {
+      whole += (ObjC.unwrap(doc.pageAtIndex(i).string) || '').replace(/\\f/g, '\\n') + '\\f';
+      if (whole.length > 16000000) return JSON.stringify({text: '', authors: [], tooLong: true});
+    }
+    return JSON.stringify({text: whole, authors: [], count: count,
+      title: ObjC.unwrap(doc.documentAttributes.objectForKey('Title')) || null});
+  }
   var authors = (ObjC.unwrap(doc.documentAttributes.objectForKey('Author')) || '')
     .split(/\\s*(?:;|\\s+and\\s+|\\s*&\\s*)\\s*/i).filter(Boolean);
   var contacts = count <= 16 ? pages(1, count, 16000, true) :
@@ -88,7 +130,17 @@ function run(args) {
   return JSON.stringify({text: byline(), authors: authors, contacts: contacts});
 }`;
 
-async function extractMacPaper(file: string, signal: AbortSignal, forCitation: boolean) {
+type Extraction = 'byline' | 'citation' | 'document';
+type Extracted = {
+  text: string;
+  authors: string[];
+  contacts?: string;
+  title?: string | null;
+  count?: number;
+  tooLong?: true;
+};
+
+async function extractMacPaper(file: string, signal: AbortSignal, kind: Extraction) {
   return withMacProbeJob(async (solveDirectory) => {
     const child = new NativeProcess({
       binary: '/usr/bin/sandbox-exec',
@@ -101,7 +153,7 @@ async function extractMacPaper(file: string, signal: AbortSignal, forCitation: b
         '-e',
         macPdfScript,
         file,
-        forCitation ? 'citation' : 'byline',
+        kind,
       ],
       cwd: path.dirname(file),
       capture: path.dirname(file),
@@ -109,28 +161,27 @@ async function extractMacPaper(file: string, signal: AbortSignal, forCitation: b
       macMemory: { maxBytes: 512 * 1024 ** 2, intervalMs: 100 },
       env: { PATH: '/usr/bin:/bin' },
       signal,
-      timeoutMs: forCitation ? 20000 : 10000,
-      maxBytes: (forCitation ? 4 : 1) * 1024 ** 2,
+      timeoutMs: kind === 'document' ? documentTimeout : kind === 'citation' ? 20000 : 10000,
+      // A document's text is JSON here, whose escapes can double it.
+      maxBytes: kind === 'document' ? 2 * documentBytes : (kind === 'citation' ? 4 : 1) * 1024 ** 2,
     });
     if (!signal.aborted) child.end();
     await child.done;
     if (!child.localProcessStopped || child.failure || child.exitCode !== 0)
       throw new Error('The confined PDFKit reader did not complete.');
     const bytes = await fs.readFile(path.join(path.dirname(file), 'stdout.ndjson'), { signal });
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as {
-      text: string;
-      authors: string[];
-      contacts?: string;
-    };
+    const read = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Extracted;
+    if (read.tooLong) throw new PdfDocumentError('too_long');
+    return read;
   });
 }
 
-async function extractPaper(bytes: Buffer, signal: AbortSignal, forCitation: boolean) {
+async function extractPaper(bytes: Buffer, signal: AbortSignal, kind: Extraction): Promise<Extracted> {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'publication-paper-'));
   try {
     await fs.writeFile(path.join(directory, 'source.pdf'), bytes, { mode: 0o600, flag: 'wx', signal });
     if (process.platform === 'darwin' && process.arch === 'arm64')
-      return await extractMacPaper(await fs.realpath(path.join(directory, 'source.pdf')), signal, forCitation);
+      return await extractMacPaper(await fs.realpath(path.join(directory, 'source.pdf')), signal, kind);
     const run = async (binary: string, args: string[]) =>
       (
         await execute(
@@ -174,12 +225,33 @@ async function extractPaper(bytes: Buffer, signal: AbortSignal, forCitation: boo
             '/usr/bin/' + binary,
             ...args,
           ],
-          { signal, timeout: forCitation ? 20000 : 10000, maxBuffer: (forCitation ? 4 : 1) * 1024 * 1024 }
+          {
+            signal,
+            timeout: kind === 'document' ? documentTimeout : kind === 'citation' ? 20000 : 10000,
+            maxBuffer: kind === 'document' ? documentBytes : (kind === 'citation' ? 4 : 1) * 1024 * 1024,
+          }
         )
       ).stdout;
     const pages = (start: number, end: number) =>
       run('pdftotext', ['-f', String(start), '-l', String(end), '-layout', '-enc', 'UTF-8', '/paper/source.pdf', '-']);
-    if (forCitation) {
+    if (kind === 'document') {
+      // Stopped for its output's size, or for the time it took.
+      const stopped = (error: unknown) => {
+        signal.throwIfAborted();
+        const { code, killed } = error as NodeJS.ErrnoException & { killed?: boolean };
+        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new PdfDocumentError('too_long');
+        throw killed ? new PdfDocumentError('too_slow') : error;
+      };
+      const info = await run('pdfinfo', ['-enc', 'UTF-8', '/paper/source.pdf']).catch(stopped);
+      const text = await run('pdftotext', ['-enc', 'UTF-8', '/paper/source.pdf', '-']).catch(stopped);
+      return {
+        text,
+        authors: [],
+        title: info.match(/^Title:[ \t]*([^\r\n]+)/im)?.[1] ?? null,
+        count: Number(info.match(/^Pages:\s*(\d+)\s*$/im)?.[1]),
+      };
+    }
+    if (kind === 'citation') {
       // Poppler's reading order preserves columns. Keep a bounded prefix even
       // when the remaining pages would overflow the output buffer.
       let text;
@@ -223,8 +295,9 @@ async function extractPaper(bytes: Buffer, signal: AbortSignal, forCitation: boo
       })
     );
     return { text, authors, contacts: contacts.join('\n') };
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
+    if (kind === 'document') throw error instanceof PdfDocumentError ? error : new PdfDocumentError('unreadable');
     throw new Error(
       process.platform === 'darwin'
         ? 'Could not read the PDF with the confined PDFKit reader.'

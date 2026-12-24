@@ -1080,6 +1080,8 @@ test('a numbered problem keeps topical queries, follows its references and freez
   const directions = noveltySearchGuidance({ problem, lookups: input.lookups }).join(' ');
   assert.match(directions, /cross-references.*participant-supplied DOI.*bare DOI in quotes.*partial answers/);
   assert.ok(!directions.includes(doi) && !directions.includes(problem.title));
+  // A paper that stays unread is named where the service and a later check look for it: a gap at the lead's own address.
+  assert.match(directions, /material coverage gap whose url is exactly this lead’s address/);
   // go-v2.68 (Batch F): every check is told how a source that will not open can still be read, and what is no source.
   const [always, ...rest] = noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: [] });
   assert.deepEqual(rest, []);

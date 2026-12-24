@@ -94,6 +94,7 @@ import {
   supportsVerifyTargetResults,
   supportsNoveltyByOthers,
   supportsNoveltyPapers,
+  supportsSuppliedPapers,
   supportsBlindStopCause,
   supportsDroppedHypotheses,
   helperRefreshInterval,
@@ -237,6 +238,9 @@ import {
 import { awaitService, outage, type ReconnectOptions } from './reconnect.ts';
 import { acquirePathLock, PathLockBusy } from '../persistence/path-lock.ts';
 import { runNoveltyCommand, syncPendingNovelty } from './novelty-command.ts';
+import { ownNames } from './own-name.ts';
+import { wslPath } from './supplied-file.ts';
+import type { PaperFile } from './supplied-paper.ts';
 import {
   runVerificationCommand,
   lockVerificationAttempt,
@@ -330,6 +334,10 @@ export type LaunchCommand =
       yes: boolean;
       formalizer?: ClientProvider;
       doi?: string;
+      /** `novelty --update`: the person's own copies of papers earlier checks could not read; empty when asked for. */
+      update?: readonly PaperFile[];
+      /** `novelty --hide`: texts masked in the person's copies before a provider is given them. */
+      hide?: readonly string[];
       /** go-v2.63: `verify --provider`, the saved providers this check may use. */
       providers?: readonly ClientProvider[];
       /** #192 W8b: `verify --proof`: a supplied formalization, its main Lean file and its Verification.lean. */
@@ -1376,6 +1384,7 @@ async function launchAttempt(
           command.selector,
           command.again && '--again',
           command.doi && '--doi ' + command.doi,
+          command.update && '--update',
           command.formalizer && '--formalizer ' + command.formalizer,
           // #192 W8b: a supplied proof is named again by its files (as typed), or the same words would start a check
           // whose statement a model drafts.
@@ -1390,6 +1399,14 @@ async function launchAttempt(
           ownProviders().trim() || null,
           // go-v2.66: a hint is asked for again, never echoed.
           command.kind === 'verify' && command.hint ? 'with the same --hint/--hint-file options' : null,
+          // A person's file, or a name they hide, is never named back to them in a line that may be copied elsewhere.
+          command.update?.length || command.hide?.length
+            ? 'with the same ' +
+              [...(command.update?.length ? ['--paper', '--file'] : []), ...(command.hide?.length ? ['--hide'] : [])]
+                .join(', ')
+                .replace(/, (?=[^,]*$)/u, ' and ') +
+              ' options'
+            : null,
         ]
           .filter(Boolean)
           .join(' ');
@@ -3627,6 +3644,14 @@ async function launchAttempt(
           root: noveltyRoot,
           // HB32 (go-v2.76): the check reads open PDFs where the session's start freezes each paper's public record.
           ...(supportsNoveltyPapers(service.revisionFor(currentAccount) ?? null) && { papers: {} }),
+          // `--update`: a person's own copy of a paper, where the session's start can record it.
+          ...(supportsSuppliedPapers(service.revisionFor(currentAccount)) && {
+            supply: {
+              cwd: context.invocationCwd,
+              windowsPath: wsl ? wslPath : null,
+              names: () => ownNames(context.env, context.invocationCwd),
+            },
+          }),
           // HB31 (go-v2.75): another participant's public result, only for a session that can check one.
           ...(supportsNoveltyByOthers(service.revisionFor(currentAccount) ?? null) && {
             others: {
@@ -7427,7 +7452,7 @@ async function launchAttempt(
           openLeadAdvice(
             open.length,
             command.kind === 'run'
-              ? `${name} ${attemptRetry(command)}`
+              ? `${name} ${attemptRetry(continueTarget ? { ...command, target: continueTarget } : command)}`
               : continueTarget
                 ? `${name} run ${continueTarget}${keepProviders('run', await attemptNarrowedTo(workflow, at).catch(() => null))}${slotOption}`
                 : null

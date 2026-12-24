@@ -1,4 +1,4 @@
-import { postSolveNoveltyOutputSchema, type PostSolveNoveltyOutput } from '@coldharvest/contracts/go-v2';
+import { postSolveNoveltyOutputSchema, sourceKey, type PostSolveNoveltyOutput } from '@coldharvest/contracts/go-v2';
 import { addressDoi, registryRecord, zenodoLanding, type Registry } from './novelty-doi.ts';
 import { politeReader, type LookupReader } from './novelty-http.ts';
 import { arxivAddressId, arxivRecords, type ArxivRecord } from './novelty-scholarly.ts';
@@ -139,9 +139,12 @@ export interface UnreadReading {
 export async function checkUnreadSources(
   output: PostSolveNoveltyOutput,
   { read, signal, announce, crawlDelays }: UnreadReading,
-  originalKeys: readonly string[] = []
+  originalKeys: readonly string[] = [],
+  /** go-v2.80: papers a person supplied: a gap there names a part the reviewer was not given, whatever the address does. */
+  supplied: readonly string[] = []
 ): Promise<UnreadCheck> {
-  const unread = unreadAddresses(output, originalKeys);
+  const given = new Set(supplied.map(sourceKey));
+  const unread = unreadAddresses(output, originalKeys).filter((url) => !given.has(sourceKey(url)));
   if (!unread.length) return { output, notes: [] };
   const shapes = unread.map((url) => ({ url, shape: unreadShape(url) }));
   const limit = AbortSignal.any([signal, AbortSignal.timeout(unreadCheckTime)]);

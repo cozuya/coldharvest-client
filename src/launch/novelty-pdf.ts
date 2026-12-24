@@ -76,7 +76,13 @@ export type PaperRecord = {
 };
 
 /** One paper's text as the checker is given it, kept only in this checker's private state. */
-export type PaperText = { readonly address: string; readonly textSha256: string; readonly text: string };
+export type PaperText = {
+  /** The address the paper was named by; a supplied paper named by two has the others in `also`. */
+  readonly address: string;
+  readonly also?: readonly string[];
+  readonly textSha256: string;
+  readonly text: string;
+};
 
 export type PdfExtractor = {
   readonly name: string;
@@ -237,7 +243,7 @@ export const sandboxExtractor: PdfExtractor = {
 };
 
 const sha256 = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
-const isPdf = (bytes: Buffer) => bytes.subarray(0, 1024).includes('%PDF-');
+export const isPdf = (bytes: Buffer) => bytes.subarray(0, 1024).includes('%PDF-');
 
 /**
  * The addresses whose open PDF a check reads, in order: those an earlier check of this result named unread (latest
@@ -381,7 +387,7 @@ export function givenText(extracted: string, limit: number = paperLimits.charact
 }
 
 /** Whether extracted text is text at all: a scanned PDF with no text layer gives page breaks and stray marks. */
-const hasTextLayer = (extracted: string) => {
+export const hasTextLayer = (extracted: string) => {
   let letters = 0;
   for (const _ of extracted.matchAll(/\p{L}/gu)) if (++letters >= 200) return true;
   return false;
@@ -418,6 +424,8 @@ export type PaperReading = {
   readonly extractor?: PdfExtractor | undefined;
   /** Said once when this machine has no PDF reader; the check goes on without the texts. */
   readonly missingReader?: (line: string) => Promise<void>;
+  /** What supplied papers leave of a check's limits: the texts it may still be given, and the addresses tried. */
+  readonly room?: { readonly papers: number; readonly attempts: number };
 };
 
 /**
@@ -427,11 +435,11 @@ export type PaperReading = {
  */
 export async function readOpenPapers(
   addresses: readonly string[],
-  { read, signal, root, extractor = sandboxExtractor, missingReader }: PaperReading
+  { read, signal, root, extractor = sandboxExtractor, missingReader, room = paperLimits }: PaperReading
 ): Promise<{ records: PaperRecord[]; texts: PaperText[] }> {
   const records: PaperRecord[] = [];
   const texts: PaperText[] = [];
-  const tried = addresses.slice(0, paperLimits.attempts);
+  const tried = room.papers > 0 ? addresses.slice(0, room.attempts) : [];
   if (!tried.length) return { records, texts };
   const missing = await extractor.missing(signal);
   // No reader here: said once, and nothing is recorded (no address was read or tried).
@@ -446,7 +454,7 @@ export async function readOpenPapers(
     return null;
   });
   for (const address of tried) {
-    if (texts.length >= paperLimits.papers) break;
+    if (texts.length >= room.papers) break;
     // Once the reading's time is out, the addresses left are not tried (and so not recorded).
     if (timing.aborted) break;
     let opened: Awaited<ReturnType<typeof openPdf>>;
@@ -580,7 +588,10 @@ export function paperTextsSection({ given, notGiven }: PaperTexts) {
   return [
     paperTextsHeading,
     ...(notGiven.length ? [notGivenLabel + JSON.stringify(notGiven)] : []),
-    ...given.map(({ address, textSha256, text }) => `--- ${address} (text sha256 ${textSha256}) ---\n${text}`),
+    ...given.map(
+      ({ address, also = [], textSha256, text }) =>
+        `--- ${[address, ...also].join(' ')} (text sha256 ${textSha256}) ---\n${text}`
+    ),
   ].join('\n\n');
 }
 
@@ -596,7 +607,7 @@ export function givenPapers(user: string | undefined) {
   if (!user || at < 0) return undefined;
   const corpus = user.slice(at + 2);
   const notGiven: string[] = [];
-  const given = [...corpus.matchAll(paperHeader)].map((match) => match[1]!);
+  const given = [...corpus.matchAll(paperHeader)].flatMap((match) => match[1]!.split(' '));
   const line = corpus.slice(paperTextsHeading.length + 2).split('\n', 1)[0]!;
   if (line.startsWith(notGivenLabel))
     try {
@@ -609,8 +620,8 @@ export function givenPapers(user: string | undefined) {
   return { corpus, given, notGiven };
 }
 
-/** The line that heads each given text in the papers' section. */
-const paperHeader = /^--- (\S+) \(text sha256 [0-9a-f]{64}\) ---$/gmu;
+/** The line that heads each given text in the papers' section: its address, or every address it was named by. */
+const paperHeader = /^--- (\S+(?: \S+)*) \(text sha256 [0-9a-f]{64}\) ---$/gmu;
 
 /**
  * A run of more than `words` words that a report copied word for word from a paper's text is cut after its first
@@ -669,7 +680,7 @@ class CopiedPassages {
   constructor(corpus: string) {
     // Each paper apart: a run never joins the end of one to the start of the next.
     let separator = -1;
-    for (const part of corpus.split(/^--- \S+ \(text sha256 [0-9a-f]{64}\) ---$/mu)) {
+    for (const part of corpus.split(/^--- \S+(?: \S+)* \(text sha256 [0-9a-f]{64}\) ---$/mu)) {
       for (const { word } of comparedWords(part)) {
         let id = this.#ids.get(word);
         if (id === undefined) this.#ids.set(word, (id = this.#ids.size));

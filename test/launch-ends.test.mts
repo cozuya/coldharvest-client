@@ -97,6 +97,14 @@ test('#147: a run its incomplete check stopped names the leads left open, and wh
       'Open lead: math.example.org/questions/12 answered with a certificate error.',
     ]
   );
+  // A path in another case may be another page; a host in another case is not.
+  assert.deepEqual(
+    values({
+      materialLeads: [lead('https://example.org/Paper', 'unavailable')],
+      unresolvedLeads: ['See https://example.org/paper.', 'See HTTPS://EXAMPLE.ORG/Paper.'],
+    }).slice(1),
+    ['Open lead: See https://example.org/paper.']
+  );
   // With no open paper the screen's notes are quoted, made safe for the terminal.
   assert.deepEqual(values({ materialLeads: [], unresolvedLeads: [search] }), [`Open lead: ${search}`]);
   assert.doesNotMatch(values({ materialLeads: [], unresolvedLeads: ['bad\u001b[31mnote'] })[0]!, /\u001b/);

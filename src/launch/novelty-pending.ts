@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   canonicalTransportJson,
   idSchema,
+  judgesSuppliedPapers,
   noveltyCheckSchema,
   noveltyDeliverySchema,
   noveltyLaneSchema,
@@ -31,6 +32,7 @@ import { archivedApiSpend, executionSpend } from './route-check.ts';
 import { readArtifactJson, type ContentRef } from './artifacts.ts';
 import { launchMutation, LaunchServiceError, type LaunchService } from './service.ts';
 import { annotatedNovelty, classifyOriginalNoveltySources } from './novelty-source.ts';
+import { forgetWrongCopies } from './novelty-update.ts';
 import { politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { checkUnreadSources, type UnreadReading } from './novelty-unread.ts';
 
@@ -135,12 +137,15 @@ export async function noveltyDelivery(
   originalSourceKeys: readonly string[] = [],
   retainSourceAdjustment?: (note: LocalNoveltyNote) => void,
   unread?: UnreadReading,
-  papers?: ReturnType<typeof givenPapers>
+  papers?: ReturnType<typeof givenPapers>,
+  /** go-v2.80: the addresses the person's copies were supplied for: the service refuses a report that judges others. */
+  supplied: readonly string[] = []
 ): Promise<NoveltyDelivery> {
   const parsed = postSolveNoveltyOutputSchema.safeParse(fallback ?? result?.research?.output);
   const report =
     (fallback !== null || hasNoveltyReport(result)) &&
     parsed.success &&
+    judgesSuppliedPapers(supplied, parsed.data) &&
     (parsed.data.findings ?? []).every((f) => findingIds.includes(f.findingId)) &&
     parsed.data.lean.every(
       ({ url }) => !url.startsWith(localNoveltyArtifact) || artifactIds.includes(url.slice(localNoveltyArtifact.length))
@@ -172,7 +177,7 @@ export async function noveltyDelivery(
   // go-v2.68 (Batch F): before the report is kept, its unread addresses are looked at again. What the client found goes
   // in the public summary when it fits, and in the local adjustment record when it does not.
   if (output && unread) {
-    const checked = await checkUnreadSources(output, unread, originalSourceKeys);
+    const checked = await checkUnreadSources(output, unread, originalSourceKeys, supplied);
     if (checked.notes.length) {
       const annotated = annotatedNovelty(checked.output, checked.notes);
       output = annotated.output;
@@ -277,7 +282,8 @@ export async function noveltyTurnDelivery(
           : (earlier ?? adjustment);
     },
     unread,
-    papers
+    papers,
+    turns[0]?.prepared.request.task.launch.context.suppliedPapers
   );
   if (note && last) {
     const directory = path.dirname(path.dirname(last.prepared.directory));
@@ -447,6 +453,8 @@ class NoveltyJournal {
     await privateDirectory(directory, true);
     let reportPath: string | null = null;
     if (state.state === 'stored') {
+      // Only a convenience here: a copy that could not be forgotten is judged again by the next check.
+      await forgetWrongCopies(this.options.root, state.check).catch(() => {});
       // Native delivery and sync converge here. Report copies are optional, but must
       // use the same immutable stored bytes before removal of the pending journal.
       try {

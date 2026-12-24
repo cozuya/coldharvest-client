@@ -1534,6 +1534,17 @@ test('HW-C2: installed verify <run> checks another participant’s public candid
 // HB31 (go-v2.75): a participant checks another's listed public result for earlier work by its run number, from the
 // public record only. The check is stored as theirs and credited to them; nothing reaches the solver's results folder or
 // this machine's run index, and the report goes in the checker's own folder.
+/** Makes every novelty reviewer of the installed command return this report. */
+async function answerNovelty(client: Pick<Awaited<ReturnType<typeof recoveryClient>>, 'scenario'>, report: object) {
+  const research = postSolveNoveltyOutputSchema.parse({ ...outputFixtures().novelty_check, ...report });
+  const scenario = packagedScenario() as {
+    launchRoles: Record<string, { cases?: { provider: string; scenario: Record<string, unknown> }[] }>;
+  };
+  for (const { scenario: lane } of scenario.launchRoles.novelty_check!.cases!)
+    Object.assign(lane, { research, submissions: [research] });
+  await client.scenario(scenario);
+}
+
 test('HB31: installed novelty <run> checks another participant’s public result, credited to the checker', {
   timeout: 240000,
 }, async (t) => {
@@ -1617,7 +1628,11 @@ test('HB31: installed novelty <run> checks another participant’s public result
       // A check whose delivery failed is finished by `sync`, which writes its readable report beside the first.
       const blocked = client.env.CH_TEST_NOVELTY_MUTATION_BLOCK!;
       await fs.writeFile(blocked, 'deliver');
-      const failed = await client.run(['novelty', String(run.runNumber), '--formalizer', other, '--yes'], { code: 4 });
+      const doi = '10.5281/zenodo.42';
+      const failed = await client.run(
+        ['novelty', String(run.runNumber), '--formalizer', other, '--doi', doi, '--yes'],
+        { code: 4 }
+      );
       assert.match(failed, /evidence was retained.*sync.*without running providers/);
       await fs.unlink(blocked);
       await fs.unlink(blocked + '.observed');
@@ -1635,7 +1650,34 @@ test('HB31: installed novelty <run> checks another participant’s public result
         checks.map(({ ownerParticipantId }) => ownerParticipantId),
         [me, me]
       );
-      // Neither check reaches this machine's run index.
+      // The paper named with --doi was looked for in the second and could not be opened, so a copy may be supplied. While
+      // the solver has no check of their own anyone's settles it, so nothing is said of whose does.
+      if (!(await sandboxExtractor.missing(AbortSignal.timeout(60_000)))) {
+        const file = path.join(f.scratch, 'copy.pdf');
+        await fs.writeFile(
+          file,
+          syntheticPdf([wrapped(Array.from({ length: 60 }, (_, at) => 'lemma' + at.toString(36)))])
+        );
+        await answerNovelty(client, {
+          suppliedPapers: [{ url: 'https://doi.org/' + doi, match: 'named_paper', note: 'Its title matches.' }],
+        });
+        const supplied = (
+          await client.run([
+            ...['novelty', String(run.runNumber), '--formalizer', other, '--update'],
+            ...['--paper', doi, '--file', file, '--yes'],
+          ])
+        )
+          .replace(/[│╮╯]/gu, ' ')
+          .replace(/\s+/gu, ' ');
+        assert.match(supplied, /Its one page will be read\./);
+        assert.match(supplied, /it is the paper\. Its title matches\./);
+        assert.doesNotMatch(supplied, /only the solver’s own check can clear those/);
+        const last = await f
+          .collection('novelty_checks')
+          .findOne({ attemptId: history.workflowId }, { sort: { checkedAt: -1 } });
+        assert.equal(last?.ownerParticipantId, me);
+      }
+      // No check reaches this machine's run index.
       const index = await fs.readFile(noveltyIndexFile(client.env), 'utf8').catch(() => '');
       assert.ok(checks.every(({ _id }) => !index.includes(String(_id))));
       await assert.rejects(fs.stat(client.env.CH_TEST_NETWORK_MARKER), { code: 'ENOENT' });
@@ -3988,6 +4030,148 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
   );
 });
 
+/** A report of a check that could not open an earlier paper which may hold the same result. */
+/** Words as lines that fit a synthetic page. */
+const wrapped = (words: readonly string[]) => words.join(' ').replace(/((?:\S+ ){9}\S+) /gu, '$1\n');
+
+const blockedPaper = (url: string) => ({
+  verdict: 'inconclusive',
+  sources: [
+    {
+      url,
+      title: 'An earlier paper',
+      authors: null,
+      year: 2025,
+      relation: 'same_result',
+      evidenceKind: 'proof',
+      evidence: 'The abstract states the same lemma.',
+      access: 'blocked',
+    },
+  ],
+  coverage: [{ url, kind: 'unavailable', material: true, detail: 'The paper could not be opened.' }],
+});
+
+test('go-v2.80: installed novelty --update gives the checkers a person’s copy; its file and text never reach the service', {
+  timeout: 300000,
+}, async (t) => {
+  const missing = await sandboxExtractor.missing(AbortSignal.timeout(60_000));
+  if (missing) return t.skip(missing);
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const client = await recoveryClient(f, path.join(f.scratch, 'novelty-lookups.log'));
+      const marker = 'updatemarker' + randomUUID().replaceAll('-', '');
+      const pages = Array.from({ length: 6 }, (_, page) =>
+        wrapped(Array.from({ length: 60 }, (_, word) => 'lemma' + (page * 60 + word).toString(36)))
+      );
+      const name = 'private-copy-' + randomUUID() + '.pdf';
+      const file = path.join(f.scratch, name);
+      await fs.writeFile(file, syntheticPdf([...pages.slice(0, 5), pages[5]! + '\n' + marker]));
+      const bodies = path.join(f.scratch, 'service-bodies.log');
+      Object.assign(client.env, { CH_TEST_SERVICE_BODIES: bodies });
+      assert.match(await client.run(['go']), ended);
+      const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
+      const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
+      const [attempt] = (await index.read())!;
+      assert(attempt?.eligibleResultId, JSON.stringify(attempt));
+      const paper = 'https://papers.example.org/article/1';
+      const oneLine = (output: string) => output.replace(/[│╮╯]/gu, ' ').replace(/\s+/gu, ' ');
+      const update = ['novelty', attempt.attemptId, '--update', '--paper', paper, '--file', file];
+      // No check named the paper yet: nothing is read or started.
+      assert.match(await client.run([...update, '--yes'], { code: 2 }), /has no novelty check yet/);
+      await answerNovelty(client, blockedPaper(paper));
+      assert.match(
+        oneLine(await client.run(['novelty', attempt.attemptId, '--yes'])),
+        /If you have a paper this check could not read in full, run \S+ novelty \S+ --update/
+      );
+      // Pages 2-3 of it, with its first page. The command dies once both receipts are in; sync delivers what the
+      // reviewers said, judged by the papers the saved request names.
+      const judged = (match: string, note: string) => ({ suppliedPapers: [{ url: paper, match, note }] });
+      await answerNovelty(client, {
+        ...blockedPaper(paper),
+        ...judged('named_paper', 'Pages 4-6 may hold the lemma.'),
+      });
+      const blocked = client.env.CH_TEST_NOVELTY_MUTATION_BLOCK!;
+      await fs.writeFile(blocked, 'receipt-crash');
+      const part = oneLine(await client.run([...update, '--pages', '2-3', '--yes'], { code: null }));
+      assert.match(part, /3 of 6 pages will be read: pages 1-3\. Page 1 goes with them/);
+      assert.match(part, /never receives your file, its name or its full text/);
+      await fs.unlink(blocked);
+      assert.match(await client.run(['sync']), /Recovered a stored novelty check/);
+      // The same pages again could not settle it, which is said; the whole paper can.
+      await answerNovelty(client, judged('named_paper', 'Its title and abstract match.'));
+      const whole = oneLine(await client.run([...update, '--yes']));
+      assert.match(whole, /All 6 pages will be read\./);
+      assert.match(whole, /it is the paper\. Its title and abstract match\./);
+      // A later check here is given the copy without being asked. Both reviewers now say it is another paper: it is said,
+      // and not used again.
+      await answerNovelty(client, judged('other_paper', 'It is a survey by others.'));
+      const later = oneLine(await client.run(['novelty', attempt.attemptId, '--yes']));
+      assert.match(
+        later,
+        /Your copy of https:\/\/papers\.example\.org\/article\/1 from before will be read again \(the whole paper\)/
+      );
+      assert.match(later, /it is another paper\. It is a survey by others\./);
+      assert.match(later, /A copy that is another paper is not used again\./);
+
+      const checks = (await index.read())![0]!.noveltyCheck.toSorted((a, b) => a.checkedAt.localeCompare(b.checkedAt));
+      assert.equal(checks.length, 4);
+      assert.equal(checks[0]!.input.papers, undefined);
+      const rows = checks.slice(1).map((check) => (check.input.papers ?? []) as Record<string, unknown>[]);
+      for (const [given, pageRanges] of rows.map((row, at) => [row, at ? [1, 6] : [1, 3]] as const)) {
+        assert.equal(given.length, 1);
+        const { textSha256, characters, ...row } = given[0]!;
+        assert.deepEqual(row, {
+          kind: 'supplied',
+          url: paper,
+          pageRanges: [{ from: pageRanges[0], to: pageRanges[1] }],
+          pages: pageRanges[1],
+          totalPages: 6,
+        });
+        assert.match(String(textSha256), /^[a-f0-9]{64}$/);
+        assert.ok(Number(characters) > 200);
+      }
+      assert.equal(rows[2]![0]!.textSha256, rows[1]![0]!.textSha256);
+      for (const [at, match] of ['named_paper', 'named_paper', 'other_paper'].entries())
+        for (const { delivery } of checks[at + 1]!.providers)
+          assert.deepEqual(
+            delivery.output?.suppliedPapers?.map(({ url, match }) => [url, match]),
+            [[paper, match]],
+            JSON.stringify(delivery)
+          );
+      const saved = path.join(
+        path.dirname(launchJournalRoot(client.env)),
+        'novelty-checks',
+        account.accountId,
+        'supplied',
+        attempt.eligibleResultId + '.json'
+      );
+      assert.deepEqual(JSON.parse(await fs.readFile(saved, 'utf8')), { version: 1, papers: [] });
+      // The reviewers had the text; no request to the service held it, or the file's name.
+      const holding: string[] = [];
+      for (const entry of await fs.readdir(client.env.HOME!, { recursive: true, withFileTypes: true }))
+        if (entry.isFile()) {
+          const text = await fs.readFile(path.join(entry.parentPath, entry.name));
+          if (text.includes(marker)) holding.push(entry.name);
+          assert(!text.includes(name), entry.name + ' names the file');
+        }
+      assert(
+        holding.some((held) => ['request.pending.json', 'prepared.json'].includes(held)),
+        JSON.stringify(holding)
+      );
+      const sent = (await fs.readFile(bodies, 'utf8')).trim().split('\n');
+      assert.ok(sent.some((line) => line.startsWith('/v2/novelty/checks')));
+      for (const line of sent) {
+        const [route, body] = line.split(' ');
+        const bytes = Buffer.from(body ?? '', 'base64');
+        const plain = bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes;
+        assert(!plain.includes(marker) && !plain.includes(name), route + ' was sent the paper or its name');
+      }
+    },
+    { wallClock: true, noveltyCheck: true }
+  );
+});
+
 test('HB32: installed novelty reads an open PDF for its checker; the text never reaches the service', {
   timeout: 240000,
 }, async (t) => {
@@ -4015,43 +4199,12 @@ test('HB32: installed novelty reads an open PDF for its checker; the text never 
       const [attempt] = (await index.read())!;
       assert(attempt?.eligibleResultId, JSON.stringify(attempt));
       const paper = 'https://papers.example.org/article/1';
-      const answer = async (research: unknown) => {
-        const scenario = packagedScenario() as {
-          launchRoles: Record<string, { cases?: { provider: string; scenario: Record<string, unknown> }[] }>;
-        };
-        for (const { scenario: lane } of scenario.launchRoles.novelty_check!.cases!)
-          Object.assign(lane, { research, submissions: [research] });
-        await client.scenario(scenario);
-      };
       // The first check could not open the paper: an earlier proof it names, blocked to it.
-      await answer(
-        postSolveNoveltyOutputSchema.parse({
-          ...outputFixtures().novelty_check,
-          verdict: 'inconclusive',
-          sources: [
-            {
-              url: paper,
-              title: 'An earlier paper',
-              authors: null,
-              year: 2025,
-              relation: 'same_result',
-              evidenceKind: 'proof',
-              evidence: 'The abstract states the same lemma.',
-              access: 'blocked',
-            },
-          ],
-          coverage: [{ url: paper, kind: 'unavailable', material: true, detail: 'The paper could not be opened.' }],
-        })
-      );
+      await answerNovelty(client, blockedPaper(paper));
       assert.doesNotMatch(await client.run(['novelty', '--yes']), /Reading open papers/);
       // The second check reads it for its checker, whose report quotes the whole passage. The command is killed once
       // both receipts are in, so sync rebuilds each delivery from its saved request and receipt.
-      await answer(
-        postSolveNoveltyOutputSchema.parse({
-          ...outputFixtures().novelty_check,
-          summary: 'The earlier paper reads: ' + passage + '.',
-        })
-      );
+      await answerNovelty(client, { summary: 'The earlier paper reads: ' + passage + '.' });
       const blocked = client.env.CH_TEST_NOVELTY_MUTATION_BLOCK!;
       await fs.writeFile(blocked, 'receipt-crash');
       await client.run(['novelty', attempt.attemptId, '--yes'], { code: null });

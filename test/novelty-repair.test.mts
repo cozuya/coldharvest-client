@@ -89,8 +89,11 @@ test('client #48 (go-v2.29): the CH-96 report whose labels disagree is delivered
   assert.ok(!JSON.stringify(headline).includes('inconclusive'));
 });
 
-/** The saved request of a turn these tests build by hand: its task input, with no paper texts. */
-const savedRequest = { user: 'Current date: 2026-01-01\n\nTask input (JSON):\n{}' };
+/** The saved request of a turn these tests build by hand: its task input, with no paper texts and none supplied. */
+const savedRequest = {
+  user: 'Current date: 2026-01-01\n\nTask input (JSON):\n{}',
+  task: { launch: { context: {} } },
+};
 const savedInput = JSON.stringify(savedRequest);
 
 test('client #48 (go-v2.29): a turn an earlier client refused only under the retired rules is delivered on recovery', async (t) => {
