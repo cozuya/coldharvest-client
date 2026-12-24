@@ -6,6 +6,9 @@ import {
   endLine,
   endReason,
   nothingLeftToRank,
+  openLeadAdvice,
+  openLeadRows,
+  openLeads,
   preparationKnownResult,
   publicPageRows,
   settledLine,
@@ -54,6 +57,88 @@ test('a research result or a finished collection is complete; every other end sa
   ] as const)
     assert.equal(endedWithoutResearch({ status, closeReason: reason }), ended, reason);
   assert.equal(endedWithoutResearch({ status: 'active', closeReason: null } as never), false);
+});
+
+test('#147: a run its incomplete check stopped names the leads left open, and what a person can do', () => {
+  const lead = (
+    url: string,
+    access: 'full_text' | 'abstract_only' | 'unavailable',
+    disposition = 'unresolved',
+    title: string | null = 'A synthetic paper'
+  ) => ({ source: { title, url }, access, disposition });
+  type Screen = Parameters<typeof openLeads>[0];
+  const values = (retrieval: Screen['retrieval'], verdict = 'check_incomplete') =>
+    openLeadRows(openLeads({ verdict, retrieval })).map((row) =>
+      typeof row === 'string' ? row : `${row.label}: ${row.value}`
+    );
+  const search = 'The papers citing it were not all followed.';
+  // Only what is still open is named, with what the screen could open of it; an address is shown whole.
+  const long = `https://example.org/${'a'.repeat(900)}`;
+  assert.deepEqual(
+    values({
+      materialLeads: [
+        lead('https://example.org/settled', 'full_text', 'does_not_resolve'),
+        lead('https://example.org/walled', 'unavailable', 'blocked_everywhere'),
+        lead(long, 'unavailable', 'unresolved', null),
+        lead('https://example.org/abstract', 'abstract_only'),
+        lead('https://example.org/read', 'full_text'),
+      ],
+      unresolvedLeads: [
+        search,
+        'Not opened: http://example.org/abstract.',
+        'math.example.org/questions/12 answered with a certificate error.',
+      ],
+    }),
+    [
+      `Open lead: Untitled source — ${long} · could not be opened`,
+      'Open lead: A synthetic paper — https://example.org/abstract · only its abstract could be read',
+      'Open lead: A synthetic paper — https://example.org/read · read, but not settled',
+      // A page named only in a note is still named; a note on the search, or on a lead already shown, is not.
+      'Open lead: math.example.org/questions/12 answered with a certificate error.',
+    ]
+  );
+  // With no open paper the screen's notes are quoted, made safe for the terminal.
+  assert.deepEqual(values({ materialLeads: [], unresolvedLeads: [search] }), [`Open lead: ${search}`]);
+  assert.doesNotMatch(values({ materialLeads: [], unresolvedLeads: ['bad\u001b[31mnote'] })[0]!, /\u001b/);
+  assert.deepEqual(values({ materialLeads: [], unresolvedLeads: [] }), []);
+  // A screen that passed on its own terms: the source no provider could open is what stopped the run, where there is
+  // one. A screen with another verdict names no open lead.
+  const passed = {
+    materialLeads: [
+      lead('https://example.org/settled', 'full_text', 'does_not_resolve'),
+      lead('https://example.org/walled', 'unavailable', 'blocked_everywhere'),
+    ],
+    unresolvedLeads: [],
+  };
+  assert.deepEqual(values(passed, 'check_passed'), [
+    'Open lead: A synthetic paper — https://example.org/walled · could not be opened',
+  ]);
+  assert.deepEqual(values({ ...passed, materialLeads: passed.materialLeads.slice(0, 1) }, 'check_passed'), []);
+  assert.deepEqual(values(passed, 'prior_resolution_found'), []);
+  // A long list is counted past its first six.
+  const many = Array.from({ length: 8 }, (_, i) => lead(`https://example.org/${i}`, 'unavailable'));
+  assert.deepEqual(values({ materialLeads: many, unresolvedLeads: [] }).slice(5), [
+    'Open lead: A synthetic paper — https://example.org/5 · could not be opened',
+    '2 more open leads not shown.',
+  ]);
+
+  const stopped = end('completed', 'check_incomplete');
+  assert.equal(
+    endLine({ ...stopped, openLeads: 1 }),
+    'Attempt ended without a research result: its prior-resolution check left a lead open, so no solve was started.'
+  );
+  assert.match(endLine({ ...stopped, openLeads: 2 }), /check left 2 leads open, so no solve was started\.$/);
+  // Leads that could not be read leave the general reason, and no other end speaks of them.
+  assert.equal(endLine({ ...stopped, openLeads: 0 }), endLine(stopped));
+  assert.equal(
+    endLine({ ...end('completed', 'not_solve_ready'), openLeads: 2 }),
+    endLine(end('completed', 'not_solve_ready'))
+  );
+  assert.equal(
+    openLeadAdvice(1, 'ch run CH-7'),
+    'You can read it yourself to see whether the problem is already settled. Run ch run CH-7 for a new check.'
+  );
+  assert.equal(openLeadAdvice(2, null), 'You can read them yourself to see whether the problem is already settled.');
 });
 
 test('#193: a refused solve names the model and the target; Opus 5.6 on cryptanalysis names the fields', () => {

@@ -217,11 +217,15 @@ import {
   goRestartLine,
   maxGoRestarts,
   nothingLeftToRank,
+  openLeadAdvice,
+  openLeadRows,
+  openLeads,
   preparationKnownResult,
   publicPageRows,
   settledLine,
   solveRefusedLine,
   type KnownResultCitation,
+  type OpenLead,
 } from './ends.ts';
 import {
   attemptsForTarget,
@@ -6700,6 +6704,22 @@ async function launchAttempt(
     }
     return null;
   };
+  /**
+   * What the check that stopped this run left open: the leads of the newest screen the service has of its selection. Its
+   * re-screen, when that answered; none when no screen of this run did (a check already on record stopped it).
+   */
+  const incompleteCheckLeads = async (
+    at: { session: LaunchSession; transfer: LaunchTransfer; signal: AbortSignal },
+    selection: LaunchWorkflow['selection']
+  ): Promise<OpenLead[]> => {
+    for (const upload of acknowledgedRecords(await at.session.entry())) {
+      const { output } = await at.transfer.json(upload.artifact, completionRecordSchema, at.signal);
+      if (output.kind !== 'novelty') continue;
+      if (selection && output.targetVersionId && output.targetVersionId !== selection.targetVersionId) continue;
+      return openLeads(output);
+    }
+    return [];
+  };
   /** go-v2.64 (run 50): the known result this invocation's own solve preparation reported, from its delivery record. */
   const preparationKnownSource = async (at: {
     session: LaunchSession;
@@ -7026,6 +7046,8 @@ async function launchAttempt(
     // go-v2.64 (run 50): the known result the solve preparation reported, which ended a GO's run or which an explicit
     // run was told about and went on past.
     let known: KnownResultCitation | null = null;
+    // The leads the incomplete check that stopped this run left open.
+    let open: OpenLead[] = [];
     // #92 B2: the card is printed whatever happens while its rows are gathered: an interrupt or an error part way
     // through still shows the outcome and what was gathered, and says that the rest is missing.
     let selector: string | null = null;
@@ -7068,6 +7090,17 @@ async function launchAttempt(
             : "on the target's prior-resolution record",
           exact: true,
         });
+      }
+      if (at && workflow.closeReason === 'check_incomplete') {
+        // A record that cannot be read leaves the plain reason: another screen's leads are never named for it.
+        open = await incompleteCheckLeads(at, workflow.selection).catch((error) => {
+          if (at.signal.aborted) throw error;
+          return [];
+        });
+        if (open.length) {
+          title = endLine({ ...workflow, openLeads: open.length }, name, oneOff, again, goSlotOption);
+          rows.push(...openLeadRows(open));
+        }
       }
       if (at && (workflow.closeReason === 'known_result' || workflow.command === 'run')) {
         known = await preparationKnownSource(at).catch((error) => {
@@ -7389,6 +7422,17 @@ async function launchAttempt(
         );
         tone = 'warning';
       }
+      if (open.length)
+        rows.push(
+          openLeadAdvice(
+            open.length,
+            command.kind === 'run'
+              ? `${name} ${attemptRetry(command)}`
+              : continueTarget
+                ? `${name} run ${continueTarget}${keepProviders('run', await attemptNarrowedTo(workflow, at).catch(() => null))}${slotOption}`
+                : null
+          )
+        );
       const subject = resultTarget ? targetSubject(resultTarget) : '';
       const pages = resultTarget ? publicPageRows(context.profile, resultTarget.targetNo) : [];
       locations.push(...pages);

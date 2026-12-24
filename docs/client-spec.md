@@ -149,7 +149,12 @@ result row saying what its preparation reported (the service may keep it only as
 records a resolution). A screen's known result is cited on the Prior resolution row only where the service confirmed
 it: the newest screen of the selection's version, its one re-screen spent on the known-result confirmation
 (`retryCause`), which agreed; the copy the screen read is cited. Only completion records the service acknowledged are
-read for either row. An older plan's screens and preparations are read under their own grammar, and a known-result
+read for either row. A run its incomplete check stopped (`check_incomplete`, #147) names what that check left open, from
+the newest screen it delivered for the selection: each `unresolved` material lead with its address and whether it could
+be opened, then the notes that name another address, or every note when no such lead is listed; at most six, the rest
+counted. It then says that a person can read them, and which `run` asks for a new check. A screen that passed, on a run
+the service still closed this way (a refutation or a standing record), names its `blocked_everywhere` leads instead.
+With no such screen, no such lead, or a record that cannot be read, only the general reason is given. An older plan's screens and preparations are read under their own grammar, and a known-result
 field from one is refused while the model can still correct it; a known result's bridging sources are normalized and
 checked for a repair as the lead's own source is.
 

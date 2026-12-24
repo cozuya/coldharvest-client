@@ -3884,8 +3884,11 @@ test('run says why it ended when both prior-resolution screens are incomplete (H
     assert.equal(incomplete.code, EXIT.ok, incomplete.output);
     assert.match(
       incomplete.output,
-      /Attempt ended without a research result: its prior-resolution check is incomplete \(a lead stayed unresolved or a source could not be read\), so no solve was started\./
+      /Attempt ended without a research result: its prior-resolution check left a lead open, so no solve was started\./
     );
+    // What stopped it is named from the screen this run delivered, with what to do next.
+    assert.match(incomplete.output, /Open lead: Synthetic named unresolved lead\./);
+    assert(incomplete.output.includes(`Run ch run ${targetId} for a new check.`), incomplete.output);
     // The screen and its one re-screen ran; nothing else did.
     assert.equal((await c.latest()).workflow!.calls.dispatches, 2);
   });

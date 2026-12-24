@@ -4,6 +4,7 @@ import { preparationKnownResultSchema } from '@coldharvest/contracts/go-v2';
 import type { BuildProfile } from '../profile.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import type { CardRow } from '../ui/card.ts';
+import { exactLine } from '../ui/target.ts';
 import { modelUnavailableLine } from './model-access.ts';
 import { modelDisplayName } from './model-names.ts';
 import type { LaunchWorkflow } from './session.ts';
@@ -80,8 +81,13 @@ export function solveRefusedLine(modelId: string, category: string | null, targe
   );
 }
 
-/** Plain words for an end key; an unknown key is said as it is, made safe for the terminal. */
-export function endReason(reason: string): string {
+/**
+ * Plain words for an end key; an unknown key is said as it is, made safe for the terminal. `openLeads`: how many leads
+ * the last screen of an incomplete check left open, when it could be read (the card then names them).
+ */
+export function endReason(reason: string, openLeads = 0): string {
+  if (reason === 'check_incomplete' && openLeads)
+    return `its prior-resolution check left ${openLeads === 1 ? 'a lead' : `${openLeads} leads`} open, so no solve was started`;
   if (Object.hasOwn(ends, reason)) return ends[reason]!;
   if (Object.hasOwn(screenCauses, reason)) return `its prior-resolution screen failed: ${screenCauses[reason]}`;
   return `it ended for the reason "${sanitizeTerminalText(reason, { maxLength: 100 })}"`;
@@ -102,6 +108,8 @@ const nothingLeft: Readonly<Record<string, (name: string, slot: string) => strin
 /** The parts of a workflow its end is said from; `tasks` (in creation order, as the service lists them) is optional. */
 type Ended = Pick<LaunchWorkflow, 'command' | 'status' | 'closeReason'> & {
   readonly tasks?: readonly Pick<LaunchWorkflow['tasks'][number], 'role' | 'state'>[];
+  /** How many open leads the card names, for a run its incomplete check stopped. */
+  readonly openLeads?: number;
 };
 /**
  * C3: a menu whose scout fails is counted as offered, so after failed scouts the next cycle's menu is empty and the
@@ -150,7 +158,7 @@ export function endLine(
   // staged on the fallback.
   if (reason === 'model_unavailable') return modelUnavailableLine('claude-mythos-5-2');
   if (workflow.status === 'completed' && (reason === null || complete.has(reason))) return `${what} complete.`;
-  const said = reason === null ? 'it was closed' : endReason(reason);
+  const said = reason === null ? 'it was closed' : endReason(reason, workflow.openLeads);
   return workflow.status === 'closed'
     ? `${what} closed: ${said}.`
     : `${what} ended without a research result: ${said}.`;
@@ -172,6 +180,80 @@ export function publicPageRows(
   if (profile.kind !== 'release' || targetNo === null) return [];
   return [{ label: 'Public page', value: new URL(`/catalog/${targetNo}`, profile.backendOrigin).href, exact: true }];
 }
+
+/** What an incomplete check left open: a paper or page it could not settle, or its own note where it lists none. */
+export type OpenLead =
+  | {
+      readonly title: string | null;
+      readonly url: string;
+      readonly access: 'full_text' | 'abstract_only' | 'unavailable';
+    }
+  | { readonly note: string };
+/** An address in a note, with or without its scheme (`math.example.org/q/1`). */
+const noteAddress = /(?:https?:\/\/|(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}\/)[^\s<>"'`{}|\\^]*/giu;
+const bareAddress = (address: string) =>
+  address
+    .replace(/^https?:\/\//iu, '')
+    .replace(/[).,;:\]/]+$/u, '')
+    .toLowerCase();
+/**
+ * The leads that stopped a run whose check is incomplete, from the last screen it had: the unresolved papers and pages,
+ * with what the screen could open of each, then the notes that name another address (a page that would not open may
+ * appear only there). A screen that lists no such paper is quoted: its notes are all it says. A screen that passed on
+ * its own terms was refused for a source no provider could open: a target that disputes a claim or a record needs it.
+ */
+export function openLeads({
+  verdict,
+  retrieval,
+}: {
+  readonly verdict: string;
+  readonly retrieval: {
+    readonly materialLeads: readonly {
+      readonly source: { readonly title: string | null; readonly url: string };
+      readonly access: 'full_text' | 'abstract_only' | 'unavailable';
+      readonly disposition: string;
+    }[];
+    readonly unresolvedLeads: readonly string[];
+  };
+}): OpenLead[] {
+  const listed = (disposition: string) =>
+    retrieval.materialLeads
+      .filter((lead) => lead.disposition === disposition)
+      .map(({ source, access }) => ({ title: source.title, url: source.url, access }));
+  if (verdict === 'check_passed') return listed('blocked_everywhere');
+  if (verdict !== 'check_incomplete') return [];
+  const leads = listed('unresolved');
+  const named = new Set(leads.map((lead) => bareAddress(lead.url)));
+  const notes = retrieval.unresolvedLeads.filter(
+    (note) => !leads.length || (note.match(noteAddress) ?? []).some((address) => !named.has(bareAddress(address)))
+  );
+  return [...leads, ...notes.map((note) => ({ note }))];
+}
+/** The most open leads a card names; the rest are counted. */
+export const openLeadsShown = 6;
+const leadAccess = {
+  full_text: 'read, but not settled',
+  abstract_only: 'only its abstract could be read',
+  unavailable: 'could not be opened',
+} as const;
+/** The card's rows for them. An address is never shortened: a cut one cannot be followed. */
+export function openLeadRows(leads: readonly OpenLead[]): CardRow[] {
+  const rows: CardRow[] = leads.slice(0, openLeadsShown).map((lead) => ({
+    label: 'Open lead',
+    value:
+      'note' in lead
+        ? exactLine(lead.note)
+        : `${exactLine(lead.title ?? 'Untitled source')} — ${exactLine(lead.url)} · ${leadAccess[lead.access]}`,
+    exact: true,
+  }));
+  const more = leads.length - rows.length;
+  if (more > 0) rows.push(`${more} more open lead${more === 1 ? '' : 's'} not shown.`);
+  return rows;
+}
+/** What a person can do about them. `run` is the command that screens the problem again, where it can be named. */
+export const openLeadAdvice = (count: number, run: string | null) =>
+  `You can read ${count === 1 ? 'it' : 'them'} yourself to see whether the problem is already settled.` +
+  (run ? ` Run ${run} for a new check.` : '');
 
 /** go-v2.64: a known result's source and where in it, as a preparation or a screen reported it. */
 export interface KnownResultCitation {
