@@ -12,7 +12,7 @@ import { npmEnvironment, packageProblems, runNpm, withPackageStage } from './pac
 import { sha256File } from './pack-local.mts';
 import { DEVELOPMENT_TERMS_VERSION, RELEASE_ORIGIN, RELEASE_TERMS_VERSION, releaseProfile } from '../src/profile.ts';
 
-export const RELEASE_VERSION = '0.1.31';
+export const RELEASE_VERSION = '0.1.32';
 export const RELEASE_LICENSE = 'Apache-2.0';
 /** The public source repository: the release manifest's `repository` and `bugs` derive from it (docs/release.md). */
 export const RELEASE_REPOSITORY_URL = 'https://github.com/cozuya/coldharvest-client';
