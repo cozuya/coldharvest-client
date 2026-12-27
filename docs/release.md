@@ -268,7 +268,7 @@ What you need:
   Apple silicon macOS with the developer tools (`xcode-select --install`). Where the sandbox cannot start, solves still
   run, without computation, and the run says so;
 - Node.js 24.12 or later, for the npm install (not for a standalone archive);
-- for `verify` only, the Lean toolchain, which `coldharvest verify` installs itself after asking (about a 5 GB
+- for `verify` only, the Lean toolchain, which `coldharvest verify` installs on first use (about a 5 GB
   download, 11 GiB on disk; a fresh macOS install needs 21 GiB free), on Linux x86_64 (including WSL2) or Apple
   silicon macOS.
 

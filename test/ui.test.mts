@@ -90,8 +90,16 @@ function runTty(args: string[], { columns = 60, env = {} as NodeJS.ProcessEnv } 
     .map((a) => `'${a.replace(/'/g, `'\\''`)}'`)
     .join(' ');
   const home = freshDir('tty-home');
-  configuredHome(home);
+  const accounts = configuredHome(home);
+  // The two questions about automatic checks are answered: nobody is at this terminal to answer them.
+  fs.writeFileSync(
+    path.join(path.dirname(accounts), 'launch-checks.json'),
+    JSON.stringify({ novelty: false, verify: false }),
+    { mode: 0o600 }
+  );
   const result = spawnSync('script', ['-qec', `stty cols ${columns} rows 40; ${quoted}`, '/dev/null'], {
+    // A question nobody answers fails the test here instead of holding the whole suite.
+    timeout: 60000,
     cwd: freshDir('tty'),
     encoding: 'utf8',
     env: {
