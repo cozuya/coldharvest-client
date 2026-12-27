@@ -278,6 +278,13 @@ test('active audit polling ignores an unfinished tail but refuses corrupt comple
 });
 
 /** Independent installed-client state for recovery cases; login and setup still use the real CLI and PTY. */
+/** go-v2.82: a GO's own known-result step searches the DOI registry. It made no other lookup; start the log afresh. */
+async function searchedRegistryOnly(replay: string) {
+  const hosts = (await fs.readFile(replay, 'utf8')).trim().split('\n');
+  assert.deepEqual([...new Set(hosts)], ['api.datacite.org']);
+  await fs.unlink(replay);
+}
+
 async function recoveryClient(
   f: LaunchFixture,
   noveltyReplay?: string,
@@ -3685,6 +3692,7 @@ test('installed novelty first use, parallel providers, re-check, cancellation an
       assert.match(route, /claude-sonnet-5-5 \(high\): passed/);
       assert.match(route, /novelty route check passed on the tested subscription routes/);
       assert.match(await client.run(['go']), ended);
+      await searchedRegistryOnly(replay);
       const account = (await new LaunchAccounts(launchAccountFile(client.env)).active())!;
       const index = new NoveltyIndex(client.env, account.accountId, f.service, account.receipt!);
       const [attempt] = (await index.read())!;
@@ -4376,6 +4384,7 @@ test('installed novelty starts only offered routes usable on this machine, inclu
       const replay = path.join(f.scratch, 'novelty-lookups.log');
       const client = await recoveryClient(f, replay);
       assert.match(await client.run(['go']), ended);
+      await searchedRegistryOnly(replay);
       const accounts = new LaunchAccounts(launchAccountFile(client.env));
       const account = (await accounts.active())!;
       assert.equal(account.keys.anthropic, null);

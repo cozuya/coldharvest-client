@@ -399,13 +399,26 @@ test('real Fastify/Mongo (#150): a participant over its request budget is told R
     t,
     async (f) => {
       // Requests arrive through the website proxy from one client address, so loopback is not exempt.
+      // The budget grows with an account's run slots; a guest has one, so its budget is the plain 600 a minute.
+      const client = {
+        name: 'coldharvest' as const,
+        version: '0.0.0-dev.0',
+        contractRevision: researchContractRevision,
+      };
+      const { receipt } = await f.service.call(
+        'guestLogin',
+        {},
+        { ...launchMutation(randomUUID()), client },
+        null,
+        f.signal
+      );
       // A service that never waits: the first refusal reaches it with the server's hint.
       const plain = new LaunchService(LOCAL_DEVELOPMENT, f.http, { sleep: async () => {}, throttled: () => {} });
       let refused: LaunchServiceError | undefined;
       let accepted = 0;
       while (accepted < 700 && !refused) {
         try {
-          await plain.call('session', {}, undefined, f.account.receipt, f.signal);
+          await plain.call('session', {}, undefined, receipt, f.signal);
           accepted++;
         } catch (error) {
           if (!(error instanceof LaunchServiceError)) throw error;
@@ -427,7 +440,7 @@ test('real Fastify/Mongo (#150): a participant over its request budget is told R
       });
       const before = f.exchanges.length;
       await assert.rejects(
-        patient.call('session', {}, undefined, f.account.receipt, f.signal),
+        patient.call('session', {}, undefined, receipt, f.signal),
         (error) => error instanceof LaunchServiceError && error.code === 'RATE_LIMITED'
       );
       assert.equal(f.exchanges.length - before, throttleLimits.retries + 1);
