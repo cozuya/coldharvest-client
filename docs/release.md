@@ -8,8 +8,8 @@ The manual path below remains the fallback.
 1. **The bump commit** on `main` sets `RELEASE_VERSION` in `scripts/pack-release.mts` and the archive names in
    `README.md`, `npm/README.md`, this repository's `docs/development.md` and `test/pack-release.test.mts`. It adds
    `release-notes/X.Y.Z.md`: what changed, then the README's "What you need" list with Node.js said to be for the npm
-   install only (`test/release-notes.test.mts` checks the list). The pipeline adds the install line and the package's
-   SHA-256 above it.
+   install only (`test/release-notes.test.mts` checks the list). The pipeline puts the install steps
+   (`docs/release-install.md`, with this version's file names) above it and the package's SHA-256 below it.
    Before tagging, the release gates of step 0 below hold for that commit: the service is up, the release canaries
    have passed, and the full validation and exact-revision qualification have passed. The pipeline does not run
    them (it makes no provider calls).

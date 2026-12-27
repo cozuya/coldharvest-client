@@ -179,6 +179,7 @@ jobs:
           # The release notes, written in the bump commit. A dry run of an older tag may lack them.
           if [ -f "release-notes/$VERSION.md" ]; then
             cp "release-notes/$VERSION.md" out/notes.md
+            cp docs/release-install.md out/install.md
           elif [ "$DRY_RUN" = true ]; then
             echo "::warning::release-notes/$VERSION.md is missing; a release would stop here."
           else
@@ -390,12 +391,13 @@ jobs:
           package=coldharvest
           if [ "$PRERELEASE" = true ]; then package="coldharvest@$VERSION"; fi
           {
-            echo "npm install -g $package, or npx $package go. Without Node.js: the standalone archive for your platform (README)."
-            echo "SHA-256 of the npm package: $SHA256; the archives' are in SHA256SUMS. Built from commit $COMMIT."
+            sed -e "s/{version}/$VERSION/g" -e "s/{package}/$package/g" install.md
             echo
             echo "$pending"
             echo
             cat notes.md
+            echo
+            echo "SHA-256 of the npm package: $SHA256; the archives' are in SHA256SUMS. Built from commit $COMMIT."
           } > ../release-notes.md
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
