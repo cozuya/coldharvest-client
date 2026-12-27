@@ -63,15 +63,13 @@ test('the short welcome points to the full command list in --help', () => {
       'alias',
     ])
   );
-  assert.match(
-    helpCommands,
-    /^  close \[--slot N\] +Discard the latest open attempt in the named or default slot after confirmation\.$/m
-  );
+  assert.match(helpCommands, /^  close +Choose an open run to discard, then confirm\.$/m);
+  assert.doesNotMatch(helpCommands, /--slot/);
   // #179 (owner decision): publishing is for administrators and is advertised nowhere.
   assert.doesNotMatch(help.stdout, /publish/);
   assert.match(bare.stdout, /coldharvest go: Let ColdHarvest choose a problem/);
   assert.match(bare.stdout, /coldharvest --help: See all commands/);
-  assert.doesNotMatch(bare.stdout, /Discard the latest open attempt|Continue\/stop/);
+  assert.doesNotMatch(bare.stdout, /Discard the latest open attempt|Choose an open run to discard|Continue\/stop/);
 });
 
 test('version is available without auth or network', () => {

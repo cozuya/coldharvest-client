@@ -175,6 +175,8 @@ async function installed(
   };
   // #193: once a policy has novelty lanes, the synthetic probe finds Opus 5.6 in the plan and setup asks whether a run it
   // declines continues on the ordinary route. A case that does not script that question keeps its default.
+  // These manual check cases opt out of checks after a solve.
+  let checksScan = 0;
   let fallbackScan = 0;
   const fallbackOffers = () => {
     for (;;) {
@@ -189,6 +191,11 @@ async function installed(
     if (interactive) {
       harnessOffers();
       fallbackOffers();
+      const check = output.indexOf('◆  After a run solves', checksScan);
+      if (check >= 0) {
+        checksScan = check + 1;
+        child.stdin.write('n');
+      }
     }
     const expected = answers[stage];
     if (expected && output.slice(offset).includes(expected[0])) {
@@ -358,6 +365,18 @@ async function recoveryClient(
   return { run, scenario, invocations, audits, env, setupOutput, cwd };
 }
 
+test('installed setup asks about both automatic checks and keeps the answers here', { timeout: 90000 }, async (t) => {
+  await withLaunchCoupled(t, async (f) => {
+    const client = await recoveryClient(f);
+    assert.match(client.setupOutput, /run a novelty check automatically/);
+    assert.match(client.setupOutput, /run a Lean check automatically/);
+    assert.match(client.setupOutput, /few minutes/);
+    assert.match(client.setupOutput, /hour or more/);
+    const accounts = new LaunchAccounts(launchAccountFile(client.env));
+    assert.deepEqual(await accounts.checkDefaults(), { novelty: false, verify: false });
+  });
+});
+
 test('installed refutation setup, a GO that ends at its start, interrupted target recovery and selected run', {
   timeout: 240_000,
 }, async (t) => {
@@ -422,7 +441,7 @@ test('installed refutation setup, a GO that ends at its start, interrupted targe
         refuteOnly,
         /If Opus 5\.6 declines a problem, continue on (Mythos 5\.2 \(or Fable 5\.2\)|Fable 5\.2)\?/
       );
-      assert.match(refuteOnly, /Applies when Claude is your only provider\./);
+      assert.match(refuteOnly, /Retries the refused step in the same run\./);
       assert.notEqual((await new LaunchAccounts(launchAccountFile(client.env)).active())!.refusalFallback, false);
       assert.deepEqual((await participant()).workTypes, [refuteClaimWorkType]);
       await setup('\r');
@@ -4585,7 +4604,7 @@ test('installed numbered recovery keeps its folder, bypasses guest setup and nev
     async (f) => {
       const guest = await recoveryClient(f, undefined, 0, true, false, '-bare', false, true);
       const args = ['run', 'CH-1', '--fresh', '--provider', 'openai', '--slot', '2'];
-      assert.match(await guest.run(args, { code: EXIT.setup }), /Sign in to the owner account/);
+      assert.match(await guest.run(args, { code: EXIT.setup }), /Sign in with ch login to use numbered slots/);
       assert.equal(await new LaunchAccounts(launchAccountFile(guest.env)).guestState(), null);
       assert.deepEqual(await guest.audits(), []);
 

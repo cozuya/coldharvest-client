@@ -1186,3 +1186,36 @@ test('go-v2.64: a preparation is told it owes its prompt unless its known result
   assert.equal(request.task.launch.context.requirePreparedPrompt, true);
   assert.ok(Object.hasOwn(request.task.launch.grammar.properties as object, 'knownResult'));
 });
+
+test('go-v2.82: a refused step gets a fresh model input with the same brief and hint', async () => {
+  for (const role of ['solve_preparation', 'solve', 'critique'] as const) {
+    const primary = launchProfile(role, 'anthropic', (profile) => {
+      profile.model.modelId = 'claude-opus-5-6';
+    });
+    const first = launchTask(
+      primary,
+      role === 'critique'
+        ? { critiqueTarget: { resultId: fixtureId(7), findingIds: [fixtureId(8)], snapshotId: fixtureId(6) } }
+        : {}
+    );
+    const fallback = { ...primary, model: { ...primary.model, modelId: 'claude-fable-5-2' } };
+    const retry = { ...first, id: randomUUID(), profile: fallback, retryOfTaskId: first.id, attempt: 2 };
+    const bindings = {
+      contractRevision: researchContractRevision,
+      selectedFieldKeys: [],
+      hint: { text: 'Use induction.', file: null },
+    };
+    const brief = role === 'solve' ? { preparedPrompt: 'Keep this prepared brief.' } : {};
+    const instructions = launchInstructions(primary);
+    const a = await launchRequest(first, instructions, randomUUID(), bindings, brief);
+    const b = await launchRequest(retry, instructions, randomUUID(), bindings, brief);
+    assert.equal(a.task.launch.reportRefusal, true);
+    assert.equal(b.task.launch.reportRefusal, true);
+    assert.equal(a.task.model.modelId, 'claude-opus-5-6');
+    assert.equal(b.task.model.modelId, 'claude-fable-5-2');
+    assert.notEqual(a.task.launch.profileSha256, b.task.launch.profileSha256);
+    assert.equal(a.user, b.user);
+    assert.match(b.user, /Use induction/);
+    if (role === 'solve') assert.match(b.user, /Keep this prepared brief/);
+  }
+});

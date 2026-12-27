@@ -1,0 +1,45 @@
+{
+  "source": "Synthetic DataCite responses based on the CH-143476 report. The source ID and families, concept and first version IDs come from the report. Other fields and remaining IDs are illustrative.",
+  "paper": {
+    "data": {
+      "id": "10.48550/arxiv.2307.00846",
+      "attributes": {
+        "creators": [{ "familyName": "Agbo Bidi" }, { "familyName": "Almeida" }, { "familyName": "Coron" }],
+        "titles": [{ "title": "Synthetic stabilization of populations" }]
+      }
+    }
+  },
+  "descriptions.description:(Almeida AND Coron)": {
+    "data": [
+      {
+        "id": "10.5281/zenodo.000005",
+        "attributes": {
+          "registered": "2026-12-06T12:00:00Z",
+          "titles": [{ "title": "Synthetic answer" }],
+          "creators": [{ "name": "Example, A." }],
+          "descriptions": [{ "descriptionType": "Abstract", "description": "An introduction. We answer the question of Agbo Bidi, Almeida and Coron." }]
+        }
+      },
+      {
+        "id": "10.5281/zenodo.000004",
+        "attributes": { "registered": "2026-12-05", "titles": [{ "title": "Synthetic answer" }], "creators": [{ "name": "Example, A." }] }
+      },
+      {
+        "id": "10.5281/zenodo.000003",
+        "attributes": { "registered": "2026-12-04", "titles": [{ "title": "Synthetic answer" }], "creators": [{ "name": "Example, A." }] }
+      },
+      {
+        "id": "10.5281/zenodo.000002",
+        "attributes": { "registered": "2026-12-03", "titles": [{ "title": "Synthetic answer" }], "creators": [{ "name": "Example, A." }] }
+      },
+      {
+        "id": "10.5281/zenodo.24783430",
+        "attributes": { "registered": "2026-12-02", "titles": [{ "title": "Synthetic answer" }], "creators": [{ "name": "Example, A." }] }
+      },
+      {
+        "id": "10.5281/zenodo.24783429",
+        "attributes": { "registered": "2026-12-01", "titles": [{ "title": "Synthetic answer" }], "creators": [{ "name": "Example, A." }] }
+      }
+    ]
+  }
+}

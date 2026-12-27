@@ -139,19 +139,31 @@ export function pacedReader(read: LookupReader, delays: ReadonlyMap<string, numb
 
 /**
  * What a check's lookups and lanes share: one pace for the hosts that ask for a crawl delay, and no further request to
- * a host that answered 429 or asked to be retried later (checked when a queued request's turn comes). A reader made
+ * a host during its rate-limit pause (checked when a queued request's turn comes). A reader made
  * by `pacedReader` is returned as it is.
  */
 export function politeReader(read: LookupReader, delays: ReadonlyMap<string, number> = crawlDelays): LookupReader {
   return pacedReaders.has(read) ? read : pacedReader(throttledReader(read), delays);
 }
 
-/** A reader that asks no more of a host that answered 429 or asked to be retried later. */
+export function lookupRetryAt(retryAfter: string | null) {
+  const now = Date.now();
+  const value = retryAfter?.trim() ?? '';
+  // Date.parse also accepts malformed delays such as "-1" as dates.
+  const until = /^\d+$/u.test(value)
+    ? now + Number(value) * 1000
+    : /^[a-z]{3,9}[, ]/iu.test(value)
+      ? Date.parse(value)
+      : NaN;
+  return Math.min(Number.isNaN(until) ? now + 60_000 : until, now + 15 * 60_000);
+}
+
+/** A shared reader pauses only the host that answered 429 or asked to be retried later. */
 export function throttledReader(read: LookupReader): LookupReader {
-  const throttled = new Set<string>();
+  const throttled = new Map<string, number>();
   const key = (host: string) => host.toLowerCase().replace(/\.$/u, '');
   return async (url, options) => {
-    if (throttled.has(key(url.hostname)))
+    if ((throttled.get(key(url.hostname)) ?? 0) > Date.now())
       throw new LookupUnavailable(
         'Rate limited by this host. Remaining same-host requests were omitted.',
         null,
@@ -162,7 +174,7 @@ export function throttledReader(read: LookupReader): LookupReader {
       return await read(url, options);
     } catch (error) {
       if (error instanceof LookupUnavailable && (error.status === 429 || error.retryAfter !== null))
-        throttled.add(key(error.hostname ?? url.hostname));
+        throttled.set(key(error.hostname ?? url.hostname), lookupRetryAt(error.retryAfter));
       throw error;
     }
   };

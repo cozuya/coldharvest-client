@@ -276,7 +276,19 @@ function throttledFor(reply: HttpReply): number | null {
     return null;
   }
 }
+/** A policy refusal and a scheduled shutdown also use 503. Keep their own recovery paths. */
+function temporaryStartFailure(reply: HttpReply) {
+  if (reply.status === 429) return true;
+  if (reply.status !== 503) return false;
+  try {
+    const { code } = serviceFailure(reply);
+    return code === 'MONGO_UNAVAILABLE' || code === 'STORAGE_UNAVAILABLE' || code === 'INVALID_RESPONSE';
+  } catch {
+    return true;
+  }
+}
 export interface LaunchServiceOptions {
+  readonly retryingStart?: (seconds: number) => void | Promise<void>;
   /** Told once per service, the first time it waits on a refused request budget, how many seconds it waits. */
   readonly throttled?: (seconds: number) => void | Promise<void>;
   /**
@@ -440,7 +452,7 @@ export class LaunchService {
     // device flow sign in: it never sends the development login.
     this.release = profile.kind === 'release';
     this.client = client ?? createNodeHttpClient({ timeoutMs: 10000, maxBodyBytes: transportLimits.chunkBytes });
-    // The server holds a wait for up to 60 seconds; its own transport deadline is 65.
+    // The server allows 65 seconds for waits and research starts. Let it answer before giving up.
     this.waiting = client ?? createNodeHttpClient({ timeoutMs: 70000, maxBodyBytes: transportLimits.jsonBytes });
   }
   /**
@@ -492,7 +504,7 @@ export class LaunchService {
         held.message
       );
     const reply = await this.send(
-      operation === 'wait' ? this.waiting : this.client,
+      operation === 'wait' || operation === 'startGo' || operation === 'startRun' ? this.waiting : this.client,
       new URL(message.pathname, this.origin),
       {
         method: message.method,
@@ -507,7 +519,8 @@ export class LaunchService {
       signal,
       advisoryOperations.has(operation),
       resendUntil,
-      login ? null : receipt
+      login ? null : receipt,
+      operation
     );
     try {
       return decodeLaunchMessage(message, reply);
@@ -535,8 +548,13 @@ export class LaunchService {
     advisory = false,
     resendUntil?: number,
     /** go-v2.79: the receipt this request is signed with, whose served revision its reply may name. */
-    receipt: string | null = null
+    receipt: string | null = null,
+    operation?: LaunchOperation
   ): Promise<HttpReply> {
+    const start = operation === 'startGo' || operation === 'startRun';
+    const starting =
+      start || (this.options.retryingStart && ['session', 'latestWorkflow', 'previewRun'].includes(operation ?? ''));
+    let uncertain: HttpReply | undefined;
     for (let retry = 0; ; retry++) {
       const reply = await client.request(url, message, signal);
       // A reply that names none (the site's own, an older service) leaves the last one in place.
@@ -551,7 +569,12 @@ export class LaunchService {
         this.outdatedTold = true;
         await this.options.outdated?.(reply.contractHeader!);
       }
-      const seconds = throttledFor(reply);
+      const budget = throttledFor(reply);
+      const temporary = starting && temporaryStartFailure(reply);
+      if (start && temporary && reply.status === 503) uncertain ??= reply;
+      const hint = reply.retryAfterHeader;
+      const seconds =
+        budget ?? (temporary ? (hint && /^\d+$/.test(hint) ? Math.max(1, Number(hint)) : 2 ** (retry + 1)) : null);
       if (
         seconds === null ||
         advisory ||
@@ -559,8 +582,12 @@ export class LaunchService {
         retry === throttleLimits.retries ||
         (resendUntil !== undefined && (this.options.now ?? Date.now)() + seconds * 1000 >= resendUntil)
       )
-        return reply;
-      if (!this.throttleTold) {
+        // A gateway or storage failure may have followed a commit. A later refusal (even a budget
+        // refusal) cannot settle that start or authorize a new one. Only a validated receipt can.
+        return uncertain && reply.status !== 200 ? uncertain : reply;
+      if (temporary && budget === null) {
+        if (!retry) await this.options.retryingStart?.(seconds);
+      } else if (!this.throttleTold) {
         this.throttleTold = true;
         await this.options.throttled?.(seconds);
       }

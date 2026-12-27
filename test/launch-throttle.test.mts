@@ -339,3 +339,43 @@ test('go-v2.53: the optional stage-estimate read is sent once and says nothing w
   assert.deepEqual(told, [3]);
   assert.deepEqual(waits, [3000]);
 });
+
+test('a busy start replays exactly one invocation, even after a gateway lost its receipt', async () => {
+  const workflow = workflowFixture();
+  const body = {
+    protocol: 'go-v2',
+    idempotencyKey: randomUUID(),
+    invocationId: workflow.invocationId,
+    workerId: randomUUID(),
+    client: { name: 'coldharvest', version: '0.1.32', contractRevision: researchContractRevision },
+    settings: { baseRevision: 1, change: null },
+    routes: [{ provider: 'openai', mode: 'subscription' }],
+    scouting: null,
+  } as const;
+  const mongo = json(503, {
+    protocol: 'go-v2',
+    requestId: randomUUID(),
+    error: {
+      code: 'MONGO_UNAVAILABLE',
+      message: 'Unavailable.',
+      retryAfterSeconds: null,
+      currentRevision: null,
+    },
+  });
+  const gateway = { ...json(503, {}), mediaType: 'text/html' };
+  const busy = { ...gateway, status: 429, retryAfterHeader: '5' };
+  const ok = json(200, { protocol: 'go-v2', idempotencyKey: body.idempotencyKey, replayed: true, workflow });
+  const setup = throttled([mongo, busy, gateway, ok]);
+  const start = (service: LaunchService) =>
+    service.call('startGo', {}, { ...body, routes: [...body.routes] }, receipt, signal);
+  assert.deepEqual((await start(setup.service)).workflow, workflow);
+  assert.deepEqual(setup.waits, [2000, 5000, 8000]);
+  assert.equal(setup.sent.length, 4);
+  for (const sent of setup.sent) assert.deepEqual(sent, setup.sent[0]);
+  const unresolved = throttled([mongo, refusal('FORBIDDEN', null)]);
+  await assert.rejects(start(unresolved.service), { code: 'MONGO_UNAVAILABLE' });
+  assert.equal(unresolved.sent.length, 2);
+  const exhausted = throttled([gateway]);
+  await assert.rejects(start(exhausted.service), { edgeStatus: 503 });
+  assert.equal(exhausted.sent.length, 4);
+});

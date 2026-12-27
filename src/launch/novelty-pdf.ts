@@ -6,6 +6,7 @@ import os from 'node:os';
 import { promisify } from 'node:util';
 import {
   isPublicPaperAddress,
+  postSolveNoveltyOutputSchema,
   noveltyPaperCharacterLimit,
   noveltyPaperReadLimit,
   noveltyPaperRowLimit,
@@ -625,16 +626,21 @@ const paperHeader = /^--- (\S+(?: \S+)*) \(text sha256 [0-9a-f]{64}\) ---$/gmu;
 
 /**
  * A run of more than `words` words that a report copied word for word from a paper's text is cut after its first
- * `kept` words, with a visible mark: a theorem's statement, quoted whole, stays as it is. Words are compared as
+ * `kept` words, with a visible mark: all substantial matches share one report allowance. Words are compared as
  * letters and digits, case and compatibility forms aside, on both sides alike: a word hyphenated across a line counts
  * whole, and a `[page N]` mark is no word.
  */
-export const copiedPassage = { words: 80, kept: 40 } as const;
+export const copiedPassage = { words: 80, kept: 40, minimum: 8 } as const;
 type Word = { readonly word: string; readonly start: number; readonly end: number };
 // A hyphen at a line's end, with any page marks before the next line's word.
 const hyphenBreak = /^-[ \t]*\r?\n\s*$/u;
 function comparedWords(text: string): Word[] {
-  const found = [...text.matchAll(/[\p{L}\p{N}]+/gu)];
+  // Scripts without regular word spaces count one base character with its combining marks.
+  const found = [
+    ...text.matchAll(
+      /[[\p{L}\p{N}]--[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]]+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]\p{M}*/gv
+    ),
+  ];
   const words: Word[] = [];
   for (let index = 0; index < found.length; index++) {
     const match = found[index]!;
@@ -665,7 +671,10 @@ function comparedWords(text: string): Word[] {
   }
   return words;
 }
-export const copiedMark = (words: number) => ` […${words} more words copied from the paper were cut]`;
+export const copiedMark = (words: number) =>
+  words === 1
+    ? ' […1 more word copied from the paper was cut]'
+    : ` […${words} more words copied from the paper were cut]`;
 
 /**
  * The papers' words in a suffix automaton (one state per distinct run ending, at most twice the words), so the longest
@@ -677,6 +686,7 @@ class CopiedPassages {
   readonly #link: number[] = [-1];
   readonly #next: Map<number, number>[] = [new Map()];
   #last = 0;
+  #remaining: number = copiedPassage.words;
   constructor(corpus: string) {
     // Each paper apart: a run never joins the end of one to the start of the next.
     let separator = -1;
@@ -717,9 +727,9 @@ class CopiedPassages {
     }
     this.#last = current;
   }
-  cut(text: string) {
+  cut(text: string, compact: boolean) {
     const words = comparedWords(text);
-    // The copied runs: each word ending a run of more than `words` words, joined where the runs overlap.
+    // Merge overlapping matches before charging them, ignoring incidental short phrases.
     const runs: [number, number][] = [];
     let state = 0;
     let length = 0;
@@ -742,7 +752,7 @@ class CopiedPassages {
       }
       state = to;
       length++;
-      if (length <= copiedPassage.words) continue;
+      if (length < copiedPassage.minimum) continue;
       const last = runs.at(-1);
       if (last && at - length + 1 <= last[1]) last[1] = at;
       else runs.push([at - length + 1, at]);
@@ -751,8 +761,14 @@ class CopiedPassages {
     let out = '';
     let from = 0;
     for (const [start, end] of runs) {
-      const left = end - start + 1 - copiedPassage.kept;
-      out += text.slice(from, words[start + copiedPassage.kept - 1]!.end) + copiedMark(left);
+      const size = end - start + 1;
+      const keep = Math.min(this.#remaining, size > copiedPassage.words ? copiedPassage.kept : size);
+      this.#remaining -= keep;
+      const left = size - keep;
+      if (!left) continue;
+      out +=
+        text.slice(from, keep ? words[start + keep - 1]!.end : words[start]!.start) +
+        (compact ? '…' : copiedMark(left));
       from = words[end]!.end;
       cuts.push(left);
     }
@@ -760,23 +776,34 @@ class CopiedPassages {
   }
 }
 
-/** Every string of a report with its long copied passages cut (`copiedPassage`), and the words each cut left out. */
+const reportProse = new Set(['summary', 'evidence', 'outcome', 'detail', 'note', 'notes']);
+
+/** Only prose counts against the quotation allowance. Citations and search inputs must stay exact. */
 export function cutCopiedPassages<T>(value: T, corpus: string): { value: T; cuts: number[] } {
-  const passages = new CopiedPassages(corpus);
-  const cuts: number[] = [];
-  const walk = (item: unknown): unknown => {
-    if (typeof item === 'string') {
-      const cut = passages.cut(item);
-      cuts.push(...cut.cuts);
-      return cut.text;
-    }
-    if (Array.isArray(item)) return item.map(walk);
-    if (item && typeof item === 'object')
-      return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, walk(entry)]));
-    return item;
+  const shorten = (compact: boolean) => {
+    const passages = new CopiedPassages(corpus);
+    const cuts: number[] = [];
+    const walk = (item: unknown, prose: boolean): unknown => {
+      if (typeof item === 'string' && prose) {
+        const cut = passages.cut(item, compact);
+        cuts.push(...cut.cuts);
+        return cut.text;
+      }
+      if (Array.isArray(item)) return item.map((entry) => walk(entry, prose));
+      if (item && typeof item === 'object')
+        return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, walk(entry, reportProse.has(key))]));
+      return item;
+    };
+    const walked = walk(value, true) as T;
+    return { value: cuts.length ? walked : value, cuts };
   };
-  const walked = walk(value) as T;
-  return { value: cuts.length ? walked : value, cuts };
+  const result = shorten(false);
+  // A full marker can overflow a bounded field or the report's byte limit. An ellipsis always fits.
+  return result.cuts.length &&
+    !postSolveNoveltyOutputSchema.safeParse(result.value).success &&
+    postSolveNoveltyOutputSchema.safeParse(value).success
+    ? shorten(true)
+    : result;
 }
 
 /** The report's note when it copied long passages. */
@@ -785,7 +812,8 @@ export const copiedNote = (cuts: readonly number[]) =>
   (cuts.length === 1 ? 'a passage' : cuts.length + ' passages') +
   ' this report copied word for word from a paper’s text (' +
   cuts.reduce((sum, words) => sum + words, 0) +
-  ' words in all), where marked: it does not republish other authors’ papers.';
+  (cuts.length === 1 && cuts[0] === 1 ? ' word' : ' words') +
+  ' in all), where marked. It does not republish other authors’ papers.';
 /** The report's note when a paper's read text could not be given to the checker. */
 export const notGivenNote = (addresses: readonly string[]) =>
   'ColdHarvest read the open PDF of ' +

@@ -406,6 +406,8 @@ test('interactive setup masks keys, records both modes/default, and repeats neit
   const key = 'synthetic-terminal-secret';
   await answer('Enter your OpenAI API key.', `${key}\r`);
   await answer('Acknowledge this advisory?', '\u001b[D\r');
+  await answer('run a novelty check automatically?', '\r');
+  await answer('run a Lean check automatically?', '\r');
   assert.equal(await exit, 0, raw);
   // go-v2.55: the Anthropic subscription's Mythos check found no route to run on, so nothing was dispatched.
   assert.match(
@@ -587,6 +589,7 @@ test('#157: a signed-out first go shows the anonymous notice and cancel contacts
   assert.doesNotMatch(visible(accepted.io.raw), /Contribute under this policy\?/);
   // #157: with one active work type there is no work type question, and every field stays selected.
   assert.doesNotMatch(accepted.io.raw, /Work types? to research/);
+  assert.doesNotMatch(visible(accepted.io.raw), /check automatically/);
   const guestLogins = server.requests
     .filter((request) => request.startsWith('POST /v2/dev/guest '))
     .map((request) => JSON.parse(request.slice('POST /v2/dev/guest '.length)));
@@ -712,11 +715,13 @@ test('#156 (B2): a new guest that cancels its first setup gets every first-run q
   await first.answer('Which providers do you want to use', '\u0003');
   assert.notEqual(await first.io.exit, 0, first.io.raw);
   assert.doesNotMatch(first.io.raw, /Where should we look by default/);
+  assert.doesNotMatch(first.io.raw, /check automatically/);
   // The retained guest was never set up: the next go asks access and then fields again, not only what is missing.
   const second = start('go');
   await second.answer('Which providers do you want to use', ' \r');
   await second.answer('Where should we look by default', '\u0003');
   assert.notEqual(await second.io.exit, 0, second.io.raw);
+  assert.doesNotMatch(second.io.raw, /check automatically/);
   assert.doesNotMatch(second.io.raw, /Continue\?/);
   assert.equal(server.requests.filter((request) => request.startsWith('POST /v2/settings ')).length, 0);
 });

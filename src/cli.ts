@@ -15,7 +15,8 @@ try {
     // A version query skips probing PATH for the shortcut.
     const probe = !(argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v'));
     const context = await processContext(BUILD_PROFILE, { probeCommandName: probe });
-    process.exitCode = await run(argv, context);
+    const { politeReader, readPublicLookup } = await import('./launch/novelty-http.ts');
+    process.exitCode = await run(argv, context, { screenLookup: politeReader(readPublicLookup) });
   }
 } catch (error: unknown) {
   // Never dump arbitrary provider/config objects into terminal diagnostics.

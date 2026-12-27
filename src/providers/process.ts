@@ -167,6 +167,8 @@ export interface ProcessOptions {
   captureStderr?: boolean;
   maxBytes?: number;
   json?: boolean;
+  /** Decode plain output across pipe chunks without a capture file. */
+  strictUtf8?: boolean;
   // Retain bounded stderr text in memory (offline startup checks only; never provider output).
   keepStderr?: boolean;
   onMessage?: (message: unknown) => void;
@@ -442,7 +444,7 @@ export class NativeProcess {
     beforeWrite?.();
     this.child.stdin.write(line);
   }
-  end(text = ''): void {
+  end(text: string | Buffer = ''): void {
     if (this.stopped || this.statedStop) throw new ProviderError(this.failure ?? 'transport');
     this.child.stdin.end(text);
   }
@@ -459,6 +461,7 @@ export class NativeProcess {
     let file: fs.FileHandle | undefined;
     let count = 0;
     let pending = Buffer.alloc(0);
+    const decoder = stream === 'stdout' && this.options.strictUtf8 ? new TextDecoder('utf-8', { fatal: true }) : null;
     const key = this.options.env.OPENAI_API_KEY ?? this.options.env.ANTHROPIC_API_KEY;
     const max = this.options.maxBytes ?? providerLimits.streamBytes;
     try {
@@ -480,7 +483,7 @@ export class NativeProcess {
         if (stream !== 'stdout' || (this.failure && !this.options.onDrainMessage)) continue;
         if (!this.options.json) {
           if (this.failure) continue;
-          this.stdout += bytes.toString('utf8');
+          this.stdout += decoder ? decoder.decode(bytes, { stream: true }) : bytes.toString('utf8');
           continue;
         }
         try {
@@ -521,6 +524,7 @@ export class NativeProcess {
           this.stop(error instanceof ProviderError ? error.kind : 'invalid_output');
         }
       }
+      if (decoder && !this.failure) this.stdout += decoder.decode();
       if (key && stream === 'stdout' && !this.options.json && containsEncodedText(this.stdout, [key])) {
         this.stdout = '';
         throw new ProviderError('invalid_output');

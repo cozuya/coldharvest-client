@@ -5,6 +5,9 @@
  */
 import {
   verificationBackTranslationApproves,
+  researchContractRevision,
+  supportsStrongerClaim,
+  verificationStrongerClaim,
   verificationCheckApproves,
   verificationFidelityApproves,
   verificationFidelityLabel,
@@ -93,7 +96,7 @@ function weakerReason(review: Review | null | undefined, statement: Statement) {
 }
 
 /**
- * Why a statement both checks found the same is disputed: a checklist issue, an answer that does not follow, or the claim.
+ * Why compatible verdicts can still leave a dispute: a checklist issue, an answer that does not follow, or the claim.
  * "The full answer to the problem" is a proof of the catalog's assertion or of its negation, whichever the claim gives; no
  * record says which, so every sentence about `catalogClaim` holds for both.
  */
@@ -106,6 +109,9 @@ function disputedReason(review: Review) {
     return 'it is stronger than asked, and the review did not confirm that the full answer to the problem follows from it';
   if (review.targetVerdict === 'stronger' && !review.catalogClaim)
     return 'it is stronger than asked, and whether the full answer to the problem follows from it was not assessed';
+  if (review.verdict === 'stronger') return 'it says more than the solve’s own claim';
+  if (review.verdict === 'weaker') return 'it says less than the solve’s own claim';
+  if (review.verdict === 'matches' || review.verdict === 'matches_scoped') return null;
   return 'the statement review did not match the solve’s claim (' + (review.verdict ?? 'no verdict') + ')';
 }
 
@@ -206,8 +212,13 @@ export function fidelityLine(
         backTranslation?.translation.statement != null
           ? (backTranslation.judge?.verdict ?? 'no verdict')
           : 'no verdict';
-      // Where the two verdicts agree, the dispute is in what the review found besides them (the contract's rule 7).
-      if (reviewer === judge && review) return prefix + ' · fidelity disputed: ' + disputedReason(review);
+      // Stronger and faithful can agree on the answer even when the review disputes the solve's claim.
+      const compatible =
+        reviewer === judge ||
+        (reviewer === 'stronger' && judge === 'faithful') ||
+        (reviewer === 'faithful' && judge === 'stronger');
+      const reason = compatible && review && disputedReason(review);
+      if (reason) return prefix + ' · fidelity disputed: ' + reason;
       return (
         prefix +
         ' · fidelity disputed: the statement review found it ' +
@@ -262,6 +273,26 @@ export function disputedByUnavailable(
     : null;
 }
 
+export function statementFidelity(
+  statement: Statement,
+  review: Review,
+  backTranslation: VerifyBackTranslation | null | undefined,
+  unread: UnreadCitation[],
+  revision: string | null = researchContractRevision
+): Fidelity {
+  const fidelity: Fidelity = {
+    label: verificationFidelityLabel(statement, review, backTranslation, unread),
+    unread,
+    redraft: null,
+  };
+  if (
+    !supportsStrongerClaim(revision) &&
+    verificationStrongerClaim({ statement, review, backTranslation: backTranslation ?? null, fidelity })
+  )
+    fidelity.label = 'disputed';
+  return fidelity;
+}
+
 /**
  * go-v2.78 (CH-124317): the label a re-review's two model checks give the frozen statement, by the full check's rule. A
  * re-review whose cited sources were not all read is never approved, so none is unread here.
@@ -269,12 +300,9 @@ export function disputedByUnavailable(
 export const rereviewFidelity = (
   statement: Statement,
   review: Review,
-  backTranslation: VerifyBackTranslation | null | undefined
-): Fidelity => ({
-  label: verificationFidelityLabel(statement, review, backTranslation, []),
-  unread: [],
-  redraft: null,
-});
+  backTranslation: VerifyBackTranslation | null | undefined,
+  revision?: string | null
+): Fidelity => statementFidelity(statement, review, backTranslation, [], revision);
 
 /**
  * Whether a re-review's two model checks leave the earlier proof standing (the contract's rule, which the service
@@ -284,14 +312,15 @@ export const rereviewFidelity = (
 export const rereviewConfirms = (
   statement: Statement,
   review: Review,
-  backTranslation: VerifyBackTranslation | null | undefined
+  backTranslation: VerifyBackTranslation | null | undefined,
+  revision?: string | null
 ) =>
   !!backTranslation &&
   verificationRereviewApproves(
     statement,
     review,
     backTranslation,
-    rereviewFidelity(statement, review, backTranslation)
+    rereviewFidelity(statement, review, backTranslation, revision)
   );
 
 /** Whether a re-review's own review can still end confirmed: it does when the blind judge agrees with it. */

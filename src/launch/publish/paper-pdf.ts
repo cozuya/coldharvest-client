@@ -2,9 +2,6 @@ import { macVerificationProfile } from '../verification-macos.ts';
 import { withMacProbeJob } from '../../providers/codex-sandbox.ts';
 import { NativeProcess } from '../../providers/process.ts';
 import { execFile } from 'node:child_process';
-import * as fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import { promisify } from 'node:util';
 
 export type PaperPdfReader = (
@@ -69,7 +66,7 @@ export async function pdfDocument(
 // whole document's text, in the same network-free job used for verification.
 const macPdfScript = `ObjC.import('PDFKit');
 function run(args) {
-  var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(args[0]));
+  var doc = $.PDFDocument.alloc.initWithData($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile);
   var count = Number(doc.pageCount);
   if (!count) throw Error('No readable PDF pages');
   function sample(page, limit, includeFooter) {
@@ -91,7 +88,7 @@ function run(args) {
     for (var i = start; i < Math.min(count, end) && text.length < max; ++i) {
       var page = ObjC.unwrap(doc.pageAtIndex(i).string) || '';
       var remaining = Math.min(limit, max - text.length - 1);
-      text += (args[1] === 'citation' ? page.slice(0, remaining) : sample(page, remaining, sampleEach)) + '\\f';
+      text += (args[0] === 'citation' ? page.slice(0, remaining) : sample(page, remaining, sampleEach)) + '\\f';
     }
     return text;
   }
@@ -113,8 +110,8 @@ function run(args) {
     }
     return sample(text, 40000, false);
   }
-  if (args[1] === 'citation') return JSON.stringify({text: pages(0, count, 1000000), authors: []});
-  if (args[1] === 'document') {
+  if (args[0] === 'citation') return JSON.stringify({text: pages(0, count, 1000000), authors: []});
+  if (args[0] === 'document') {
     var whole = '';
     for (var i = 0; i < count; ++i) {
       whole += (ObjC.unwrap(doc.pageAtIndex(i).string) || '').replace(/\\f/g, '\\n') + '\\f';
@@ -140,23 +137,13 @@ type Extracted = {
   tooLong?: true;
 };
 
-async function extractMacPaper(file: string, signal: AbortSignal, kind: Extraction) {
+async function extractMacPaper(input: Buffer, signal: AbortSignal, kind: Extraction) {
   return withMacProbeJob(async (solveDirectory) => {
     const child = new NativeProcess({
       binary: '/usr/bin/sandbox-exec',
-      args: [
-        '-p',
-        macVerificationProfile([file], []),
-        '/usr/bin/osascript',
-        '-l',
-        'JavaScript',
-        '-e',
-        macPdfScript,
-        file,
-        kind,
-      ],
-      cwd: path.dirname(file),
-      capture: path.dirname(file),
+      args: ['-p', macVerificationProfile([], []), '/usr/bin/osascript', '-l', 'JavaScript', '-e', macPdfScript, kind],
+      cwd: '/',
+      strictUtf8: true,
       solveDirectory,
       macMemory: { maxBytes: 512 * 1024 ** 2, intervalMs: 100 },
       env: { PATH: '/usr/bin:/bin' },
@@ -165,75 +152,79 @@ async function extractMacPaper(file: string, signal: AbortSignal, kind: Extracti
       // A document's text is JSON here, whose escapes can double it.
       maxBytes: kind === 'document' ? 2 * documentBytes : (kind === 'citation' ? 4 : 1) * 1024 ** 2,
     });
-    if (!signal.aborted) child.end();
+    if (!signal.aborted) child.end(input);
     await child.done;
     if (!child.localProcessStopped || child.failure || child.exitCode !== 0)
       throw new Error('The confined PDFKit reader did not complete.');
-    const bytes = await fs.readFile(path.join(path.dirname(file), 'stdout.ndjson'), { signal });
-    const read = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Extracted;
+    const read = JSON.parse(child.stdout) as Extracted;
     if (read.tooLong) throw new PdfDocumentError('too_long');
     return read;
   });
 }
 
 async function extractPaper(bytes: Buffer, signal: AbortSignal, kind: Extraction): Promise<Extracted> {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'publication-paper-'));
+  // A killed parent cannot unlink a temporary PDF. Feed each confined reader directly.
   try {
-    await fs.writeFile(path.join(directory, 'source.pdf'), bytes, { mode: 0o600, flag: 'wx', signal });
-    if (process.platform === 'darwin' && process.arch === 'arm64')
-      return await extractMacPaper(await fs.realpath(path.join(directory, 'source.pdf')), signal, kind);
-    const run = async (binary: string, args: string[]) =>
-      (
-        await execute(
-          '/usr/bin/bwrap',
-          [
-            '--unshare-all',
-            '--die-with-parent',
-            '--new-session',
-            '--clearenv',
-            '--ro-bind',
-            '/usr/bin',
-            '/usr/bin',
-            '--ro-bind',
-            '/usr/lib',
-            '/usr/lib',
-            '--ro-bind',
-            '/lib',
-            '/lib',
-            '--ro-bind-try',
-            '/lib64',
-            '/lib64',
-            '--ro-bind-try',
-            '/usr/share/fonts',
-            '/usr/share/fonts',
-            '--ro-bind-try',
-            '/usr/share/poppler',
-            '/usr/share/poppler',
-            '--ro-bind',
-            directory,
-            '/paper',
-            '--ro-bind',
-            directory,
-            '/tmp',
-            '--setenv',
-            'LANG',
-            'C.UTF-8',
-            '--',
-            '/usr/bin/prlimit',
-            '--as=536870912',
-            '--',
-            '/usr/bin/' + binary,
-            ...args,
-          ],
-          {
-            signal,
-            timeout: kind === 'document' ? documentTimeout : kind === 'citation' ? 20000 : 10000,
-            maxBuffer: kind === 'document' ? documentBytes : (kind === 'citation' ? 4 : 1) * 1024 * 1024,
-          }
-        )
-      ).stdout;
+    if (process.platform === 'darwin' && process.arch === 'arm64') return await extractMacPaper(bytes, signal, kind);
+    const run = async (binary: string, args: string[]) => {
+      const reading = execute(
+        '/usr/bin/bwrap',
+        [
+          '--unshare-all',
+          '--die-with-parent',
+          '--new-session',
+          '--clearenv',
+          '--ro-bind',
+          '/usr/bin',
+          '/usr/bin',
+          '--ro-bind',
+          '/usr/lib',
+          '/usr/lib',
+          '--ro-bind',
+          '/lib',
+          '/lib',
+          '--ro-bind-try',
+          '/lib64',
+          '/lib64',
+          '--ro-bind-try',
+          '/usr/share/fonts',
+          '/usr/share/fonts',
+          '--ro-bind-try',
+          '/usr/share/poppler',
+          '/usr/share/poppler',
+          '--dir',
+          '/tmp',
+          '--remount-ro',
+          '/',
+          '--setenv',
+          'LANG',
+          'C.UTF-8',
+          '--',
+          '/usr/bin/prlimit',
+          '--as=536870912',
+          '--',
+          '/usr/bin/' + binary,
+          ...args,
+        ],
+        {
+          signal,
+          timeout: kind === 'document' ? documentTimeout : kind === 'citation' ? 20000 : 10000,
+          maxBuffer: kind === 'document' ? documentBytes : (kind === 'citation' ? 4 : 1) * 1024 * 1024,
+        }
+      );
+      // On timeout, cancellation or early parser exit the reader can close the pipe first.
+      const stdin = reading.child.stdin;
+      let writeError: Error | undefined;
+      stdin?.on('error', (error) => {
+        writeError = error;
+      });
+      stdin?.end(bytes);
+      const { stdout } = await reading;
+      if (writeError) throw writeError;
+      return stdout;
+    };
     const pages = (start: number, end: number) =>
-      run('pdftotext', ['-f', String(start), '-l', String(end), '-layout', '-enc', 'UTF-8', '/paper/source.pdf', '-']);
+      run('pdftotext', ['-f', String(start), '-l', String(end), '-layout', '-enc', 'UTF-8', '-', '-']);
     if (kind === 'document') {
       // Stopped for its output's size, or for the time it took.
       const stopped = (error: unknown) => {
@@ -242,8 +233,8 @@ async function extractPaper(bytes: Buffer, signal: AbortSignal, kind: Extraction
         if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new PdfDocumentError('too_long');
         throw killed ? new PdfDocumentError('too_slow') : error;
       };
-      const info = await run('pdfinfo', ['-enc', 'UTF-8', '/paper/source.pdf']).catch(stopped);
-      const text = await run('pdftotext', ['-enc', 'UTF-8', '/paper/source.pdf', '-']).catch(stopped);
+      const info = await run('pdfinfo', ['-enc', 'UTF-8', '-']).catch(stopped);
+      const text = await run('pdftotext', ['-enc', 'UTF-8', '-', '-']).catch(stopped);
       return {
         text,
         authors: [],
@@ -256,7 +247,7 @@ async function extractPaper(bytes: Buffer, signal: AbortSignal, kind: Extraction
       // when the remaining pages would overflow the output buffer.
       let text;
       try {
-        text = await run('pdftotext', ['-enc', 'UTF-8', '/paper/source.pdf', '-']);
+        text = await run('pdftotext', ['-enc', 'UTF-8', '-', '-']);
       } catch (error) {
         signal.throwIfAborted();
         const failure = error as NodeJS.ErrnoException & { stdout?: string };
@@ -270,7 +261,7 @@ async function extractPaper(bytes: Buffer, signal: AbortSignal, kind: Extraction
       }
       return { text, authors: [] };
     }
-    const [text, info] = await Promise.all([pages(1, 1), run('pdfinfo', ['/paper/source.pdf'])]);
+    const [text, info] = await Promise.all([pages(1, 1), run('pdfinfo', ['-'])]);
     const authors = (info.match(/^Author:\s*([^\r\n]+)/im)?.[1] ?? '')
       .split(/\s*(?:;|\s+and\s+|\s*&\s*)\s*/)
       .filter(Boolean);
@@ -303,7 +294,5 @@ async function extractPaper(bytes: Buffer, signal: AbortSignal, kind: Extraction
         ? 'Could not read the PDF with the confined PDFKit reader.'
         : 'Could not read the PDF byline. Install Poppler’s pdftotext and pdfinfo to read PDF-only papers.'
     );
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
   }
 }

@@ -453,8 +453,8 @@ class NoveltyJournal {
     await privateDirectory(directory, true);
     let reportPath: string | null = null;
     if (state.state === 'stored') {
-      // Only a convenience here: a copy that could not be forgotten is judged again by the next check.
-      await forgetWrongCopies(this.options.root, state.check).catch(() => {});
+      // Leave settlement pending on a storage failure so another check cannot reuse a rejected copy.
+      await forgetWrongCopies(this.options.root, state.check);
       // Native delivery and sync converge here. Report copies are optional, but must
       // use the same immutable stored bytes before removal of the pending journal.
       try {

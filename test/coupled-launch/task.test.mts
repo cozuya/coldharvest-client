@@ -811,6 +811,16 @@ test('a call that holds no lease runs an unstarted dispatch but starts no repair
   await withLaunchCoupled(t, async (f) => {
     const { native, options, scout, session } = await running(f);
     await native.setScenario({ research: rankedScout(1), finalText: refusedScout() });
+    const blocked = {
+      ...options,
+      unleased: true,
+      beforeProviderStart: () => {
+        throw new Error('fallback is off');
+      },
+    };
+    await assert.rejects(runLaunchTask(blocked, scout.id), /fallback is off/);
+    assert.equal((await session.entry()).executions.find((e) => e.taskId === scout.id)!.requests[0]!.started, false);
+    assert.equal((await native.audit()).filter((row) => row.kind === 'dispatch').length, 0);
     // As the driver's reconciliation runs a task: the first session is started by this call, with no lease.
     const result = await runLaunchTask({ ...options, unleased: true }, scout.id);
     assert.equal(result?.delivered, 'failure');
@@ -878,7 +888,10 @@ test('a delivery record the journal holds is resumed as it was built, whatever a
         total: { low: 999_999, high: 999_999 },
       },
     });
-    const result = await runLaunchTask(options, scout.id);
+    const result = await runLaunchTask(
+      { ...options, beforeProviderStart: () => assert.fail('delivery must not need start consent') },
+      scout.id
+    );
     assert.equal(result?.delivered, 'complete');
     // The same record was delivered: no second upload under that label, and its estimate is the first one.
     const records = (await session.entry()).uploads.filter((upload) => upload.label === label);

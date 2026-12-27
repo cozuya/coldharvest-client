@@ -175,7 +175,10 @@ test('go-v2.78: go takes --slot as run does, beside every other go option', () =
     const run = parseArguments(['run', 'CH-1', '--slot=' + value]);
     assert.equal(go.ok, false, value);
     assert.equal(go.ok === false && go.message, run.ok === false && run.message);
-    assert.equal(go.ok === false && go.message, '--slot needs an integer from 2 to 32. Omit it for the default slot.');
+    assert.equal(
+      go.ok === false && go.message,
+      '--slot needs an integer from 2 to 32. Omit it for automatic selection.'
+    );
   }
   const twice = parseArguments(['go', '--slot=2', '--slot=3']);
   assert.equal(twice.ok === false && twice.message, 'The go command accepts --slot only once.');
@@ -256,4 +259,385 @@ test('go-v2.78: a GO in a slot is named again in it wherever its end says to run
   // Without a slot nothing changes.
   assert.match(endLine(ended('inventory_exhausted'), 'ch'), /then run `ch go` again\.$/);
   assert.match(settledLine(12, known, 'ch'), /run `ch go` again for another pick\.$/);
+});
+
+import { resumeRuns, runSlots, runLabel, slotQuery } from '../src/launch/run-slots.ts';
+import { workflowFixture } from './helpers/launch-fixtures.mts';
+import { newLaunchInvocation, LaunchJournal, launchJournalRoot } from '../src/launch/journal.ts';
+
+test('automatic starts use the first free slot and leave paused and archiving runs alone', async () => {
+  const active = workflowFixture();
+  const paused = workflowFixture({
+    status: 'paused',
+    recovery: 'acquire_lease',
+    pauseReason: 'usage_exhausted',
+    lease: null,
+  });
+  const ended = workflowFixture({
+    status: 'closed',
+    lease: null,
+    phase: 'finished',
+    recovery: 'sync_only',
+    closeReason: 'participant_closed',
+  });
+  const latest = [active, paused, ended, { ...ended, archive: 'complete' as const }, null];
+  const slots = await runSlots(5, async (n) => latest[n - 1]!);
+  assert.equal(slots.free, 4);
+  assert.deepEqual(
+    slots.open.map((r) => r.slot),
+    [1, 2, 3]
+  );
+  assert.match(runLabel(slots.open[1]!), /Slot 2 .*paused/);
+  assert.deepEqual(slotQuery(1), {});
+  assert.deepEqual(slotQuery(4), { slot: '4' });
+  for (const cap of [5, 12]) {
+    const full = await runSlots(cap, async () => active);
+    assert.equal(full.free, null);
+    assert.equal(full.open.length, cap);
+  }
+  await assert.rejects(
+    runSlots(5, async () => {
+      throw new Error('offline');
+    }),
+    /offline/
+  );
+});
+
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { configuredHome, sessionReply, settingsReply } from './helpers/development.mts';
+import { launchCommand, type LaunchCommand } from '../src/launch/commands.ts';
+import { LOCAL_DEVELOPMENT } from '../src/profile.ts';
+import { acquirePathLock } from '../src/persistence/path-lock.ts';
+import { verificationToolchainRoot } from '../src/launch/verification-toolchain.ts';
+import { randomUUID, createHash } from 'node:crypto';
+import { catalogResolution } from './helpers/launch-native.mts';
+
+async function slotFixture(t: { after(fn: () => Promise<void>): void }, maxRunSlots?: 1 | 5 | 12) {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'slot-'));
+  t.after(() => rm(home, { force: true, recursive: true }));
+  const env = { HOME: home, XDG_STATE_HOME: home, XDG_CONFIG_HOME: path.join(home, 'config') };
+  configuredHome(home, env.XDG_CONFIG_HOME);
+  let output = '';
+  const stream = { write: (s: string) => void (output += s) };
+  const workflows = new Map<number, ReturnType<typeof workflowFixture>>();
+  const starts: number[] = [];
+  const reads: number[] = [];
+  const other: string[] = [];
+  const race = { occupied: false, hints: [] as unknown[], prompts: 0, onHint: () => {} };
+  const card = { ...catalogResolution().card, targetNo: 42 };
+  const bytes = Buffer.from(JSON.stringify(card));
+  const target = {
+    id: randomUUID(),
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    byteLength: bytes.length,
+  };
+  const run = (command: LaunchCommand) =>
+    launchCommand(
+      command,
+      {
+        commandName: 'ch',
+        version: 'fixture',
+        invocationCwd: home,
+        profile: LOCAL_DEVELOPMENT,
+        env,
+        stdout: stream,
+        stderr: stream,
+      },
+      {
+        platform: 'linux',
+        arch: 'x64',
+        ...(command.kind === 'run' && {
+          prompts: {
+            targetText: async () => null,
+            confirmTarget: async () => null,
+            continueSearch: async () => null,
+            restartOrWithdraw: async () => null,
+            routeCheck: async () => null,
+            closeAttempt: async () => null,
+            runHint: async () => {
+              race.onHint();
+              return ++race.prompts === 1 ? 'Try induction.' : null;
+            },
+          },
+        }),
+        httpClient: {
+          async request(url, message) {
+            const body = Buffer.from(message.body ?? []).toString();
+            const reply = (data: unknown, status = 200) => ({
+              status,
+              mediaType: 'application/json',
+              requestIdHeader: null,
+              body: Buffer.from(JSON.stringify(data)),
+            });
+            if (url.pathname === '/v2/session')
+              return reply({ ...sessionReply(), ...(maxRunSlots && { capabilities: { maxRunSlots } }) });
+            if (url.pathname === '/v2/workflows/latest') {
+              reads.push(Number(url.searchParams.get('slot') ?? 1));
+              return reply({
+                protocol: 'go-v2',
+                workflow: workflows.get(Number(url.searchParams.get('slot') ?? 1)) ?? null,
+              });
+            }
+            if (url.pathname === '/v2/settings') return reply(settingsReply(body));
+            if (url.pathname === '/v2/estimates/stages') return reply({ protocol: 'go-v2', estimates: [] });
+            if (url.pathname === '/v2/catalog/targets/42') return reply({ protocol: 'go-v2', target, summary: target });
+            if (url.pathname === '/v2/artifacts/' + target.id + '/content')
+              return { ...reply(null), mediaType: 'application/octet-stream', body: bytes };
+            if (race.occupied && url.pathname.endsWith('/run-preview'))
+              return reply({
+                protocol: 'go-v2',
+                preview: {
+                  targetNo: 42,
+                  configuration: [{ provider: 'openai', model: 'test' }],
+                  attempts: [],
+                  more: 0,
+                  supported: false,
+                  stars: null,
+                  fiveStar: false,
+                  text: null,
+                  warnings: [],
+                },
+              });
+            if (url.pathname === '/v2/selected-runs') {
+              const request = JSON.parse(body);
+              starts.push(request.slot ?? 1);
+              race.hints.push(request.hint);
+              if (race.occupied) workflows.set(1, workflowFixture());
+              return reply(
+                {
+                  protocol: 'go-v2',
+                  requestId: randomUUID(),
+                  error: {
+                    code: 'WORKFLOW_ACTIVE',
+                    message: 'Busy.',
+                    currentRevision: null,
+                    retryAfterSeconds: null,
+                  },
+                },
+                409
+              );
+            }
+            if (url.pathname === '/v2/target-requests') {
+              const request = JSON.parse(body);
+              starts.push(request.slot ?? 1);
+              return reply({
+                protocol: 'go-v2',
+                idempotencyKey: request.idempotencyKey,
+                replayed: false,
+                workflow: workflowFixture({ invocationId: request.invocationId }),
+              });
+            }
+            other.push(url.pathname);
+            return reply(
+              {
+                protocol: 'go-v2',
+                requestId: randomUUID(),
+                error: { code: 'FORBIDDEN', message: 'Stopped.', currentRevision: null, retryAfterSeconds: null },
+              },
+              403
+            );
+          },
+        },
+      }
+    );
+  return { env, run, workflows, starts, reads, other, race, card, output: () => output };
+}
+test('a second go selects 2 and warns once, a full account sends no start or preview', async (t) => {
+  const f = await slotFixture(t);
+  f.workflows.set(1, workflowFixture());
+  await f.run({ kind: 'go', path: null });
+  assert.deepEqual(f.starts, [2], f.output());
+  assert.equal(f.output().match(/share one subscription.*8 days/g)?.length, 1);
+  const full = await slotFixture(t);
+  for (let i = 1; i <= 5; i++) full.workflows.set(i, workflowFixture());
+  assert.equal(await full.run({ kind: 'run', target: 42, fresh: false }), 3);
+  assert.deepEqual([full.starts, full.other], [[], []]);
+  assert.match(full.output(), /limit of 5/);
+  for (const w of full.workflows.values()) assert.ok(full.output().includes(w.id));
+});
+test('verify refuses a second check under the shared toolchain lock', async (t) => {
+  const f = await slotFixture(t);
+  const root = verificationToolchainRoot(f.env);
+  const release = await acquirePathLock(root, path.join(root, 'verify'));
+  try {
+    assert.equal(await f.run({ kind: 'verify', selector: null, yes: true }), 3);
+    assert.match(f.output(), /Lean check is already running/);
+  } finally {
+    await release();
+  }
+});
+
+test('bare resume visits each paused slot even when the first belongs to another machine', async (t) => {
+  const f = await slotFixture(t);
+  for (const slot of [1, 4])
+    f.workflows.set(
+      slot,
+      workflowFixture({ status: 'paused', lease: null, recovery: 'acquire_lease', pauseReason: 'usage_exhausted' })
+    );
+  f.workflows.set(2, workflowFixture());
+  assert.equal(await f.run({ kind: 'resume' }), 3);
+  assert.deepEqual(f.reads, [1, 2, 3, 4, 5, 1, 4], f.output());
+  assert.match(f.output(), /Continuing 2 runs/);
+  assert.deepEqual(f.starts, []);
+  f.reads.length = 0;
+  await f.run({ kind: 'resume', slot: 4 });
+  assert.deepEqual(f.reads, [4]);
+});
+
+test('bare close lists open runs and cannot choose one without a terminal', async (t) => {
+  const f = await slotFixture(t);
+  for (const slot of [1, 3]) f.workflows.set(slot, workflowFixture());
+  assert.equal(await f.run({ kind: 'close' }), 0);
+  assert.match(f.output(), /Slot 1.*\n.*Slot 3.*\n.*left open/);
+  assert.deepEqual(f.other, []);
+});
+
+test('session slot limits apply independently of scouting permission', async (t) => {
+  for (const limit of [1, 5, 12] as const) {
+    const f = await slotFixture(t, limit);
+    for (let i = 1; i <= limit; i++) f.workflows.set(i, workflowFixture());
+    assert.equal(await f.run({ kind: 'go', path: null }), 3, f.output());
+    assert.deepEqual(
+      f.reads,
+      Array.from({ length: limit }, (_, i) => i + 1)
+    );
+    assert.deepEqual(f.starts, []);
+    assert.ok(f.output().includes('limit of ' + limit));
+  }
+});
+
+test('bare resume and close find older slots above a reduced start limit', async (t) => {
+  const f = await slotFixture(t, 5);
+  for (const slot of [2, 12])
+    f.workflows.set(
+      slot,
+      workflowFixture({
+        status: 'paused',
+        lease: null,
+        recovery: 'acquire_lease',
+        pauseReason: 'usage_exhausted',
+      })
+    );
+  assert.equal(await f.run({ kind: 'resume' }), 3, f.output());
+  assert.deepEqual(f.reads.slice(-2), [2, 12]);
+  assert.equal(await f.run({ kind: 'close' }), 0);
+  assert.match(f.output(), /Slot 2.*\n.*Slot 12.*\n.*left open/);
+  assert.deepEqual(f.starts, []);
+});
+
+test('resume includes lost start and final replies beside another active run, then skips settled work', async () => {
+  const start = newLaunchInvocation({ kind: 'go', path: null }, '/');
+  const end = newLaunchInvocation({ kind: 'go', path: null }, '/');
+  const active = workflowFixture({ invocationId: start.invocationId });
+  end.workflow = workflowFixture({ invocationId: end.invocationId });
+  const finished = workflowFixture({
+    ...end.workflow,
+    status: 'completed',
+    phase: 'finished',
+    archive: 'complete',
+    lease: null,
+    closeReason: 'research_complete',
+    recovery: 'none',
+  });
+  const latest = [workflowFixture(), finished, active];
+  const snapshot = await runSlots(3, async (n) => latest[n - 1]!);
+  const selected = () => resumeRuns(snapshot, [start, end], sessionReply().serverTime).map((run) => run.slot);
+  assert.deepEqual(selected(), [2, 3]);
+  start.workflow = active;
+  end.workflow = finished;
+  assert.deepEqual(selected(), []);
+  end.afterSolve = { verify: true, forceVerify: true, novelty: false };
+  assert.deepEqual(selected(), []);
+  end.checksHandled = false;
+  assert.deepEqual(selected(), [2]);
+  end.checksHandled = true;
+  assert.deepEqual(selected(), []);
+});
+
+test('a definite slot race keeps the typed hint and never resubmits to a still-free slot', async (t) => {
+  const f = await slotFixture(t);
+  f.race.occupied = true;
+  await f.run({ kind: 'run', target: 42, fresh: false });
+  assert.deepEqual(f.starts, [1, 2], f.output());
+  assert.equal(f.race.prompts, 1);
+  assert.deepEqual(f.race.hints, Array(2).fill({ text: 'Try induction.', file: null }));
+});
+
+test('a paused run above the current slot limit still counts toward the cap for both starts', async (t) => {
+  const f = await slotFixture(t, 5);
+  for (const slot of [1, 2, 4, 5, 12])
+    f.workflows.set(
+      slot,
+      workflowFixture({ status: 'paused', lease: null, recovery: 'acquire_lease', pauseReason: 'usage_exhausted' })
+    );
+  for (const command of [
+    { kind: 'go', path: null },
+    { kind: 'run', target: 42, fresh: false },
+  ] as const)
+    assert.equal(await f.run(command), 3, f.output());
+  assert.deepEqual([f.starts, f.other], [[], []]);
+  assert.equal(f.output().match(/limit of 5/g)?.length, 2);
+  assert.equal(f.output().match(/Slot 12 /g)?.length, 2);
+});
+
+test('bare resume reports missing local starts in other slots without sending them', async (t) => {
+  const f = await slotFixture(t);
+  const journal = new LaunchJournal(launchJournalRoot(f.env, LOCAL_DEVELOPMENT));
+  for (const slot of [undefined, 3]) {
+    const entry = newLaunchInvocation({ kind: 'go', path: null }, f.env.HOME);
+    entry.startRequest = {
+      protocol: 'go-v2',
+      client: { name: 'coldharvest', version: 'fixture', contractRevision: 'go-v2.82' },
+      invocationId: entry.invocationId,
+      workerId: entry.workerId,
+      idempotencyKey: entry.startKey,
+      settings: { baseRevision: 1, change: null },
+      routes: [{ provider: 'openai', mode: 'subscription' }],
+      scouting: null,
+      ...(slot && { slot }),
+    } as typeof entry.startRequest;
+    await journal.create(sessionReply().participantId, entry);
+  }
+  f.workflows.set(
+    2,
+    workflowFixture({ status: 'paused', lease: null, recovery: 'acquire_lease', pauseReason: 'usage_exhausted' })
+  );
+  await f.run({ kind: 'resume' });
+  assert.match(f.output(), /last ch go from this machine never reached/);
+  assert.match(f.output(), /last ch go --slot 3 from this machine never reached/);
+  assert.match(f.output(), /Slot 2 .*paused/);
+  assert.deepEqual(f.starts, []);
+});
+
+test('a target selected in another slot during the hint prompt prevents the start', async (t) => {
+  const f = await slotFixture(t);
+  f.race.occupied = true;
+  f.race.onHint = () =>
+    f.workflows.set(
+      2,
+      workflowFixture({
+        phase: 'novelty',
+        status: 'paused',
+        lease: null,
+        recovery: 'acquire_lease',
+        pauseReason: 'usage_exhausted',
+        selection: {
+          selectionId: randomUUID(),
+          targetId: f.card.targetId,
+          targetVersionId: f.card.versionId,
+          candidateSha256: 'b'.repeat(64),
+          taskIds: [randomUUID()],
+          retries: 0,
+          retryCause: null,
+          automaticRetries: 0,
+          expectedNoveltyHeadId: null,
+        },
+      })
+    );
+  assert.equal(await f.run({ kind: 'run', target: 42, fresh: false }), 3, f.output());
+  assert.equal(f.race.prompts, 1);
+  assert.match(f.output(), /CH-42 is already open in slot 2/);
+  assert.deepEqual(f.starts, []);
 });

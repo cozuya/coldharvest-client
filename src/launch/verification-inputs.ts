@@ -68,10 +68,25 @@ const leadLimit = 256 * 1024;
 const estimateSourceBytes = 24 * 1024;
 
 export function selectExistingVerificationOrigin(context: VerificationContext): Existing | null {
-  const { noveltyCheckId, lean } = context;
   // An exact match to the original assertion does not identify a checked statement about its disproof.
   // A matching prior result also leaves the strict comparison to the pinned incumbent open.
-  if (!noveltyCheckId || context.attempt.problem.refutation || context.attempt.problem.standingRecord) return null;
+  if (context.attempt.problem.refutation || context.attempt.problem.standingRecord) return null;
+  // The claim has no direction field. A possible disproof needs a draft, never a mechanical edit to Lean.
+  const possibleDisproof =
+    /\b(?:disprov\w*|disproof\w*|refut\w*|counter[- ]?examples?|false|fails?|negative (?:answer|resolution)|negatively|(?:does|do|can) not (?:hold|exist)|cannot hold|no such|no uniform|not true|negation)\b|¬/iu;
+  const { statement, scope, findings } = context.claim;
+  if (
+    [statement, scope.description, ...(findings ?? []).map((finding) => finding.statement)].some((text) =>
+      possibleDisproof.test(text)
+    )
+  )
+    return null;
+  return exactVerificationLead(context);
+}
+
+export function exactVerificationLead(context: VerificationContext): Existing | null {
+  const { noveltyCheckId, lean } = context;
+  if (!noveltyCheckId) return null;
   const exact = lean.flatMap<Existing>((lead) =>
     lead.matchesTarget === 'exact' && lead.declaration
       ? [{ kind: 'existing', noveltyCheckId, lead: { ...lead, matchesTarget: 'exact', declaration: lead.declaration } }]
@@ -236,7 +251,7 @@ export async function stageVerificationStatement(
 export async function estimateVerificationSources(
   context: VerificationContext,
   local: readonly VerificationSource[],
-  source: { relativePath: string; bytes: Buffer } | null,
+  source: { relativePath: string; bytes: Buffer; dropped?: readonly string[] } | null,
   service: Pick<LaunchService, 'getContent'>,
   receipt: string,
   signal: AbortSignal
@@ -251,7 +266,10 @@ export async function estimateVerificationSources(
     }
     files.push({ relativePath, origin, source: text });
   };
-  if (source) add(source.relativePath, 'exact novelty lead', source.bytes);
+  if (source) {
+    const edit = source.dropped?.length ? '. Staged copy dropped ' + source.dropped.join(', ') + ' metadata.' : '';
+    add(source.relativePath, 'exact novelty lead' + edit, source.bytes);
+  }
   for (const file of local) add(file.relativePath, 'local workspace', file.bytes);
   for (const { relativePath, artifact } of context.priorLean) {
     const bytes =
@@ -293,6 +311,19 @@ export function matchesVerificationPins(
 ) {
   const recorded = verifiedPlatformPin(manifest, toolchainSha256);
   return !!recorded && (!pin || pin === recorded);
+}
+
+/** A long outlier should not become the upper end of the usual time for every new check. */
+export function typicalVerificationTime(samples: readonly { elapsedMs: number | null }[]) {
+  const times = samples.flatMap(({ elapsedMs }) => (elapsedMs === null ? [] : [elapsedMs])).sort((a, b) => a - b);
+  const count = times.length;
+  if (count < 3) return { count, estimate: null };
+  const median = (times[Math.floor((count - 1) / 2)]! + times[Math.floor(count / 2)]!) / 2;
+  const minutes = Math.max(1, Math.round(median / 60000));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  const duration = [hours && hours + ' h', rest && rest + ' min'].filter(Boolean).join(' ');
+  return { count, estimate: 'about ' + duration };
 }
 
 export async function verificationObservations(

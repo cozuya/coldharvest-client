@@ -48,6 +48,29 @@ export function pendingUsageReset(
   if (workflow.status !== 'paused' || workflow.pauseReason !== 'usage_exhausted') return null;
   return knownUsageReset(executions, now);
 }
+/** A different run can hold this one only while waiting on a subscription they share. */
+export function sharedUsageReset(
+  routes: readonly { provider: string; mode: string }[],
+  siblings: readonly { workflow: LaunchWorkflow }[],
+  invocations: readonly Pick<LaunchInvocation, 'invocationId' | 'workflow' | 'executions'>[],
+  now: number
+) {
+  const providers = new Set(routes.filter((route) => route.mode === 'subscription').map((route) => route.provider));
+  let waiting: ReturnType<typeof pendingUsageReset> = null;
+  for (const { workflow } of siblings) {
+    const local = invocations.find((entry) => entry.invocationId === workflow.invocationId);
+    if (!local) continue;
+    // Earlier runs in this batch may have paused or finished since the initial reads.
+    const current = local.workflow && local.workflow.revision > workflow.revision ? local.workflow : workflow;
+    const reset = pendingUsageReset(
+      current,
+      local.executions.filter((e) => providers.has(e.provider)),
+      now
+    );
+    if (reset && (!waiting || Date.parse(reset.resetsAt) > Date.parse(waiting.resetsAt))) waiting = reset;
+  }
+  return waiting;
+}
 /**
  * The latest subscription usage reset still ahead of `now` that a provider stated for its most recent stop in this
  * attempt, whatever the attempt is paused for; null when there is none.

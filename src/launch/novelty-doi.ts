@@ -1,7 +1,14 @@
+import { noveltyLookupSchema } from '@coldharvest/contracts/go-v2';
 import { startTags } from './html-tags.ts';
 import { LookupUnavailable, publicReference, type LookupReader } from './novelty-http.ts';
 import { noveltyLookupIdentity } from './novelty-source.ts';
-import { lookupText, searchWords, type LookupContext, type LookupRecord } from './novelty-scholarly.ts';
+import {
+  lookupText,
+  numberedProblemQueries,
+  searchWords,
+  type LookupContext,
+  type LookupRecord,
+} from './novelty-scholarly.ts';
 
 /**
  * go-v2.66 (Batch D1): a high-relevance DOI's registry metadata, for a check whose reviewer may not be able to read the
@@ -117,7 +124,7 @@ export interface Registry {
   readonly license?: string | null;
 }
 
-function dataciteRecord(payload: Fields, doi: string): Registry {
+function dataciteRecord(payload: Fields, doi: string, abstractLimit = detailMax): Registry {
   const data = object(payload.data);
   const attributes = object(data.attributes);
   const named = typeof attributes.doi === 'string' ? attributes.doi : typeof data.id === 'string' ? data.id : null;
@@ -137,7 +144,8 @@ function dataciteRecord(payload: Fields, doi: string): Registry {
     abstract: text(
       list(attributes.descriptions)
         .map(object)
-        .find((entry) => entry.descriptionType === 'Abstract')?.description
+        .find((entry) => entry.descriptionType === 'Abstract')?.description,
+      abstractLimit
     ),
     version: text(attributes.version, 100),
     license: ((rights) => text(rights.rightsIdentifier, 100) ?? text(rights.rights, 200) ?? null)(
@@ -157,8 +165,13 @@ function dataciteRecord(payload: Fields, doi: string): Registry {
   };
 }
 
-async function readJson(url: string, read: LookupReader, signal: AbortSignal) {
-  const reply = await read(new URL(url), { accept: 'application/json', maxBytes: metadataBytes, signal });
+async function readJson(url: string, read: LookupReader, signal: AbortSignal, timeoutMs?: number) {
+  const reply = await read(new URL(url), {
+    accept: 'application/json',
+    maxBytes: metadataBytes,
+    signal,
+    ...(timeoutMs && { timeoutMs }),
+  });
   const parsed: unknown = JSON.parse(reply.body.toString('utf8'));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
     throw new LookupUnavailable('Unrecognized response format.');
@@ -360,4 +373,222 @@ export async function doiMetadataLookups(
     if (row) rows.push(row);
   }
   return rows;
+}
+
+// DataCite combines plain words with AND and does not stem possessives. Search distinctive
+// title prefixes alone first, so adding a term cannot hide the only relevant record.
+export function dataCiteQueries(title: string, statement: string) {
+  const words = searchWords(title + ' ' + statement);
+  const names = new Set<string>();
+  for (const sentence of statement.normalize('NFKC').split(/[.!?…\n]+/u)) {
+    const words = sentence.matchAll(/[\p{L}\p{M}\p{N}]+(?:['’]s\b)?/gu);
+    let first = true;
+    for (const [token] of words) {
+      const word = token.replace(/['’]s$/u, '');
+      if ((!first || word !== token) && /^\p{Lu}/u.test(word)) names.add(word.toLowerCase());
+      first = false;
+    }
+  }
+  const score = (word: string) => (names.has(word) ? 50 : 0) + word.length;
+  const terms = words
+    .filter(
+      (word) =>
+        !/^(?:kourovka|notebook|questions?|exists?|finite|given|determine|consider|suppose|assume|find|give|decide|whether|following|every|there|such|integers?)$/u.test(
+          word
+        )
+    )
+    .sort((a, b) => score(b) - score(a))
+    .slice(0, 3);
+  const singles = terms.map((word) => 'titles.title:' + word + '*');
+  return [...singles, ...singles.slice(1).map((term) => singles[0] + ' AND ' + term)];
+}
+
+/** The part of an abstract searched for an author's sentence: a registry record's text has no useful upper bound. */
+const abstractScanMax = 8000;
+
+type CatalogSource = LookupContext['attempt']['problem']['sources'][number];
+
+function sourceDoi(source: CatalogSource) {
+  const id = noveltyLookupIdentity(source);
+  return id.startsWith('arxiv:') ? '10.48550/arXiv.' + id.slice(6) : (addressDoi(id) ?? addressDoi(source.url));
+}
+
+function familyName(name: string) {
+  return name.includes(',') ? name.split(',')[0]! : queryName(name).split(' ').at(-1)!;
+}
+
+function queryName(value: string) {
+  return value
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N} -]/gu, ' ')
+    .split(/\s+/u)
+    .map((word) => word.replace(/^-+|-+$/gu, ''))
+    .filter((word) => word && !/^(?:AND|OR|NOT)$/iu.test(word))
+    .join(' ')
+    .slice(0, 70)
+    .trim();
+}
+
+function sourceQueries(names: string[], sourceTitle: string, title: string, statement: string) {
+  const words = searchWords(sourceTitle).sort((a, b) => b.length - a.length);
+  const queries = new Set<string>();
+  const quote = (name: string) => (name.includes(' ') ? '"' + name + '"' : name);
+  function authors(pair: string[]) {
+    if (pair.length >= 2) queries.add('descriptions.description:(' + pair.slice(0, 2).map(quote).join(' AND ') + ')');
+  }
+  authors(names.length === 1 && words[0] ? [names[0]!, words[0]] : names);
+  if (words.length >= 2) queries.add('titles.title:(' + words.slice(0, 2).join(' AND ') + ')');
+  // Abstracts may shorten a compound surname. Try the other two authors as well.
+  if (names.slice(0, 2).some((name) => name.includes(' '))) authors(names.filter((name) => !name.includes(' ')));
+  for (const label of numberedProblemQueries({ title, statement })) {
+    const split = label.lastIndexOf(' ');
+    const name = queryName(label.slice(0, split));
+    if (!name) continue;
+    const terms = '(' + quote(name) + ' AND "' + label.slice(split + 1) + '")';
+    queries.add('titles.title:' + terms + ' OR descriptions.description:' + terms);
+  }
+  return [...queries];
+}
+
+function excerpt(abstract: string | null, names: string[]) {
+  if (!abstract) return null;
+  const authors = names.map((name) => new RegExp('(?<![\\p{L}\\p{N}])' + name + '(?![\\p{L}\\p{N}])', 'iu'));
+  if (authors.length)
+    for (const { segment, index } of new Intl.Segmenter('en', { granularity: 'sentence' }).segment(abstract)) {
+      if (authors.some((name) => name.test(segment))) return text(abstract.slice(index), 400);
+    }
+  return text(abstract, 400);
+}
+
+export async function dataCiteSearch(
+  title: string,
+  statement: string,
+  read: LookupReader,
+  signal: AbortSignal,
+  sources: readonly CatalogSource[] = [],
+  authors: readonly string[] = [],
+  totalMs = 45_000
+): Promise<LookupRecord | null> {
+  const limit = AbortSignal.any([signal, AbortSignal.timeout(totalMs)]);
+  let paused = false;
+  const request = async (url: string) => {
+    const current = AbortSignal.any([limit, AbortSignal.timeout(25_000)]);
+    try {
+      return await readJson(url, read, current, 25_000);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof LookupUnavailable && (error.status === 429 || error.retryAfter !== null)) paused = true;
+      throw error;
+    }
+  };
+  const source = sources.find(sourceDoi);
+  const doi = source && sourceDoi(source);
+  const own = new Set(sources.map((entry) => sourceDoi(entry)?.toLowerCase()));
+  let sourceTitle = source?.title ?? '';
+  let families = authors.map(familyName).filter(Boolean);
+  const missing: string[] = [];
+  signal.throwIfAborted();
+  if (doi && !families.length) {
+    try {
+      const payload = await request(
+        'https://api.datacite.org/dois/' + doi.split('/').map(encodeURIComponent).join('/')
+      );
+      const work = dataciteRecord(payload, doi.toLowerCase());
+      // A catalog source can be titled by its address, which has no words to search for.
+      if (searchWords(sourceTitle).length < 2) sourceTitle = work.title ?? sourceTitle;
+      for (const version of work.versions) own.add(version);
+      families = list(object(object(payload.data).attributes).creators)
+        .map(object)
+        .map((creator) => text(creator.familyName) ?? familyName(text(creator.name) ?? ''));
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof LookupUnavailable && error.status === 404)) missing.push('source ' + doi.slice(0, 120));
+    }
+  }
+  const names = [...new Set(families.map(queryName).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const first = sourceQueries(names, sourceTitle, title, statement);
+  const queries = [...first, ...dataCiteQueries(title, statement)];
+  if (!queries.length) return null;
+  const pages = new Map<string, unknown[]>();
+  const pending = queries.values();
+  async function search() {
+    for (const query of pending) {
+      if (limit.aborted || paused) break;
+      const url = new URL('https://api.datacite.org/dois');
+      url.search = new URLSearchParams({ query, 'page[size]': '6', sort: '-created' }).toString();
+      try {
+        const payload = await request(url.href);
+        if (Array.isArray(payload.data)) pages.set(query, payload.data.slice(0, 6));
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+  }
+  await Promise.all([search(), search(), search()]);
+  signal.throwIfAborted();
+
+  // Read pages in query order, independent of network timing. Trimming removes leads from the end.
+  const found = new Map<
+    string,
+    { lead: LookupRecord['results'][number]; oldest: string; newest: string; priority: boolean }
+  >();
+  const seen = new Set<string>();
+  for (const query of queries) {
+    const page = pages.get(query);
+    if (!page) {
+      missing.push(query);
+      continue;
+    }
+    for (const data of page) {
+      const attributes = object(object(data).attributes);
+      const id = addressDoi(text(attributes.doi ?? object(data).id, 300));
+      if (!id || own.has(id) || seen.has(id)) continue;
+      let work: Registry;
+      try {
+        work = dataciteRecord({ data }, id, abstractScanMax);
+      } catch {
+        continue;
+      }
+      if (work.versions.some((version) => own.has(version))) continue;
+      if (sourceTitle && work.title?.toLowerCase() === sourceTitle.toLowerCase()) continue;
+      const date =
+        day(attributes.registered) ?? day(attributes.created) ?? day(attributes.published) ?? work.date ?? '';
+      const lead = noveltyLookupSchema.shape.results.element.safeParse({
+        title: work.title,
+        url: work.landing ?? doiAddress(id),
+        detail: excerpt(work.abstract, names),
+      });
+      if (!lead.success) continue;
+      seen.add(id);
+      const key =
+        zenodoDoi.test(id) && work.authors.length ? JSON.stringify([work.title, work.authors]).toLowerCase() : id;
+      const previous = found.get(key);
+      if (!previous) found.set(key, { lead: lead.data, oldest: date, newest: date, priority: first.includes(query) });
+      else {
+        if (date && (!previous.oldest || date < previous.oldest)) previous.oldest = date;
+        if (date > previous.newest) {
+          previous.newest = date;
+          previous.lead = lead.data;
+        }
+      }
+    }
+  }
+  const results = [...found.values()]
+    .sort((a, b) => Number(b.priority) - Number(a.priority) || b.newest.localeCompare(a.newest))
+    .slice(0, 16)
+    .map(({ lead, oldest, newest }) => ({
+      ...lead,
+      detail: text([oldest === newest ? newest : oldest + ' to ' + newest, lead.detail].filter(Boolean).join('. ')),
+    }));
+  return {
+    service: 'DOI metadata',
+    query: lookupText('DataCite: ' + queries.join('; '), 500)!,
+    hits: found.size,
+    results,
+    limitation: text(
+      (missing.length ? 'Could not check ' + missing.join('; ') + '. ' : '') +
+        'Up to six recent records per query and 16 leads. An empty result does not rule out earlier work.',
+      1900
+    ),
+  };
 }

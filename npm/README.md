@@ -17,7 +17,7 @@ research produces is published at [coldharvest.io](https://coldharvest.io).
   system Python 3 from the developer tools (`xcode-select --install`). Where the sandbox cannot start, solves still run,
   without computation, and the run says so.
 - **Node.js 24.12 or later**, for the npm install.
-- **For `verify` only, the Lean toolchain**, which `coldharvest verify` installs itself on first use, after asking:
+- **For `verify` only, the Lean toolchain**, which `coldharvest verify` installs on first use. Allow
   about a 5 GB download and 11 GiB on disk (a fresh install on macOS needs 21 GiB free). Lean runs on Linux x86_64
   (including WSL2) and Apple silicon macOS, not on Linux arm64.
 
@@ -77,7 +77,10 @@ coldharvest login
 `~/.local/bin` must be on your PATH. Only a link to an earlier archive is replaced; any other `coldharvest` there
 stops the steps. For the short name, if `command -v ch` prints nothing, run
 `ln -s ~/.local/bin/coldharvest ~/.local/bin/ch`: it follows the `coldharvest` link, so it needs no change when you
-update. To update, run the same steps with the newer release's archive, then remove the older version's folder
+update.
+
+Finish or pause all open runs before updating. Repeat the steps above with the new archive, then remove
+the older version's folder
 from `~/.local/share`. A `ch` you linked to a version's folder before goes with it: link it again as above. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
 `xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.32-darwin-arm64` once. The guided install of Claude Code
 or Codex in `coldharvest setup` uses npm; without it, install them with their own installers first.
@@ -100,10 +103,10 @@ or Codex in `coldharvest setup` uses npm; without it, install them with their ow
 | --- | --- |
 | `go [path]` | Choose the next open problem in your fields, then screen, solve and critique it. |
 | `run CH-N` | Work on the catalogue problem you name. It warns first: already tried by your models, rated 5 stars, resolved, settled or unlisted, a proof on record, a flagged statement, or a duplicate. In a terminal a warning asks "Run anyway?". A repeat by your own models is not asked about when you give a hint, nor outside a terminal, where any other warning starts nothing unless you add `--yes`, which answers Yes. Press Enter to continue without a new hint, or use `--hint` to add one. `--fresh` skips earlier work and subfield lessons. |
-| `setup` | Choose your fields and provider access. |
+| `setup` | Choose your fields, provider access and automatic checks. |
 | `login` / `logout` | Sign in with your coldharvest.io account, or sign out. |
-| `resume` | Continue your latest attempt after an interruption. |
-| `close` | Discard your latest open attempt (asks first). |
+| `resume` | Continue paused runs one at a time on the computer that started them. |
+| `close` | Choose an open run to discard, then confirm. |
 | `check` | Make one small call on each subscription route to check it works. |
 | `novelty`, `verify` | Search for earlier work on a solve, and check it in Lean. |
 | `sync` | Write or rebuild the latest attempt's results folder. |
@@ -111,12 +114,30 @@ or Codex in `coldharvest setup` uses npm; without it, install them with their ow
 If you know of an earlier paper, add its public DOI to the search with `coldharvest novelty CH-40 --doi 10.1234/example.1`.
 Replace the example with your problem number and the paper’s DOI. The search report tells you when reviewers could only access a summary or did not cite the DOI directly.
 
-If a start says an attempt is already open, it may be running on another machine. `coldharvest resume` continues it
-on the machine that started it; `coldharvest close` discards it, including any work running elsewhere. If the service lets your account run
-attempts in parallel, add `--slot N` (2–32) to `go` or `run` to start another beside it, and give the same `--slot N`
-to `resume` and `close` for that attempt.
+When signed in, you can have up to five runs open at once. `go` and `run` take the next free slot.
+All runs share your subscription. A run left idle for about eight days closes automatically.
+Guests can have one run open.
 
-`coldharvest --help` lists every option.
+`coldharvest resume` continues paused runs here. Use `coldharvest close` to choose one to discard,
+including any work running elsewhere. To select a numbered slot, add `--slot N` (2 or higher)
+to `go`, `run`, `resume` or `close`.
+
+### Automatic checks
+
+In `coldharvest setup`, choose what happens when your run ends with “Solved as stated” or “Refuted as stated.”
+You must be signed in and the critique must support the result. The choices stay on this computer.
+
+- **Novelty** defaults to yes. Searching for earlier work usually takes a few minutes and uses little of your plan.
+- **Lean** defaults to no. It can take an hour or more, needs a lot of memory and uses much more of your plan.
+  Enabling it allows the first Lean download without another prompt.
+
+For one `go` or `run`, use `--novelty` or `--no-novelty`, `--verify` or `--no-verify`, or one of each.
+The next interactive run after sign-in asks about any choices you haven't made. With `--yes` or without a terminal,
+unanswered checks stay off. `resume` keeps the run's choices.
+
+The result is saved and the slot is free before checks start. Novelty runs first. An earlier answer skips Lean unless you
+gave `--verify`. Checks use the run's named providers and the usual API key spending stop. Only one Lean check runs at a
+time on this computer. If a check stops, follow the printed command. The solve stays saved.
 
 ## Non-interactive use
 

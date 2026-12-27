@@ -161,9 +161,9 @@ test('help lists accurate syntax and separate alias commands', () => {
     '  verify [CH-number, attempt ID or prefix] [--formalizer openai|anthropic] [--yes]',
     '  verify <run number or result ID> [--formalizer openai|anthropic] [--yes]',
     '  sync [--path <directory> [--attempt <ID>]] [--relocate]',
-    '  close [--slot N]     Discard the latest open attempt in the named or default slot after confirmation.',
-    '  resume [--now] [--slot N]',
-    '                       Continue the latest invocation in the named or default slot.',
+    '  close                Choose an open run to discard, then confirm.',
+    '  resume [--now]',
+    '                       Continue paused runs one at a time on the computer that started them.',
     '                       After a usage limit it waits for the reset; --now tries sooner.',
     '  check                Run one small task per subscription route in the latest default-slot plan',
   ])
@@ -218,7 +218,14 @@ test('go resolves a relative path but creates no workspace when the server canno
   // (#157), the usual durations a start is said with (go-v2.53), then the start itself.
   assert.deepEqual(
     r.backendRequests.map((request) => request.split(' ').slice(0, 2).join(' ')),
-    ['GET /v2/session', 'POST /v2/settings', 'GET /v2/estimates/stages', 'POST /v2/target-requests']
+    [
+      'GET /v2/session',
+      'GET /v2/workflows/latest',
+      ...[2, 3, 4, 5].map((n) => 'GET /v2/workflows/latest?slot=' + n),
+      'POST /v2/settings',
+      'GET /v2/estimates/stages',
+      'POST /v2/target-requests',
+    ]
   );
   const expected = path.join(base, 'research results', 'example');
   assert(r.stdout.includes(`Results path: ${JSON.stringify(expected)}\n`), r.stdout);

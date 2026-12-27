@@ -167,7 +167,7 @@ export function solveOutcomeWords(
 }
 
 /** Whether a result met its standard: the critic supports it and the match is exact or implies the target. */
-export const resultMet = (result: Result) =>
+export const resultMet = (result: Pick<Result, 'outcome' | 'targetMatch'> & { review: Result['review'] | null }) =>
   result.outcome === 'standard_met' &&
   result.review === 'supports' &&
   ['exact', 'implies_target'].includes(result.targetMatch ?? '');

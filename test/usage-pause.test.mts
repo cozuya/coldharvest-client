@@ -5,6 +5,7 @@ import { claudeUsageReset, codexUsageReset } from '../src/providers/types.ts';
 import {
   journaledUsageStops,
   knownUsageReset,
+  sharedUsageReset,
   pendingUsageReset,
   remaining,
   usageStopLine,
@@ -131,4 +132,30 @@ test("U1c: the reset is read from each provider's own rate-limit report", () => 
   );
   for (const params of [null, {}, { rateLimits: { primary: { usedPercent: 99, resetsAt: 1 } } }])
     assert.equal(codexUsageReset(params), null);
+});
+
+import { workflowFixture } from './helpers/launch-fixtures.mts';
+
+test('a batch waits only for a shared subscription still paused at its limit', () => {
+  const now = Date.parse('2026-12-09T10:00:00Z');
+  const workflow = workflowFixture({
+    status: 'paused',
+    pauseReason: 'usage_exhausted',
+    lease: null,
+    recovery: 'acquire_lease',
+  });
+  const stop = (provider: string, hour: number) =>
+    ({ provider, mode: 'subscription', dispatch: {}, usageStop: { resetsAt: `2026-12-09T${hour}:00:00Z` } }) as never;
+  const entry = {
+    invocationId: workflow.invocationId,
+    workflow,
+    executions: [stop('anthropic', 12), stop('openai', 13)],
+  };
+  const reset = (mode: string) => sharedUsageReset([{ provider: 'anthropic', mode }], [{ workflow }], [entry], now);
+  assert.deepEqual(reset('subscription'), { provider: 'anthropic', resetsAt: '2026-12-09T12:00:00Z' });
+  assert.equal(reset('api_key'), null);
+  entry.workflow = { ...workflow, revision: 2, pauseReason: 'participant_interrupted' };
+  assert.equal(reset('subscription'), null);
+  entry.workflow = { ...workflow, revision: 3 };
+  assert.ok(reset('subscription'));
 });

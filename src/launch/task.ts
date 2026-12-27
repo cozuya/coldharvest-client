@@ -1,3 +1,5 @@
+import { dataCiteSearch } from './novelty-doi.ts';
+import type { LookupReader } from './novelty-http.ts';
 import { preparationIntent } from './journal.ts';
 import { modelRefused, modelUnavailable } from './model-access.ts';
 import { carriedArtifactIds, carriesFiles, materializeCarried } from './carried.ts';
@@ -22,6 +24,7 @@ import {
   failureRecordSchema,
   invocationPlanSchema,
   taskOutputSchema,
+  targetCardSchema,
   withoutRevisionDefaults,
   executionProfileSchema,
   nextRequestLimits,
@@ -139,9 +142,11 @@ export type LaunchTaskEvent =
   /** #192: this solve runs without computation, because the host cannot start the computation sandbox. */
   | { kind: 'computation'; off: 'sandbox_unavailable'; detail?: string };
 export interface LaunchTaskOptions {
+  screenLookup?: LookupReader;
   session: LaunchSession;
   transfer: LaunchTransfer;
   executor: LaunchExecutor;
+  beforeProviderStart?: () => void;
   /** The adapter's private execution root: receipts and captures live under it by client execution id. */
   executionsRoot: string;
   /** Cancels service work: the command's own signal joined with the lease scope. */
@@ -433,6 +438,34 @@ async function runTask(options: LaunchTaskOptions, taskId: string): Promise<Laun
       scope,
       plan.hint ?? null
     );
+    if (
+      task.profile.role === 'novelty' &&
+      options.screenLookup &&
+      (workflow.command === 'go' || workflow.command === 'run')
+    ) {
+      const context = instructions.context;
+      const card = targetCardSchema.safeParse(
+        context && typeof context === 'object' && 'target' in context ? context.target : null
+      );
+      if (card.success) {
+        const { title, typeDetails, documentedStatus } = card.data;
+        const statement =
+          typeof typeDetails.statementMarkdown === 'string'
+            ? typeDetails.statementMarkdown
+            : documentedStatus.statement;
+        const leads = await dataCiteSearch(
+          title,
+          statement,
+          options.screenLookup,
+          AbortSignal.any([scope, options.interrupt]),
+          documentedStatus.sources,
+          Array.isArray(typeDetails.attributedProblemAuthors)
+            ? typeDetails.attributedProblemAuthors.filter((name): name is string => typeof name === 'string')
+            : []
+        );
+        if (leads) resolved.dataCite = leads;
+      }
+    }
     const build = (computationOff?: 'sandbox_unavailable') =>
       launchRequest(
         task,
@@ -650,6 +683,8 @@ async function runTask(options: LaunchTaskOptions, taskId: string): Promise<Laun
     } else {
       // A closed scope starts no provider (#57 R3d lets a running one finish; it does not start a new one).
       scope.throwIfAborted();
+      // Even a lease-free recovery can start a provider. Check consent before marking the call started.
+      options.beforeProviderStart?.();
       await journal((value) => {
         value.requests[0]!.inputId = registered.inputId;
         value.requests[0]!.started = true;

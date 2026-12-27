@@ -123,10 +123,12 @@ export type DriverEvent =
    */
   | { kind: 'contact'; end: 'unreachable' | 'lease_lost' | 'authentication' };
 export interface DriverOptions {
+  screenLookup?: import('./novelty-http.ts').LookupReader;
   session: LaunchSession;
   transfer: LaunchTransfer;
   /** The adapter for a task's provider and access mode. */
   executor: (task: LaunchTask) => LaunchExecutor;
+  beforeProviderStart?: (task: LaunchTask) => void;
   executionsRoot: string;
   clientVersion: string;
   /** The participant's interrupt. It stops providers and ends the command. */
@@ -136,6 +138,7 @@ export interface DriverOptions {
   retainedOnly?: true;
   /** U1c: `resume --now`: an attempt paused at a usage limit is continued before its stated reset. */
   resumeNow?: true;
+  sharedReset?: { provider: string; resetsAt: string };
   /**
    * #164: this drive takes the attempt back after the command's lease lapsed. A limit that a kept result reached
    * meanwhile is the participant's to continue past: it stops here, as it would have stopped the drive it ran in.
@@ -308,6 +311,8 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
           session,
           transfer: options.transfer,
           executor: options.executor(task),
+          beforeProviderStart: () => options.beforeProviderStart?.(task),
+          ...(options.screenLookup && { screenLookup: options.screenLookup }),
           executionsRoot: options.executionsRoot,
           scope,
           interrupt,
@@ -715,7 +720,13 @@ export async function driveWorkflow(options: DriverOptions): Promise<DriverStop>
     const paused = await recoveryPause(current);
     if (paused) return paused;
     if (!options.resumeNow) {
-      const waiting = pendingUsageReset(current, (await session.entry()).executions, Date.now());
+      // The other runs in a bare resume share the subscription. Still reconcile receipts first.
+      const own = pendingUsageReset(current, (await session.entry()).executions, Date.now());
+      const shared = options.sharedReset;
+      const waiting =
+        shared && !terminal(current) && Date.parse(shared.resetsAt) > (own ? Date.parse(own.resetsAt) : Date.now())
+          ? shared
+          : own;
       if (waiting) return { kind: 'usage_wait', waiting, workflow: current };
     }
     // Dispatch evidence needs no lease. Taking a sync-only lease here would strand the next worker:

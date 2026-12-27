@@ -112,7 +112,12 @@ import {
   verificationInventory,
 } from '../src/launch/verification-proof.ts';
 import { prepareClaude } from '../src/providers/claude.ts';
-import { captureVerificationSources, verificationSha256 } from '../src/launch/verification-snapshot.ts';
+import { withoutDeclarationLabels } from '../src/launch/verification-metadata.ts';
+import {
+  auditVerificationSource,
+  captureVerificationSources,
+  verificationSha256,
+} from '../src/launch/verification-snapshot.ts';
 import { ensureVerificationToolchain, type VerificationToolchain } from '../src/launch/verification-toolchain.ts';
 import { stagingPrefix } from '../src/persistence/atomic-file.ts';
 import { LOCAL_DEVELOPMENT } from '../src/profile.ts';
@@ -201,7 +206,8 @@ type FixtureOptions = {
   scopeReview?: NonNullable<VerificationCheck['review']>['scopeReview'];
   highSpend?: number;
   toolchain?: VerificationToolchain;
-  existing?: boolean | 'mathlib' | 'numeric';
+  existing?: boolean | 'mathlib' | 'numeric' | 'green';
+  claimStatement?: string;
   libraryDeclaration?: string;
   /** HW-C2: the attempt is another participant's public result, found by run number; nothing of it is local. */
   foreign?: true;
@@ -302,27 +308,36 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     verified: [],
   };
   const mathlib = fixtureOptions.existing === 'mathlib';
-  const numeric = fixtureOptions.existing === 'numeric';
+  const green = fixtureOptions.existing === 'green';
+  const numeric = green || fixtureOptions.existing === 'numeric';
   const repo = mathlib
     ? 'leanprover-community/mathlib4'
     : numeric
       ? 'google-deepmind/formal-conjectures'
       : 'lean-fixture/theorems';
-  const commit = mathlib ? verificationMathlibPin.revision : 'a'.repeat(40);
+  const commit = mathlib ? verificationMathlibPin.revision : green ? greenCommit : 'a'.repeat(40);
   const relativePath = mathlib
     ? 'Mathlib/Data/Nat/Basic.lean'
     : numeric
-      ? 'FormalConjectures/ErdosProblems/113.lean'
+      ? green
+        ? 'FormalConjectures/GreensOpenProblems/56.lean'
+        : 'FormalConjectures/ErdosProblems/113.lean'
       : 'Main.lean';
   const upstreamSource = mathlib
     ? await fs.readFile(path.join(fixtureOptions.toolchain!.packages, 'mathlib', relativePath))
-    : Buffer.from(source);
+    : green
+      ? greenSource
+      : Buffer.from(source);
   const existingLead: VerificationContext['lean'][number] = {
-    url: 'https://github.com/' + repo + '/blob/' + commit + '/' + relativePath + '#L3',
+    url: 'https://github.com/' + repo + '/blob/' + commit + '/' + relativePath + (green ? '#L97' : '#L3'),
     repository: 'https://github.com/' + repo,
     commit,
     file: relativePath,
-    declaration: mathlib ? (fixtureOptions.libraryDeclaration ?? 'Nat.succ_injective') : 'exactClaim',
+    declaration: mathlib
+      ? (fixtureOptions.libraryDeclaration ?? 'Nat.succ_injective')
+      : green
+        ? 'Green56.green_56'
+        : 'exactClaim',
     kind: 'statement',
     matchesTarget: 'exact',
     leanVersion: null,
@@ -336,7 +351,7 @@ async function fixture(t: TestContext, fixtureOptions: FixtureOptions = {}) {
     claim: {
       resultRevisionId: fixtureId(5),
       outcome: 'standard_met',
-      statement: 'Every natural number equals itself.',
+      statement: fixtureOptions.claimStatement ?? 'Every natural number equals itself.',
       scope: { coverage: 'full', description: 'The result holds for all naturals.', assumptions: [] },
       ...(recordPaths && {
         standingRecordResult: {
@@ -9248,30 +9263,49 @@ test('verification reviews a frozen compiler type and saves only matching approv
 
   await t.test('a library theorem imported from another module fails exact origin binding', async (subtest) => {
     const f = await fixture(subtest, { toolchain, existing: 'mathlib', libraryDeclaration: 'Nat.le_refl' });
+    // A failed binding must go through drafting. A forbidden draft must still fail and be recorded.
+    f.state.draftedSource = source.replace('sorry', 'native_decide');
     assert.equal(await f.run('CH-40', true), EXIT.setup);
-    assert.deepEqual(f.phases(), []);
+    assert.deepEqual(f.phases(), ['verify_statement']);
     assert.match(JSON.stringify(await f.savedDiagnostics()), /does not belong to the pinned source module/);
+    assert.match(f.shown.join('\n'), /Forbidden Lean source mechanism: native_decide/);
     const [failed] = f.state.selected.verified!;
     assert.deepEqual(
-      [failed!.status, failed!.estimate, failed!.statementExecution, failed!.spendMicrousd],
-      ['failed', null, null, 0]
+      [failed!.status, failed!.estimate, failed!.statementExecution?.spendMicrousd, failed!.spendMicrousd],
+      ['failed', null, 0, 0]
     );
     assert.ok(f.uploads.size > 0);
+    f.state.draftedSource = source;
     // The picker still has its old row. The cap history uses the selected attempt freshly read from the service.
     assert.equal(await f.run('CH-40'), EXIT.ok, f.shown.join('\n'));
     assert.match(f.shown.join('\n'), /Earlier checks of CH-40: 1 failed/);
+    assert.equal((await f.saved('approval.json')).statement.origin.kind, 'written');
   });
 
   await t.test(
     'numeric upstream and proposed paths retain provenance and use valid project modules',
     async (subtest) => {
       const existing = await fixture(subtest, { toolchain, existing: 'numeric' });
+      existing.options.lookup = async (url) => {
+        existing.lookupUrls.push(url);
+        return {
+          url,
+          status: 200,
+          headers: {},
+          body: Buffer.from(source.replace('public theorem', '@[category research open, AMS 11]\npublic theorem')),
+        };
+      };
       assert.equal(await existing.run('CH-40', true), EXIT.ok, existing.shown.join('\n'));
       assert.deepEqual(existing.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
       assert.match(existing.lookupUrls[0]!.pathname, /FormalConjectures\/ErdosProblems\/113\.lean$/);
       const approvedExisting = await existing.saved('approval.json');
       assert.equal(approvedExisting.statement.origin.lead.file, 'FormalConjectures/ErdosProblems/113.lean');
       assert.equal(approvedExisting.statement.relativePath, 'ColdHarvestStatement1.lean');
+      assert.match((await existing.saved('lean-inputs.json'))[0].origin, /dropped category, AMS/);
+      assert.match(
+        await fs.readFile(path.join(existing.state.lastDirectory, 'statement.lean'), 'utf8'),
+        /dropped category, AMS/
+      );
 
       const drafted = await fixture(subtest, { toolchain });
       drafted.state.draftedPath = 'CH-40.lean';
@@ -9344,6 +9378,153 @@ test('incompatible workspace pins stop before any provider work', async (t) => {
   assert.deepEqual(f.phases(), []);
   assert.deepEqual(f.startBodies, []);
   assert.equal(await fs.readFile(pinned, 'utf8'), 'participant pin\n');
+});
+
+// google-deepmind/formal-conjectures, FormalConjectures/GreensOpenProblems/56.lean at this commit.
+const greenCommit = '280e5a84ca27025aa43f8cc96d3ff972b7f4a3d6';
+const greenSource = readFileSync(new URL('./fixtures/formal-conjectures/56.lean', import.meta.url));
+
+test('Green56 metadata is removed from the staging copy alone, including the variants', () => {
+  const audit = auditVerificationSource(greenSource, true);
+  assert.deepEqual([audit.forbidden, audit.line], ['attribute', 97]);
+  const { bytes, dropped } = withoutDeclarationLabels(greenSource);
+  assert.deepEqual(dropped, ['category', 'AMS']);
+  assert.equal(auditVerificationSource(bytes, true).forbidden, null);
+  assert.equal(
+    bytes.toString(),
+    greenSource
+      .toString()
+      .replaceAll(
+        /@\[category research (open|solved), AMS 5 11 42\]/gu,
+        '/- ColdHarvest dropped category, AMS metadata. -/'
+      )
+  );
+  assert.equal(auditVerificationSource(greenSource, true).forbidden, 'attribute');
+});
+
+test('Green56 metadata removal respects whole entries, strings and the declaration boundary', () => {
+  const prefix = '-- @[category test]\ntheorem untouched : True := by sorry\n';
+  const mixed =
+    '@[category research solved, simp, formal_proof using lean4 at "https://example.org/a,b"]\n@[question value, AMS 11]';
+  const suffix = '\npublic lemma demo : True := by sorry\n';
+  const result = withoutDeclarationLabels(Buffer.from(prefix + mixed + suffix));
+  assert.deepEqual(result.dropped, ['category', 'formal_proof', 'question', 'AMS']);
+  assert.ok(result.bytes.toString().startsWith(prefix));
+  assert.ok(result.bytes.toString().endsWith(suffix));
+  assert.match(result.bytes.toString(), /@\[simp\]/);
+  assert.equal(auditVerificationSource(result.bytes, true).forbidden, null);
+  for (const attr of [
+    'category research open extra',
+    'formal_proof_extra',
+    'AMS 11 bogus',
+    'unknown (foo, AMS 11, bar)',
+    'unsafe',
+  ]) {
+    const raw = Buffer.from('@[' + attr + ']' + suffix);
+    assert.deepEqual(withoutDeclarationLabels(raw).bytes, raw);
+    assert.equal(auditVerificationSource(raw, true).forbidden, 'attribute');
+  }
+  const stacked = Buffer.from(
+    '@[category research open]\n@[conditional formal_proof using lean4 at "https://example.org" assuming foo, unsafe]' +
+      suffix
+  );
+  const partlyCleaned = withoutDeclarationLabels(stacked);
+  assert.deepEqual(partlyCleaned.dropped, ['category', 'formal_proof']);
+  assert.match(partlyCleaned.bytes.toString(), /@\[unsafe\]/);
+  assert.equal(auditVerificationSource(partlyCleaned.bytes, true).forbidden, 'attribute');
+  const other = Buffer.from('def label := "@[AMS 11] theorem x"\n@[category test]\ndef value := 0\n');
+  assert.deepEqual(withoutDeclarationLabels(other).bytes, other);
+});
+
+// Neither source reaches the compiler. The emulator submits a forbidden label to test the unmodified draft audit.
+async function greenFixture(t: TestContext, claimStatement?: string) {
+  const f = await fixture(t, { existing: 'green', ...(claimStatement && { claimStatement }) });
+  f.options.toolchain = async ({ root }) => ({
+    directory: root,
+    bin: path.join(root, 'bin'),
+    packages: path.join(root, 'packages'),
+    evidence: {
+      lean: 'v4.35.0',
+      mathlib: verificationMathlibPin.revision,
+      manifestSha256: 'a'.repeat(64),
+      toolchainSha256: 'b'.repeat(64),
+    },
+  });
+  f.state.draftedSource = source.replace('public theorem', '@[category research open, AMS 11]\npublic theorem');
+  return f;
+}
+
+test('Green56 audit refusal drafts once from the original and still refuses model metadata', async (t) => {
+  const f = await greenFixture(t);
+  const raw = Buffer.concat([greenSource, Buffer.from('\n@[unknown]\ntheorem extra : True := by sorry\n')]);
+  f.options.lookup = async (url) => ({ url, status: 200, headers: {}, body: raw });
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_statement'], f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 1);
+  assert.equal(f.shown.filter((line) => line.includes('Drafting a new statement with it as a reference')).length, 1);
+  assert.match(f.shown.join('\n'), /Forbidden Lean source mechanism: attribute/);
+  assert.match((await f.saved('lean-inputs.json'))[0].origin, /dropped category, AMS/);
+  assert.deepEqual(await f.saved('draft-from-lead.json'), { reference: true });
+  assert.deepEqual(await fs.readFile(path.join(f.state.lastDirectory, 'lead.lean')), raw);
+  assert.equal(phaseInput(f.requests[0]!).existingLean[0].source, raw.toString());
+});
+
+test('Green56 resume keeps the fallback and the full reference after a stop before dispatch', async (t) => {
+  const f = await greenFixture(t);
+  const raw = Buffer.concat([
+    greenSource,
+    Buffer.from('\n@[unknown]\ntheorem extra : True := by sorry\n-- ' + 'x'.repeat(25000)),
+  ]);
+  let reads = 0;
+  f.options.lookup = async (url) => {
+    reads++;
+    return { url, status: 200, headers: {}, body: raw };
+  };
+  const pause = new Error('Pause before dispatch.');
+  f.options.sessionBudget = {
+    remainingMicrousd: 50_000_000,
+    async admit() {
+      throw pause;
+    },
+  };
+  await assert.rejects(f.run('CH-40', true), (error) => error === pause);
+  assert.equal((await f.saved('lean-inputs.json'))[0].source, null);
+  assert.equal(phaseInput(f.requests[0]!).existingLean[0].source, raw.toString());
+  delete f.options.sessionBudget;
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.equal(f.startBodies.length, 1);
+  assert.equal(reads, 1);
+  assert.equal(f.shown.filter((line) => line.includes('Checking the existing statement')).length, 1);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.requests[1], f.requests[0]);
+  assert.match(f.shown.join('\n'), /Forbidden Lean source mechanism: attribute/);
+});
+
+test('Green56 disproof drafts the negation with the original declaration as reference', async (t) => {
+  const f = await greenFixture(t, 'We disprove the conjecture by a counterexample.');
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_statement'], f.shown.join('\n'));
+  const request = f.requests[0]!;
+  assert.match(request.system, /whole negation of the catalog assertion under the same hypotheses/);
+  assert.match(request.system, /Do not assume the declaration/);
+  const input = phaseInput(request);
+  assert.equal(input.existingLean[0].source, greenSource.toString());
+  assert.equal(input.context.lean.at(-1).declaration, 'Green56.green_56');
+  assert.equal(input.context.claim.statement, f.context.claim.statement);
+  assert.equal(selectExistingVerificationOrigin(f.context), null);
+  assert.doesNotMatch(f.shown.join('\n'), /Checking the existing statement/);
+});
+
+test('Green56 drafts from the recorded context when the source is unavailable', async (t) => {
+  const f = await greenFixture(t);
+  f.options.lookup = async () => {
+    throw new Error('offline');
+  };
+  assert.equal(await f.run('CH-40', true), EXIT.setup, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_statement'], f.shown.join('\n'));
+  assert.match(f.shown.join('\n'), /Could not read the existing declaration/);
+  assert.equal(phaseInput(f.requests[0]!).context.lean.at(-1).declaration, 'Green56.green_56');
+  assert.deepEqual(await f.saved('draft-from-lead.json'), { reference: false });
 });
 
 test('verification gives the statement lane the exact refutation witness and original assumptions', async (t) => {
@@ -13913,4 +14094,24 @@ test('verify CH-N reads a result of its own made on another machine by its ID, n
   await f.run('CH-40', true);
   assert.deepEqual([f.lookups.length, f.refreshes()], [3, 7]);
   assert.equal(f.startBodies.length, 0);
+});
+
+test('the typical verification time resists an isolated 1,756 minute check', async () => {
+  const { typicalVerificationTime } = await import('../src/launch/verification-inputs.ts');
+  const estimate = (...minutes: (number | null)[]) =>
+    typicalVerificationTime(minutes.map((m) => ({ elapsedMs: m === null ? null : m * 60000 })));
+  assert.deepEqual(estimate(1756, 60, null, 90), { count: 3, estimate: 'about 1 h 30 min' });
+  assert.deepEqual(estimate(90, 60, 150, 1756), { count: 4, estimate: 'about 2 h' });
+  assert.deepEqual(estimate(90, null, 1756), { count: 2, estimate: null });
+});
+
+test('automatic Lean sees an incomplete check that arrived after selection', async (t) => {
+  const f = await fixture(t);
+  const resultRevisionId = f.index.eligibleResultId!;
+  f.options.automaticResult = resultRevisionId;
+  f.state.selected = { ...f.index, verified: [{ resultRevisionId, status: 'incomplete' } as never] };
+  assert.equal(await f.run(f.index.attemptId, true), EXIT.ok);
+  assert.match(f.shown.join(' '), /Skipping the Lean check/);
+  assert.deepEqual(f.startBodies, []);
+  assert.deepEqual(f.requests, []);
 });

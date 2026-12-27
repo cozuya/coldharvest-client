@@ -1,8 +1,9 @@
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 // The go-v2 commands end to end: the terminal controller, the local account and journal, the driver and the
 // synthetic native executables, against the pinned launch server.
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -43,7 +44,13 @@ import {
   withLaunchCoupled,
   type LaunchFixture,
 } from '../helpers/launch-coupled.mts';
-import { providerNatives, rankedScout, roleScenario, writeUsageReport } from '../helpers/launch-native.mts';
+import {
+  packagedScenario,
+  providerNatives,
+  rankedScout,
+  roleScenario,
+  writeUsageReport,
+} from '../helpers/launch-native.mts';
 
 // #92 B2: an attempt with a result ends on a card titled by its outcome; one without, by how it ended.
 const ended =
@@ -794,22 +801,25 @@ test('an exhausted search asks before it continues, and a refused output is show
         }
         return { research: { ...research, outcome: { kind: 'no_target', reason: 'Synthetic: nothing suitable.' } } };
       };
-      const go = await c.run({ kind: 'go', path: null });
+      const go = await c.run({ kind: 'go', path: null, slot: 2 });
       assert.equal(go.code, EXIT.ok, go.output);
       assert.match(go.output, /OpenAI scout: stopped \(output_contract\)\./);
       assert.match(go.output, /the output was refused: retrieval: invalid_type/);
       assert.match(go.output, /used its 3 authorized cycles/);
       assert.match(go.output, /waiting for your decision/);
-      // A new start while this attempt is open is refused, and never hides the open attempt from `resume`.
-      const second = await c.run({ kind: 'go', path: 'results' });
+      // An explicit start in this same slot is refused, and never hides the open attempt from `resume`.
+      const second = await c.run({ kind: 'go', path: 'results', slot: 2 });
       assert.deepEqual(
-        [second.code, /An attempt is already open, and it may be running on another machine\./.test(second.output)],
+        [
+          second.code,
+          /An attempt is already open in slot 2, and it may be running on another machine\./.test(second.output),
+        ],
         [EXIT.setup, true]
       );
       // go-v2.78: a signed-in account is offered the next slot before resume, and close comes last.
       assert.match(
         second.output,
-        /If your account can use numbered slots, add --slot 2 to start another beside it\.[\s\S]*resume to continue that attempt here\. [^\n]*close discards it, including any work running elsewhere\./
+        /If your account can use numbered slots, use --slot 3 instead to start another beside it\.[\s\S]*resume --slot 2 to continue that attempt here\. [^\n]*close --slot 2 discards it, including any work running elsewhere\./
       );
       assert.match(second.output, /Results folder for this attempt:/);
       assert.equal((await c.newest()).startRejected, true);
@@ -3233,13 +3243,13 @@ test('go-v2.78: go --slot runs a GO beside an open one, keeps its slot in the ru
       const open = await c.run({ kind: 'go', path: null });
       assert.equal(open.code, EXIT.ok, open.output);
       assert.match(open.output, /waiting for your decision/);
-      // A plain go is refused: the open attempt may be running elsewhere, a slot is offered, and close comes last.
+      // A second plain GO uses the first free slot, leaving the default decision pending.
       const again = await c.run({ kind: 'go', path: null });
-      assert.equal(again.code, EXIT.setup, again.output);
-      assert.match(
-        again.output,
-        /An attempt is already open, and it may be running on another machine\.\n[\s\S]*If your account can use numbered slots, add --slot 2 to start another beside it\.\n[\s\S]*Run ch resume to continue that attempt here\. ch close discards it, including any work running elsewhere\./
-      );
+      assert.equal(again.code, EXIT.ok, again.output);
+      assert.match(again.output, /Started in slot 2/);
+      assert.equal(again.output.match(/share one subscription.*8 days/g)?.length, 1, again.output);
+      const closed = await c.run({ kind: 'close', slot: 2 }, { prompts: { ...later, closeAttempt: async () => true } });
+      assert.equal(closed.code, EXIT.ok, closed.output);
       // go --slot 2 --choose runs beside it; the run on the other candidate starts in slot 2 too.
       ranked = true;
       const destination = path.join(f.scratch, 'slot-2-results');
@@ -3264,16 +3274,20 @@ test('go-v2.78: go --slot runs a GO beside an open one, keeps its slot in the ru
       // The default slot's GO is untouched and still waits.
       const waiting = await c.run({ kind: 'resume' });
       assert.match(waiting.output, /waiting for your decision/);
-      // Past the service's limit (two slots, the default one included), a GO and a run start nothing.
+      // A regular participant cannot start beyond the fifth slot.
+      await f
+        .collection('participants')
+        .updateOne({ _id: f.account.participant.id }, { $set: { roles: ['participant'] } });
+
       for (const command of [
-        { kind: 'go', path: null, slot: 3 },
-        { kind: 'run', target: other, fresh: false, yes: true, slot: 3 },
+        { kind: 'go', path: null, slot: 6 },
+        { kind: 'run', target: other, fresh: false, yes: true, slot: 6 },
       ] as const) {
         const refused = await c.run(command);
         assert.equal(refused.code, EXIT.setup, refused.output);
         assert.match(
           refused.output,
-          /Slot 3 isn't available to this account on this service\. Nothing was started\. Run it again without --slot or with a lower slot\./
+          /Slot 6 isn't available to this account on this service\. Nothing was started\. Run it again without --slot or with a lower slot\./
         );
         assert.equal((await c.newest()).startRejected, true);
       }
@@ -4088,6 +4102,191 @@ const opusRefuses = (task: LaunchTask) =>
     : roleScenario(task);
 type StartRoutes = { routes: { provider: string; mode: string; solveModel?: string }[] };
 
+// Keep exercising the .81 negotiation and separate continuation against the current server.
+function serveLegacySolvePlans(f: LaunchFixture) {
+  const request = f.http.request.bind(f.http);
+  f.http.request = async (url, message, signal) => {
+    // A request can upgrade the session revision, never downgrade it. Sign in as .81 too.
+    const revision = 'go-v2.81';
+    const headers = { ...message.headers, 'x-coldharvest-client-contract': revision };
+    let body = message.body;
+    if (
+      message.method === 'POST' &&
+      (['/v2/dev/login', '/v2/target-requests', '/v2/selected-runs'].includes(url.pathname) ||
+        url.pathname.endsWith('/run-preview'))
+    ) {
+      const payload = JSON.parse(Buffer.from(body!).toString());
+      payload.client.contractRevision = revision;
+      body = Buffer.from(JSON.stringify(payload));
+    }
+    const reply = await request(url, { ...message, headers, ...(body && { body }) }, signal);
+    if (url.pathname === '/v2/session') assert.equal(reply.servedContractHeader, revision);
+    return reply;
+  };
+}
+
+test('go-v2.81: resume after upgrade finds a lost start above a reduced cap and uses its original models', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const current = f.http.request;
+      serveLegacySolvePlans(f);
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      f.loseNext((exchange) => exchange.method === 'POST' && exchange.path === '/v2/target-requests');
+      await died(c.run({ kind: 'go', path: null, slot: 6, providers: ['anthropic'] }), /Synthetic lost response/);
+      // Keep the .81 wire request in the journal, exactly as the old client would have saved it.
+      const accountId = (await c.accounts.active())!.accountId;
+      const file = path.join(launchJournalRoot(c.env), accountId + '.json');
+      const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+      const sent = f.exchanges.findLast((exchange) => exchange.path === '/v2/target-requests')!.body;
+      assert.equal(sent?.client.contractRevision, 'go-v2.81');
+      stored.invocations.at(-1).startRequest = sent;
+      await fs.writeFile(file, JSON.stringify(stored));
+      const accounts = JSON.parse(await fs.readFile(c.accountFile, 'utf8'));
+      for (const account of accounts.accounts) account.sessionRevision = 'go-v2.81';
+      await fs.writeFile(c.accountFile, JSON.stringify(accounts));
+      f.http.request = current;
+      await f.collection('participants').updateOne({ _id: accountId }, { $set: { roles: ['participant'] } });
+      f.advance(100000);
+      const models = new Map<string, string>();
+      c.native.state.scenario = (task) => {
+        models.set(task.profile.role, task.profile.model.modelId);
+        return roleScenario(task);
+      };
+      const resumed = await c.run({ kind: 'resume' });
+      assert.equal(resumed.code, EXIT.ok, resumed.output);
+      const entry = await c.newest();
+      assert.deepEqual(entry.startRequest, sent);
+      assert.equal(entry.workflow?.closeReason, 'research_complete', resumed.output);
+      assert.equal(f.exchanges.filter((exchange) => exchange.path === '/v2/target-requests').length, 1);
+      assert.equal(models.get('solve_preparation'), 'synthetic-anthropic');
+      assert.equal(models.get('solve'), 'claude-opus-5-6');
+      assert.equal(models.get('critique'), 'synthetic-anthropic');
+    },
+    { policyDrafts: solveOnlyPolicy }
+  );
+});
+
+test('go-v2.82: an unreadable fallback plan gives back the start lease for immediate resume', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      f.failBefore((exchange) => exchange.method === 'GET' && exchange.path.endsWith('/content'));
+      await died(c.run({ kind: 'go', path: null, providers: ['anthropic'] }), /Synthetic interruption/);
+      f.failBefore(null);
+      const paused = (await c.latest()).workflow!;
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.lease, null);
+      assert.equal(paused.calls.dispatches, 0);
+      const resumed = await c.run({ kind: 'resume' });
+      assert.equal(resumed.code, EXIT.ok, resumed.output);
+      const done = (await c.latest()).workflow!;
+      assert.equal(done.id, paused.id);
+      assert.equal(done.closeReason, 'research_complete');
+    },
+    { policyDrafts: solveOnlyPolicy, wallClock: true }
+  );
+});
+
+test('go-v2.82: refusing preparation, solve and critique keeps one run and its brief', {
+  timeout: 600000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      const seen = new Map<string, LaunchTask[]>();
+      c.native.state.scenario = (task) => {
+        const { role, model } = task.profile;
+        if (['solve_preparation', 'solve', 'critique'].includes(role)) {
+          const prior = seen.get(role) ?? [];
+          if (!prior.some((x) => x.id === task.id)) seen.set(role, [...prior, task]);
+          if (model.modelId === 'claude-opus-5-6')
+            return {
+              mode: 'refusal',
+              refusalCategory: 'other',
+              refusalRequestId: 'req_synthetic' + role.replaceAll('_', ''),
+            };
+        }
+        return roleScenario(task);
+      };
+      const before = (await c.journal()).invocations.length;
+      const go = await c.run({ kind: 'go', path: null, providers: ['anthropic'] });
+      assert.equal(go.code, EXIT.ok, go.output);
+      const entries = (await c.journal()).invocations.slice(before);
+      assert.equal(entries.length, 1, go.output);
+      assert.equal(entries[0]!.workflow!.closeReason, 'research_complete', go.output);
+      for (const role of ['solve_preparation', 'solve', 'critique']) {
+        const pair = seen.get(role) ?? [];
+        assert.deepEqual(
+          pair.map((task) => task.profile.model.modelId),
+          ['claude-opus-5-6', 'synthetic-anthropic'],
+          go.output
+        );
+        const [first, second] = pair;
+        assert.equal(second!.retryOfTaskId, first!.id);
+        assert.equal(second!.runId, entries[0]!.workflow!.runId);
+        assert.deepEqual(second!.instructions, first!.instructions);
+        assert.deepEqual(second!.continuation, first!.continuation);
+      }
+      assert.equal(go.output.match(/on synthetic-anthropic in this run/g)?.length, 3, go.output);
+      assert.deepEqual((await c.accounts.active())!.solveRefusals ?? [], []);
+    },
+    { policyDrafts: solveOnlyPolicy }
+  );
+});
+
+test('go-v2.82: a disabled fallback waits until setup allows it, then resumes the same solve', {
+  timeout: 240000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      await opusProbed(c);
+      const account = (await c.accounts.active())!.accountId;
+      await c.accounts.update(account, { refusalFallback: false });
+      c.native.state.scenario = opusRefuses;
+      const go = await c.run({ kind: 'go', path: null, providers: ['anthropic'] });
+      assert.equal(go.code, EXIT.setup, go.output);
+      assert.match(go.output, /fallback is off/);
+      const before = (await c.latest()).workflow!;
+      assert.equal(before.tasks.filter((t) => t.role === 'solve' && t.state === 'awaiting_input').length, 1, go.output);
+      // The target reservation has expired, but this account's open run still owns the selection.
+      f.advance(100000);
+      const target = await f.collection('targets').findOne({ _id: before.selection!.targetId });
+      const duplicate = await c.run({ kind: 'run', target: target.targetNo, fresh: true, yes: true });
+      assert.equal(duplicate.code, EXIT.setup, duplicate.output);
+      assert.match(duplicate.output, /already open in slot 1/);
+      assert.equal(f.exchanges.filter((exchange) => exchange.path === '/v2/selected-runs').length, 0);
+      await c.accounts.update(account, { refusalFallback: true });
+      const resumed = await c.run({ kind: 'resume' });
+      assert.equal(resumed.code, EXIT.ok, resumed.output);
+      const done = (await c.latest()).workflow!;
+      assert.equal(done.runId, before.runId);
+      assert.equal(done.closeReason, 'research_complete', resumed.output);
+      assert.match(resumed.output, /Continuing the solve on synthetic-anthropic in this run/);
+    },
+    { policyDrafts: solveOnlyPolicy }
+  );
+});
+
 test('#193: Opus 5.6 declines a Claude-only GO’s solve; the target continues at once on the ordinary route', {
   timeout: 600000,
 }, async (t) => {
@@ -4101,6 +4300,7 @@ test('#193: Opus 5.6 declines a Claude-only GO’s solve; the target continues a
         parallelRunOwner: { participantId: f.account.participant.id, maxSlots: 2 },
       };
       await f.restart();
+      serveLegacySolvePlans(f);
       const c = await client(f);
       await c.run({ kind: 'login' });
       await c.run({ kind: 'setup' });
@@ -4245,6 +4445,7 @@ test('#193 (go-v2.71): Opus 5.6 is the Claude lane beside Codex; its refusal end
   await withLaunchCoupled(
     t,
     async (f) => {
+      serveLegacySolvePlans(f);
       const c = await client(f);
       await c.run({ kind: 'login' });
       await c.run({ kind: 'setup' });
@@ -4339,6 +4540,7 @@ test('#193: with the fallback off a declined GO says how to continue; a later GO
   await withLaunchCoupled(
     t,
     async (f) => {
+      serveLegacySolvePlans(f);
       const c = await client(f);
       await c.run({ kind: 'login' });
       await c.run({ kind: 'setup' });
@@ -4421,7 +4623,7 @@ test('#193: setup asks whether a run Opus 5.6 declines continues, keeps the answ
     );
     assert.equal(
       asked[0]![1],
-      'Applies when Claude is your only provider. Mythos and Fable use about twice as much usage per token.'
+      'Retries the refused step in the same run. Fable uses about twice as much usage per token.'
     );
     assert.equal(asked[0]![2], true);
     assert.equal((await c.accounts.active())!.refusalFallback, false);
@@ -4433,7 +4635,7 @@ test('#193: setup asks whether a run Opus 5.6 declines continues, keeps the answ
     const checked = await c.run({ kind: 'check' });
     assert.match(
       checked.output,
-      /\nIf Opus 5\.6 declines a problem \(when Claude is your only provider\): stop and say so \(change it with setup\)\n/,
+      /\nIf Opus 5\.6 declines a step, pause this run \(change it with setup\)\n/,
       checked.output
     );
   });
@@ -5982,3 +6184,401 @@ test('#147 S1: a guest claim refused as too large withdraws it and signs the acc
     assert.equal((await c.accounts.active())?.accountId, f.account.participant.id);
   });
 });
+
+function solvedScenario(task: LaunchTask) {
+  if (task.profile.role === 'novelty') return packagedScenario();
+  const scenario = roleScenario(task);
+  if (task.profile.role === 'solve') {
+    const answer = scenario.research as { result: { outcome: string; scope: { coverage: string } } };
+    answer.result.outcome = 'standard_met';
+    answer.result.scope.coverage = 'full';
+  }
+  return scenario;
+}
+test('automatic checks: old setup, known result, next solved attempt, provider and check outage', {
+  timeout: 200000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      let firstPreparation: string | undefined;
+      c.native.state.scenario = (task) => {
+        if (task.profile.role === 'solve_preparation' && (firstPreparation ??= task.id) === task.id)
+          return knownPreparation(task, null);
+        return solvedScenario(task);
+      };
+      const asked: boolean[] = [];
+      let verify = false;
+      const options: Partial<LaunchOptions> = {
+        setupPrompts: {
+          ...setupAnswers,
+          afterSolve: async (_q, _h, value) => {
+            asked.push(value);
+            return true;
+          },
+        },
+        screenLookup: async (url) => ({ url, status: 404, headers: {}, body: Buffer.alloc(0) }),
+        httpClient: {
+          request: async (url, msg, signal) => {
+            if (url.pathname === '/v2/verify/lanes' || url.pathname === '/v2/verify/checks') {
+              verify = true;
+              throw new TransportError('malformed');
+            }
+            return f.http.request(url, msg, signal);
+          },
+        },
+      };
+      const go = await c.run({ kind: 'go', path: null, providers: ['openai'] }, options);
+      assert.equal(go.code, EXIT.ok, go.output);
+      assert.deepEqual(asked, [true, false], go.output);
+      const entry = await c.latest();
+      const [first, second] = (await c.journal()).invocations;
+      assert.equal(first?.workflow?.closeReason, 'known_result', go.output);
+      assert.deepEqual(second?.afterSolve, first.afterSolve);
+      assert.equal(second?.workflow?.id, entry.workflow!.id);
+      assert.match(
+        go.output,
+        /Solved as stated[\s\S]*Starting the novelty check[\s\S]*Starting the Lean check/,
+        go.output
+      );
+      const starts = f.exchanges.filter((e) => e.path === '/v2/novelty/checks' && e.method === 'POST');
+      assert.equal(starts.length, 1, go.output);
+      assert.equal(starts[0]!.body.attemptId, entry.workflow!.id);
+      assert.deepEqual(starts[0]!.body.routes, [{ provider: 'openai', mode: 'subscription' }]);
+      assert.ok(verify, go.output);
+      assert.ok(go.output.includes('ch verify ' + entry.workflow!.id + ' --provider openai'), go.output);
+      const rows = await c.indexRows();
+      assert.equal(rows.flatMap((row) => row.noveltyCheck).length, 1);
+      const reports = rows.find((row) => row.attemptId === entry.workflow!.id)!.noveltyCheck;
+      assert.equal(reports.length, 1, go.output);
+      assert.ok(reports[0]!.providers[0]!.delivery.output, go.output);
+      const again = await c.run({ kind: 'resume' }, options);
+      assert.equal(again.code, EXIT.ok, again.output);
+      assert.doesNotMatch(again.output, /Starting the (novelty|Lean) check/);
+    },
+    { noveltyCheck: true, formalize: true }
+  );
+});
+
+test('automatic checks: old --yes asks nothing, resume keeps --verify after setup changes, Ctrl-C stops only Lean', {
+  timeout: 200000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      c.native.state.scenario = solvedScenario;
+      const setupPrompts = {
+        ...setupAnswers,
+        afterSolve: async () => assert.fail('noninteractive or resumed run asked'),
+      };
+      f.loseNext((e) => e.method === 'POST' && e.path === '/v2/target-requests');
+      await died(
+        c.run(
+          { kind: 'go', path: null, yes: true, providers: ['openai'], afterSolve: { verify: true } },
+          { setupPrompts }
+        ),
+        /Synthetic lost response/
+      );
+      assert.deepEqual(await c.accounts.checkDefaults(), {});
+      assert.deepEqual((await c.newest()).afterSolve, {
+        novelty: false,
+        verify: true,
+        forceVerify: true,
+        providers: ['openai'],
+      });
+      await c.accounts.saveCheckDefaults({ novelty: true, verify: false });
+      f.advance(100000);
+      const stop = new AbortController();
+      const resumed = await c.run(
+        { kind: 'resume' },
+        {
+          setupPrompts,
+          signal: AbortSignal.any([stop.signal, f.signal]),
+          httpClient: {
+            request: async (url, msg, signal) => {
+              if (url.pathname === '/v2/verify/lanes' || url.pathname === '/v2/verify/checks') {
+                stop.abort();
+                throw new TransportError('aborted');
+              }
+              return f.http.request(url, msg, signal);
+            },
+          },
+        }
+      );
+      assert.equal(resumed.code, EXIT.ok, resumed.output);
+      assert.ok(stop.signal.aborted, resumed.output);
+      assert.doesNotMatch(resumed.output, /Starting the novelty check/);
+      assert.match(
+        resumed.output,
+        /Solved as stated[\s\S]*Starting the Lean check[\s\S]*ch verify [\da-f-]+ --provider openai/
+      );
+    },
+    { formalize: true }
+  );
+});
+
+test('automatic checks: Ctrl-C during novelty delivery leaves the report for the manual command', {
+  timeout: 200000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      c.native.state.scenario = solvedScenario;
+      const stop = new AbortController();
+      const go = await c.run(
+        { kind: 'go', path: null, providers: ['openai'], afterSolve: { novelty: true, verify: false } },
+        {
+          signal: AbortSignal.any([stop.signal, f.signal]),
+          screenLookup: async (url) => ({ url, status: 404, headers: {}, body: Buffer.alloc(0) }),
+          httpClient: {
+            request: async (url, msg, signal) => {
+              if (msg.method === 'POST' && url.pathname.startsWith('/v2/novelty/checks/')) {
+                stop.abort();
+                throw new TransportError('aborted');
+              }
+              return f.http.request(url, msg, signal);
+            },
+          },
+        }
+      );
+      assert.equal(go.code, EXIT.ok, go.output);
+      assert.ok(stop.signal.aborted, go.output);
+      const selector = (await c.latest()).workflow!.id;
+      assert.ok(go.output.includes('ch novelty ' + selector + ' --formalizer openai'), go.output);
+      const before = await c.native.audits();
+      const recovered = await c.run(
+        { kind: 'novelty', selector, formalizer: 'openai', yes: true },
+        {
+          screenLookup: async () => assert.fail('lookup repeated'),
+          executor: () => assert.fail('provider repeated'),
+        }
+      );
+      assert.equal(recovered.code, EXIT.ok, recovered.output);
+      assert.deepEqual(await c.native.audits(), before);
+      assert.equal((await c.indexRows())[0]!.noveltyCheck.length, 1, recovered.output);
+    },
+    { noveltyCheck: true }
+  );
+});
+
+test('automatic checks: a usage limit in each provider check leaves the solve successful', {
+  timeout: 200000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      let check = false;
+      c.native.state.scenario = (task) => (check ? { mode: 'allowance' } : solvedScenario(task));
+      const calls: string[] = [];
+      const go = await c.run(
+        {
+          kind: 'go',
+          yes: true,
+          json: true,
+          path: null,
+          providers: ['openai'],
+          afterSolve: { novelty: true, verify: true },
+        },
+        {
+          screenLookup: async (url) => ({ url, status: 404, headers: {}, body: Buffer.alloc(0) }),
+          // The statement provider stops before any compiler can run.
+          verificationToolchain: async ({ root }) => ({
+            directory: root,
+            bin: root,
+            packages: root,
+            evidence: {
+              lean: 'v4.22.0',
+              mathlib: 'a'.repeat(40),
+              manifestSha256: 'b'.repeat(64),
+              toolchainSha256: 'c'.repeat(64),
+            },
+          }),
+          httpClient: {
+            request: async (url, msg, signal) => {
+              // Verify requires a priced model. Keep the solve on the synthetic frontier.
+              if (url.pathname === '/v2/verify/checks' && msg.method === 'POST') {
+                const { activatePublication } = await import(
+                  pathToFileURL(path.join(f.server.root, 'scripts/policies-publish.mts')).href
+                );
+                await activatePublication(
+                  f.store,
+                  {
+                    revision: 'auto-check-priced-review',
+                    formalize: true,
+                    frontier: f.routes.map((route) => ({
+                      model: {
+                        ...route,
+                        modelId: route.provider === 'openai' ? 'gpt-6.2-astra' : 'claude-sonnet-5-5',
+                        effort: 'high',
+                        capabilities: ['retrieval', 'isolated_context', 'structured_output', 'files'],
+                      },
+                      thinking: 'provider_default',
+                      computation: f.server.defaultLaunchComputation(),
+                    })),
+                  },
+                  f.account.participant.id,
+                  1
+                );
+              }
+              return f.http.request(url, msg, signal);
+            },
+          },
+          executor: (task, root) => {
+            const phase = root.includes('/novelty-checks/')
+              ? 'novelty'
+              : root.includes('/verification/')
+                ? 'verify'
+                : null;
+            check = !!phase;
+            const native = c.native.executor(task, root);
+            return {
+              ...native,
+              dispatchLaunch: async (...args) => {
+                const outcome = await native.dispatchLaunch(...args);
+                if (phase) calls.push(phase + ' ' + outcome.failure);
+                return outcome;
+              },
+            };
+          },
+        }
+      );
+      assert.equal(go.code, EXIT.ok, go.output);
+      assert.deepEqual(calls, ['novelty allowance_exhausted', 'verify allowance_exhausted'], go.output);
+      const selector = (await c.latest()).workflow!.id;
+      const summary = JSON.parse(go.output.trimEnd().split('\n').at(-1)!);
+      assert.equal(summary.next, 'ch novelty ' + selector + ' --formalizer openai');
+      assert.ok(go.output.includes('ch novelty ' + selector + ' --formalizer openai'), go.output);
+      assert.ok(go.output.includes('ch verify ' + selector + ' --provider openai'), go.output);
+    },
+    { formalize: true, noveltyCheck: true }
+  );
+});
+
+test('automatic checks: --yes on an old installation skips both, and an interactive partial run saves answers without checks', {
+  timeout: 180000,
+}, async (t) => {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      const asked: boolean[] = [];
+      const options: Partial<LaunchOptions> = {
+        setupPrompts: {
+          ...setupAnswers,
+          afterSolve: async (_q, _h, value) => {
+            asked.push(value);
+            return true;
+          },
+        },
+        prompts: { ...later, runAnyway: async () => true },
+        screenLookup: async (url) => ({ url, status: 404, headers: {}, body: Buffer.alloc(0) }),
+        verificationToolchain: async () => null,
+      };
+      c.native.state.scenario = solvedScenario;
+      const go = await c.run({ kind: 'go', path: null, providers: ['openai'], yes: true }, options);
+      assert.equal(go.code, EXIT.ok, go.output);
+      assert.match(go.output, /Solved as stated/);
+      assert.doesNotMatch(go.output, /Starting the (novelty|Lean) check|automatically\?/);
+      assert.deepEqual(asked, []);
+      assert.deepEqual(await c.accounts.checkDefaults(), {});
+      const target = (await c.latest()).workflow!.selection!.targetId;
+      c.native.state.scenario = roleScenario;
+      f.advance(1000);
+      const partial = await c.run({ kind: 'run', target, fresh: true, providers: ['openai'] }, options);
+      assert.equal(partial.code, EXIT.ok, partial.output);
+      assert.equal((await c.latest()).workflow!.results[0]?.outcome, 'partial', partial.output);
+      assert.doesNotMatch(partial.output, /Starting the (novelty|Lean) check/);
+      assert.deepEqual(asked, [true, false]);
+      assert.deepEqual(await c.accounts.checkDefaults(), { novelty: true, verify: true });
+    },
+    { formalize: true, noveltyCheck: true }
+  );
+});
+
+for (const interrupt of [true, false])
+  test(
+    `automatic checks: ${interrupt ? 'interrupting the end card' : 'a failed attempt read'} leaves a completed solve one check on resume`,
+    {
+      timeout: 180000,
+    },
+    (t) => checkEndCardRecovery(t, interrupt)
+  );
+
+async function checkEndCardRecovery(t: TestContext, interrupt: boolean) {
+  await withLaunchCoupled(
+    t,
+    async (f) => {
+      const c = await client(f);
+      await c.run({ kind: 'login' });
+      await c.run({ kind: 'setup' });
+      c.native.state.scenario = solvedScenario;
+      const stop = new AbortController();
+      const screenLookup: NonNullable<LaunchOptions['screenLookup']> = async (url) => ({
+        url,
+        status: 404,
+        headers: {},
+        body: Buffer.alloc(0),
+      });
+      let failed = false;
+      const first = await c.run(
+        { kind: 'go', path: null, providers: ['openai'], afterSolve: { novelty: true, verify: !interrupt } },
+        {
+          signal: AbortSignal.any([stop.signal, f.signal]),
+          screenLookup,
+          httpClient: {
+            request: async (url, msg, signal) => {
+              if (!failed && /^\/v2\/novelty\/attempts\/[^/]+$/.test(url.pathname)) {
+                failed = true;
+                if (!interrupt) throw new TransportError('malformed');
+                stop.abort();
+                throw new TransportError('aborted');
+              }
+              return f.http.request(url, msg, signal);
+            },
+          },
+        }
+      );
+      assert.ok(failed);
+      if (interrupt) assert.match(first.output, /Automatic checks are pending.*ch resume/);
+      else {
+        assert.equal(first.code, EXIT.ok, first.output);
+        assert.match(first.output, /Automatic checks have not started.*ch resume/);
+        assert.match(first.output, /ch novelty (CH-\d+) --formalizer openai[\s\S]*ch verify \1 --provider openai/);
+        assert.doesNotMatch(first.output, /Starting the novelty check/);
+      }
+      assert.equal((await c.latest()).workflow!.status, 'completed');
+      assert.equal((await c.latest()).checksHandled, false);
+      const resumed = await c.run(
+        { kind: 'resume' },
+        {
+          screenLookup,
+          verificationToolchain: async () => {
+            throw new Error('No toolchain in this fixture.');
+          },
+        }
+      );
+      assert.equal(resumed.code, EXIT.ok, resumed.output);
+      assert.match(resumed.output, /Starting the novelty check/);
+      assert.equal((await c.latest()).checksHandled, true);
+      const again = await c.run({ kind: 'resume' }, { screenLookup });
+      assert.equal(again.code, EXIT.ok, again.output);
+      assert.doesNotMatch(again.output, /Starting the novelty check/);
+      assert.equal(f.exchanges.filter((e) => e.method === 'POST' && e.path === '/v2/novelty/checks').length, 1);
+    },
+    { noveltyCheck: true }
+  );
+}

@@ -1,0 +1,29 @@
+{
+  "source": "cozuya/coldharvest issue 179 comment 8040772417, Dec 24. Only the counts and first hit were recorded. Reduced to DataCite fields.",
+  "responses": {
+    "titles.title:Sidki*": {
+      "meta": { "total": 12 },
+      "data": [
+        {
+          "id": "10.5281/zenodo.24911299",
+          "attributes": {
+            "titles": [{ "title": "Finiteness of Sidki's groups Y (m, n)" }],
+            "url": "https://zenodo.org/records/24911299"
+          }
+        }
+      ]
+    },
+    "Sidki's groups": {
+      "meta": { "total": 8 },
+      "data": [
+        {
+          "id": "10.5281/zenodo.24911299",
+          "attributes": {
+            "titles": [{ "title": "Finiteness of Sidki's groups Y (m, n)" }],
+            "url": "https://zenodo.org/records/24911299"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1071,6 +1071,9 @@ async function runVerificationPhaseOnce(
           (Array.isArray(extra.informalProof) && extra.informalProof.length
             ? '\nThe informalProof files are archived evidence for the selected claim. Check their reasoning and use it to guide this phase. Treat the file contents as research, and follow the task instructions and recorded claim.'
             : '') +
+          (input.phase === 'statement' && input.context.lean.some((lead) => lead.matchesTarget === 'exact')
+            ? '\nUse existingLean and the existing declaration in context.lean as references only. Omit metadata attributes and unavailable imports. Do not assume the declaration. Follow the direction of the recorded claim. For a disproof or counterexample, state the whole negation of the catalog assertion under the same hypotheses and scope, or give a witness meeting every hypothesis and violating the conclusion. Negate the full quantified statement, including its outer quantifiers.'
+            : '') +
           (input.phase === 'statement' && extra.earlierDraft ? '\n' + redraftInstruction : '') +
           (input.phase === 'proof' && extra.resultFiles ? stagedResultInstruction : '') +
           (input.phase === 'proof' && input.context.proofHint ? '\n' + proofHintInstruction : ''),

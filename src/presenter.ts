@@ -86,7 +86,7 @@ export function presentHelp(context: CliContext): void {
     '  login --no-wait [--json]',
     '                       Print the sign-in link and code and exit without waiting; once the code is',
     '                       approved, run login again to finish. --json prints them as one JSON line.',
-    '  setup                Configure provider modes, default, keys and disclosures.',
+    '  setup                Choose providers, keys, disclosures and automatic checks.',
     '  logout               Remove the local receipt; retain keys and research.',
     '  go [path]            Select, check novelty, solve independently and critique.',
     '                       Writes its results folder at [path], or coldharvest-<target>-<run> here.',
@@ -96,7 +96,7 @@ export function presentHelp(context: CliContext): void {
     '                       narrows its field to the subfields named; other fields count whole.',
     '                       It starts the top-ranked candidate at once; --choose asks first when',
     '                       prompts are interactive (Start, or Show other candidates).',
-    '                       Owner-only parallel GOs: add --slot N (2–32, subject to server settings).',
+    '                       Signed in? Both go and run take the next free slot automatically.',
     '                       Non-interactive use (scripts, CI, agents): with --yes or --json it asks',
     '                       nothing, even in a terminal. --yes fills missing setup with stated defaults;',
     '                       it never accepts the Terms or chooses providers. --provider openai|anthropic',
@@ -114,16 +114,18 @@ export function presentHelp(context: CliContext): void {
     '                       Add a public hint at the prompt, with --hint or with --hint-file (one text',
     '                       file up to 100 KB). Press Enter to skip. A hint skips the repeat question.',
     '                       --provider openai|anthropic (repeatable) uses only those of your providers.',
-    '                       Owner-only parallel runs: add --slot N (2–32, subject to server settings).',
-    '  close [--slot N]     Discard the latest open attempt in the named or default slot after confirmation.',
+    '  go and run           After a supported solve or refutation, use the checks chosen in setup.',
+    '                       For one run, use --novelty or --no-novelty and --verify or --no-verify.',
+    '                       An earlier answer skips Lean unless you give --verify.',
+    '  close                Choose an open run to discard, then confirm.',
     ...(context.profile.kind === 'release'
       ? []
       : [
           '  helpers refresh [--due | --subfield KEY]',
           '                       Refresh due subfield helpers (admin): every due subfield, or the one named.',
         ]),
-    '  resume [--now] [--slot N]',
-    '                       Continue the latest invocation in the named or default slot.',
+    '  resume [--now]',
+    '                       Continue paused runs one at a time on the computer that started them.',
     '                       After a usage limit it waits for the reset; --now tries sooner.',
     '  check                Run one small task per subscription route in the latest default-slot plan',
     '                       with its real model, effort and output schema. This calls the providers.',
@@ -175,8 +177,8 @@ export function presentHelp(context: CliContext): void {
     'Exit status: 0 success, 1 unexpected error, 2 invalid usage, 3 login/setup needed,',
     '             4 resumable/service error, 5 native Windows, 130 interrupted.',
     context.profile.kind === 'release'
-      ? `Resume continues the latest invocation in the selected slot. Service: ${context.profile.backendOrigin}`
-      : 'Login and research are LOCAL DEVELOPMENT only. Resume continues the latest invocation in the selected slot.',
+      ? `Resume continues paused runs. Service: ${context.profile.backendOrigin}`
+      : 'Login and research are LOCAL DEVELOPMENT only. Resume continues paused runs.',
   ]);
 }
 

@@ -367,7 +367,9 @@ test('go-v2.66 (Batch D1): only a go-v2.66 session records a DOI metadata row, k
   const current = noveltyContextSchema.parse({ ...plain, screeningLeads: [] });
   const input = await noveltyLookups(current, async () => earlier, new AbortController().signal, read, doi);
   const rows = input.lookups.filter((row) => row.service === 'DOI metadata');
-  assert.equal(rows.length, 1);
+  assert.equal(rows.length, 2);
+  assert.match(rows[1]!.query, /^DataCite:/);
+  assert.match(rows[1]!.limitation!, /Could not check/);
   assert.equal(rows[0]!.query, 'DOI ' + doi);
   assert.equal(rows[0]!.results[0]!.title, 'Supplied record');
   // Zenodo holds no such record: DataCite's stands, with nothing unread.
@@ -386,7 +388,7 @@ test('go-v2.66 (Batch D1): only a go-v2.66 session records a DOI metadata row, k
   ]);
   assert.deepEqual(
     carried.lookups.filter((row) => row.service === 'DOI metadata').map(({ query }) => query),
-    ['DOI ' + doi]
+    ['DOI ' + doi, rows[1]!.query]
   );
 });
 
@@ -1191,4 +1193,92 @@ test('Lean archive candidates use statement terms for an acronym-only target tit
   const { read } = await fakeReaders();
   const input = await noveltyLookups(checked, async () => earlier, new AbortController().signal, read);
   assert.ok(input.lean.some((lead) => lead.file === 'Mathlib/Graph.lean' && lead.matchesTarget === 'related'));
+});
+
+import { dataCiteQueries, dataCiteSearch } from '../src/launch/novelty-doi.ts';
+import { launchRequest } from '../src/launch/engine.ts';
+import { launchInstructions, launchProfile, launchTask } from './helpers/launch-native.mts';
+import { randomUUID } from 'node:crypto';
+
+test('the DataCite title-only lead for Kourovka 18.90 reaches both the screen and the frozen novelty input', async (t) => {
+  const fixture = JSON.parse((await openFixture('datacite-sidki.json')).toString()).responses;
+  const title = 'Kourovka Notebook 18.90',
+    statement = "Are Sidki's groups Y(m,n) finite?";
+  const queries = dataCiteQueries(title, statement);
+  assert.deepEqual(queries, [
+    'titles.title:sidki*',
+    'titles.title:groups*',
+    'titles.title:sidki* AND titles.title:groups*',
+  ]);
+  assert.deepEqual(dataCiteQueries(title, statement.replace("'", '’')), queries);
+  const f = await fakeReaders();
+  const read: LookupReader = async (url, options) => {
+    if (url.hostname !== 'api.datacite.org' || url.pathname !== '/dois') return f.read(url, options);
+    const query = url.searchParams.get('query');
+    const result = query === queries[0] ? fixture['titles.title:Sidki*'] : { data: [] };
+    return { url, status: 200, headers: {}, body: Buffer.from(JSON.stringify(result)) };
+  };
+  const checked = context(false);
+  const dataCite = await dataCiteSearch(title, statement, read, t.signal, checked.attempt.problem.sources);
+  assert.ok(dataCite);
+  assert.equal(dataCite.results.length, 1);
+  assert.equal(dataCite.results[0]?.title, fixture["Sidki's groups"].data[0].attributes.titles[0].title);
+  const profile = launchProfile('novelty', 'openai');
+  const request = await launchRequest(
+    launchTask(profile),
+    launchInstructions(profile, {}),
+    randomUUID(),
+    { selectedFieldKeys: [] },
+    { dataCite }
+  );
+  assert.match(request.user, /Unverified DataCite/);
+  assert.match(request.user, /zenodo.org\/records\/24911299/);
+  Object.assign(checked.attempt.problem, { title, statement });
+  checked.screeningLeads = [];
+  const input = await noveltyLookups(checked, async () => earlier, t.signal, read);
+  assert.deepEqual(
+    input.lookups.find((row) => row.query.startsWith('DataCite:')),
+    dataCite
+  );
+});
+test('DataCite merges by DOI, newest first, and reports a partial failure', async (t) => {
+  let calls = 0;
+  const read: LookupReader = async (url) => {
+    if (++calls === 3) throw new LookupUnavailable('slow down', 429);
+    return {
+      url,
+      status: 200,
+      headers: {},
+      body: Buffer.from(
+        JSON.stringify({
+          data: Array.from({ length: calls }, (_, i) => ({
+            id: '10.1234/' + i,
+            attributes: { titles: [{ title: 'Synthetic ' + i }], published: '202' + i + '-05-01' },
+          })),
+        })
+      ),
+    };
+  };
+  const row = await dataCiteSearch('Synthetic titles', 'graph families', read, t.signal);
+  assert.equal(calls, 3);
+  assert.deepEqual(
+    row?.results.map((hit) => hit.title),
+    ['Synthetic 1', 'Synthetic 0']
+  );
+  assert.match(row!.limitation!, /Could not check/);
+});
+
+test('DataCite ranks distinctive terms and recognizes possessives and repeated names', () => {
+  for (const [sentence, expected] of [
+    ['Let G be a finite group. Determine all primes…', 'primes'],
+    ['Consider a graph G…', 'graph'],
+    ['Suppose A… Assume that…', ''],
+    ["Sidki's groups", 'sidki'],
+    ['Trees with automorphisms.', 'automorphisms'],
+    ['Trees with automorphisms. Consider Trees again.', 'trees'],
+  ] as const) {
+    const queries = dataCiteQueries('', sentence);
+    assert.equal(queries[0], expected ? 'titles.title:' + expected + '*' : undefined, sentence);
+    assert.doesNotMatch(queries.join(' '), /:(let|determine|consider|suppose|assume)\*/u);
+  }
 });

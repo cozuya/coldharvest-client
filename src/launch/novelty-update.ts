@@ -14,7 +14,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import { z } from 'zod';
 import { EXIT } from '../exit-codes.ts';
-import { privateDirectory, readPrivate, writeExclusive } from '../providers/storage.ts';
+import { privateDirectory, readPrivateBytes, writeExclusive } from '../providers/storage.ts';
 import { sanitizeTerminalText } from '../text.ts';
 import type { LocalUi } from '../ui/local.ts';
 import { providerName } from '../ui/names.ts';
@@ -689,7 +689,7 @@ export async function keepSuppliedTexts(root: string, papers: readonly SuppliedP
 export async function rememberPapers(
   root: string,
   resultRevisionId: string,
-  papers: readonly SuppliedPaper[]
+  papers: readonly Omit<SuppliedPaper, 'text'>[]
 ): Promise<void> {
   await privateDirectory(root, true);
   const directory = path.join(await fs.realpath(root), savedDirectory);
@@ -715,17 +715,33 @@ export async function rememberPapers(
     });
 }
 
-/** The papers supplied here for this result before, each whose text is still kept whole. */
-export async function rememberedPapers(root: string, resultRevisionId: string): Promise<SuppliedPaper[]> {
-  let saved: z.infer<typeof savedSchema>;
+async function savedPapers(root: string, resultRevisionId: string) {
   try {
     const directory = path.join(await fs.realpath(root), savedDirectory);
-    saved = savedSchema.parse(JSON.parse(await readPrivate(directory, resultRevisionId + '.json', 256 * 1024)));
-  } catch {
+    const name = resultRevisionId + '.json';
+    const bytes = await readPrivateBytes(directory, name, 256 * 1024);
+    let data: unknown;
+    try {
+      data = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes));
+    } catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+    }
+    const saved = savedSchema.safeParse(data);
+    if (saved.success) return saved.data.papers;
+    // A damaged index cannot supply a copy or prevent settlement of a rejected one.
+    await fs.rename(path.join(directory, name), path.join(directory, name + '.invalid-' + randomUUID()));
     return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
   }
+}
+
+/** The papers supplied here for this result before, each whose text is still kept whole. */
+export async function rememberedPapers(root: string, resultRevisionId: string): Promise<SuppliedPaper[]> {
+  const saved = await savedPapers(root, resultRevisionId);
   const papers: SuppliedPaper[] = [];
-  for (const paper of saved.papers) {
+  for (const paper of saved) {
     const text = await readPaperText(root, paper.textSha256);
     if (text !== null) papers.push({ ...paper, text });
   }
@@ -796,7 +812,8 @@ export async function forgetWrongCopies(root: string, check: NoveltyCheck): Prom
     (check.input.papers ?? []).flatMap((row) => (row.kind === 'supplied' ? [[row.url, row] as const] : []))
   );
   if (!wrong.size) return;
-  const before = await rememberedPapers(root, check.resultRevisionId);
+  // The digest in the index is enough, even if the text itself is temporarily unreadable.
+  const before = await savedPapers(root, check.resultRevisionId);
   const papers = before.flatMap((paper) => {
     const addresses = paper.addresses.filter(
       (address) => !wrong.has(address) || texts.get(address)?.textSha256 !== paper.textSha256

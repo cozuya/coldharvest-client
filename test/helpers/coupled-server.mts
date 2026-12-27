@@ -100,8 +100,9 @@ export const coupledServer = () => (loaded ??= loadServer());
 // Then to 9d31860, which serves go-v2.81 (a novelty check may read a paper a person supplies, go-v2.80; a statement
 // review asks whether what the run's claim implies follows, so a disproof is asked about the negation), as exported from
 // 7effe83.
-export const LAUNCH_SERVER_COMMIT = '9d318603f1d92ffac81cb1b471aba8a09ad14221';
-export const LAUNCH_SERVER_TREE = '8b49b463872d12b8d515c4a9679ba2623dc22679';
+// Then to f53a54d for go-v2.82, same-run refusal fallback, account run slots and the ordinary confirmation model.
+export const LAUNCH_SERVER_COMMIT = 'f53a54d986b5a4c422fa855ae03ee8ca47d48612';
+export const LAUNCH_SERVER_TREE = '872767496ecfd4dbfe8bef83954225e51177a9a3';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

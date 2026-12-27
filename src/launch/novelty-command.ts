@@ -165,6 +165,8 @@ const updateOptions = ({ update, hide }: Pick<Selection, 'update' | 'hide'>) =>
   (hide?.length ? ' --hide <text>' : '');
 type Route = { provider: string; mode: string };
 type Options = {
+  automaticResult?: string;
+  onAlreadyChecked?: (check: NoveltyCheck) => void;
   /** go-v2.68 (Batch F): the reader for public lookups (the public reader unless a test replays it). */
   lookupReader?: LookupReader;
   /**
@@ -1082,6 +1084,8 @@ async function runCheck(
   const result = await lockPendingNovelty(options, attemptId, async (journal) => {
     const cleanupSignal = () => AbortSignal.timeout(15_000);
     const interrupt = async (pending: PendingNovelty) => {
+      // Leave the draft and completed lanes for ordinary novelty recovery.
+      if (options.automaticResult) return EXIT.interrupted;
       const cancelled = await journal.cancel(pending, cleanupSignal()).catch(() => null);
       if (cancelled?.state === 'stored') return cancelled;
       await reportNoveltyTime(ui, started);
@@ -1092,6 +1096,17 @@ async function runCheck(
     };
     // A second command can reconcile the previous one, but a re-check always starts with a fresh consent.
     const prior = await journal.read();
+    if (options.automaticResult) {
+      if (prior || resultRevisionId !== options.automaticResult) return EXIT.setup;
+      const current = await options.index.upsert(attemptId, null, signal, options.localPaths);
+      if (current.eligibleResultId !== resultRevisionId) return EXIT.setup;
+      const recorded = current.noveltyCheck.findLast((c) => c.resultRevisionId === resultRevisionId);
+      if (recorded) {
+        options.onAlreadyChecked?.(recorded);
+        await ui.line('Skipping the novelty check. This result already has one.');
+        return EXIT.ok;
+      }
+    }
     if (prior) {
       await ui.line('Recovering the pending novelty check without running providers…');
       try {

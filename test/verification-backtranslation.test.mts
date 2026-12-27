@@ -771,3 +771,11 @@ test('#179 (B2 panel): an anonymous instance binder whose domain is not a node l
   );
   assert.equal(resolved.complete, false);
 });
+
+test('definitions that cannot be sent give actionable guidance without copying private source', () => {
+  const message = backTranslationFailure({ complete: false, definitions: [] });
+  assert.match(message, /explicit parameters/);
+  assert.match(message, /local notation/);
+  assert.match(message, /20,000 characters/);
+  assert.ok(message.length <= 512);
+});

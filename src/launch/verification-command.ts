@@ -48,7 +48,7 @@ import {
   recordedBlindCause,
   refusedPremises,
   unreadCitations,
-  verificationFidelityLabel,
+  statementFidelity,
   type Fidelity,
 } from './verification-fidelity.ts';
 import { judgedWithoutDirection, rereviewInputs, reviewedWithoutDirection } from './verification-rereview.ts';
@@ -152,6 +152,7 @@ import {
 import { citationsFile } from './verification-supplied-citations.ts';
 import {
   estimateVerificationSources,
+  exactVerificationLead,
   existingStatementProposal,
   generatedStatementProposal,
   selectExistingVerificationOrigin,
@@ -160,6 +161,7 @@ import {
   type StatementProposal,
   type StatementOrigin,
   verificationObservations,
+  typicalVerificationTime,
   earlierProblemChecks,
   writeVerificationSource,
 } from './verification-inputs.ts';
@@ -180,6 +182,7 @@ import {
   restoredPhase,
   type VerificationSessionBudget,
 } from './verification-phase.ts';
+import { withoutDeclarationLabels } from './verification-metadata.ts';
 import { routeReserveMicrousd } from './route-check.ts';
 import { verificationRates } from '../providers/usage-estimate.ts';
 import {
@@ -194,6 +197,7 @@ import {
   checkVerificationPinFiles,
   ensureVerificationToolchain,
   VerificationToolchainError,
+  type VerificationToolchain,
   writeVerificationPinFiles,
 } from './verification-toolchain.ts';
 import {
@@ -301,6 +305,9 @@ type PublicResult = PublicResults['results'][number];
 type OfferedResult = PublicResult & { savedDelivery?: true };
 type VerificationOutcome = number | { code: number; unsettledProof: true } | { code: number; redraft: Redraft };
 type Options = {
+  automaticResult?: string;
+  onAlreadyChecked?: () => void;
+  onVerificationStored?: (status: string) => void;
   /** go-v2.28: the session can deliver a receipt labelled a spend minimum (the revision it is served under supports it). */
   spendMinimumLabels?: boolean;
   /** go-v2.77 (HB33): the session can record a step's call that ended at the output cap (`limitedBy`). */
@@ -313,6 +320,7 @@ type Options = {
   blindStops?: boolean;
   /** go-v2.78: the session can record a re-review that its label confirms (`verificationRereviewApproves`). */
   rereviewLabels?: boolean;
+  servedRevision?: string | null;
   /** go-v2.66 (A2): the session can list a problem's public results (`listVerificationTargets`). */
   targetResults?: boolean;
   /** go-v2.63: the session can start a check with only some of the account's providers. */
@@ -1198,7 +1206,7 @@ async function phaseRoom(
   options: Options,
   resumed: boolean,
   basis: string,
-  /** What going on does, where it is not the phase's own step: an existing statement is not drafted. */
+  /** What going on does when the next step depends on an existing declaration. */
   step: string = phaseSteps[phase]
 ) {
   const name = 'cap-before-' + phase + '.json';
@@ -1904,6 +1912,7 @@ async function spikeCanStart(root: string, attemptId: string, resultRevisionId: 
     'consent.json',
     'lead.json',
     'lead.lean',
+    leadFallbackFile,
     'cap-before-statement.json',
     'closed.json',
   ]);
@@ -2059,6 +2068,7 @@ async function apiReviewRoom(directory: string, cap: number, spent: number, sele
   }
 }
 
+const leadFallbackFile = 'draft-from-lead.json';
 const leadIdentity = z.strictObject({
   originSha256: z.string().regex(/^[0-9a-f]{64}$/u),
   relativePath: z.string(),
@@ -2093,7 +2103,11 @@ async function retainedLead(
     options.receipt,
     options.signal,
     options.lookup
-  );
+  ).catch(() => {
+    options.signal.throwIfAborted();
+    return null;
+  });
+  if (!found) return null;
   const { relativePath, libraryModule, bytes } = found;
   await publishImmutable(directory, 'lead.lean', bytes);
   await retainVerificationJson(directory, 'lead.json', {
@@ -2104,6 +2118,46 @@ async function retainedLead(
     byteLength: bytes.byteLength,
   });
   return found;
+}
+
+async function prepareExistingStatement(
+  directory: string,
+  previous: readonly VerificationSource[],
+  proposal: StatementProposal,
+  toolchain: VerificationToolchain,
+  signal: AbortSignal
+) {
+  const staged = await stageVerificationStatement(directory, previous, proposal).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENAMETOOLONG') throw new VerificationSourceTreeError('The existing source path is too long.');
+      throw error;
+    }
+  );
+  const text = proposal.bytes.toString('utf8');
+  const observation = await freezeVerificationType(
+    {
+      leanPath: staged.staging,
+      scratchRoot: directory,
+      toolchain,
+      signal,
+      ...(proofMainSource(text) === text && { statementWarnings: 'approved' as const }),
+    },
+    proposal.declaration,
+    staged.relativePath,
+    proposal.libraryModule
+  );
+  if (
+    !verifyStatementEvidenceSchema.shape.elaboratedType.safeParse(observation.frozen.elaboratedType).success ||
+    !terminalShowsVerbatim(observation.frozen.elaboratedType)
+  )
+    throw new VerificationDraftError('The existing statement cannot be displayed.');
+  const definitions = withLibraryDefinitions(
+    stagedBackTranslationDefinitions(staged.sources, observation.typeRepresentation, observation.frozen),
+    observation.libraryDefinitions
+  );
+  if (observation.restatementIssue || !definitions.complete)
+    throw new VerificationDraftError(observation.restatementIssue ?? backTranslationFailure(definitions));
+  return { staged, observation, definitions };
 }
 
 function reviewedStatementFiles(
@@ -2234,6 +2288,14 @@ async function prepareStatement(
     (await options.resultsPathAllowed?.(latest.resultsPath, attemptId)) === false
   )
     return EXIT.setup;
+  if (options.automaticResult) {
+    if (latest.eligibleResultId !== options.automaticResult) return EXIT.setup;
+    if (latest.verified?.some((c) => c.resultRevisionId === options.automaticResult)) {
+      options.onAlreadyChecked?.();
+      await ui.line('Skipping the Lean check. This result already has one.');
+      return EXIT.ok;
+    }
+  }
   const last = latest.verified?.at(-1);
   let reuseCandidate =
     !retained &&
@@ -2729,7 +2791,7 @@ async function prepareStatement(
   await retainVerificationJson(directory, 'scope.json', scope);
 
   async function retainLeanInputs(
-    upstream: { relativePath: string; bytes: Buffer } | null,
+    upstream: { relativePath: string; bytes: Buffer; dropped?: readonly string[] } | null,
     previousDirectory?: string
   ) {
     const inputs =
@@ -2907,7 +2969,8 @@ async function prepareStatement(
         (inputs
           ? 'The definitions the Lean statement of check ' +
             prior.id +
-            ' uses cannot all be sent to a blind back-translation, so it cannot be re-reviewed.'
+            ' uses cannot all be sent to a blind back-translation, so it cannot be re-reviewed. ' +
+            backTranslationFailure(resolved!)
           : 'The statement review of check ' + prior.id + ' cannot be read back.') +
           ' This check drafts, reviews and proves a new statement.'
       );
@@ -3142,7 +3205,12 @@ async function prepareStatement(
         retried.push(...translated.earlier);
         refusedSteps.push(...translated.refused);
         if (backTranslation)
-          await showBackTranslation(ui, review, backTranslation, rereviewConfirms(statement, review, backTranslation));
+          await showBackTranslation(
+            ui,
+            review,
+            backTranslation,
+            rereviewConfirms(statement, review, backTranslation, options.servedRevision)
+          );
         if (translated.spendMicrousd === null) {
           await ui.line('Verification stopped because provider spend is unavailable.');
           await ui.path(directory, 'Saved verification:');
@@ -3155,7 +3223,7 @@ async function prepareStatement(
       review,
       ...backTranslationReceipts(backTranslation),
     ]);
-    const confirmed = reviewApproved && rereviewConfirms(statement, review, backTranslation);
+    const confirmed = reviewApproved && rereviewConfirms(statement, review, backTranslation, options.servedRevision);
     // A pass is staged only within its cap: the finish refuses one above it. A rejection keeps its verdict.
     if (stop === null && spendMicrousd !== null && spendMicrousd + refusedSpend(refusedSteps) > cap && confirmed) {
       // As for a passed proof: on a subscription the cap takes what it used.
@@ -3216,7 +3284,7 @@ async function prepareStatement(
             ...recorded,
             status: 'passed',
             cause: null,
-            fidelity: rereviewFidelity(statement, review, backTranslation),
+            fidelity: rereviewFidelity(statement, review, backTranslation, options.servedRevision),
             inheritedProof: true,
             inheritedChecker: prior.checker,
             formalizer: prior.formalizer,
@@ -3229,22 +3297,38 @@ async function prepareStatement(
   }
 
   // Resume the exact elaborated statement and any paid review before applying new selection rules.
-  const origin: StatementOrigin =
-    oldCheckpoint?.statement.origin ??
-    (supplied
-      ? { kind: 'supplied', sourceSha256: supplied.sourceSha256, declaration: supplied.declaration }
-      : (selectExistingVerificationOrigin(context) ?? { kind: 'written' }));
-  let existing: Awaited<ReturnType<typeof readExistingVerificationSource>> | null = null;
+  const fallback = await readVerificationJson(directory, leadFallbackFile, z.object({ reference: z.boolean() }));
+  let origin: StatementOrigin = oldCheckpoint?.statement.origin ?? { kind: 'written' };
+  if (!oldCheckpoint) {
+    if (supplied) origin = { kind: 'supplied', sourceSha256: supplied.sourceSha256, declaration: supplied.declaration };
+    else if (!fallback) origin = selectExistingVerificationOrigin(context) ?? origin;
+  }
+  const reference =
+    !oldCheckpoint && !supplied && !context.attempt.problem.standingRecord && fallback?.reference !== false;
+  const lead = origin.kind === 'existing' ? origin : reference ? exactVerificationLead(context) : null;
+  const existing = lead && (await retainedLead(directory, context, lead, options));
+  if (lead && !existing) {
+    if (oldCheckpoint || fallback) throw new VerificationDraftError('The saved Lean lead is unavailable.');
+    await retainVerificationJson(directory, leadFallbackFile, { reference: false });
+    await ui.line('Could not read the existing declaration. Drafting a new statement.');
+    origin = { kind: 'written' };
+  }
+  // Archived model files and pinned library imports stay byte-exact, as do previously frozen originals.
+  const cleaned =
+    existing &&
+    origin.kind === 'existing' &&
+    !existing.libraryModule &&
+    origin.lead.url.startsWith('https://') &&
+    oldCheckpoint?.statement.source.sha256 !== verificationSha256(existing.bytes)
+      ? withoutDeclarationLabels(existing.bytes)
+      : null;
   if (origin.kind === 'existing') {
     await ui.line('Existing declaration ' + origin.lead.declaration + ' · ' + origin.lead.url, 5000);
     await ui.line('The fidelity of this existing statement is its authors’ claim.');
-    try {
-      existing = await retainedLead(directory, context, origin, options);
-    } catch (error) {
-      signal.throwIfAborted();
-      await ui.line('The exact existing statement could not be prepared. ' + (error as Error).message);
-      return EXIT.setup;
-    }
+    if (cleaned?.dropped.length)
+      await ui.line('Dropped ' + cleaned.dropped.join(', ') + ' metadata from the staged copy.');
+  } else if (existing && !fallback) {
+    await ui.line('Using the existing declaration as a reference to draft the claimed result.');
   }
   const execute = {
     ...options,
@@ -3368,7 +3452,9 @@ async function prepareStatement(
       files
     );
   };
-  const existingLean = supplied ? [] : await retainLeanInputs(existing);
+  const existingLean = supplied
+    ? []
+    : await retainLeanInputs(existing && cleaned ? { ...existing, dropped: cleaned.dropped } : existing);
   const { files: informalProof, omitted } = archive ?? { files: [], omitted: 0 };
   // #92 B5: the notes before the cap prompt are gathered into one card; an early end prints them as lines.
   const pre: CardRow[] = [];
@@ -3526,22 +3612,12 @@ async function prepareStatement(
     if (samples.length < 3) {
       historyEstimate = 'none yet: ' + knownChecks(samples.length) + ', 3 needed';
     } else {
-      const times = samples.flatMap((sample) => (sample.elapsedMs === null ? [] : [sample.elapsedMs / 60_000]));
-      // #179 W8l: the estimate is their provider time; with too few timed, the note below says so and there is none.
-      historyEstimate =
-        times.length >= 3 ? Math.floor(Math.min(...times)) + '–' + Math.ceil(Math.max(...times)) + ' min' : null;
+      const { count, estimate } = typicalVerificationTime(samples);
+      historyEstimate = estimate;
       await preNote(
-        times.length >= 3
-          ? 'Provider dispatch time in ' +
-              knownChecks(times.length) +
-              ': ' +
-              Math.floor(Math.min(...times)) +
-              '–' +
-              Math.ceil(Math.max(...times)) +
-              ' min, excluding pre-dispatch preparation, separate Lean checks and pauses.'
-          : 'Too few comparable checks known on this machine with complete provider timing (' +
-              times.length +
-              ' of 3 needed).'
+        estimate
+          ? `Median provider time in ${knownChecks(count)}, excluding preparation, separate Lean checks and pauses.`
+          : `Too few comparable checks known on this machine with complete provider timing (${count} of 3 needed).`
       );
     }
     // Owner, 2026-12-20: a candidate whose published pins cannot be read is left out of the sample, unsaid: like the
@@ -3601,8 +3677,11 @@ async function prepareStatement(
         options,
         retainedConsent !== null,
         basis,
-        // #179 W8l: an existing statement is not drafted; going on from here starts its review.
-        origin.kind === 'existing' && existing ? phaseSteps.review : phaseSteps.statement
+        origin.kind === 'existing'
+          ? oldCheckpoint
+            ? phaseSteps.review
+            : 'check the existing statement or draft a new one'
+          : phaseSteps.statement
       );
   capMicrousd = statementRoom.cap;
   if (statementRoom.remaining === null)
@@ -3621,6 +3700,39 @@ async function prepareStatement(
     return EXIT.ok;
   }
 
+  // Check a fresh upstream file before committing to it. Reuse its frozen type on success. A saved
+  // checkpoint may already have paid for review and must always reproduce its original statement.
+  let upstream: StatementProposal | undefined;
+  let preparedLead: Awaited<ReturnType<typeof prepareExistingStatement>> | undefined;
+  if (origin.kind === 'existing' && existing) {
+    try {
+      const candidate = await existingStatementProposal(
+        cleaned ? { ...existing, bytes: cleaned.bytes } : existing,
+        origin.lead.declaration,
+        installation
+      );
+      if (!oldCheckpoint) {
+        preparedLead = await runStage(ui, 'Checking the existing statement with Lean…', () =>
+          prepareExistingStatement(directory, previousSources, candidate, installation, signal)
+        );
+      }
+      upstream = candidate;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        oldCheckpoint ||
+        !(error instanceof VerificationSourceTreeError || error instanceof VerificationDraftError) ||
+        (error instanceof VerificationDraftError && error.retryable)
+      )
+        throw error;
+      if (error instanceof VerificationDraftError && error.commands.length)
+        await retainVerificationJson(directory, 'statement-diagnostics-' + randomUUID() + '.json', error.commands);
+      // A resumed statement call must take the same path even if the source becomes usable later.
+      await retainVerificationJson(directory, leadFallbackFile, { reference: true });
+      await ui.line('Could not use the existing declaration. Drafting a new statement with it as a reference.');
+      origin = { kind: 'written' };
+    }
+  }
   let proposal: StatementProposal;
   let draftPreparation: VerificationFrozenCheckpoint['draftPreparation'];
   let displayRepair:
@@ -3634,9 +3746,16 @@ async function prepareStatement(
       bytes: supplied.main.bytes,
       ...(citedScope && { scope: citedScope }),
     };
-  } else if (origin.kind === 'existing' && existing) {
-    proposal = await existingStatementProposal(existing, origin.lead.declaration, installation);
+  } else if (origin.kind === 'existing' && upstream) {
+    proposal = upstream;
   } else {
+    // The estimate can omit a large source. The draft still needs the original, bounded lead.
+    const references = existingLean.slice();
+    if (existing && references[0]?.source === null && references[0].relativePath === existing.relativePath) {
+      const source = existing.bytes.toString('utf8');
+      options.checkPublicEvidence?.(source);
+      references[0] = { ...references[0], source };
+    }
     const remainingMicrousd = statementRoom.remaining;
     const drafted = await runStage(
       ui,
@@ -3647,7 +3766,11 @@ async function prepareStatement(
         runVerificationPhase(
           { phase: 'statement', context },
           statementLane,
-          { existingLean, ...(archive ? { informalProof } : {}), ...(redrafts && { earlierDraft: redrafts }) },
+          {
+            existingLean: references,
+            ...(archive ? { informalProof } : {}),
+            ...(redrafts && { earlierDraft: redrafts }),
+          },
           {
             ...execute,
             fallback: fallbackLane(statementLane),
@@ -3832,7 +3955,7 @@ async function prepareStatement(
           relativePath: oldCheckpoint.frozen.relativePath,
           sources: await captureVerificationSources(savedProject),
         }
-      : await stageVerificationStatement(directory, previousSources, proposal);
+      : (preparedLead?.staged ?? (await stageVerificationStatement(directory, previousSources, proposal)));
   } catch (error) {
     if (!signal.aborted && !oldCheckpoint && error instanceof VerificationSourceTreeError) {
       const settled = await failDraft(error.message, []);
@@ -3881,23 +4004,12 @@ async function prepareStatement(
   const unshownCharacters = 'The complete Lean type contains characters a terminal cannot show verbatim.';
   let stopCause: string | undefined;
   let stopCommands: VerificationDraftError['commands'] = [];
-  // CH-125753: a new statement that warns where the final proof build refuses it is not sent for review. A statement
-  // taken from existing Lean leaves its tactic proofs' warnings to the proof rounds; one with a legacy header is
-  // checked in the module form every round uses, before the first. A saved checkpoint is reproduced as it was frozen:
-  // its approval is rechecked before any proof round.
-  const existingText = origin.kind === 'written' ? '' : proposal.bytes.toString('utf8');
-  const statementWarnings =
-    supplied || oldCheckpoint
-      ? undefined
-      : origin.kind === 'written'
-        ? ('draft' as const)
-        : proofMainSource(existingText) === existingText
-          ? ('approved' as const)
-          : undefined;
+  // Existing files were checked above. Saved statements reproduce the exact original warning policy.
+  const checkDraftWarnings = !oldCheckpoint && origin.kind === 'written';
   try {
     // #192 W8b: a new supplied check keeps the statement its local check froze from these exact bytes; a resumed one
     // freezes it again, under the final check's source audit.
-    const frozenBefore = preflight && !oldCheckpoint ? preflight : null;
+    const frozenBefore = oldCheckpoint ? null : (preflight ?? preparedLead?.observation);
     const observed =
       frozenBefore ??
       (await runStage(
@@ -3915,7 +4027,7 @@ async function prepareStatement(
               ),
               suppliedSource: !!supplied,
               checkDraftRestatement: origin.kind === 'written',
-              ...(statementWarnings && { statementWarnings }),
+              ...(checkDraftWarnings && { statementWarnings: 'draft' as const }),
             },
             proposal.declaration,
             relativePath,
@@ -3991,7 +4103,6 @@ async function prepareStatement(
         await ui.line('Lean warnings in the statement that the final proof build refuses:');
         for (const line of statementWarningLines(error.warnings)) await ui.line(line);
         await ui.line('The statement was not sent for review or proof.');
-        // A drafted statement can be drafted again; a statement taken from existing Lean is fixed at its source.
         if (origin.kind === 'written')
           await ui.line(
             'Run ' +
@@ -4076,10 +4187,9 @@ async function prepareStatement(
   // go-v2.43 (VF2): an approval needs the blind back-translation, which is sent every project definition the type uses.
   // A statement whose definitions cannot all be sent can never be approved, so no review is paid for.
   // #179 (CH-55329): and the pinned library's predicates it uses, after them, so the translation reads what they mean.
-  const resolvedDefinitions = withLibraryDefinitions(
-    stagedBackTranslationDefinitions(sources, typeRepresentation, frozen),
-    libraryDefinitions
-  );
+  const resolvedDefinitions =
+    preparedLead?.definitions ??
+    withLibraryDefinitions(stagedBackTranslationDefinitions(sources, typeRepresentation, frozen), libraryDefinitions);
   const reviewRoot = upgraded ? path.join(directory, 'qualified-review') : directory;
   // A statement-only run pays for no review. If resumed for review, it must pass extraction first as well.
   // A review already started must still be reconciled, including its spend, without paying for a new one.
@@ -4529,7 +4639,7 @@ async function prepareStatement(
   }
   const fidelity: Fidelity | null =
     reviewApproved && backTranslation
-      ? { label: verificationFidelityLabel(statement, review, backTranslation, unread), unread, redraft: null }
+      ? statementFidelity(statement, review, backTranslation, unread, options.servedRevision)
       : null;
   // go-v2.57: the service finishes a labelled check only with the phase evidence of each back-translation receipt; a
   // missing file (a lost saved phase) stops the check here, before a proof it could not deliver is paid for.
@@ -5363,6 +5473,7 @@ async function runChosen(
       return EXIT.setup;
     }
     const retained = (await pendingVerification(root)).get(chosen.attempt.attemptId);
+    if (options.automaticResult && (retained || chosen.resultRevisionId !== options.automaticResult)) return EXIT.setup;
     // #112: another command may have published or set aside the saved check before this one took the lock.
     if (
       options.retainedOnly &&

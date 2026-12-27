@@ -1,4 +1,5 @@
 // Command-line parsing only: no terminal, filesystem, or network access happens here.
+import type { CheckDefaults } from './launch/after-solve.ts';
 import { parseProblemRef, transportLimits, type problemRefSchema } from '@coldharvest/contracts/go-v1';
 import { idSchema, maxRunSlot, subfieldKeySchema } from '@coldharvest/contracts/go-v2';
 import type { z } from 'zod';
@@ -42,6 +43,7 @@ export type Command =
       // `--provider NAME` (repeatable): the providers the person chose, for a setup that has none saved; `--yes` never
       // chooses one by itself. go-v2.63: naming some of the saved providers uses only those, for this run.
       readonly providers?: readonly CommandProvider[];
+      readonly afterSolve?: CheckDefaults;
       // go-v2.78: `--slot N` (2-32): the owner's GO in a numbered slot, beside the attempt in the default slot.
       readonly slot?: number;
     }
@@ -58,6 +60,7 @@ export type Command =
       readonly hint?: { readonly text: string | null; readonly file: string | null };
       // go-v2.63: `--provider NAME` (repeatable): use only these of the saved providers, for this run.
       readonly providers?: readonly CommandProvider[];
+      readonly afterSolve?: CheckDefaults;
     }
   // go-v1.7: describe a problem in your own words; the text comes only from the interactive editor.
   | { readonly kind: 'target' }
@@ -149,6 +152,7 @@ interface Operands {
   readonly fresh: boolean;
   readonly all: boolean;
   readonly yes: boolean;
+  readonly afterSolve: CheckDefaults;
   readonly novelty: boolean;
   readonly verify: boolean;
   readonly publish: boolean;
@@ -206,6 +210,7 @@ function operands(
   let yes = false;
   let formalizer: CommandProvider | undefined;
   let doi: string | undefined;
+  const afterSolve: CheckDefaults = {};
   let novelty = false;
   let verify = false;
   let publish = false;
@@ -300,6 +305,14 @@ function operands(
     } else if (command === 'publish' && arg === '--all') {
       if (all) return 'The publish command accepts --all only once.';
       all = true;
+    } else if ((command === 'go' || command === 'run') && /^--(?:no-)?(?:novelty|verify)$/.test(arg)) {
+      const kind = arg.endsWith('novelty') ? 'novelty' : 'verify';
+      const on = !arg.startsWith('--no-');
+      if (afterSolve[kind] !== undefined)
+        return afterSolve[kind] === on
+          ? 'Use ' + arg + ' only once.'
+          : 'Choose either --' + kind + ' or --no-' + kind + '.';
+      afterSolve[kind] = on;
     } else if (command === 'check' && arg === '--novelty') {
       if (novelty) return 'The check command accepts --novelty only once.';
       novelty = true;
@@ -357,7 +370,7 @@ function operands(
       if (slot !== undefined) return `The ${command} command accepts --slot only once.`;
       const value = arg === '--slot' ? args[++i] : arg.slice('--slot='.length);
       if (!value || !/^[1-9][0-9]?$/.test(value) || Number(value) < 2 || Number(value) > maxRunSlot)
-        return `--slot needs an integer from 2 to ${maxRunSlot}. Omit it for the default slot.`;
+        return `--slot needs an integer from 2 to ${maxRunSlot}. Omit it for automatic selection.`;
       slot = Number(value);
     } else if (command === 'resume' && arg === '--now') {
       if (now) return 'The resume command accepts --now only once.';
@@ -440,6 +453,7 @@ function operands(
     fresh,
     all,
     yes,
+    afterSolve,
     novelty,
     verify,
     publish,
@@ -518,6 +532,7 @@ function commandFor(
     fresh,
     all,
     yes,
+    afterSolve,
     novelty,
     verify,
     publish,
@@ -586,6 +601,7 @@ function commandFor(
       if (emptyPath(supplied)) return fail('`go` needs a non-empty results path when one is supplied.');
       return ok({
         kind: 'go',
+        ...(Object.keys(afterSolve).length && { afterSolve }),
         path: supplied,
         ...(workTypes.length ? { workTypes } : {}),
         ...(fields.length ? { fields } : {}),
@@ -606,14 +622,12 @@ function commandFor(
     }
     case 'close':
       if (positionals.length)
-        return fail(
-          '`close` takes no positional arguments. It closes only the latest open attempt in the selected slot.'
-        );
+        return fail('`close` takes no positional arguments. Choose a run or confirm the one in the selected slot.');
       return ok({ kind: 'close', ...(slot !== undefined && { slot }) });
     case 'resume':
       if (positionals.length)
         return fail(
-          '`resume` takes no positional arguments. It resumes only the latest invocation in the selected slot.'
+          '`resume` takes no positional arguments. It continues paused runs, or just the run in the selected slot.'
         );
       return ok({ kind: 'resume', ...(now ? { now: true as const } : {}), ...(slot !== undefined && { slot }) });
     case 'check':
@@ -728,6 +742,7 @@ function commandFor(
         );
       return ok({
         kind: 'run',
+        ...(Object.keys(afterSolve).length && { afterSolve }),
         problem,
         fresh,
         ...(slot !== undefined && { slot }),

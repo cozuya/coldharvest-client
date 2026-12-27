@@ -5,8 +5,8 @@ import {
   screeningLeadLookup,
   screeningLeadQuery,
 } from '@coldharvest/contracts/go-v2';
-import { doiAddress, doiMetadataLookups } from './novelty-doi.ts';
-import { LookupUnavailable, politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
+import { dataCiteSearch, doiAddress, doiMetadataLookups } from './novelty-doi.ts';
+import { LookupUnavailable, lookupRetryAt, politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
 import {
   numberedProblemQueries,
@@ -16,6 +16,8 @@ import {
 } from './novelty-scholarly.ts';
 
 const totalLookupTime = 70_000;
+/** DataCite answers slowly. The DOI metadata reads start after it and need the rest of the time (Zenodo: 10 s apart). */
+const dataCiteMs = 30_000;
 const inputLimit = 96 * 1024;
 const omitted = 'Some leads were omitted to fit the lookup input limit.';
 
@@ -64,10 +66,10 @@ export async function noveltyLookups(
   const clock = AbortSignal.timeout(totalLookupTime);
   const within = (current: AbortSignal) => AbortSignal.any([current, clock]);
   const expired = () => new LookupUnavailable('The direct lookup time limit elapsed.');
-  const throttled = new Set<string>();
+  const throttled = new Map<string, number>();
   const hostKey = (host: string) => host.toLowerCase().replace(/\.$/, '');
   const checkHost = (url: URL) => {
-    if (throttled.has(hostKey(url.hostname)))
+    if ((throttled.get(hostKey(url.hostname)) ?? 0) > Date.now())
       throw new LookupUnavailable('Rate limited by this host. Remaining same-host requests were omitted.');
   };
   // go-v2.68 (Batch F): a host whose robots.txt asks for a crawl delay (Zenodo's) is read at that pace.
@@ -84,7 +86,7 @@ export async function noveltyLookups(
       options.signal.throwIfAborted();
       if (clock.aborted) throw expired();
       if (error instanceof LookupUnavailable && (error.status === 429 || error.retryAfter !== null))
-        throttled.add(hostKey(error.hostname ?? url.hostname));
+        throttled.set(hostKey(error.hostname ?? url.hostname), lookupRetryAt(error.retryAfter));
       throw error;
     });
     if (response.body.length > options.maxBytes)
@@ -102,7 +104,13 @@ export async function noveltyLookups(
     return contents;
   };
 
-  const searched = scholarlyLookups(context, read, signal, clock);
+  const { title, statement, sources } = context.attempt.problem;
+  const searched = Promise.all([
+    scholarlyLookups(context, read, signal, clock),
+    context.screeningLeads === undefined
+      ? null
+      : dataCiteSearch(title, statement, read, signal, sources, [], dataCiteMs),
+  ]).then(([rows, registry]) => (registry ? [registry, ...rows] : rows));
   // go-v2.66 (Batch D1): a high-relevance DOI's registry metadata, at most three rows of one result, kept apart from
   // trimming. Only a go-v2.66 session records one; its context carries the screen's leads (an older one's never does).
   // They start once the searches end, beside the Lean scans, so a slow archive never spends their time.

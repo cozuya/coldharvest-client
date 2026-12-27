@@ -94,6 +94,21 @@ finishes one asks nothing either: its contribution consent and setup are left fo
 on the server when the service supports it (go-v2.62 `sessionRevoke`), best effort: when it cannot, the local sign-out
 still completes and says the server session could not be ended.
 
+**Automatic checks after a solve.** Setup saves two choices on this computer for signed-in users. Novelty defaults to
+yes (usually a few minutes and light usage). Lean defaults to no (an hour or more, high memory use and much more
+usage). Setup shows the saved choices next time. Before spending, interactive `go` and `run` ask signed-in users once
+for each missing choice. An unanswered choice stays off without a terminal, with `--yes` or with `go --json`. For one run, `--novelty` or `--no-novelty` and
+`--verify` or `--no-verify` replace the corresponding question and setting. Opposite flags conflict. The local journal
+keeps the effective choices and named providers for resume. Another GO after a known result keeps them too.
+
+A completed run qualifies when the signed-in owner gets “Solved as stated” or “Refuted as stated” with support from
+the critique. An unreadable target card starts no checks. Deliver the result, print its card and free its slot first.
+Skip any check already on that result. Run novelty before Lean. An earlier answer skips Lean
+unless the user gave `--verify`. Related work or an incomplete search lets Lean proceed. Use the ordinary check commands
+for that exact attempt without start prompts, with the usual API key stop. An automatic Lean check waits for this
+computer's other Lean check. Finish the other paused runs before waiting. A stopped check prints its manual command
+and leaves the solve and its exit code alone.
+
 go-v2.63 (#192): `--provider` (on `go`, `run` and `verify`) naming only some of the providers this machine is set up to
 use runs that command with just those: its routes, readiness (an API-key route of a provider not named needs no key
 here), helper refresh and verification lanes (a check whose default provider is not named names its formalizer among
@@ -138,7 +153,13 @@ is no longer offered), at most twice per command. Such a card ends `Nothing was 
 one interrupted, one whose results folder could not be written, or one given a results path, which the settled run's folder now holds) names the `go` to type. A GO it starts on its own is never started as another account: if one signed in on this machine meanwhile, the command stops and says so.
 `--choose` shows the picker for each GO. A `go`'s Usage and Time rows cover the whole command: every GO it started and
 the run it handed off to. `go --json` reports the last GO, with `restarts` and `skipped` (`{number, reason}` for each
-earlier GO, `reason` being `known_result`). #193: a `go` or `run` whose only route is a Claude subscription and whose
+earlier GO, `reason` being `known_result`).
+
+From go-v2.82 a Claude subscription with confirmed Opus 5.6 access uses it for preparation, solve and critique.
+The scout uses Fable. A refused step continues on Fable in the same run with its instructions and brief intact.
+With fallback disabled in setup the run waits before calling Fable. A later start tries Opus again.
+
+Under the earlier #193 rules a `go` or `run` whose only route is a Claude subscription and whose
 solve Opus 5.6 declined continues the same target on the ordinary route in a new run (`ch setup` can turn that off);
 `--json` reports that run, with the declined one's report as `declined`. With Codex beside it (go-v2.71), Opus 5.6 is
 only the Claude lane's solver: its refusal ends that lane alone, nothing continues it, the run ends as the other lane
@@ -338,8 +359,9 @@ the check goes on without the texts. A check under a sign-in made before go-v2.7
 and to sign in again, before any provider starts, and also goes on without them. Another author's text is never
 published: it stays in the checker's private state and the provider lanes' requests, and the start freezes only each
 paper's public record (addresses, digests, extractor, page and character counts, a cut mark or the reason it was not
-read, and a license). A report's run of more than 80 words copied from a paper is cut after its first 40 before it is
-delivered.
+read, and a license). Before delivery the client cuts copied passages longer than 80 words after the first 40.
+Passages of eight words or more share an 80-word limit across the report. For Chinese, Japanese and Thai,
+the client counts characters with their combining marks.
 
 `novelty --update` (go-v2.80) checks a result again with the person's own PDF of a paper an earlier check of it named
 and could not read in full. The person picks the paper, gives the file (a typed, quoted, escaped or `~` path, or a

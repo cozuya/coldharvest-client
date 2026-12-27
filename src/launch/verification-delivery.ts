@@ -75,6 +75,7 @@ type Pending = Omit<Result, 'manifest' | 'checker'> & {
   files: FileIdentity[];
 };
 type DeliveryOptions = {
+  onVerificationStored?: (status: string) => void;
   attemptSelector?: () => Promise<string>;
   service: Pick<LaunchService, 'call' | 'getContent' | 'putVerificationChunk'>;
   receipt: string;
@@ -933,6 +934,7 @@ async function publishVerificationResult(
       canonicalTransportJson(recorded) !== canonicalTransportJson(proposal)
     )
       throw new LaunchServiceError('INVALID_RESPONSE', null, 'finishVerificationCheck');
+    options.onVerificationStored?.(check.status);
     const localDestination = { attemptId: start.attemptId, resultsPath: path.dirname(leanPath) };
     const checkDestination = async () => {
       // #112: delivery-only never opens the old workspace; the saved scope binds it.

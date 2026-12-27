@@ -431,7 +431,17 @@ test('#192: help documents non-interactive use; nothing offers --accept-terms as
       stdout: sink,
       stderr: sink,
     } as unknown as CliContext);
-    for (const option of ['--yes', '--json', '--accept-terms', '--provider', '--no-wait'])
+    for (const option of [
+      '--yes',
+      '--json',
+      '--accept-terms',
+      '--provider',
+      '--no-wait',
+      '--novelty',
+      '--no-novelty',
+      '--verify',
+      '--no-verify',
+    ])
       assert.ok(help.includes(option), option);
     assert.doesNotMatch(help, runsAcceptTerms);
     // #192 W8b: `verify --proof` is in help; `--declaration` stays out of it.

@@ -194,3 +194,30 @@ test('novelty --update: the sandboxed reader gives every page by its number, bla
     (error: unknown) => error instanceof PdfDocumentError && error.reason === 'unreadable'
   );
 });
+
+test('the confined reader can stream binary input and split UTF-8 output without a capture file', async (t) => {
+  const { NativeProcess } = await import('../src/providers/process.ts');
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'paper-stream-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const reader = new NativeProcess({
+    binary: process.execPath,
+    args: [
+      '-e',
+      `const data = require('node:fs').readFileSync(0);
+      if (data.toString('hex') !== '00ff') process.exit(1);
+      const text=Buffer.from('紙');
+      process.stdout.write(text.subarray(0,1));
+      setTimeout(()=>process.stdout.write(text.subarray(1)),30);`,
+    ],
+    cwd,
+    strictUtf8: true,
+    env: {},
+    signal: t.signal,
+    timeoutMs: 5000,
+  });
+  reader.end(Buffer.from([0, 255]));
+  await reader.done;
+  assert.equal(reader.exitCode, 0);
+  assert.equal(reader.stdout, '紙');
+  assert.deepEqual(await fs.readdir(cwd), []);
+});

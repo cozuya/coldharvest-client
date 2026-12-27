@@ -1,3 +1,5 @@
+// go-v2.82: solveModel also pins preparation and critique. The server assigns each refused step
+// to the plan's fallback in the same run. The refusal history below applies only to older plans.
 // #193 (go-v2.69): Opus 5.6 as a start's solve-only model. A `go` or `run` whose only route is a Claude subscription,
 // on a plan this machine's probe found includes Opus 5.6, names it for the solve (`solveModel`); every other role runs
 // the ordinary route (Mythos 5.2, or Fable 5.2). When Opus 5.6 declines the problem, the same target continues on the
@@ -169,8 +171,10 @@ export const fallbackQuestion = (model: string) =>
 export const fallbackHelp =
   'Applies when Claude is your only provider. Mythos and Fable use about twice as much usage per token.';
 /** `check`: the saved answer. */
-export const fallbackCheckLine = (on: boolean) =>
-  `If ${solveOnlyName} declines a problem (when Claude is your only provider): ${on ? 'continue on Mythos 5.2 or Fable 5.2' : 'stop and say so'} (change it with setup)`;
+export const fallbackCheckLine = (on: boolean, steps = false) =>
+  steps
+    ? `If ${solveOnlyName} declines a step, ${on ? 'continue on Fable 5.2' : 'pause this run'} (change it with setup)`
+    : `If ${solveOnlyName} declines a problem (when Claude is your only provider): ${on ? 'continue on Mythos 5.2 or Fable 5.2' : 'stop and say so'} (change it with setup)`;
 /** go-v2.71: Opus 5.6's lane declined the target; the run goes on with the other lane (`model`, its display name). */
 /** Null: the other lane has already ended, so nothing is said to continue. */
 export const laneDeclinedLine = (targetNo: number | null, category: string | null, model: string | null) =>

@@ -37,7 +37,7 @@ const server = http.createServer((request, response) => {
       response.end(JSON.stringify({ protocol: sessionReply().protocol, estimates: [] }));
       return;
     }
-    if (request.url === '/v2/workflows/latest') {
+    if (request.url === '/v2/workflows/latest' || /^\/v2\/workflows\/latest\?slot=[2-5]$/.test(request.url)) {
       // This account has never started an attempt.
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ protocol: sessionReply().protocol, workflow: null }));

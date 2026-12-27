@@ -108,7 +108,7 @@ test('install:local installs the exact tarball; ch and coldharvest run from anyw
   assert.doesNotMatch(help.stdout, /\bseed\b/);
   assert.match(
     help.stdout,
-    /^ {2}resume \[--now\] \[--slot N\]\n +Continue the latest invocation in the named or default slot\.$/m
+    /^ {2}resume \[--now\]\n +Continue paused runs one at a time on the computer that started them\.$/m
   );
   assert.match(help.stdout, /^ {2}sync \[--path <directory> \[--attempt <ID>\]\] \[--relocate\]$/m);
   assert.match(

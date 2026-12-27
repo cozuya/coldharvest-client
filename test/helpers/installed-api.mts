@@ -256,6 +256,23 @@ if (receiptFault === 'receipt-crash' || receiptFault === 'receipt-interrupt') {
 
 // Under the novelty fixture, replay responses at the HTTPS boundary. The normal request builder,
 // parsers, deadlines and assembled public input still run in the installed command.
+{
+  const screenRequest = https.request;
+  https.request = ((url: URL, options: HttpsRequestOptions, respond: (response: http.IncomingMessage) => void) => {
+    if (url.hostname !== 'api.datacite.org' || url.pathname !== '/dois') return screenRequest(url, options, respond);
+    const request = new EventEmitter();
+    return Object.assign(request, {
+      end() {
+        const response = Object.assign(Readable.from([Buffer.from('{"data":[]}')]), {
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+        queueMicrotask(() => respond(response as unknown as http.IncomingMessage));
+      },
+    });
+  }) as typeof https.request;
+  syncBuiltinESMExports();
+}
 if (process.env.CH_TEST_NOVELTY_REPLAY) {
   const { default: https } = await import('node:https');
   const { EventEmitter } = await import('node:events');
@@ -285,6 +302,7 @@ if (process.env.CH_TEST_NOVELTY_REPLAY) {
           return json(metadata.oeis);
         // go-v2.66 (Batch D1): a DOI's registry record (any DOI), and no Zenodo record, never the live registries.
         case 'api.datacite.org': {
+          if (address.pathname === '/dois') return json({ data: [] });
           const doi = decodeURIComponent(address.pathname.replace(/^\/dois\//, ''));
           return json({
             data: {

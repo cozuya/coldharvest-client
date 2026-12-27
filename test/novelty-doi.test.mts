@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { noveltyLookupSchema } from '@coldharvest/contracts/go-v2';
 import {
   addressDoi,
+  dataCiteSearch,
   doiMetadataCandidates,
   doiMetadataClaim,
   doiMetadataLookups,
@@ -334,4 +336,228 @@ test('go-v2.68 (Batch F): Zenodo is asked one request at a time, at its crawl de
   await first;
   abandoned.abort();
   await assert.rejects(second, { name: 'AbortError' });
+});
+
+const jsonReply = (url: URL, payload: unknown) => ({
+  url,
+  status: 200,
+  headers: {},
+  body: Buffer.from(JSON.stringify(payload)),
+});
+
+test('DataCite CH-143476 finds six Zenodo records by source authors and retains both dates', async (t) => {
+  const fixture = JSON.parse(
+    await readFile(new URL('./fixtures/novelty-lookups/datacite-ch-143476.json', import.meta.url), 'utf8')
+  );
+  const requests: URL[] = [];
+  const read: LookupReader = async (url) => {
+    requests.push(url);
+    const query = url.searchParams.get('query');
+    if (!query) return jsonReply(url, fixture.paper);
+    if (query.startsWith('titles.title:(')) return jsonReply(url, { data: [fixture.paper.data] });
+    return jsonReply(url, fixture[query] ?? { data: [] });
+  };
+  const row = noveltyLookupSchema.parse(
+    await dataCiteSearch('Equilibrium', 'Is it asymptotically stable?', read, t.signal, [
+      source('https://example.org/'),
+      { ...source('https://arxiv.org/abs/2307.00846v2'), title: null },
+      source('https://doi.org/10.1000/ignored'),
+    ])
+  );
+  assert.equal(requests.shift()?.href, 'https://api.datacite.org/dois/10.48550/arXiv.2307.00846');
+  assert.ok(
+    requests.every((url) => url.searchParams.get('sort') === '-created' && url.searchParams.get('page[size]') === '6')
+  );
+  assert.deepEqual(
+    requests.slice(0, 3).map((url) => url.searchParams.get('query')),
+    [
+      'descriptions.description:("Agbo Bidi" AND Almeida)',
+      'titles.title:(stabilization AND populations)',
+      'descriptions.description:(Almeida AND Coron)',
+    ]
+  );
+  assert.equal(row.hits, 1);
+  assert.equal(row.results[0]?.url, 'https://doi.org/10.5281/zenodo.000005');
+  assert.equal(
+    row.results[0]?.detail,
+    '2026-12-01 to 2026-12-06. We answer the question of Agbo Bidi, Almeida and Coron.'
+  );
+});
+
+test('DataCite uses known authors and source title without fetching and gives new leads the first 16 places', async (t) => {
+  const sources = [{ ...source('https://doi.org/10.1000/known'), title: 'Dynamics of synchronization' }];
+  const queries: string[] = [];
+  const read: LookupReader = async (url) => {
+    const query = url.searchParams.get('query')!;
+    const n = queries.push(query);
+    if (n === 1) await new Promise((resolve) => setImmediate(resolve));
+    return jsonReply(url, {
+      data: Array.from({ length: 6 }, (_, i) => ({
+        id: '10.1000/' + n + '-' + i,
+        attributes: {
+          titles: [{ title: query }],
+          registered: '202' + n + '-03-01',
+          descriptions: [{ descriptionType: 'Abstract', description: 'A'.repeat(450) }],
+        },
+      })),
+    });
+  };
+  const search = (authors: string[]) =>
+    dataCiteSearch('Kourovka Notebook 10.2', 'Graph coloring', read, t.signal, sources, authors);
+  const row = noveltyLookupSchema.parse(await search(['P. Erdős']));
+  assert.deepEqual(queries.splice(0, 3), [
+    'descriptions.description:(Erdős AND synchronization)',
+    'titles.title:(synchronization AND dynamics)',
+    'titles.title:(Kourovka AND "10.2") OR descriptions.description:(Kourovka AND "10.2")',
+  ]);
+  assert.ok(row.hits > 16);
+  assert.equal(row.results.length, 16);
+  assert.ok(row.results.every((hit) => !hit.title.includes('*')));
+  assert.equal(row.results[0]?.detail, '2023-03-01. ' + 'A'.repeat(400));
+  queries.length = 0;
+  await search(['Simpson-Porco, J.', 'Erdős") OR (*']);
+  assert.equal(queries[0], 'descriptions.description:(Simpson-Porco AND Erdős)');
+});
+
+test('DataCite still searches when the source DOI belongs to another registry', async (t) => {
+  const queries: string[] = [];
+  const read: LookupReader = async (url) => {
+    queries.push(url.searchParams.get('query') ?? url.pathname);
+    if (queries.length === 1) throw new LookupUnavailable('HTTP 404.', 404);
+    return jsonReply(url, { data: [] });
+  };
+  const row = await dataCiteSearch('Graphs', '', read, t.signal, [source('https://doi.org/10.1000/other')]);
+  assert.deepEqual(queries, ['/dois/10.1000/other', 'titles.title:(synthetic AND source)', 'titles.title:graphs*']);
+  assert.doesNotMatch(row!.limitation!, /Could not check/);
+});
+
+test('DataCite limits parallel reads and keeps completed leads when request and search deadlines expire', async (t) => {
+  const total = new AbortController();
+  const requests: AbortController[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    if (ms === 45000) return total.signal;
+    assert.equal(ms, 25000);
+    const controller = new AbortController();
+    requests.push(controller);
+    return controller.signal;
+  });
+  const calls: string[] = [];
+  let active = 0,
+    peak = 0;
+  const read: LookupReader = async (url, { signal, timeoutMs }) => {
+    assert.equal(timeoutMs, 25000);
+    peak = Math.max(peak, ++active);
+    try {
+      const n = calls.push(url.searchParams.get('query')!);
+      if (n === 1)
+        return jsonReply(url, { data: [{ id: '10.1000/one', attributes: { titles: [{ title: 'Found' }] } }] });
+      if (n === 4) requests[1]!.abort();
+      if (n === 5) total.abort();
+      signal.throwIfAborted();
+      return await new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    } finally {
+      active--;
+    }
+  };
+  const row = await dataCiteSearch('Synthetic titles', 'graph families', read, t.signal);
+  assert.equal(peak, 3);
+  assert.equal(calls.length, 5);
+  assert.equal(row?.results[0]?.title, 'Found');
+  for (const query of calls.slice(1)) assert.ok(row?.limitation?.includes(query));
+});
+
+test('DataCite skips the source versions and matches a surname as a word in an abstract', async (t) => {
+  const sourceDoi = '10.5281/zenodo.100';
+  const data = [101, 102, 103].map((n) => ({
+    id: '10.5281/zenodo.' + n,
+    attributes: {
+      titles: [{ title: 'Same title' }],
+      creators: [{ name: 'Author ' + n }],
+      descriptions: [{ descriptionType: 'Abstract', description: 'Limits of sequences. Li asked this question.' }],
+    },
+  }));
+  const read: LookupReader = async (url) =>
+    jsonReply(
+      url,
+      url.pathname === '/dois'
+        ? { data }
+        : {
+            data: {
+              id: sourceDoi,
+              attributes: {
+                creators: [{ familyName: 'Li' }],
+                relatedIdentifiers: [
+                  { relationType: 'HasVersion', relatedIdentifierType: 'DOI', relatedIdentifier: data[0]!.id },
+                ],
+              },
+            },
+          }
+    );
+  const row = await dataCiteSearch('Sequences', '', read, t.signal, [source('https://doi.org/' + sourceDoi)]);
+  assert.deepEqual(
+    row?.results.map((hit) => hit.url),
+    ['https://doi.org/10.5281/zenodo.102', 'https://doi.org/10.5281/zenodo.103']
+  );
+  assert.equal(row?.results[0]?.detail, 'Li asked this question.');
+});
+
+test('DataCite search keeps combining marks, reads a title behind an address, and leaves every source out', async (t) => {
+  const queries: string[] = [];
+  const own = 'A question on finite lattices and their automorphisms';
+  const work = (id: string, title: string, description = '') => ({
+    id,
+    attributes: {
+      titles: [{ title }],
+      creators: [{ name: 'Someone, Else' }],
+      registered: '2026-12-01T00:00:00Z',
+      descriptions: [{ descriptionType: 'Abstract', description }],
+    },
+  });
+  const read: LookupReader = async (url) => {
+    const query = url.searchParams.get('query');
+    if (!query)
+      return jsonReply(url, {
+        data: {
+          id: '10.48550/arxiv.2601.00001',
+          attributes: { titles: [{ title: own }], creators: [{ familyName: 'शर्मा' }, { familyName: 'गुप्ता' }] },
+        },
+      });
+    queries.push(query);
+    return jsonReply(url, {
+      data: [
+        work('10.5281/zenodo.1', own.toUpperCase()),
+        work('10.1000/second-source', 'The journal version'),
+        work('10.5281/zenodo.2', 'An answer', 'x'.repeat(2_000_000) + '. A question of शर्मा.'),
+      ],
+    });
+  };
+  const started = Date.now();
+  const row = await dataCiteSearch('Lattices', 'Is every lattice modular?', read, t.signal, [
+    { ...source('https://arxiv.org/abs/2601.00001'), title: 'https://arxiv.org/abs/2601.00001' },
+    source('https://doi.org/10.1000/second-source'),
+  ]);
+  assert.ok(Date.now() - started < 3000, 'a long abstract must not hold up the caller');
+  assert.equal(queries[0], 'descriptions.description:(गुप्ता AND शर्मा)');
+  assert.equal(queries[1], 'titles.title:(automorphisms AND question)');
+  assert.deepEqual(
+    row?.results.map((hit) => hit.title),
+    ['An answer']
+  );
+});
+
+test('DataCite search stops at the total time its caller allows and keeps what it found', async (t) => {
+  let calls = 0;
+  const read: LookupReader = async (url, options) => {
+    if (calls++ === 0)
+      return jsonReply(url, {
+        data: [{ id: '10.5281/zenodo.9', attributes: { titles: [{ title: 'Found in time' }] } }],
+      });
+    return new Promise((_, reject) => options.signal!.addEventListener('abort', () => reject(new Error('late'))));
+  };
+  const row = await dataCiteSearch('Synthetic titles', 'graph families', read, t.signal, [], [], 200);
+  assert.deepEqual(
+    row?.results.map((hit) => hit.title),
+    ['Found in time']
+  );
+  assert.match(row!.limitation!, /Could not check/);
 });

@@ -2,6 +2,7 @@
 // state only: provider credentials live elsewhere and research bytes live in the private evidence store.
 // Every record is written before the request it describes, so an uncertain reply is replayed exactly and a
 // provider process is never started twice for one dispatch.
+import { runChecksSchema } from './after-solve.ts';
 import { LOCAL_DEVELOPMENT, releaseStateFolder, type BuildProfile } from '../profile.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -284,6 +285,8 @@ const invocationShape = {
   switchTo: z.number().int().positive().optional(),
   // #156 (B4): this GO asks before it starts its next candidate (`go --choose`), so a `resume` asks too.
   asksNext: z.literal(true).optional(),
+  afterSolve: runChecksSchema.optional(),
+  checksHandled: z.boolean().optional(),
   executions: z.array(launchExecutionSchema),
   uploads: z.array(launchUploadSchema),
   operations: z.array(pendingOperationSchema),
@@ -627,6 +630,8 @@ function checkTransition(before: LaunchInvocation, entry: LaunchInvocation): boo
   if (before.adoptedFrom !== entry.adoptedFrom) return false;
   for (const key of ['invocationId', 'startKey', 'createdAt', 'command', 'count', 'cwd', 'destination'] as const)
     if (before[key] !== entry[key]) return false;
+  if (before.checksHandled === true && !entry.checksHandled) return false;
+  if (before.afterSolve && !same(before.afterSolve, entry.afterSolve)) return false;
   if (before.startRequest && !same(before.startRequest, entry.startRequest)) return false;
   if (
     before.workflow &&

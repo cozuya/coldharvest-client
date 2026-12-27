@@ -16,6 +16,7 @@ import {
   rereviewMayConfirm,
   unreadCitations,
   verificationFidelityLabel,
+  statementFidelity,
   verificationStatementReusable,
 } from '../src/launch/verification-fidelity.ts';
 import { missingBackTranslationEvidence } from '../src/launch/verification-delivery.ts';
@@ -673,4 +674,32 @@ test('disproof judge: a pass its judge alone made disputed or different is the o
   assert.equal(check(true, 'weaker').label, 'matches');
   assert.equal(judgeDisagreed(check(true, 'weaker').check), false);
   assert.equal(judgeDisagreed(check(false, 'different', { rereviewedFrom: 'b' }).check), false);
+});
+
+test('run 119: a dispute between compatible verdicts names the checklist, implication or claim in order', () => {
+  const line = (clean: boolean, follows?: boolean) =>
+    fidelityLine(
+      'disputed',
+      review({ verdict: 'stronger', target: 'stronger', clean, follows }),
+      judged('faithful'),
+      [],
+      statement(false)
+    );
+  assert.match(line(true, true), /it says more than the solve’s own claim$/);
+  assert.match(line(true, false), /did not confirm that the full answer/);
+  assert.match(line(true), /was not assessed/);
+  assert.match(line(false, false), /issues in hypotheses/);
+});
+
+test('a faithful judge confirms a clean stronger review only from go-v2.82', () => {
+  const r = review({ verdict: 'stronger', target: 'stronger', follows: true });
+  const s = statement(false);
+  for (const revision of ['go-v2.72', 'go-v2.81', 'go-v2.82']) {
+    const current = revision === 'go-v2.82';
+    assert.equal(statementFidelity(s, r, judged('faithful'), [], revision).label, current ? 'stronger' : 'disputed');
+    assert.equal(rereviewConfirms(s, r, judged('faithful'), revision), current);
+    assert.equal(statementFidelity(s, r, judged('stronger'), [], revision).label, 'stronger');
+    const matches = review({ verdict: 'matches', target: 'stronger', follows: true });
+    assert.equal(statementFidelity(s, matches, judged('faithful'), [], revision).label, 'stronger');
+  }
 });

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  canonicalTransportJson,
   noveltyCheckSchema,
   noveltyContextSchema,
   noveltySuppliedPaperCharacterLimit as suppliedCharacterLimit,
@@ -18,6 +19,7 @@ import { LookupUnavailable } from '../src/launch/novelty-http.ts';
 import type { NoveltyIndexEntry } from '../src/launch/novelty-index.ts';
 import type { NoveltyTarget } from '../src/launch/novelty-others.ts';
 import { cutCopiedPassages, givenPapers, paperTextsSection } from '../src/launch/novelty-pdf.ts';
+import { lockPendingNovelty, pendingNoveltyAttempts, type PendingNovelty } from '../src/launch/novelty-pending.ts';
 import { noveltyCard, noveltyMarkdown, noveltyNext, suppliedPaperLines } from '../src/launch/novelty-report.ts';
 import {
   everyCopy,
@@ -1101,6 +1103,7 @@ async function command(
     refusal = `No earlier check of this result lists ${thesis} as a paper it could not read.`,
     confirm = async () => {},
     ordinary = false,
+    checkedMeanwhile = false,
     hide = [] as string[],
     names = ['Jo Example'],
     title = 'A Thesis on Trees',
@@ -1174,7 +1177,11 @@ async function command(
         },
         path: async () => {},
       },
-      index: { readNumbered: async () => (others ? [] : [entry]) },
+      ...(checkedMeanwhile && { automaticResult: resultRevisionId }),
+      index: {
+        readNumbered: async () => (others ? [] : [entry]),
+        upsert: async () => ({ ...entry, noveltyCheck: [check] }),
+      },
       others: {
         find: async () => ({ target, you: { label: 'Me', handle: 'me' } }),
         list: async () => ({ targetNo: 40, results: [], more: false, you: { label: 'Me', handle: 'me' } }),
@@ -1502,4 +1509,80 @@ test('novelty --update: another participant’s result says first what an empty 
   assert.deepEqual([older.code, older.shown, older.calls], [3, [updateUnavailableLine('ch')], []]);
   assert.equal(supportsSuppliedPapers('go-v2.79'), false);
   assert.equal(supportsSuppliedPapers(null), false);
+});
+
+test('a rejected copy blocks the next check until the index update succeeds', async (t) => {
+  const root = await folder(t);
+  const mine = paper([thesis], 'the wrong paper');
+  await keepSuppliedTexts(root, [mine]);
+  await rememberPapers(root, resultRevisionId, [mine]);
+  const record = judged(2, suppliedRows([mine]), { openai: { match: 'other_paper' } });
+  const data = Buffer.from(JSON.stringify(record));
+  const pending: PendingNovelty = {
+    id: record.id,
+    attemptId,
+    resultRevisionId,
+    inputSha256: sha256(canonicalTransportJson(record.input)),
+    target: record.input.problem.target,
+    lanes: record.providers.map(({ delivery, ...lane }) => lane),
+    finishKey: fixtureId(53),
+    cancelKey: null,
+    deliveries: [],
+    executions: [{ id: fixtureId(54), provider: 'openai' }],
+  };
+  const service = {
+    call: async (op: string) => {
+      assert.equal(op, 'readNoveltyCheck');
+      return { check: { id: fixtureId(55), sha256: sha256(data), byteLength: data.length } };
+    },
+    getContent: async () => data,
+  };
+  const options = { root, service: service as never, receipt: 'r'.repeat(43) };
+  await lockPendingNovelty(options, attemptId, async (journal) => {
+    await journal.keep(pending);
+    const directory = path.join(root, 'supplied');
+    // Root can write a read-only directory. An invalid directory mode fails the private read there.
+    await fs.chmod(directory, process.getuid?.() === 0 ? 0o755 : 0o500);
+    try {
+      await assert.rejects(journal.settle(pending, signal, true));
+      assert.deepEqual(await pendingNoveltyAttempts(root), [attemptId]);
+    } finally {
+      await fs.chmod(directory, 0o700);
+    }
+    assert.deepEqual(await rememberedPapers(root, resultRevisionId), [mine]);
+    assert.equal((await journal.settle(pending, signal, true)).state, 'stored');
+  });
+  assert.deepEqual(await pendingNoveltyAttempts(root), []);
+  assert.deepEqual(await rememberedPapers(root, resultRevisionId), []);
+});
+
+test('automatic novelty rechecks the recorded result under the lock', async (t) => {
+  const root = await folder(t);
+  const result = await command(root, root, [], { ordinary: true, yes: true, checkedMeanwhile: true });
+  assert.equal(result.code, 0);
+  assert.match(result.shown.join(' '), /Skipping the novelty check/);
+  assert.ok(!result.calls.some((c) => c.operation === 'startNoveltyCheck'));
+});
+
+test('a damaged supplied-paper index is set aside when settling a rejected copy', async (t) => {
+  const root = await folder(t);
+  const mine = paper([thesis], 'wrong paper');
+  const record = judged(2, suppliedRows([mine]), { openai: { match: 'other_paper' } });
+  const directory = path.join(root, 'supplied');
+  const file = path.join(directory, resultRevisionId + '.json');
+  for (const bad of [Buffer.from('{'), Buffer.from('{"papers":1}'), Buffer.from([255])]) {
+    await rememberPapers(root, resultRevisionId, [mine]);
+    await fs.writeFile(file, bad);
+    await forgetWrongCopies(root, record);
+    assert.deepEqual(await rememberedPapers(root, resultRevisionId), []);
+    const [backup] = await fs.readdir(directory);
+    assert.ok(backup?.startsWith(resultRevisionId + '.json.invalid-'));
+    assert.deepEqual(await fs.readFile(path.join(directory, backup!)), bad);
+    await fs.unlink(path.join(directory, backup!));
+  }
+  await rememberPapers(root, resultRevisionId, [mine]);
+  await fs.chmod(file, 0o644);
+  await assert.rejects(rememberedPapers(root, resultRevisionId));
+  await assert.rejects(forgetWrongCopies(root, record));
+  assert.deepEqual(await fs.readdir(directory), [resultRevisionId + '.json']);
 });

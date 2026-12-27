@@ -1,5 +1,6 @@
 // The go-v2 local account: the development receipt, the settings the service last acknowledged and the
 // provider keys. A separate file from the go-v1 account store, which stays readable and is never rewritten.
+import { checkDefaultsSchema, type CheckDefaults } from './after-solve.ts';
 import { type ModelAccessEntry, storedModelAccessSchema, withModelAccess } from './model-access.ts';
 import { storedSolveRefusalsSchema, withSolveRefusal, type SolveRefusalEntry } from './solve-only.ts';
 import { LOCAL_DEVELOPMENT, releaseStateFolder, type BuildProfile } from '../profile.ts';
@@ -63,7 +64,7 @@ const sentClientSchema = z.strictObject({
   contractRevision: z.string().min(1).max(200),
 });
 type SentClient = z.infer<typeof sentClientSchema>;
-const stateSchema = z
+export const launchAccountStateSchema = z
   .strictObject({
     version: z.literal(1),
     active: idSchema.nullable(),
@@ -119,6 +120,10 @@ const stateSchema = z
     if (state.guest?.participantId && !ids.includes(state.guest.participantId))
       ctx.addIssue({ code: 'custom', message: 'Invalid guest enrollment.' });
   });
+// Accept the unreleased file on read. Every write must still parse on 0.1.32.
+const stateSchema = launchAccountStateSchema
+  .safeExtend({ checkDefaults: checkDefaultsSchema.optional() })
+  .transform(({ checkDefaults: _old, ...state }) => state);
 type State = z.infer<typeof stateSchema>;
 /**
  * A guest whose claim the server confirmed. Its receipt and keys were deleted or moved on confirmation; a command
@@ -171,9 +176,15 @@ function applyLoginReply(
 
 export class LaunchAccounts {
   private readonly store: PrivateStore<State>;
+  private readonly checks: PrivateStore<CheckDefaults>;
   private readonly waitForWriter: boolean;
   constructor(file: string, options: { waitForWriter?: boolean } = {}) {
     this.waitForWriter = options.waitForWriter === true;
+    this.checks = new PrivateStore(
+      path.join(path.dirname(file), 'launch-checks.json'),
+      checkDefaultsSchema,
+      () => ({})
+    );
     this.store = new PrivateStore(file, stateSchema, () => ({
       version: 1,
       active: null,
@@ -229,6 +240,19 @@ export class LaunchAccounts {
       state.guest?.pending?.idempotencyKey,
       state.loginAttempt?.idempotencyKey,
     ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  }
+  async checkDefaults(): Promise<CheckDefaults> {
+    return this.withWriterWait(() => this.checks.read()).catch(() => ({}));
+  }
+  async saveCheckDefaults(answers: CheckDefaults) {
+    await this.withWriterWait(() =>
+      this.checks.update(
+        (saved) => {
+          Object.assign(saved, answers);
+        },
+        { setAsideUnreadable: true }
+      )
+    );
   }
   /** The signed-in account, or null. An expired receipt is still returned: the service decides. */
   async active(): Promise<LaunchAccount | null> {

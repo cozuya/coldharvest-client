@@ -547,3 +547,31 @@ test('go-v2.68 (Batch F): a report’s unread addresses are read even when anoth
   // The target's own record under its DOI address.
   assert.deepEqual(unreadAddresses(found, ['recorded:doi:10.5281/zenodo.9100001']), []);
 });
+
+test('a shared reader reopens each rate-limited host when its bounded pause expires', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-10T10:00:00Z') });
+  const url = new URL('https://example.org/paper');
+  const options = { maxBytes: 100, signal: new AbortController().signal, accept: 'text/plain' };
+  for (const [retryAfter, ms] of [
+    ['1', 1000],
+    [null, 60_000],
+    ['invalid', 60_000],
+    ['-1', 60_000],
+    ['3600', 900_000],
+    ['date', 5000],
+  ] as const) {
+    let calls = 0;
+    const header = retryAfter === 'date' ? new Date(Date.now() + ms).toUTCString() : retryAfter;
+    const read = politeReader(async (url) => {
+      if (++calls === 1) throw new LookupUnavailable('wait', header === null ? 429 : 503, header);
+      return { url, status: 200, headers: {}, body: Buffer.alloc(0) };
+    });
+    await assert.rejects(read(url, options), /wait/);
+    t.mock.timers.tick(ms - 1);
+    await assert.rejects(read(url, options), /Rate limited/);
+    assert.equal(calls, 1);
+    t.mock.timers.tick(1);
+    assert.equal((await politeReader(read)(url, options)).status, 200);
+    assert.equal(calls, 2);
+  }
+});

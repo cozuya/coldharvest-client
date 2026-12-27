@@ -20,6 +20,7 @@ import {
 import { modelDisplayName } from './model-names.ts';
 import {
   anyDeclined,
+  claudeModelName,
   declinedEarlier,
   declinedLine,
   declinedRunLine,
@@ -78,6 +79,7 @@ import {
   invocationPlanSchema,
   type UsageConversion,
   supportsSubfieldHelpers,
+  supportsRunFallback,
   supportsInterruptResume,
   refuteClaimWorkType,
   targetCardSchema,
@@ -116,6 +118,20 @@ import { FileServiceHolds, type ServiceHolds } from './service-holds.ts';
 import type { HttpClient } from '../http.ts';
 import { resolveResultsPath } from '../paths.ts';
 import { runIndexLockDirFor, runIndexRoot } from '../persistence/run-index-file.ts';
+import {
+  afterSolve,
+  leanLock,
+  solvedRun,
+  supportedEndCard,
+  type SolvedRun,
+  type AutomaticCheck,
+  checkChoices,
+  checkFlags,
+  resumedCheckFlags,
+  type CheckDefaults,
+  type RunChecks,
+} from './after-solve.ts';
+import { type OpenRun, runSlots, resumeRuns, runLabel, slotQuery as queryForSlot } from './run-slots.ts';
 import { readArtifactJson } from './artifacts.ts';
 import { isWsl, isWslWindowsPath, wslWindowsDriveMessage } from '../windows.ts';
 import { automaticRetryWords, TransportError } from '../http.ts';
@@ -231,6 +247,7 @@ import {
 import {
   attemptsForTarget,
   NoveltyIndex,
+  type NoveltyIndexEntry,
   targetSelectorLine,
   NoveltyIndexError,
   noveltyIndexFile,
@@ -260,7 +277,7 @@ import { publishUnavailable, publishUnavailableLine } from './publish/evidence.t
 import type { LookupReader } from './novelty-http.ts';
 import type { VerificationPhaseExecutor, VerificationSessionBudget } from './verification-phase.ts';
 import { verificationHttpClient } from './verification-http.ts';
-import { verificationToolchainRoot } from './verification-toolchain.ts';
+import { verificationToolchainRoot, type ensureVerificationToolchain } from './verification-toolchain.ts';
 import {
   ResultsFolderError,
   resultsDirectoryEntries,
@@ -294,7 +311,7 @@ import {
   selectionRefusal,
 } from './registries.ts';
 import { edgeWords, launchMutation, LaunchService, LaunchServiceError, serviceWords } from './service.ts';
-import { LaunchSession, settlingRefusals, switchReasons, type LaunchWorkflow } from './session.ts';
+import { LaunchSession, settlingRefusals, switchReasons, type LaunchTask, type LaunchWorkflow } from './session.ts';
 import { repairExecutionId } from './repair.ts';
 import {
   findInCaptureFromEnd,
@@ -309,7 +326,14 @@ import {
   type WeeklyReading,
   type WeeklyUsageExecution,
 } from './weekly-usage.ts';
-import { knownUsageReset, remaining, resetTime, usageStopLine, usageWaitLine } from './usage-pause.ts';
+import {
+  knownUsageReset,
+  sharedUsageReset,
+  remaining,
+  resetTime,
+  usageStopLine,
+  usageWaitLine,
+} from './usage-pause.ts';
 import { launchEvidenceStore, LaunchTransfer } from './transfer.ts';
 import {
   isVerificationPrefix,
@@ -353,6 +377,7 @@ export type LaunchCommand =
     }
   | {
       kind: 'go';
+      afterSolve?: CheckDefaults;
       path: string | null;
       workTypes?: readonly string[];
       fields?: readonly string[];
@@ -368,6 +393,7 @@ export type LaunchCommand =
     }
   | {
       kind: 'run';
+      afterSolve?: CheckDefaults;
       target: string | number;
       fresh: boolean;
       slot?: number;
@@ -406,7 +432,14 @@ export interface LaunchPrompts {
   /** HW1: `run`'s "Run anyway?" after a warning; without it, the terminal asks (or, outside one, the defaults apply). */
   runAnyway?(signal: AbortSignal): Promise<boolean | null>;
 }
+interface ResumeBatch {
+  waiting?: Array<(exitCode: number) => Promise<void>>;
+  accountId: string;
+  runs: OpenRun[];
+}
 export interface LaunchOptions {
+  /** A slot chosen from this command's account snapshot, rechecked before reconciliation. */
+  readonly selectedRun?: { batch: ResumeBatch; run: OpenRun };
   /** #192 (W5): receives the parts of `go --json`'s summary as the command reaches them. */
   readonly summary?: (part: RunSummaryPart) => void;
   /** #192 W8: receives the browser sign-in `login --no-wait` handed to a person (no device code: that stays here). */
@@ -451,6 +484,8 @@ export interface LaunchOptions {
   /** The disposable live check can spend only what remains in its shared ledger. */
   readonly verificationSessionBudget?: VerificationSessionBudget;
   readonly publicationPaperLookup?: LookupReader;
+  readonly screenLookup?: LookupReader;
+  readonly verificationToolchain?: typeof ensureVerificationToolchain;
 }
 /**
  * The go-v2 contribution notice. Under go-v2 all research content is public by default, the generated
@@ -582,7 +617,7 @@ export function attemptRetry(command: Extract<LaunchCommand, { kind: 'run' | 're
   if (command.kind === 'close') return `close${slot}`;
   if (command.kind === 'resume') return `resume${slot}${command.now ? ' --now' : ''}`;
   const hint = command.hint ? ' with the same --hint/--hint-file options' : '';
-  return `run ${command.target}${slot}${command.fresh ? ' --fresh' : ''}${confirm || command.yes ? ' --yes' : ''}${providerOptions(command.providers)}${hint}`;
+  return `run ${command.target}${slot}${command.fresh ? ' --fresh' : ''}${confirm || command.yes ? ' --yes' : ''}${providerOptions(command.providers)}${checkFlags(command.afterSolve)}${hint}`;
 }
 
 /** A known folder identifies a specific attempt even if the command itself has no slot flag. */
@@ -725,6 +760,18 @@ const knownCitation = (
 };
 /** How a journaled command is named to the participant. */
 const commandWords = (command: string) => (command === 'recritique' ? 'admin recritique' : command);
+function missingStart(name: string, command: string, slot: number | undefined, unknown: boolean) {
+  const option = slot === undefined ? '' : ' --slot ' + slot;
+  const label = slot === undefined ? 'the default slot' : 'slot ' + slot;
+  const prefix = 'The last ' + name + ' ' + commandWords(command) + option + ' from this machine ';
+  return (
+    prefix +
+    (unknown
+      ? `was never acknowledged, and another attempt is the latest in ${label}. This command sent nothing for it; whether it ran cannot be told from this machine.`
+      : 'never reached the service. Nothing was started; run it again to start it.')
+  );
+}
+
 type StartRequest = z.input<(typeof researchOperations)[StartOperation]['body']>;
 /** Why a solve's pre-attempt rating was omitted, in the participant's words. */
 const preAttemptText = {
@@ -953,6 +1000,8 @@ export async function launchCommand(
       {
         kind: 'run',
         target: declined.targetNo,
+        ...((command.kind === 'go' || command.kind === 'run') &&
+          command.afterSolve && { afterSolve: command.afterSolve }),
         fresh: false,
         ...(declined.slot !== undefined && { slot: declined.slot }),
         ...(named && { providers: named }),
@@ -963,6 +1012,7 @@ export async function launchCommand(
       {
         run: declined.targetNo,
         accountId: declined.accountId,
+        ...(next.checks && { checks: next.checks }),
         fallback: declined,
         ...(span && { span }),
         ...(next.interaction && { interaction: next.interaction }),
@@ -974,6 +1024,30 @@ export async function launchCommand(
     );
   };
   let code = await launchOnce(command, context, options, next);
+  if (command.kind === 'resume' && next.resumeBatch) {
+    // One terminal owns provider progress, questions and interrupts. Finish releasing each
+    // attempt's locks before starting the next, even when one cannot continue here.
+    const batch = next.resumeBatch;
+    batch.waiting = [];
+    for (const run of batch.runs) {
+      if (options.signal.aborted) {
+        code = EXIT.interrupted;
+        break;
+      }
+      const result = await launchCommand({ ...command, ...(run.slot > 1 && { slot: run.slot }) }, context, {
+        ...options,
+        selectedRun: { batch, run },
+      });
+      if (result === EXIT.interrupted) {
+        code = result;
+        break;
+      }
+      if (result !== EXIT.ok) code = result;
+      if (options.signal.aborted) break;
+    }
+    for (const verify of batch.waiting) await verify(code);
+    return code;
+  }
   while (span?.settled && code === EXIT.ok) {
     const { settled } = span;
     delete span.settled;
@@ -1009,6 +1083,7 @@ export async function launchCommand(
     // What this terminal command has said is said once across its GOs, as across a handoff.
     next = {
       span,
+      ...(next.checks && { checks: next.checks }),
       ...(next.outdatedTold && { outdatedTold: true }),
       ...(next.maintenanceTold && { maintenanceTold: true }),
       ...(next.journalWaitTold && { journalWaitTold: true }),
@@ -1024,8 +1099,9 @@ export async function launchCommand(
   // go-v2.63: the providers named for the GO are named for its run too.
   const named = command.kind === 'go' && command.providers?.length ? command.providers : null;
   // go-v2.78: and a GO in a numbered slot starts its run in that slot.
-  const goSlot = command.kind === 'go' ? command.slot : undefined;
-  const runCommand = `${context.commandName} run CH-${next.run}${goSlot === undefined ? '' : ` --slot ${goSlot}`}${(named ?? []).map((provider) => ' --provider ' + provider).join('')}`;
+  const goSlot = command.kind === 'go' ? (span?.selectedSlot ?? command.slot) : undefined;
+  const numbered = goSlot && goSlot > 1 ? goSlot : undefined;
+  const runCommand = `${context.commandName} run CH-${next.run}${numbered === undefined ? '' : ` --slot ${numbered}`}${providerOptions(named ?? undefined)}${checkFlags(command.kind === 'go' ? command.afterSolve : undefined)}`;
   options.summary?.({ next: runCommand });
   if (options.signal.aborted) {
     await new LocalUi(context).line(`Interrupted: CH-${next.run} was not started. Run ${runCommand} to start it.`);
@@ -1036,8 +1112,9 @@ export async function launchCommand(
       {
         kind: 'run',
         target: next.run,
+        ...(command.kind === 'go' && command.afterSolve && { afterSolve: command.afterSolve }),
         fresh: false,
-        ...(goSlot !== undefined && { slot: goSlot }),
+        ...(numbered !== undefined && { slot: numbered }),
         ...(named && { providers: named }),
       },
       context,
@@ -1113,6 +1190,10 @@ export function warningTexts(workflow: Pick<LaunchWorkflow, 'priorAttempts' | 'd
 
 /** #157: what a GO closed for another candidate hands to the run that replaces it. */
 interface Handoff {
+  solved?: SolvedRun;
+  automaticCheck?: AutomaticCheck;
+  checks?: RunChecks;
+  resumeBatch?: ResumeBatch;
   run?: number;
   /** E2: the out-of-date notice was printed: one terminal command says it once, across a handoff too. */
   outdatedTold?: true;
@@ -1178,6 +1259,11 @@ export function accountChangedLine(
  * continuing it). Its end card's Time and Usage rows cover all of it.
  */
 interface GoSpan {
+  selectedSlot?: number;
+  retrySlot?: boolean;
+  lostSlots?: Set<number>;
+  runHint?: RunHint | null;
+
   readonly startedAt: number;
   /** How many more GOs the command may start on its own after a known result. */
   left: number;
@@ -1222,14 +1308,33 @@ async function launchOnce(
   next: Handoff,
   handoff?: Handoff
 ): Promise<number> {
-  const code = await launchAttempt(command, context, options, next, handoff);
-  // #193: a start the service refused for its solve-only model recorded nothing: the command starts once more without it.
   const notices = handoff ?? next;
-  const accountId = notices.retryOrdinary;
-  if (!accountId) return code;
-  delete notices.retryOrdinary;
-  notices.ordinaryOnly = accountId;
-  return launchAttempt(command, context, options, next, handoff);
+  for (;;) {
+    const code = await launchAttempt(command, context, options, next, handoff);
+    // launchAttempt has printed the end card and released the run lock.
+    if (code === EXIT.ok && next.solved) {
+      const ui = new LocalUi(context).continued();
+      const { stdin: _stdin, ...quiet } = context;
+      const { summary: _summary, selectedRun, ...child } = options;
+      const remaining = await afterSolve(next.solved, {
+        name: context.commandName,
+        signal: options.signal!,
+        line: (message) => ui.line(message).catch(() => {}),
+        ...(selectedRun?.batch.waiting && { waiting: selectedRun.batch.waiting }),
+        execute: (check, automaticCheck) => launchAttempt(check, quiet, child, { automaticCheck }),
+      });
+      options.summary?.({ next: remaining });
+    }
+    if (options.signal?.aborted) return code;
+    if (notices.span?.retrySlot) {
+      delete notices.span.retrySlot;
+      continue;
+    }
+    // #193: the service refused the solve-only model before allocation.
+    if (!notices.retryOrdinary) return code;
+    notices.ordinaryOnly = notices.retryOrdinary;
+    delete notices.retryOrdinary;
+  }
 }
 async function launchAttempt(
   command: LaunchCommand,
@@ -1239,13 +1344,21 @@ async function launchAttempt(
   handoff?: Handoff
 ): Promise<number> {
   const ui = new LocalUi(context);
-  const slot = 'slot' in command ? command.slot : undefined;
+  const auto = next.automaticCheck;
+  if (auto) ui.continued();
+  // Undefined means the end card did not qualify. Null means the qualifying attempt could not be read.
+  let reportedAttempt: NoveltyIndexEntry | null | undefined;
+  let reportedTarget: string | undefined;
+  let slot = 'slot' in command ? command.slot : undefined;
   const slotQuery = slot === undefined ? {} : { slot: String(slot) };
-  const slotOption = slot === undefined ? '' : ` --slot ${slot}`;
-  const slotLabel = slot === undefined ? 'the default slot' : `slot ${slot}`;
+  let slotOption = slot === undefined ? '' : ` --slot ${slot}`;
+  let slotLabel = slot === undefined ? 'the default slot' : `slot ${slot}`;
   // What this terminal command has said, shared with the attempt it hands off to.
   const notices = handoff ?? next;
   const span = notices.span;
+  let secondRun = false;
+  let automatic = false;
+  let limit = 1;
   // 0.1.25: a GO this command starts after one a known result settled goes on under the same title, with one line.
   if (span?.announce) {
     ui.continued();
@@ -1297,8 +1410,9 @@ async function launchAttempt(
   let stageEstimates: ReturnType<typeof stageEstimateReader> | null = null;
   // go-v2.46: a hint given as options is read before anything else (session, setup or service); a bad one starts
   // nothing. It is screened for credentials once the account's keys and receipt are known.
-  let optionHint: RunHint | null = null;
-  if (command.kind === 'run' && command.hint) {
+  // Retry the hint the person approved, even if the file at that path has changed.
+  let optionHint = span?.runHint ?? null;
+  if (command.kind === 'run' && command.hint && span?.runHint === undefined) {
     if (context.invocationCwd === null) {
       await ui.line('The invocation directory no longer exists. Change directory and run it again.');
       return EXIT.usage;
@@ -1327,10 +1441,14 @@ async function launchAttempt(
   // The command to type again. A one-off selection is part of it: without its options the same words would
   // start research in the stored selection instead. A key that is not plain text for a shell is not spelled
   // out (it could not be shown exactly); the advice then says to repeat the options.
+  let checkOptions = command.kind === 'go' || command.kind === 'run' ? checkFlags(command.afterSolve) : '';
   const selected = () => {
     if (command.kind !== 'go') return '';
     // go-v2.78: a GO in a numbered slot is typed again in that slot.
-    const choose = (command.slot === undefined ? '' : ` --slot ${command.slot}`) + (command.choose ? ' --choose' : '');
+    const choose =
+      (command.slot === undefined ? '' : ` --slot ${command.slot}`) +
+      (command.choose ? ' --choose' : '') +
+      checkOptions;
     const options = [
       ...(command.workTypes ?? []).map((key) => ['--work-type', key] as const),
       ...(command.fields ?? []).map((key) => ['--field', key] as const),
@@ -1778,6 +1896,9 @@ async function launchAttempt(
       // C6: a longer wait is kept with this profile's state, so a rerun inside it is answered without a request.
       {
         throttled: (seconds) => ui.line(throttleLine(seconds)),
+        ...((command.kind === 'go' || command.kind === 'run' || command.kind === 'resume') && {
+          retryingStart: (seconds: number) => ui.line(`ColdHarvest is busy. Trying again in ${waitWords(seconds)}.`),
+        }),
         // go-v2.54 (#164): work under way hears of a scheduled window from any reply, once per command.
         // Only to work already under way: a start or a command with nothing running hears the refusal alone.
         maintenance: async (window) => {
@@ -2339,6 +2460,7 @@ async function launchAttempt(
       return setup(accounts, service, carried ?? account, signal, 'login', carried !== null);
     }
     let account = await accounts.active();
+    if (auto && account?.accountId !== auto.run.accountId) return EXIT.setup;
     // 0.1.25: nor is a GO the command starts on its own, after a known result: not as another account, a guest or
     // nobody.
     const changed =
@@ -2351,7 +2473,7 @@ async function launchAttempt(
     }
     if (handoff && account?.accountId !== handoff.accountId) {
       await ui.line(
-        `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${slotOption}${ownProviders()} to start it.`
+        `Another account is now signed in on this machine, so CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${slotOption}${ownProviders()}${checkOptions} to start it.`
       );
       return EXIT.setup;
     }
@@ -2365,9 +2487,17 @@ async function launchAttempt(
       return EXIT.setup;
     }
     let guest = await accounts.guestState();
-    // An owner slot cannot use a guest identity. Stop before creating a guest or probing providers.
+    if (
+      options.selectedRun &&
+      command.kind === 'resume' &&
+      account?.accountId !== options.selectedRun.batch.accountId
+    ) {
+      await ui.line('The signed-in account changed. This run was left alone.');
+      return EXIT.setup;
+    }
+    // A numbered slot cannot use a guest identity. Stop before creating a guest or probing providers.
     if (slot !== undefined && (!account?.receipt || guest?.participantId === account.accountId)) {
-      const line = `Sign in to the owner account with ${name} login to use numbered slots.`;
+      const line = `Sign in with ${name} login to use numbered slots.`;
       summary({ message: line, next: `${name} login` });
       await ui.line(line);
       return EXIT.setup;
@@ -2472,6 +2602,19 @@ async function launchAttempt(
     }
     if (wsl && !(await privateStorageAllowed(privateRoots.map((root) => path.join(state, root, account!.accountId)))))
       return EXIT.setup;
+    if (command.kind === 'verify') {
+      const root = verificationToolchainRoot(context.env);
+      try {
+        const release = await leanLock(root, signal, auto, (message) => ui.line(message));
+        if (!release) return EXIT.ok;
+        releaseAttempt = release;
+        if (auto && (await accounts.active())?.accountId !== auto.run.accountId) return EXIT.setup;
+      } catch (error) {
+        if (!(error instanceof PathLockBusy)) throw error;
+        await ui.line('A Lean check is already running on this computer. Wait for it to finish.');
+        return EXIT.setup;
+      }
+    }
     if (freshSolve && platform === 'darwin') {
       try {
         // The configured state volume can differ from /private/tmp. Exercise both
@@ -2633,6 +2776,92 @@ async function launchAttempt(
       | undefined;
     const latestForSlot = (signal: AbortSignal) =>
       service.call('latestWorkflow', {}, undefined, receipt, signal, slotQuery);
+    const live = await service.call('session', {}, undefined, receipt, signal);
+    account = await accounts.refreshed(account.accountId, live.settings, live.validUntil, receipt);
+    // #156 K3-2: a sign-in from another terminal replaced this session after it was read: its capabilities (the
+    // revision it was negotiated at) are not this receipt's, so the command stops before it does anything.
+    if (account.receipt !== receipt || account.sessionRevision !== sessionRevision) {
+      await ui.line(
+        `Another sign-in on this machine replaced this session while ${name} ${command.kind} was starting. Nothing was done; run it again.`
+      );
+      return EXIT.setup;
+    }
+    limit = live.capabilities?.maxRunSlots ?? (account.capabilities.adminScout ? 12 : 5);
+    const readable = live.capabilities?.maxRunSlots ? maxRunSlot : limit;
+    const slots = (through: number) =>
+      runSlots(
+        through,
+        async (n) => (await service.call('latestWorkflow', {}, undefined, receipt, signal, queryForSlot(n))).workflow,
+        readable
+      );
+    let chosen: OpenRun | undefined;
+    if (
+      !guestResearch &&
+      slot === undefined &&
+      !options.selectedRun &&
+      (command.kind === 'close' || command.kind === 'resume')
+    ) {
+      // A lower cap restricts new starts. Older slots are still readable and resumable.
+      const snapshot = await slots(readable);
+      const { open } = snapshot;
+      if (command.kind === 'close') {
+        if (!open.length) {
+          await ui.line('There is no open attempt to close.');
+          return EXIT.ok;
+        }
+        if (open.length === 1) chosen = open[0];
+        else {
+          if (!ui.interactive()) for (const run of open) await ui.line(runLabel(run));
+          const id = await ui.choose(
+            'Which run do you want to close?',
+            [
+              { value: 'keep', label: 'Leave all runs open' },
+              ...open.map((run) => ({ value: run.workflow.id, label: runLabel(run) })),
+            ],
+            'keep',
+            signal
+          );
+          chosen = open.find((run) => run.workflow.id === id);
+          if (!chosen) {
+            await ui.line('All runs were left open.');
+            return EXIT.ok;
+          }
+        }
+        slot = chosen!.slot === 1 ? undefined : chosen!.slot;
+        slotOption = slot === undefined ? '' : ` --slot ${slot}`;
+        slotLabel = `slot ${chosen!.slot}`;
+      } else {
+        const local = ownInvocations(await journal.load(account.accountId));
+        const runs = resumeRuns(snapshot, local, live.serverTime);
+        // Selected slots and the single default-slot path report their own missed replies.
+        for (let n = 1; n <= readable; n++) {
+          if (runs.some((r) => r.slot === n) || (n === 1 && !runs.length && !open.length)) continue;
+          const lane = n === 1 ? undefined : n;
+          const newest = local.findLast((row) => invocationSlot(row) === lane);
+          if (!newest || newest.workflow || newest.startRejected) continue;
+          const latest = [...open, ...snapshot.finished].find((r) => r.slot === n)?.workflow;
+          if (latest?.invocationId === newest.invocationId) continue;
+          await ui.line(
+            missingStart(
+              name,
+              newest.command,
+              lane,
+              !!latest && !local.some((row) => row.invocationId === latest.invocationId)
+            )
+          );
+        }
+        if (runs.length) {
+          if (runs.length > 1) await ui.line(`Continuing ${runs.length} runs, one at a time.`);
+          next.resumeBatch = { accountId: account.accountId, runs };
+          return EXIT.ok;
+        }
+        if (open.length) {
+          await ui.line('All open runs are still active. Nothing to resume.');
+          return EXIT.ok;
+        }
+      }
+    }
+    if (command.kind === 'resume' && options.selectedRun) await ui.line(runLabel(options.selectedRun.run));
     if ((wsl || !solveHost) && command.kind === 'resume') {
       // #156: an attempt adopted from the local-development profile is never resumed here.
       const invocations = ownInvocations(await journal.load(account.accountId));
@@ -2664,15 +2893,30 @@ async function launchAttempt(
       folderBlockedResume = folderBlocked;
       wslResume = { invocations, latest, retainedOnly: folderBlocked || hostBlocked, folderBlocked };
     }
-    const live = await service.call('session', {}, undefined, receipt, signal);
-    account = await accounts.refreshed(account.accountId, live.settings, live.validUntil, receipt);
-    // #156 K3-2: a sign-in from another terminal replaced this session after it was read: its capabilities (the
-    // revision it was negotiated at) are not this receipt's, so the command stops before it does anything.
-    if (account.receipt !== receipt || account.sessionRevision !== sessionRevision) {
-      await ui.line(
-        `Another sign-in on this machine replaced this session while ${name} ${command.kind} was starting. Nothing was done; run it again.`
-      );
-      return EXIT.setup;
+    const hasSelection = ({ workflow }: OpenRun) =>
+      workflow.selection && !['closed', 'completed'].includes(workflow.status);
+    let selected: OpenRun[] = [];
+    if (!guestResearch && span && (command.kind === 'go' || command.kind === 'run')) {
+      automatic = slot === undefined && span.selectedSlot === undefined && !handoff;
+      if (span.selectedSlot === undefined || command.kind === 'run') {
+        const { open, free } = await slots(limit);
+        selected = open.filter(hasSelection);
+        if (free === null || (automatic && span.lostSlots?.has(free))) {
+          const lines = [
+            free === null
+              ? `You have reached the limit of ${limit} open runs. Nothing was started.`
+              : `Slot ${free} is still unavailable. Nothing was started. Try again later.`,
+            ...open.map(runLabel),
+          ];
+          summary({ outcome: 'refused', refusal: { code: 'WORKFLOW_ACTIVE', message: lines.join('\n') }, next: null });
+          for (const line of lines) await ui.line(line);
+          return EXIT.setup;
+        }
+        secondRun = span.selectedSlot === undefined && open.length === 1;
+        if (automatic) slot = free === 1 ? undefined : free;
+      }
+      if (span.selectedSlot !== undefined) slot = span.selectedSlot === 1 ? undefined : span.selectedSlot;
+      slotOption = slot === undefined ? '' : ` --slot ${slot}`;
     }
     // #179 (owner decision): publishing is for administrators. The service refuses anyone else at its first publication
     // read, which comes first here: before setup, adoption or anything else is asked.
@@ -2723,6 +2967,14 @@ async function launchAttempt(
     if (namedBeforeSetup) {
       const stopped = await applyNamed(account);
       if (stopped !== null) return stopped;
+    }
+    if (!guestResearch && (command.kind === 'go' || command.kind === 'run') && !notices.checks) {
+      const prompts =
+        command.yes || (command.kind === 'go' && command.json)
+          ? null
+          : (options.setupPrompts ?? (await ui.setupPrompts(signal)));
+      const choices = await checkChoices(accounts, prompts?.afterSolve, command.afterSolve);
+      notices.checks = { ...choices, ...(command.providers && { providers: [...command.providers] }) };
     }
     // #134: a research command that finds setup incomplete (the contribution notice not accepted, no provider
     // enabled, or an API-key route without its key here) finishes it inline in an interactive terminal, asking
@@ -2823,7 +3075,7 @@ async function launchAttempt(
       );
     };
     if (command.kind === 'close') {
-      const workflow = (await latestForSlot(signal)).workflow;
+      const workflow = chosen?.workflow ?? (await latestForSlot(signal)).workflow;
       if (!workflow || (['completed', 'closed'].includes(workflow.status) && workflow.archive === 'complete')) {
         await ui.line(`There is no open attempt in ${slotLabel}.`);
         return EXIT.ok;
@@ -2925,6 +3177,7 @@ async function launchAttempt(
     /** RC1: the CH number the preview says a `run` is of (see `preview.targetNo`). */
     let runTargetRef: string | null = null;
     // go-v2.46: the human hint this `run` sends with its start, if any.
+    let sharedReset: ReturnType<typeof knownUsageReset> = null;
     let skipRefresh = false;
     let runHint: RunHint | null = null;
     if (command.kind === 'sync') {
@@ -3320,6 +3573,32 @@ async function launchAttempt(
         });
       }
       try {
+        if (auto) {
+          // A manual check could have finished while this command waited for Lean.
+          const run = auto.run;
+          const current = await index.upsert(run.attemptId, null, signal);
+          if (current.participantId !== run.accountId || current.eligibleResultId !== run.resultId) return EXIT.setup;
+          const remaining = solvedRun(current, run.checks, run.accountId);
+          if (remaining?.found) run.found = true;
+          if (command.kind === 'novelty' ? !remaining?.checks.novelty : !remaining?.checks.verify) {
+            await ui.line(
+              'Skipping the ' +
+                (command.kind === 'verify' ? 'Lean' : 'novelty') +
+                ' check. This result already has one.'
+            );
+            auto.complete = true;
+            return EXIT.ok;
+          }
+          if (command.kind === 'verify' && run.found && !run.checks.forceVerify) {
+            auto.skipped = true;
+            await ui.line('Skipping the Lean check because the novelty check found an earlier answer.');
+            auto.complete = true;
+            return EXIT.ok;
+          }
+          await ui.line(
+            'Starting the ' + (command.kind === 'verify' ? 'Lean' : 'novelty') + ' check for ' + run.target + '.'
+          );
+        }
         const executor: VerificationPhaseExecutor = (
           task,
           directory,
@@ -3577,6 +3856,13 @@ async function launchAttempt(
               }),
           };
           return await runVerificationCommand(verifySelection, {
+            ...(auto && {
+              automaticResult: auto.run.resultId,
+              onVerificationStored: auto.onVerification,
+              onAlreadyChecked: () => {
+                auto.complete = true;
+              },
+            }),
             origin: context.profile.backendOrigin,
             installedHarnesses: (providers, probeSignal) =>
               installedHarnesses(
@@ -3599,6 +3885,7 @@ async function launchAttempt(
             // go-v2.66 (CH-5741): a refused blind check's record says so only where the session can record it.
             blindStops: supportsBlindStopCause(service.revisionFor(currentAccount) ?? null),
             // go-v2.78: a re-review starts, or continues, only where the session can record the label that confirms it.
+            servedRevision: service.revisionFor(currentAccount) ?? null,
             rereviewLabels: supportsRereviewLabel(service.revisionFor(currentAccount) ?? null),
             // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.
             providerSubsets: supportsProviderSubset(service.revisionFor(currentAccount) ?? null),
@@ -3618,6 +3905,8 @@ async function launchAttempt(
                 (invocation) => invocation.workflow?.id === attemptId
               )?.relocated ?? null,
             toolchainRoot: verificationToolchainRoot(context.env),
+            ...(options.screenLookup && { lookup: options.screenLookup }),
+            ...(options.verificationToolchain && { toolchain: options.verificationToolchain }),
             ...(options.verificationSessionBudget && { sessionBudget: options.verificationSessionBudget }),
             defaultProvider: runDefault(currentAccount),
             routes: verifyRoutes,
@@ -3662,7 +3951,18 @@ async function launchAttempt(
           }),
           defaultProvider: currentAccount.settings.preferences.defaultProvider,
           routes: currentAccount.settings.preferences.providers.filter((route) => usable(currentAccount, route)),
-          ...(options.onNoveltyCheck ? { onStored: options.onNoveltyCheck } : {}),
+          ...(options.screenLookup && { lookupReader: options.screenLookup }),
+          ...(auto && {
+            automaticResult: auto.run.resultId,
+            onAlreadyChecked: (check) => {
+              auto.onNovelty(check);
+              auto.complete = true;
+            },
+          }),
+          onStored: (check) => {
+            auto?.onNovelty(check);
+            options.onNoveltyCheck?.(check);
+          },
           refreshResults,
         });
       } catch (error) {
@@ -3709,7 +4009,7 @@ async function launchAttempt(
           `No attempt has been started from this machine, so the routes to check are not known yet. Start with ${name} go: the check is offered there before any model works.`
         );
         await probeModelAccess(account, service, signal, 0, null, true);
-        await fallbackChecked(account.accountId);
+        await fallbackChecked(account.accountId, supportsRunFallback(service.revisionFor(account)));
         return EXIT.ok;
       }
       const store = invocationEvidence(known.localAccountId, known.invocationId);
@@ -3739,7 +4039,7 @@ async function launchAttempt(
         null,
         true
       );
-      await fallbackChecked(account.accountId);
+      await fallbackChecked(account.accountId, supportsRunFallback(service.revisionFor(account)));
       return checked === 'passed' ? EXIT.ok : EXIT.setup;
     }
     ordinaryName = ordinaryModelName(account.modelAccess);
@@ -3751,17 +4051,28 @@ async function launchAttempt(
       // #156: an attempt adopted from the local-development profile is never resumed, nor taken for an unsent start.
       const invocations = wslResume?.invocations ?? ownInvocations(await journal.load(account.accountId));
       const latest = wslResume ? wslResume.latest : (await latestForSlot(signal)).workflow;
+      if (options.selectedRun && latest?.id !== options.selectedRun.run.workflow.id) {
+        await ui.line('This slot changed. The new run was left alone.');
+        return EXIT.setup;
+      }
       // A lost final reply can leave a locally active workflow. Reconciliation
       // of already finished research must never dispatch a provider.
       skipRefresh = !latest || ['closed', 'completed'].includes(latest.status) || !!wslResume?.retainedOnly;
       const found = latest && invocations.find((value) => value.invocationId === latest.invocationId);
       entry = found ? await journal.restore(account.accountId, found) : null;
+      if (entry?.afterSolve) checkOptions = resumedCheckFlags(entry.afterSolve, await accounts.checkDefaults());
+      if (options.selectedRun && !command.now && entry?.startRequest && 'routes' in entry.startRequest) {
+        sharedReset = sharedUsageReset(
+          entry.startRequest.routes,
+          options.selectedRun.batch.runs.filter((run) => run.workflow.id !== latest?.id),
+          invocations,
+          Date.now()
+        );
+      }
       // Only the newest local invocation in this slot can still be owed a start reply.
       const newest = invocations.findLast((invocation) => invocationSlot(invocation) === slot);
       const unsent =
         newest && !newest.startRejected && !newest.workflow ? await journal.restore(account.accountId, newest) : null;
-      const unacknowledged = (command: string) =>
-        `The last ${name} ${command}${slotOption} from this machine was never acknowledged, and another attempt is the latest in ${slotLabel}. This command sent nothing for it; whether it ran cannot be told from this machine.`;
       if (
         !entry &&
         latest &&
@@ -3778,7 +4089,7 @@ async function launchAttempt(
             ' sync to rebuild its retained results; no provider work was started.'
         );
         // A newer start of this machine that the service does not know is still reported.
-        if (unsent) await ui.line(unacknowledged(commandWords(unsent.command)));
+        if (unsent) await ui.line(missingStart(name, unsent.command, slot, true));
         return EXIT.ok;
       }
       if (!entry && latest)
@@ -3788,15 +4099,7 @@ async function launchAttempt(
           `The latest attempt in ${slotLabel} was not started from this machine's state, so ${name} resume${slotOption} cannot continue it here.`
         );
       // A newer start of this machine that the service does not know is reported whatever else is resumed.
-      if (unsent && unsent !== entry)
-        await ui.line(
-          latest && !entry
-            ? // An attempt started elsewhere being the latest does not prove this request never ran.
-              unacknowledged(commandWords(unsent.command))
-            : // The service knows no attempt, or its latest is an older one of this machine: had this
-              // request been accepted, it would be the latest.
-              `The last ${name} ${commandWords(unsent.command)}${slotOption} from this machine never reached the service. Nothing was started; run it again to start it.`
-        );
+      if (unsent && unsent !== entry) await ui.line(missingStart(name, unsent.command, slot, !!latest && !entry));
       // #57: on a host that cannot solve, running it again would be refused.
       if (unsent && unsent !== entry && !(latest && !entry) && !solveHost) await hostNeeds();
       if (!entry && (latest || unsent)) return latest ? EXIT.setup : EXIT.ok;
@@ -3868,7 +4171,12 @@ async function launchAttempt(
         !handoff?.declinedSkip
           ? solveOnlyRoutes(routes, account.modelAccess, service.revisionFor(account))
           : ordinaryRoutes(routes);
-      if (command.kind === 'run' && namesSolveOnly(sentRoutes) && anyDeclined(account.solveRefusals)) {
+      if (
+        command.kind === 'run' &&
+        !supportsRunFallback(service.revisionFor(account)) &&
+        namesSolveOnly(sentRoutes) &&
+        anyDeclined(account.solveRefusals)
+      ) {
         // A target that cannot be read is tried on Opus 5.6: a refusal kept here never stops a start on its own.
         const versionId = await service
           .call('getTarget', { targetRef: String(command.target) }, undefined, receipt, signal)
@@ -3892,6 +4200,26 @@ async function launchAttempt(
           );
         }
       }
+      // GO checks other selections on the server. A direct run only checks a short-lived
+      // reservation there, so also check the preview's canonical problem against paused runs.
+      let previewCard: z.infer<typeof targetCardSchema> | undefined;
+      const alreadyOpen = async (targetRef: string) => {
+        if (!selected.length) return false;
+        try {
+          const { target } = await service.call('getTarget', { targetRef }, undefined, receipt, signal);
+          previewCard = await readArtifactJson(service, receipt, target, targetCardSchema, signal);
+        } catch (error) {
+          // A catalog entry which has never become a target cannot have a selection.
+          if (error instanceof LaunchServiceError && error.operation === 'getTarget' && error.code === 'NOT_FOUND')
+            return false;
+          throw error;
+        }
+        const other = selected.find(({ workflow }) => workflow.selection?.targetId === previewCard?.targetId);
+        if (!other) return false;
+        await ui.line(`CH-${previewCard.targetNo} is already open in slot ${other.slot}. Nothing was started.`);
+        await ui.line(runLabel(other));
+        return true;
+      };
       // HW1 (go-v2.39): `ch run` reads what it would repeat before anything is allocated (no workflow, lease or
       // selection), so the participant can decline. The service owns the warning's words. A `go --choose` handoff
       // already showed its candidate's prior attempts and is not asked again.
@@ -3914,6 +4242,8 @@ async function launchAttempt(
               return null;
             }
           );
+        runTargetRef = String(warned?.targetNo ?? command.target);
+        if (await alreadyOpen(runTargetRef)) return EXIT.setup;
         if (warned?.warnings?.length) {
           await ui.line(warned.text ?? runPreviewText(warned) ?? '', Number.MAX_SAFE_INTEGER, true);
         }
@@ -3927,12 +4257,13 @@ async function launchAttempt(
               : null;
           if (answer !== true) {
             await ui.line(
-              `Nothing was started. Run ${name} run CH-${command.target}${slotOption}${answer === null ? ' --yes' : ''}${ownProviders()} to start it${answer === null ? ' anyway' : ''}.`
+              `Nothing was started. Run ${name} run CH-${command.target}${slotOption}${answer === null ? ' --yes' : ''}${ownProviders()}${checkOptions} to start it${answer === null ? ' anyway' : ''}.`
             );
             return EXIT.ok;
           }
         }
       }
+      if (command.kind === 'run' && handoff?.fallback && (await alreadyOpen(String(command.target)))) return EXIT.setup;
       if (command.kind === 'run' && !handoff) {
         const runAgain = `${name} ${attemptRetry(command)}`;
         // go-v2.46: what a hint must not publish: every receipt, key and pending login kept on this machine, read when
@@ -4022,6 +4353,7 @@ async function launchAttempt(
             }
             throw error;
           }
+        if (await alreadyOpen(String(preview.targetNo))) return EXIT.setup;
         // RC1 (go-v2.50): a catalog entry whose question a target already holds runs as that target, which may have
         // another number: the number it runs under is said first.
         if (typeof command.target === 'number' && preview.targetNo !== command.target)
@@ -4048,7 +4380,7 @@ async function launchAttempt(
         runTargetRef = String(preview.targetNo);
         // go-v2.46: after the preview, a terminal asks for a hint unless the options gave one. Enter skips it.
         // Without an invocation directory nothing is asked: the run is refused below.
-        if (!command.hint && prompts.runHint && context.invocationCwd !== null) {
+        if (!command.hint && span?.runHint === undefined && prompts.runHint && context.invocationCwd !== null) {
           let answer = '';
           for (;;) {
             const reply = await prompts.runHint(answer, signal);
@@ -4065,17 +4397,20 @@ async function launchAttempt(
             }
           }
         }
+        if (span) span.runHint = runHint;
         if (helperAllowed && (!runHint || sharesRunHistory()) && routes[0]?.mode === 'subscription') {
           try {
-            const { target } = await service.call(
-              'getTarget',
-              { targetRef: runTargetRef ?? String(command.target) },
-              undefined,
-              receipt,
-              signal
-            );
-            const card = await readArtifactJson(service, receipt, target, targetCardSchema, signal);
-            await previewHelpers(card.versionId);
+            if (!previewCard) {
+              const { target } = await service.call(
+                'getTarget',
+                { targetRef: runTargetRef },
+                undefined,
+                receipt,
+                signal
+              );
+              previewCard = await readArtifactJson(service, receipt, target, targetCardSchema, signal);
+            }
+            await previewHelpers(previewCard.versionId);
           } catch (error) {
             // RC1: a catalog entry that is not a target yet has none to read; its helpers are previewed once the
             // start has made it one (`helpersFor`), so the refresh is kept. Otherwise a subscription call is never
@@ -4143,7 +4478,7 @@ async function launchAttempt(
           await ui.line(refused);
           await ui.path(handoff.destination);
           await ui.line(
-            `CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${slotOption}${ownProviders()} in the directory where its results folder should be made.`
+            `CH-${handoff.run} was not started. Run ${name} run CH-${handoff.run}${slotOption}${ownProviders()}${checkOptions} in the directory where its results folder should be made.`
           );
           return EXIT.usage;
         }
@@ -4251,6 +4586,11 @@ async function launchAttempt(
         // The read gives up quietly on an interrupt too; nothing is journaled or started after one.
         signal.throwIfAborted();
       }
+      // Another slot may have selected this target while we waited for a hint or confirmation.
+      if (command.kind === 'run' && !guestResearch) {
+        selected = (await slots(readable)).open.filter(hasSelection);
+        if (await alreadyOpen(runTargetRef ?? String(command.target))) return EXIT.setup;
+      }
       entry = newLaunchInvocation(
         command.kind === 'go'
           ? { kind: 'go', path: command.path }
@@ -4300,6 +4640,10 @@ async function launchAttempt(
       ) as LaunchInvocation['startRequest'];
       // #156 (B4): a `go --choose` owes its participant the Next question until it is answered, across a `resume` too.
       if (command.kind === 'go' && command.choose) entry.asksNext = true;
+      if (notices.checks) {
+        entry.afterSolve = notices.checks;
+        entry.checksHandled = guestResearch || !(notices.checks.novelty || notices.checks.verify);
+      }
     }
     const root = workRoot(context, account.accountId, entry.invocationId);
     // #164: one command at a time drives an attempt on this machine. A `resume` started while the command that began
@@ -4388,6 +4732,8 @@ async function launchAttempt(
       const started = await start(entry, session, signal);
       if (started !== null) return started;
     }
+    // A new start already holds a lease, even if reading its plan fails.
+    held = session;
     const transfer = new LaunchTransfer(session, evidenceStore);
     const shared = new SubscriptionExecutor({
       root: executionsRoot,
@@ -4396,13 +4742,18 @@ async function launchAttempt(
       solveUploadDirectory: () => transfer.store.blobDirectory(),
     });
     const decide = { session, clientVersion: context.version };
-    laneStart = solveOnlyLane(
-      ((await session.entry().catch(() => null))?.startRequest as { routes?: { solveModel?: string }[] } | null)?.routes
-    );
+    const started = entry.startRequest;
+    const requestedRoutes = started && 'routes' in started ? started.routes : undefined;
+    // Resumes follow the saved plan, even after a client upgrade or another sign-in.
+    if (namesSolveOnly(requestedRoutes) && supportsRunFallback(started?.client.contractRevision)) {
+      const workflow = (await session.entry()).workflow!;
+      const plan = await transfer.json(workflow.plan, invocationPlanSchema, signal);
+      runFallback = plan.refusalFallback;
+    }
+    laneStart = !runFallback && solveOnlyLane(requestedRoutes);
     const helperRoute = async (workflow: LaunchWorkflow) => {
       const plan = await transfer.json(workflow.plan, invocationPlanSchema, signal);
-      // #193 (go-v2.69): as the service picks the writer: a solve-only plan pins its solve's model (Opus 5.6) first, and
-      // the helper writes on that provider's ordinary route, the one its preparation runs.
+      // Match the service writer to the pinned provider’s preparation model.
       const pinned = plan.models[0];
       const route =
         plan.roleProfiles.find((p) => p.role === 'solve_preparation' && p.model.provider === pinned?.provider)?.model ??
@@ -4455,7 +4806,6 @@ async function launchAttempt(
         if (!signal.aborted) await ui.line('The selected target could not be read for display; the attempt continues.');
       }
     };
-    held = session;
     // #57 R7c: a new attempt says when the harness, the model policy or its routes have changed since the
     // route check last passed on this machine, and offers to run the check before any model works. Only a
     // start does this; `resume` continues what was already begun.
@@ -4579,10 +4929,32 @@ async function launchAttempt(
         let progressed = false;
         // Whether this drive held the lease at some point: a transient failure after that is an outage, not a refusal.
         let entered = false;
+        const checkFallback = (task: LaunchTask) => {
+          const { model, role } = task.profile;
+          if (
+            runFallback &&
+            task.retryOfTaskId &&
+            model.provider === runFallback.provider &&
+            model.modelId === runFallback.modelId &&
+            (role === 'solve_preparation' || role === 'solve' || role === 'critique')
+          ) {
+            if (!fallbackOn)
+              throw new ProviderError(
+                'unsupported_capability',
+                `fallback is off. Turn it on with ${name} setup to continue this run`
+              );
+            say(`Continuing the ${roleNames[role]} on ${claudeModelName(model.modelId)} in this run.`);
+          }
+        };
         let stop = await driveWorkflow({
+          ...(options.screenLookup && { screenLookup: options.screenLookup }),
           session,
           transfer,
+          beforeProviderStart: (task) => {
+            if (task.state !== 'awaiting_input' && task.state !== 'ready') checkFallback(task);
+          },
           executor: (task) => {
+            if (task.state === 'awaiting_input' || task.state === 'ready') checkFallback(task);
             // A queued GO card may still be waiting on the preview endpoint.
             // Don't charge for a refresh that wasn't disclosed before solve.
             if (task.profile.role === 'solve' && !disclosuresByTarget.get(task.targetVersionId ?? '')?.size)
@@ -4590,6 +4962,7 @@ async function launchAttempt(
             return options.executor?.(task, executionsRoot) ?? shared;
           },
           executionsRoot,
+          ...(sharedReset && { sharedReset }),
           ...(wslResume?.retainedOnly && { retainedOnly: true }),
           // #164: `--now` is said of the pause the command was given. A drive that takes the attempt back after a lapse
           // honours any pause reached meanwhile, and stops on a limit a kept result reached.
@@ -4632,6 +5005,7 @@ async function launchAttempt(
             // One that cannot be saved only means Opus 5.6 is tried again.
             if (
               event.kind === 'delivered' &&
+              !runFallback &&
               event.result.refusal &&
               event.result.disposition === 'adopted' &&
               event.task.profile.role === 'solve' &&
@@ -4704,7 +5078,7 @@ async function launchAttempt(
                   routes?: { solveModel?: string }[];
                 } | null;
                 const declined =
-                  nextNo !== null && namesSolveOnly(startedOn?.routes)
+                  !runFallback && nextNo !== null && namesSolveOnly(startedOn?.routes)
                     ? declinedEarlier(
                         account.solveRefusals,
                         workflow.ranked?.candidates.find((candidate) => candidate.rank === next.rank)?.targetVersionId
@@ -4869,10 +5243,49 @@ async function launchAttempt(
                 );
             }
           : undefined;
-        const next = await handle(stop, decide, transfer, signal, waited, wrapUp);
-        // An interrupt during the wrap-up stops only the wrap-up: the run was saved before it, and its card follows.
+        // Journals written before checksHandled never start new work on an already completed attempt.
+        const pending =
+          !guestResearch &&
+          entry.afterSolve &&
+          (entry.checksHandled === false || (entry.checksHandled === undefined && !endedAtStart)) &&
+          stop.kind === 'finished' &&
+          stop.workflow.status === 'completed' &&
+          stop.workflow.closeReason === 'research_complete' &&
+          (stop.workflow.command === 'go' || stop.workflow.command === 'run');
+        let handled;
+        try {
+          handled = await handle(stop, decide, transfer, signal, waited, wrapUp);
+        } finally {
+          if (pending && signal.aborted)
+            await ui.line(`Automatic checks are pending. Run ${name} resume${slotOption} to continue.`);
+        }
+        if (pending && signal.aborted) return EXIT.interrupted;
+        if (handled === EXIT.ok && pending && entry.afterSolve) {
+          if (reportedAttempt === null) {
+            const { novelty, verify, providers } = entry.afterSolve;
+            const target = reportedTarget ?? stop.workflow.id;
+            await ui.line(`Automatic checks have not started. Run ${name} resume${slotOption} to try again.`);
+            if (novelty) await ui.line(`${name} novelty ${target}${keepProviders('novelty', providers ?? null)}`);
+            if (verify) await ui.line(`${name} verify ${target}${keepProviders('verify', providers ?? null)}`);
+            return EXIT.ok;
+          }
+          const solved = reportedAttempt && solvedRun(reportedAttempt, entry.afterSolve, session.participantId);
+          // Claim once while this command still owns the attempt lock. Check recovery uses the check's own journal.
+          let claimed = false;
+          try {
+            await journal.update(session.accountId, session.invocationId, (current) => {
+              if (current.checksHandled) return;
+              current.checksHandled = true;
+              claimed = true;
+            });
+          } catch {
+            await ui.line(`Could not save the check decision. Run ${name} resume${slotOption} to try again.`);
+            return EXIT.ok;
+          }
+          if (claimed && solved) next.solved = solved;
+        }
         if (wrapUp && signal.aborted) return EXIT.interrupted;
-        if (next !== null) return next;
+        if (handled !== null) return handled;
       }
     } finally {
       for (const unsaved of await Promise.all(accessRecords)) if (unsaved) await ui.line(unsaved);
@@ -5247,6 +5660,8 @@ async function launchAttempt(
         settings: reply.settings,
         disclosures,
       });
+      if (!guestResearch && (command.kind === 'setup' || command.kind === 'login'))
+        await checkChoices(accounts, ask.afterSolve, {}, true);
       await ui.line('Setup saved. We’ll check provider access as each task starts.');
       await probeModelAccess(
         saved,
@@ -5261,9 +5676,16 @@ async function launchAttempt(
       const probed = await accounts.active().catch(() => null);
       if (probed?.accountId === saved.accountId && solveOnlyOffered(probed.modelAccess)) {
         const initial = probed.refusalFallback !== false;
-        const model = ordinaryModelName(probed.modelAccess);
+        const steps = supportsRunFallback(service.revisionFor(probed));
+        const model = steps ? 'Fable 5.2' : ordinaryModelName(probed.modelAccess);
         if (ask.refusalFallback) {
-          const answer = await ask.refusalFallback(fallbackQuestion(model), fallbackHelp, initial);
+          const answer = await ask.refusalFallback(
+            fallbackQuestion(model),
+            steps
+              ? 'Retries the refused step in the same run. Fable uses about twice as much usage per token.'
+              : fallbackHelp,
+            initial
+          );
           if (answer !== probed.refusalFallback)
             await accounts.update(saved.accountId, { refusalFallback: answer }).catch(async (error: unknown) => {
               if (!(error instanceof PrivateStoreError)) throw error;
@@ -5271,7 +5693,9 @@ async function launchAttempt(
             });
         } else if (ask === yesSetup && probed.refusalFallback === undefined)
           await stateDefault(
-            `If Opus 5.6 declines a problem (when Claude is your only provider), it continues on ${model}.`
+            steps
+              ? 'If Opus 5.6 declines a step, Fable 5.2 continues it in this run.'
+              : `If Opus 5.6 declines a problem (when Claude is your only provider), it continues on ${model}.`
           );
       }
       if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
@@ -5349,6 +5773,9 @@ async function launchAttempt(
       await session.journal.update(session.accountId, session.invocationId, (value) => {
         value.workflow ??= reply.workflow;
       });
+      if (span) span.selectedSlot = slot ?? 1;
+      if (secondRun)
+        await ui.line('All runs share one subscription. A run left idle for about 8 days closes automatically.');
       return null;
     } catch (error) {
       // On `resume` this is the replay of a start the service already applied (it names this invocation as
@@ -5401,6 +5828,14 @@ async function launchAttempt(
       const startSlotOption = startSlot === undefined ? '' : ` --slot ${startSlot}`;
       const again = `${name} ${retry()}`;
       if (error.code === 'WORKFLOW_ACTIVE') {
+        // Another terminal won this slot. Only a definite rejection permits a fresh invocation.
+        if (automatic && span && (span.lostSlots?.size ?? 0) < limit) {
+          span.accountId = session.accountId;
+          (span.lostSlots ??= new Set()).add(startSlot ?? 1);
+          span.retrySlot = true;
+          await ui.line('That slot is busy. Checking again…');
+          return EXIT.setup;
+        }
         // U1b: the account's latest attempt, which `resume` would continue, says why it paused, in plain words,
         // with the same two ways on. A read that fails keeps the general wording.
         const open = await session.service
@@ -5566,6 +6001,7 @@ async function launchAttempt(
   const solveRefusals = new Map<string, { model: string; category: string | null }>();
   // #193 (go-v2.71): whether this attempt started with Opus 5.6 as one lane beside another provider's, and the lanes
   // it declined in this command (for the card and `--json`, which reports them however the command ends).
+  let runFallback: ExecutionProfile['model'] | undefined;
   let laneStart = false;
   const laneRefusals: LaneRefusal[] = [];
   // The model each task of this command ran on, as its events name it (the workflow's task headers name none).
@@ -5762,7 +6198,7 @@ async function launchAttempt(
         );
     } else {
       if (result.refusal) {
-        if (role === 'solve' && result.disposition === 'adopted') {
+        if (!runFallback && role === 'solve' && result.disposition === 'adopted') {
           solveRefusals.set(event.task.id, { model: model.modelId, category: result.refusal.category });
         }
         // #193 (go-v2.71): Opus 5.6's lane beside another provider's (one the accepted plan kept): only that lane ends,
@@ -5898,7 +6334,7 @@ async function launchAttempt(
         );
         if (chosen !== undefined && stop.workflow.status === 'closed') {
           await ui.outro(
-            `This attempt was closed for CH-${chosen}. Next: ${name} run CH-${chosen}${slotOption}${keepProviders('run', await attemptNarrowedTo(stop.workflow, { transfer, signal }))} to start it.`
+            `This attempt was closed for CH-${chosen}. Next: ${name} run CH-${chosen}${slotOption}${keepProviders('run', await attemptNarrowedTo(stop.workflow, { transfer, signal }))}${checkOptions} to start it.`
           );
           return EXIT.ok;
         }
@@ -6086,7 +6522,7 @@ async function launchAttempt(
         // start, with its own allowances and the account's current routes.
         if (command.kind === 'resume') {
           await ui.outro(
-            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target}${slotOption}${keepProviders('run', await attemptNarrowedTo(closed, { transfer, signal }))} to start it.`
+            `Closed this attempt before any work on its candidate. Next: ${name} run CH-${target}${slotOption}${keepProviders('run', await attemptNarrowedTo(closed, { transfer, signal }))}${checkOptions} to start it.`
           );
           return signal.aborted ? EXIT.interrupted : EXIT.ok;
         }
@@ -6098,7 +6534,7 @@ async function launchAttempt(
         // An interrupt after the close starts nothing new; the handoff is published only once it is complete.
         if (signal.aborted) {
           await ui.line(
-            `Interrupted: CH-${target} was not started. Run ${name} run CH-${target}${slotOption}${keepProviders('run')} to start it.`
+            `Interrupted: CH-${target} was not started. Run ${name} run CH-${target}${slotOption}${keepProviders('run')}${checkOptions} to start it.`
           );
           return EXIT.interrupted;
         }
@@ -6611,10 +7047,10 @@ async function launchAttempt(
     }
   };
   /** #193: `check` says the saved answer about a run Opus 5.6 declines, when the plan includes Opus 5.6. */
-  const fallbackChecked = async (accountId: string) => {
+  const fallbackChecked = async (accountId: string, steps: boolean) => {
     const checked = await accounts.active().catch(() => null);
     if (checked?.accountId === accountId && solveOnlyOffered(checked.modelAccess))
-      await ui.line(fallbackCheckLine(checked.refusalFallback !== false));
+      await ui.line(fallbackCheckLine(checked.refusalFallback !== false, steps));
   };
   /**
    * At a start: says what changed since the last passing check and offers to run it. `failed` only when the
@@ -7045,8 +7481,8 @@ async function launchAttempt(
     const ended = endLine(workflow, name, oneOff, again, goSlotOption);
     // R2: a re-critique reports its verdict, never a result headline of its own.
     const researched = !endedWithoutResearch(workflow) && workflow.command !== 'recritique';
-    // A target whose standard is a disproof says "Refuted as stated". The card is read for that word only; a read
-    // that fails says the neutral "Standard met as stated" rather than leaving the card unprinted (#156 HW-C1 4).
+    // A disproof says "Refuted as stated". An unreadable card says "Standard met as stated"
+    // and starts no automatic checks.
     // A closed attempt still lists the results it kept, so the work type is read whenever a result claims the standard.
     const refutes =
       workflow.command !== 'recritique' &&
@@ -7055,7 +7491,10 @@ async function launchAttempt(
       workflow.results.some((result) => result.outcome === 'standard_met')
         ? await at.transfer
             .json(workflow.targetCard, targetCardSchema, at.signal)
-            .then((card) => card.workType === refuteClaimWorkType)
+            .then((card) => {
+              reportedTarget = 'CH-' + card.targetNo;
+              return card.workType === refuteClaimWorkType;
+            })
             .catch(() => null)
         : false;
     const headline = researched ? resultHeadline(workflow.results, refutes) : null;
@@ -7094,7 +7533,7 @@ async function launchAttempt(
         (workflow.command === 'go' || workflow.command === 'run') &&
         continueTarget &&
         headlinePartial(workflow.results)
-          ? continuationStep(name, continueTarget + slotOption + keepProviders('run', used))
+          ? continuationStep(name, continueTarget + slotOption + keepProviders('run', used) + checkOptions)
           : null;
       return runAction(name, selector, guestResearch, continuation, keepProviders('novelty', used));
     };
@@ -7257,6 +7696,8 @@ async function launchAttempt(
         }
         folderWritten = shown.folder !== undefined;
         const attempt = await recordAttempt(workflow, at.session, written, at.signal);
+        if (ending === 'finished' && workflow.targetCard && supportedEndCard(refutes, workflow.results))
+          reportedAttempt = attempt;
         saved = written !== null && attempt !== null;
         // The number the service names the target by now, read with the attempt (a run kept from before a renumbering
         // carries its old one in its card).
@@ -7406,7 +7847,7 @@ async function launchAttempt(
         const declinedRun =
           command.kind === 'run'
             ? `${name} ${attemptRetry(command)}`
-            : `${name} run CH-${declinedNo}${keepProviders('run', await attemptNarrowedTo(workflow, at))}${slotOption}`;
+            : `${name} run CH-${declinedNo}${keepProviders('run', await attemptNarrowedTo(workflow, at))}${slotOption}${checkOptions}`;
         // A continuation inherits the declined run's work, with no hint: a run that excluded earlier research or gave a
         // hint (as an option or typed when asked) is not continued on its own, nor one given a results path (the
         // declined run's folder holds it), nor one whose folder could not be written (`sync` would find the new run).
@@ -7454,7 +7895,7 @@ async function launchAttempt(
             command.kind === 'run'
               ? `${name} ${attemptRetry(continueTarget ? { ...command, target: continueTarget } : command)}`
               : continueTarget
-                ? `${name} run ${continueTarget}${keepProviders('run', await attemptNarrowedTo(workflow, at).catch(() => null))}${slotOption}`
+                ? `${name} run ${continueTarget}${keepProviders('run', await attemptNarrowedTo(workflow, at).catch(() => null))}${slotOption}${checkOptions}`
                 : null
           )
         );
@@ -7728,7 +8169,7 @@ async function launchAttempt(
           attempted
             ? { command: `${name} resume${slotOption}`, resume: true }
             : handoff?.run !== undefined
-              ? { command: `${name} run CH-${handoff.run}${slotOption}${ownProviders()}`, resume: false }
+              ? { command: `${name} run CH-${handoff.run}${slotOption}${ownProviders()}${checkOptions}`, resume: false }
               : undefined
         )
       );

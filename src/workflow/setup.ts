@@ -41,6 +41,7 @@ export interface SetupPrompts {
    * when the plan includes Opus 5.6; `initial` is the saved answer (on until chosen). A caller that leaves it out keeps
    * the saved answer, or the default, on.
    */
+  afterSolve?(question: string, help: string, initial: boolean): Promise<boolean>;
   refusalFallback?(question: string, help: string, initial: boolean): Promise<boolean>;
 }
 export async function configure(accounts: Accounts, account: LocalAccount, prompts: SetupPrompts): Promise<boolean> {

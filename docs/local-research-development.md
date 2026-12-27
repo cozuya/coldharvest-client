@@ -878,6 +878,14 @@ retrieval disabled and an output allowance based on the remaining cap.
 
 After cap consent, the default subscription formalizer drafts from the exact claim,
 bounded existing Lean and archived informal proof files from the selected solve.
+An exact novelty lead can supply the statement directly. For a pinned upstream file, the client drops
+whole Formal Conjectures metadata entries on theorems and lemmas from the staged copy. Its comments and
+the origin in `lean-inputs.json` name the edits. The original stays in `lead.lean`. The same source audit
+checks the staged copy. A lead that cannot be loaded, staged, compiled or audited falls back to ordinary
+drafting in the same check. The drafter gets the original as a reference when available. A possible
+disproof also goes to drafting so the theorem can express the whole negation. The reviewer and the blind
+translation's judge compare it in the direction of the recorded claim. A saved frozen statement keeps
+its original review and source binding.
 An existing run that began under go-v2.6 keeps its model estimate and spend. Verification uses the snapshot's complete UTF-8 written files (`.md`,
 `.markdown`, `.txt` or `.tex`, outside hidden folders such as `.coldharvest/`; files named `proof` or `solution`
 first; CH-220218's was `non-tight-cover.md`), up to eight files and 64 KiB total. When a critique names a snapshot, verification must read its manifest before a provider uses it. Rerun verification after a missing manifest or a temporary storage outage, including while retrieving a selected proof file. A missing or incompletely uploaded individual file counts as an omission. Files that fail the public-evidence privacy check are omitted
@@ -1441,7 +1449,8 @@ Before a report is delivered, any run of more than 80 words it copied word for w
 digits compared, case, compatibility forms, page breaks and a word hyphenated across a line aside) is cut after its
 first 40 words with the mark `[…N more words copied from the paper were cut]`, and the summary says how many were cut.
 The report is compared as the papers are: a `[page N]` mark is no word, and a word hyphenated across a line counts
-whole. A theorem's statement quoted whole stays as it is. A report the cut would leave invalid is not delivered. The
+whole. Matches of eight words or more share a limit of 80 retained words across all fields. Han, hiragana,
+katakana and Thai characters count individually with their combining marks. A report the cut would leave invalid is not delivered. The
 papers are read from the native input of the lane's first turn only (a repair turn repeats it and then shows the model
 its own refused report, which is no paper's text), so a check recovered later is cut and noted as the live one was.
 Recovery first checks that input's digest against the turn's receipt, and rebuilds no report from a damaged one. A
@@ -2316,6 +2325,12 @@ cryptography and quantum algorithms."; any other refusal names the model alone. 
 is the card's title in place of an end that names no reason. A run the plan refused Opus 5.6 (`model_not_found` before
 any output) records it as unavailable, as a refused Mythos run does, without the `model_unavailable` close.
 
+**Opus 5.6 first (go-v2.82).** `solveModel` selects the primary Claude preparation, solve and critique route.
+The server pins the scout and `refusalFallback` to the ordinary model. A declined step has a new task ID with
+`retryOfTaskId` and no accepted input. Prepare it from the same instructions with the new model and a fresh
+session. Setup can pause this before dispatch. Do not start another run, apply a local refusal skip or announce
+the end of a lane. The following separate continuation rules apply only to older plans.
+
 **Opus 5.6 for the solve (go-v2.69, #193 batch 2a).** A `go` or `run` whose only route is a Claude subscription (a
 Claude-only account, or `--provider anthropic`), on a plan this machine's probe found includes Opus 5.6, sends its route
 with `solveModel: claude-opus-5-6` (`solveOnlyRoutes`, `src/launch/solve-only.ts`): only the solve runs on Opus 5.6,
@@ -2800,10 +2815,13 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `9d318603f1d92ffac81cb1b471aba8a09ad14221`, tree
+The current launch coupled pin is `f53a54d986b5a4c422fa855ae03ee8ca47d48612`, tree
+`872767496ecfd4dbfe8bef83954225e51177a9a3`. It serves go-v2.82, exported from
+`f53a54d986b5a4c422fa855ae03ee8ca47d48612` (`vendor/contracts-source.json`).
+The previous launch coupled pin was `9d318603f1d92ffac81cb1b471aba8a09ad14221`, tree
 `8b49b463872d12b8d515c4a9679ba2623dc22679`. It serves go-v2.81, exported from
 `7effe8322f81d32419b28f45a46cc4b2bed774cc`
-(`vendor/contracts-source.json`): a novelty check may read a paper a person supplies (`novelty --update`, HB39, go-v2.80,
+(`vendor/contracts-source-go-v2.81.json`): a novelty check may read a paper a person supplies (`novelty --update`, HB39, go-v2.80,
 which no release vendored), and a statement review is asked whether what the run's claim implies about the problem
 follows, its negation for a disproof (go-v2.81). The server is deployed before a client that vendors it is released. Before it was
 `4d4ba7509bf34f90816d1b7dedd39ed368bd81d8`, tree

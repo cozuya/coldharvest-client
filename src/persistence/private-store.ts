@@ -82,7 +82,7 @@ export class PrivateStore<T> {
       throw new PrivateStoreError(error instanceof SyntaxError || error instanceof TypeError ? 'corrupt' : 'storage');
     }
   }
-  async update(change: (value: T) => void): Promise<void> {
+  async update(change: (value: T) => void, options?: { setAsideUnreadable: boolean }): Promise<void> {
     const work = this.pending.then(async () => {
       await this.directory();
       const lock = `${this.file}.lock`;
@@ -98,7 +98,14 @@ export class PrivateStore<T> {
         const names = await fs.readdir(path.dirname(this.file));
         if (names.some((name) => name.startsWith(`${path.basename(this.file)}.`) && name.endsWith('.tmp')))
           throw new PrivateStoreError('storage');
-        const value = await this.readState(true);
+        const value = await this.readState(true).catch(async (error) => {
+          if (!options?.setAsideUnreadable) throw error;
+          // Only replace a private settings file under its writer lock, never a link or a directory.
+          const info = await fs.lstat(this.file);
+          if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.()) throw error;
+          await fs.rename(this.file, this.file + '.invalid-' + randomUUID());
+          return this.empty();
+        });
         change(value);
         const parsed = this.schema.safeParse(value);
         if (!parsed.success) throw new PrivateStoreError('corrupt');

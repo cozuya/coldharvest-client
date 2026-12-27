@@ -730,12 +730,12 @@ export function stagedBackTranslationDefinitions(
 /** A bounded diagnostic for the drafter or the user. Never included in a translation request. */
 export function backTranslationFailure({ unclearVariables }: ReturnType<typeof backTranslationDefinitions>) {
   return (
-    'The definitions the Lean type uses cannot all be sent to the blind translator, so this statement cannot be back-translated.' +
+    'The blind translator needs the full definitions used by the Lean statement.' +
     (unclearVariables?.length
       ? ' Write the section binders directly on ' +
         unclearVariables.join(', ') +
         ', keeping their order, types and visibility.'
-      : '')
+      : ' Use named definitions with explicit parameters or write them inline. Remove local notation, include and omit. Keep each definition under 20,000 characters and use at most 64.')
   );
 }
 

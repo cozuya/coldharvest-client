@@ -753,11 +753,14 @@ test('PDF batch: no paper or page can hold a check: repetitive texts and hostile
   const same = 'a '.repeat(20_000);
   const one = within(() => cutCopiedPassages({ summary: 'a '.repeat(32_000) }, papers(same, same, same)));
   assert.deepEqual(one.cuts, [32_000 - copiedPassage.kept]);
-  // Every eight words recur in many places and every run stops at exactly 80 words: nothing is cut.
+  // Each run stops at exactly 80 words. Only the first fits the report allowance.
   const block = Array.from({ length: 80 }, (_, i) => 'w' + i).join(' ');
   const corpus = Array.from({ length: 60 }, (_, k) => block + ' z' + k).join(' ');
   const report = Array.from({ length: 130 }, (_, k) => block + ' y' + k).join(' ');
-  assert.deepEqual(within(() => cutCopiedPassages({ summary: report }, papers(corpus, corpus, corpus))).cuts, []);
+  assert.deepEqual(
+    within(() => cutCopiedPassages({ summary: report }, papers(corpus, corpus, corpus))).cuts,
+    Array(129).fill(80)
+  );
   // Pages no regular expression should read: unclosed tags, deep nesting, many links.
   const base = new URL('https://e.example.org/');
   assert.equal(
@@ -862,4 +865,58 @@ test('PDF batch: an arXiv address keeps its version, a PDF with blank given page
     (await fs.readdir(path.join(await fs.realpath(root), 'papers'))).filter((name) => name.endsWith('.tmp')),
     []
   );
+});
+
+test('copied passages count unspaced scripts, including Thai marks and supplementary Han characters', () => {
+  for (const unit of ['漢', '𠀀', 'あ', 'カ', 'ที่']) {
+    const quote = unit.repeat(120);
+    const result = cutCopiedPassages(quote, quote);
+    assert.deepEqual(result, { value: unit.repeat(40) + copiedMark(80), cuts: [80] });
+    assert.equal(cutCopiedPassages(unit.repeat(80), quote).cuts.length, 0);
+  }
+});
+
+test('short copied passages share one allowance across fields, without cutting intervening prose', () => {
+  const words = Array.from({ length: 120 }, (_, i) => 'word' + i);
+  const part = (start: number, n: number) => words.slice(start, start + n).join(' ');
+  const result = cutCopiedPassages(
+    { summary: part(0, 50), notes: [part(50, 40), 'Own words. ' + part(90, 30) + '.'] },
+    words.join(' ')
+  );
+  assert.deepEqual(result.cuts, [10, 30]);
+  const last = cutCopiedPassages([part(0, 40), part(40, 41)], words.join(' '));
+  assert.deepEqual(last.cuts, [1]);
+  assert.match(last.value[1]!, /1 more word copied from the paper was cut/);
+  assert.match(copiedNote(last.cuts), /1 word in all/);
+  assert.deepEqual(result.value.notes, [part(50, 30) + copiedMark(10), 'Own words. ' + copiedMark(30) + '.']);
+});
+
+test('a spent quotation allowance preserves the citation and keeps bounded prose valid', () => {
+  const url = 'https://doi.org/10.1016/j.jalgebra.2019.05.012';
+  const title = run(90, 12);
+  const authors = [run(110, 10)];
+  const quote = 'a b c d e f g h';
+  const report = postSolveNoveltyOutputSchema.parse({
+    ...outputFixtures().novelty_check,
+    summary: run(0, 80),
+    sources: [
+      {
+        url,
+        title,
+        authors,
+        year: 2019,
+        relation: 'related',
+        evidenceKind: 'context',
+        access: 'full_text',
+        evidence: quote,
+      },
+    ],
+    searches: [{ service: 'DataCite', query: title, outcome: 'x'.repeat(1984) + ' ' + quote }],
+  });
+  const result = cutCopiedPassages(report, [report.summary, url, title, ...authors, quote].join(' '));
+  assert.deepEqual(result.cuts, [8, 8]);
+  const parsed = postSolveNoveltyOutputSchema.parse(result.value);
+  assert.deepEqual(parsed.sources, [{ ...report.sources[0], evidence: '…' }]);
+  assert.equal(parsed.searches[0]!.query, title);
+  assert.ok(!parsed.searches[0]!.outcome.includes(quote));
 });
