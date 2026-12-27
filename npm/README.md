@@ -59,13 +59,13 @@ If ColdHarvest says it can't use this machine's records, see
 Each [GitHub release](https://github.com/cozuya/coldharvest-client/releases) has a standalone archive for Linux
 (x64, arm64) and macOS (Apple silicon). It carries its own Node.js. On Windows, use WSL and the Linux archive.
 Download the archive for your machine and `SHA256SUMS` into one folder. In that folder, set `archive` to its name
-(`coldharvest-0.1.32-linux-x64.tar.gz`, `coldharvest-0.1.32-linux-arm64.tar.gz` or
-`coldharvest-0.1.32-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum matches.
+(`coldharvest-0.1.33-linux-x64.tar.gz`, `coldharvest-0.1.33-linux-arm64.tar.gz` or
+`coldharvest-0.1.33-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum matches.
 A release can be published before its macOS archive is built: it then says so, and on a Mac you install with npm
 until the archive is attached.
 
 ```sh
-archive=coldharvest-0.1.32-linux-x64.tar.gz
+archive=coldharvest-0.1.33-linux-x64.tar.gz
 grep " $archive\$" SHA256SUMS | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; } &&
   mkdir -p ~/.local/share ~/.local/bin &&
   tar -xzf "$archive" -C ~/.local/share &&
@@ -82,7 +82,7 @@ update.
 Finish or pause all open runs before updating. Repeat the steps above with the new archive, then remove
 the older version's folder
 from `~/.local/share`. A `ch` you linked to a version's folder before goes with it: link it again as above. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
-`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.32-darwin-arm64` once. The guided install of Claude Code
+`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.33-darwin-arm64` once. The guided install of Claude Code
 or Codex in `coldharvest setup` uses npm; without it, install them with their own installers first.
 
 ## What runs where
