@@ -182,16 +182,17 @@ type Fixture = Awaited<ReturnType<typeof nativeFixture>>;
 /** Runs one solve whose model runs these commands, a moment apart as a real one's are. */
 async function solve(
   f: Fixture,
-  commands: { command: string; write?: string; hangs?: true }[],
+  commands: { command: string; write?: string; hangs?: true; untilNotice?: boolean }[],
   scenario = {},
   caller = signal()
 ) {
   Object.assign(f.scenario, roleScenario(f.task), {
     bashCommands: commands.map((c) => ({ ...c, delay: 3, output: '' })),
-    execCommands: commands.map(({ command, write, hangs }) => ({
+    execCommands: commands.map(({ command, write, hangs, untilNotice }) => ({
       arguments: { cmd: command },
       ...(write && { write }),
       ...(hangs && { hangs }),
+      ...(untilNotice && { untilNotice }),
       delay: 3,
       output: '',
     })),
@@ -221,10 +222,18 @@ const stopOf = (clientExecutionId: string) => ({
   dispatchAuditSha256: 'a'.repeat(64),
   evidenceArtifactIds: [fixtureId(22)],
 });
-const work = (count: number) =>
+/** `told`: the number of the command during which the notice arrives. */
+const work = (count: number, told?: number) =>
   Array.from({ length: count }, (_, i) => ({
     command: `python3 step.py ${i}`,
     ...(i === 0 && { write: 'notes.txt' }),
+    ...(i + 1 === told && { untilNotice: true }),
+  }));
+/** Commands that do nothing. The notice of them arrives during the one after the tenth. */
+const idle = (count: number) =>
+  Array.from({ length: count }, (_, i) => ({
+    command: 'true',
+    ...(i === emptyCommandNotice && { untilNotice: true }),
   }));
 
 for (const provider of ['openai', 'anthropic'] as const) {
@@ -232,7 +241,7 @@ for (const provider of ['openai', 'anthropic'] as const) {
     skip: !supportsNativeComputation(),
   }, async () => {
     const f = await computingFixture(roots, provider);
-    const { outcome, told, observation } = await solve(f, work(404));
+    const { outcome, told, observation } = await solve(f, work(404, 401));
     assert.equal(outcome.failure, null, JSON.stringify([outcome.failure, outcome.detail]));
     assert.equal(outcome.state, 'returned');
     const commands = told.filter((text) => /sandbox commands/.test(text));
@@ -250,7 +259,7 @@ for (const provider of ['openai', 'anthropic'] as const) {
     const f = await computingFixture(roots, provider);
     const { outcome, told, prepared, recovered, observation } = await solve(f, [
       { command: 'python3 step.py', write: 'notes.txt' },
-      ...Array.from({ length: 60 }, () => ({ command: 'true' })),
+      ...idle(60),
     ]);
     assert.equal(outcome.failure, 'computation_budget');
     assert.equal(outcome.launch!.emptyCommandStop, true);
@@ -344,7 +353,7 @@ for (const provider of ['openai', 'anthropic'] as const) {
       const { outcome, audit, told, prepared } = await solve(f, [
         ...work(1),
         ...empty,
-        { command: 'python3 long.py', hangs: true },
+        { command: 'python3 long.py', hangs: true, untilNotice: spoken },
       ]);
       assert(audit.some((row) => row.kind === 'hanging'));
       assert.deepEqual([outcome.failure, outcome.profile!.termination], ['timeout', 'task_timeout']);
@@ -367,7 +376,7 @@ for (const provider of ['openai', 'anthropic'] as const) {
       }, 50);
       try {
         const { outcome, told } = await withInterrupt((caller) =>
-          solve(f, [...work(1), ...empty, { command: 'python3 long.py', hangs: true }], {}, caller)
+          solve(f, [...work(1), ...empty, { command: 'python3 long.py', hangs: true, untilNotice: spoken }], {}, caller)
         );
         const waited = Date.now() - pressed;
         assert.equal(outcome.failure, 'cancelled');
@@ -444,7 +453,7 @@ test('anthropic: a turn the harness starts for a notice it read too late does no
   skip: !supportsNativeComputation(),
 }, async () => {
   const f = await computingFixture(roots, 'anthropic');
-  const { outcome, told } = await solve(f, [...work(1), ...Array.from({ length: 12 }, () => ({ command: 'true' }))], {
+  const { outcome, told } = await solve(f, [...work(1), ...idle(12)], {
     turnAfterResult: true,
     submissions: [],
   });

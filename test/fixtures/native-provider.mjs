@@ -198,6 +198,10 @@ if (scenario.nativeApiKeyProvider) scenario.nativeApiKey = scenario.nativeApiKey
 if (provider === 'codex' && scenario.codexMode) scenario.mode = scenario.codexMode;
 const codexVersion = scenario.codexVersion ?? '0.164.0';
 let rawEventsEnabled = false;
+// #147: a command marked `untilNotice` runs until the client's notice is here, as a real command outlasts it. Without
+// that, a client slower than this fixture's few milliseconds a command is told of too late to be read.
+let noticeArrived = () => {};
+const notice = new Promise((resolve) => { noticeArrived = resolve; });
 const audit = value => {
   if (scenario.outputs) {
     // Installed qualification records metadata only; never copy private input/keys into receipts.
@@ -509,6 +513,7 @@ if (provider === 'claude') {
         if (received) {
           assert.equal(launch?.notices, true);
           audit({ kind: 'notice', provider, text: frame.message.content });
+          noticeArrived();
         }
         received = true;
         resolve(frame.message.content);
@@ -611,6 +616,7 @@ if (provider === 'claude') {
         if (scenario.repeatCalls) out(use);
       }
       if (command.delay) await new Promise(resolve => setTimeout(resolve, command.delay));
+      if (command.untilNotice) await notice;
       if (command.hangs) { audit({ kind: 'hanging', provider }); await new Promise(() => setInterval(() => {}, 1000)); }
       readStatus(command);
       if (command.requestDiagnosticStop) {
@@ -878,7 +884,8 @@ if (provider === 'claude') {
       if (!turnRuns) return out({ id: message.id, error: { code: -32600, message: 'no active turn to steer' } });
       audit({ kind: 'notice', provider, text: message.params.input[0].text });
       out({ id: message.id, result: { turnId: turn } });
-      return out({ method: 'item/completed', params: { threadId: session, turnId: turn, item: { id: `steer-${message.id}`, type: 'userMessage', content: message.params.input } } });
+      out({ method: 'item/completed', params: { threadId: session, turnId: turn, item: { id: `steer-${message.id}`, type: 'userMessage', content: message.params.input } } });
+      return noticeArrived();
     }
     inbox.push(line);
     wake();
@@ -1169,6 +1176,7 @@ if (provider === 'claude') {
           if (scenario.responsePerCommand) out({ method: 'rawResponse/completed', params: { threadId: session, turnId: turn, responseId: `resp-${id}`, usage: null, usageMetadata: null } });
           if (call.conflictingRepeat) out({...raw, params: {...raw.params, item: {...raw.params.item, name: 'write_stdin'}}});
           if (call.companion === 'after_raw') companion('item/started');
+          if (call.untilNotice) await notice;
           if (call.hangs) { audit({ kind: 'hanging', provider }); await new Promise(() => setInterval(() => {}, 1000)); }
           if (scenario.mode === 'exec_hang') { fillScratch(scenario.fillScratch); await new Promise(() => setInterval(() => {}, 1000)); }
           // Unified exec: a command still running reports its session; write_stdin continues it.
