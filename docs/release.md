@@ -40,6 +40,10 @@ The manual path below remains the fallback.
    listing and the tarball download separately; then it publishes the GitHub release:
    the Linux archives, `SHA256SUMS`, the npm tarball, and the notes. A published release for the tag is never changed
    but to attach its macOS archive (below); a draft left by an interrupted run is completed.
+8. **Raise the update notice on the service** once a stable release's macOS archive is attached too: in the server
+   repository, `docs/launch-operator-handoff.md` (first entry) sets `releasedClientContract` to the `revision` in this
+   release's `vendor/contracts-source.json`. Without it, older clients are never told they are out of date. A prerelease
+   skips this step.
 
 **The macOS archive comes last.** Hosted macOS (Apple silicon) runners can be short of capacity, and a job no runner
 takes fails ("The job was not acquired by Runner of type hosted") or waits in the queue. So npm and the GitHub release
