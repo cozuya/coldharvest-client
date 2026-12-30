@@ -86,6 +86,8 @@ export interface LookupOptions {
   readonly timeoutMs?: number;
   readonly acceptStatus?: readonly number[];
   readonly beforeRequest?: (url: URL) => void;
+  /** A person's own key, sent as a bearer token to exactly this host and to no address it redirects to elsewhere. */
+  readonly bearer?: { readonly host: string; readonly key: string };
 }
 export interface LookupReply {
   readonly status: number;
@@ -146,6 +148,36 @@ export function politeReader(read: LookupReader, delays: ReadonlyMap<string, num
   return pacedReaders.has(read) ? read : pacedReader(throttledReader(read), delays);
 }
 
+const openAlexHost = 'api.openalex.org';
+/**
+ * 0.1.35: OpenAlex read with a person's own key, when there is one. A key it refuses is said once (`refused`) and left
+ * out from then on, so a mistyped one never costs the check its OpenAlex searches.
+ */
+export function openAlexReader(read: LookupReader, key: string | null, refused: () => void): LookupReader {
+  let usable = key !== null;
+  return async (url, options) => {
+    if (!usable || url.hostname !== openAlexHost) return read(url, options);
+    try {
+      const reply = await read(url, { ...options, bearer: { host: openAlexHost, key: key! } });
+      // Research keeps what a lookup returns, so a reply that repeats the key is not used.
+      if (reply.body.includes(key!) || reply.url.href.includes(key!))
+        throw new LookupUnavailable('The response could not be kept.');
+      return reply;
+    } catch (error) {
+      if (
+        !(error instanceof LookupUnavailable) ||
+        (error.status !== 401 && error.status !== 403) ||
+        // A refusal by an address OpenAlex sent the request on to, which was never given the key.
+        (error.hostname !== null && error.hostname !== openAlexHost)
+      )
+        throw error;
+      if (usable) refused();
+      usable = false;
+      return read(url, options);
+    }
+  };
+}
+
 export function lookupRetryAt(retryAfter: string | null) {
   const now = Date.now();
   const value = retryAfter?.trim() ?? '';
@@ -173,14 +205,31 @@ export function throttledReader(read: LookupReader): LookupReader {
     try {
       return await read(url, options);
     } catch (error) {
-      if (error instanceof LookupUnavailable && (error.status === 429 || error.retryAfter !== null))
+      // A refused key says nothing about how often the host may be asked: it is asked again without one.
+      const keyRefused = options.bearer && error instanceof LookupUnavailable && /^40[13]$/u.test(String(error.status));
+      if (error instanceof LookupUnavailable && !keyRefused && (error.status === 429 || error.retryAfter !== null))
         throttled.set(key(error.hostname ?? url.hostname), lookupRetryAt(error.retryAfter));
       throw error;
     }
   };
 }
 
-function connect(url: URL, accept: string, signal: AbortSignal): Promise<IncomingMessage> {
+/** The headers of one request: the key goes only to its own host, over HTTPS at the usual port. */
+export const lookupHeaders = (url: URL, accept: string, bearer?: LookupOptions['bearer']) => ({
+  accept,
+  'user-agent': lookupAgent,
+  'accept-encoding': 'gzip, deflate, br',
+  ...(bearer &&
+    url.protocol === 'https:' &&
+    url.hostname === bearer.host &&
+    url.port === '' && { authorization: 'Bearer ' + bearer.key }),
+});
+
+function connect(
+  url: URL,
+  { accept, bearer }: Pick<LookupOptions, 'accept' | 'bearer'>,
+  signal: AbortSignal
+): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     const connection = request(
       url,
@@ -188,7 +237,7 @@ function connect(url: URL, accept: string, signal: AbortSignal): Promise<Incomin
         method: 'GET',
         signal,
         agent: false,
-        headers: { accept, 'user-agent': lookupAgent, 'accept-encoding': 'gzip, deflate, br' },
+        headers: lookupHeaders(url, accept, bearer),
         // Select a public address in the lookup that the socket actually uses.
         // Resolving separately and then reconnecting by name would allow DNS rebinding.
         family: 0,
@@ -241,6 +290,9 @@ async function collect(response: IncomingMessage, maxBytes: number, signal: Abor
   }
 }
 
+/** A site no lookup asks, as an address given or one redirected to. */
+const neverRead = /(?:^|\.)worldresearchstate\.com\.?$/iu;
+
 export const readPublicLookup: LookupReader = async (initial, options) => {
   options.signal.throwIfAborted();
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 7000)]);
@@ -249,8 +301,9 @@ export const readPublicLookup: LookupReader = async (initial, options) => {
     for (let redirect = 0; redirect <= 4; redirect++) {
       signal.throwIfAborted();
       if (!destination) throw new LookupUnavailable('Source did not resolve to a public HTTPS address.');
+      if (neverRead.test(destination.hostname)) throw new LookupUnavailable('ColdHarvest does not read this site.');
       options.beforeRequest?.(destination);
-      const response = await connect(destination, options.accept, signal);
+      const response = await connect(destination, options, signal);
       const status = response.statusCode ?? 0;
       if ([301, 302, 303, 307, 308].includes(status)) {
         response.destroy();

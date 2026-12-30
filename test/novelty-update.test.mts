@@ -1186,6 +1186,7 @@ async function command(
         find: async () => ({ target, you: { label: 'Me', handle: 'me' } }),
         list: async () => ({ targetNo: 40, results: [], more: false, you: { label: 'Me', handle: 'me' } }),
       },
+      lookupRetryMs: null,
       lookupReader: async () => {
         throw new LookupUnavailable('timeout');
       },

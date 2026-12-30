@@ -186,11 +186,18 @@ async function installed(
       child.stdin.write('\r');
     }
   };
+  // 0.1.35: setup offers a person's own OpenAlex key last. Its default is no.
+  let keyScan = 0;
   const receive = (bytes: Buffer) => {
     output += String(bytes);
     if (interactive) {
       harnessOffers();
       fallbackOffers();
+      const key = output.indexOf('◆  Add your own OpenAlex key?', keyScan);
+      if (key >= 0) {
+        keyScan = key + 1;
+        child.stdin.write('\r');
+      }
       const check = output.indexOf('◆  After a run solves', checksScan);
       if (check >= 0) {
         checksScan = check + 1;
@@ -4264,12 +4271,13 @@ test('HB32: installed novelty reads an open PDF for its checker; the text never 
       assert.match(String(textSha256), /^[a-f0-9]{64}$/);
       assert.ok(Number(characters) > passage.length);
       assert.equal((extractor as { name: string }).name, sandboxExtractor.name);
-      // Each lane's delivery, recovered and live, kept the passage's first 40 words and cut the rest where it stood.
+      // Each lane's delivery, recovered and live, kept the passage's first 40 words and cut the rest where it stood,
+      // with the page the cut starts on (six words a page).
       for (const { delivery } of [...checks[1]!.providers, ...checks[2]!.providers]) {
         assert.ok(delivery.output, JSON.stringify(delivery));
         assert.ok(
           delivery.output.summary.startsWith(
-            'The earlier paper reads: ' + words.slice(0, 40).join(' ') + copiedMark(80)
+            'The earlier paper reads: ' + words.slice(0, 40).join(' ') + copiedMark(80, 7)
           ),
           delivery.output.summary
         );

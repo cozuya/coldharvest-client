@@ -1023,6 +1023,7 @@ test('0.1.31: a check with open papers to read says so when its sign-in is too o
           ui: { ...silent, line: async (message: string) => void shown.push(message) },
           index: { readNumbered: async () => [attempt] },
           resultsPathAllowed: async () => true,
+          lookupRetryMs: null,
           lookupReader: async () => {
             throw new LookupUnavailable('timeout');
           },

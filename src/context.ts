@@ -96,6 +96,8 @@ export interface CliContext {
   // A standalone archive (#167): its own Node runs it, and npm cannot update it.
   readonly standalone?: boolean;
   readonly env: Readonly<NodeJS.ProcessEnv>;
+  /** 0.1.35: what OPENALEX_API_KEY held; `env` no longer has it. */
+  readonly openAlexKey?: string;
   readonly stdin?: Readable & { readonly isTTY?: boolean };
   readonly stdout: OutputStream;
   readonly stderr: OutputStream;
@@ -164,7 +166,11 @@ export async function processContext(
   profile: BuildProfile,
   { probeCommandName = true }: { probeCommandName?: boolean } = {}
 ): Promise<CliContext> {
+  // Taken out of the environment at once, so no program this client starts (a harness, git, npm) is ever given it.
+  const openAlexKey = process.env.OPENALEX_API_KEY;
+  delete process.env.OPENALEX_API_KEY;
   return {
+    ...(openAlexKey !== undefined && { openAlexKey }),
     invocationCwd: currentDirectory(),
     commandName: probeCommandName
       ? await usableCommandName(process.argv[1], process.env.PATH, undefined, process.env)

@@ -38,14 +38,15 @@ export const pageOverLimit = (pages: readonly string[], limit: number): number |
 };
 
 const block = (number: number, page: string) =>
-  // A line of the paper's own shaped like the header of a given text is indented, so it is never read as one.
+  // A line of the paper's own shaped like the header of a given text, or like a page mark, is indented, so it is never
+  // read as one.
   '[page ' +
   number +
   ']\n' +
   page
     .toWellFormed()
     .trim()
-    .replace(/^(?=--- )/gmu, ' ');
+    .replace(/^(?=--- |\[page \d+\]$)/gmu, ' ');
 const ascending = (pages: Iterable<number>) => [...pages].sort((left, right) => left - right);
 /** Pages as ranges, in order. */
 export const rangesOf = (pages: Iterable<number>): PageRange[] => {

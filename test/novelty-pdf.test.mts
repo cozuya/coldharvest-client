@@ -17,6 +17,7 @@ import {
   copiedMark,
   copiedPassage,
   copiedNote,
+  copiedShare,
   cutCopiedPassages,
   givenPapers,
   givenText,
@@ -509,13 +510,16 @@ test('PDF batch: a long passage copied from a paper is cut where it stands; a th
   const { value, cuts } = cutCopiedPassages({ summary: text, sources: [{ detail: 'Short: ' + run(5, 20) }] }, corpus);
   assert.deepEqual(cuts, [80]);
   // The kept words are the report's own.
-  assert.equal(value.summary, 'Before. ' + copied.split(' ').slice(0, 40).join(' ') + copiedMark(80) + ', and after.');
+  assert.equal(
+    value.summary,
+    'Before. ' + copied.split(' ').slice(0, 40).join(' ') + copiedMark(80, 1) + ', and after.'
+  );
   assert.equal(value.sources[0]!.detail, 'Short: ' + run(5, 20));
   // Two passages in one text are each cut; words the paper does not have between them stay.
   const twice = run(0, 90) + ' and then ' + run(200, 100);
   assert.equal(
     cutCopiedPassages(twice, corpus).value,
-    run(0, 40) + copiedMark(50) + ' and then ' + run(200, 40) + copiedMark(60)
+    run(0, 40) + copiedMark(50, 1) + ' and then ' + run(200, 40) + copiedMark(60, 2)
   );
   // A copy that keeps the paper's page mark, or its hyphen break, is still one copied run.
   const marked = run(100, 120).replace(' lemma46 ', ' [page 2]\nlemma46 ').replace('lemma2s', 'lem-\nma2s');
@@ -669,7 +673,7 @@ test('PDF batch: a live and a recovered delivery cut the same copied passage and
     live.output?.summary,
     'The paper proves it. ' +
       run(150, 40) +
-      copiedMark(60) +
+      copiedMark(60, 2) +
       '.\n\n' +
       notGivenNote(['https://papers.example.org/article/4322']) +
       ' ' +
@@ -874,6 +878,98 @@ test('copied passages count unspaced scripts, including Thai marks and supplemen
     assert.deepEqual(result, { value: unit.repeat(40) + copiedMark(80), cuts: [80] });
     assert.equal(cutCopiedPassages(unit.repeat(80), quote).cuts.length, 0);
   }
+});
+
+test('0.1.35: a check’s reports share each paper’s allowance, and a cut names the PDF page', () => {
+  assert.deepEqual([1, 2, 3, 0].map(copiedShare), [80, 40, 26, 80]);
+  const words = (name: string, n: number) => Array.from({ length: n }, (_, i) => name + i).join(' ');
+  const given = [
+    {
+      address: 'https://a.example.org/1',
+      textSha256: 'a'.repeat(64),
+      text: `[page 1]\n${words('a', 60)}\n\n[page 2]\n${words('b', 60)}`,
+    },
+    { address: 'https://b.example.org/2', textSha256: 'b'.repeat(64), text: words('c', 60) },
+  ];
+  const request = 'Task input (JSON):\n{}\n\n' + paperTextsSection({ given, notGiven: [], words: copiedShare(2) });
+  assert.match(
+    request,
+    /Copy at most 40 words of any one paper in all.*in Chinese, Japanese or Thai, 40 characters.*name the page/
+  );
+  const papers = givenPapers(request)!;
+  assert.equal(papers.words, 40);
+  assert.deepEqual(
+    papers.given,
+    given.map(({ address }) => address)
+  );
+  // Each paper has its own share; the second passage of the first paper is past it.
+  const report = { summary: words('a', 40), notes: [words('b', 30), words('c', 40), words('c', 9)] };
+  assert.deepEqual(cutCopiedPassages(report, papers.corpus, papers.words), {
+    value: { summary: words('a', 40), notes: [copiedMark(30, 2), words('c', 40), copiedMark(9)] },
+    cuts: [30, 9],
+  });
+  assert.equal(copiedMark(30, 2), ' […30 more words copied from the paper (PDF page 2) were cut]');
+  // A passage across the page break names the page its cut part starts on.
+  const across = cutCopiedPassages(words('a', 60) + ' ' + words('b', 40), papers.corpus);
+  assert.equal(across.value, words('a', 40) + copiedMark(60, 1));
+  assert.equal(
+    cutCopiedPassages('Own. ' + words('a', 60).split(' ').slice(25).join(' ') + ' ' + words('b', 40), papers.corpus, 40)
+      .value,
+    'Own. ' + words('a', 60).split(' ').slice(25).join(' ') + ' ' + words('b', 5) + copiedMark(35, 2)
+  );
+  // A check started by an earlier client was told no number: its report keeps the old limit.
+  assert.equal(givenPapers('Task input (JSON):\n{}\n\n' + paperTextsSection({ given, notGiven: [] }))!.words, 80);
+});
+
+test('0.1.35 panel: papers that share words, a restated theorem, an inline page reference and a full field', () => {
+  const words = (name: string, n: number, from = 0) => Array.from({ length: n }, (_, i) => name + (i + from)).join(' ');
+  const section = (...texts: string[]) =>
+    paperTextsSection({
+      given: texts.map((text, index) => ({
+        address: 'https://p.example.org/' + index,
+        textSha256: String(index).repeat(64),
+        text,
+      })),
+      notGiven: [],
+      words: 40,
+    });
+  const kept = (value: string, name: string) => value.match(new RegExp(`\\b${name}\\d+\\b`, 'gu'))?.length ?? 0;
+  // The first paper holds the first 50 of 57 words copied from the second: the last seven are not left standing.
+  const shared = cutCopiedPassages(words('b', 57), section(words('b', 50), words('b', 57)), 40);
+  assert.equal(shared.value, words('b', 40) + copiedMark(17));
+  // A paper whose allowance is spent cuts eight words inside another's passage, which stays one passage.
+  const spent = cutCopiedPassages(
+    [words('a', 40), words('b', 55)],
+    section(words('a', 40) + ' ' + words('b', 8, 7), words('b', 55)),
+    40
+  );
+  assert.ok(kept(spent.value[1]!, 'b') <= 40, spent.value[1]);
+  // The client's own instructions before the papers are no paper's text.
+  const own = section(words('c', 10)).split('\n\n---')[0]!;
+  assert.deepEqual(cutCopiedPassages(own, section(words('c', 10)), 40).cuts, []);
+  // A theorem's first words also open the introduction: the page is the whole passage's.
+  const restated = `[page 1]\n${words('t', 41)} intro\n\n[page 2]\n${words('t', 55)}`;
+  assert.equal(cutCopiedPassages(words('t', 55), section(restated), 40).value, words('t', 40) + copiedMark(15, 2));
+  // A reference in the paper's own sentence is no page.
+  const inline = `[page 1]\nSee [page 42] for details. ${words('d', 50)}`;
+  assert.equal(cutCopiedPassages(words('d', 50), section(inline), 40).value, words('d', 40) + copiedMark(10, 1));
+  // Nor is one the paper prints on a line of its own.
+  const printed = givenText(`Intro\n[page 212]\n${words('d', 50)}\f${words('z', 9)}`).text;
+  assert.equal(cutCopiedPassages(words('d', 50), section(printed), 40).value, words('d', 40) + copiedMark(10, 1));
+  // With no paper's text given at all, there is nothing to cut.
+  const none = paperTextsSection({ given: [], notGiven: ['https://p.example.org/1'], words: 8 });
+  assert.deepEqual(cutCopiedPassages(none, none, 8).cuts, []);
+  // Where the full mark does not fit its field, the note names the page.
+  const report = postSolveNoveltyOutputSchema.parse({
+    ...outputFixtures().novelty_check,
+    searches: [
+      { service: 'Web', query: 'q', outcome: 'x'.repeat(2000 - words('e', 48).length - 1) + ' ' + words('e', 48) },
+    ],
+  });
+  const full = cutCopiedPassages(report, section(`[page 3]\n${words('e', 48)}`), 40);
+  assert.ok(full.value.searches[0]!.outcome.endsWith('e39…'));
+  assert.deepEqual(full.pages, [3]);
+  assert.match(copiedNote(full.cuts, full.pages), /where marked \(PDF page 3\)\./);
 });
 
 test('short copied passages share one allowance across fields, without cutting intervening prose', () => {

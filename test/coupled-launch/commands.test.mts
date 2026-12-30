@@ -132,6 +132,8 @@ async function client(f: LaunchFixture, home = f.scratch, sharedNative?: Awaited
       executor: (task, root) => native.executor(task, root),
       native: (root) => native.native(root),
       prompts: later,
+      // A fixture reader answers the same when asked again.
+      lookupRetryMs: null,
       ...(terminal ? { setupPrompts: setupAnswers } : {}),
       ...change,
     });

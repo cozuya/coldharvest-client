@@ -9,16 +9,21 @@ import { dataCiteSearch, doiAddress, doiMetadataLookups } from './novelty-doi.ts
 import { LookupUnavailable, lookupRetryAt, politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { leanLookups, type LeanReader } from './novelty-lean.ts';
 import {
+  isNotSearched,
   numberedProblemQueries,
+  retriedLookups,
   scholarlyLookups,
   type LookupContext,
   type LookupRecord,
 } from './novelty-scholarly.ts';
 
+import { trackerLookups } from './novelty-trackers.ts';
+
 const totalLookupTime = 70_000;
 /** DataCite answers slowly. The DOI metadata reads start after it and need the rest of the time (Zenodo: 10 s apart). */
 const dataCiteMs = 30_000;
 const inputLimit = 96 * 1024;
+const paperRoom = 16 * 1024;
 const omitted = 'Some leads were omitted to fit the lookup input limit.';
 
 // Keep the actual title, references and DOI in the frozen research data, never in instructions.
@@ -47,6 +52,19 @@ export function noveltySearchGuidance(input: {
     guidance.push(
       'Look for partial answers as well as complete solutions. Compare the exact hypotheses, parameter ranges and conclusions with this result. Cite substantive partial results and specify what remains uncovered. Distinguish claims seen in an abstract or review from the full text.'
     );
+  // 0.1.35: the paper that poses the question. That its file is too large to open settles nothing.
+  if (input.problem.sources.some(({ role }) => role === 'original'))
+    guidance.push(
+      "A source whose role is original states the question; it is not earlier work. If one is too large to download or will not open, read its abstract page or another copy, and record it as a coverage gap that is not material: it never makes the check inconclusive by itself. This does not hold for the question's other sources."
+    );
+  // 0.1.35: what the client looked up beside the literature, and what only a reviewer can search.
+  guidance.push(
+    "Rows of the question's own tracker, Left to Solve, GitHub, Hexagon and lists of announced results are unverified leads: open each that may concern this question and compare it with this result, whatever the tracker calls it. A page, preprint or repository published from this very result (a ColdHarvest run's own) is not earlier work. Open the README of a repository you cite, and any preprint it names. Search Hexagon (hexagonmath.org) and GitHub also under the topic's other names."
+  );
+  if (input.lookups.some(isNotSearched))
+    guidance.push(
+      'A lookup row marked "Not searched" is a service that did not answer: it says nothing about earlier work. Cover it with your own web search instead.'
+    );
   // go-v2.68 (Batch F, the owner's novelty pilot): the shapes an unread source took, and how each can still be read.
   guidance.push(
     "Before recording a source as unread, try its public records. For a Zenodo record that will not open (zenodo.org/records/N or doi.org/10.5281/zenodo.N), read its registry record at https://api.datacite.org/dois/10.5281/zenodo.N and its files at https://zenodo.org/api/records/N/files/FILE/content; do not read the rest of Zenodo's API. For an arXiv paper that will not open, read https://export.arxiv.org/api/query?id_list=ID. A page that answers 410 Gone was deleted or withdrawn: cite it with access unavailable, evidence kind context and relation related, say that it no longer exists, and do not record it as a coverage gap. A search page or a service address is not a source: never cite one, and never give one as a coverage gap's address."
@@ -61,8 +79,11 @@ export async function noveltyLookups(
   signal: AbortSignal,
   reader: LookupReader = readPublicLookup,
   doi?: string,
-  earlierUnread: readonly string[] = []
+  earlierUnread: readonly string[] = [],
+  /** How long after its first requests a service that answered none is asked again; null: it is not (a test's reader). */
+  retryWaitMs: number | null = 5_000
 ) {
+  const deadline = Date.now() + totalLookupTime;
   const clock = AbortSignal.timeout(totalLookupTime);
   const within = (current: AbortSignal) => AbortSignal.any([current, clock]);
   const expired = () => new LookupUnavailable('The direct lookup time limit elapsed.');
@@ -114,18 +135,28 @@ export async function noveltyLookups(
   // go-v2.66 (Batch D1): a high-relevance DOI's registry metadata, at most three rows of one result, kept apart from
   // trimming. Only a go-v2.66 session records one; its context carries the screen's leads (an older one's never does).
   // They start once the searches end, beside the Lean scans, so a slow archive never spends their time.
-  const [scholarly, formal, registered] = await Promise.all([
-    searched,
+  const [scholarly, formal, registered, tracked] = await Promise.all([
+    // 0.1.35: beside the DOI reads, so a service that is asked again never spends their time.
+    searched.then((rows) =>
+      retriedLookups(context, rows, read, signal, clock, {
+        waitMs: retryWaitMs,
+        throttledUntil: (host) => throttled.get(host) ?? 0,
+        deadline,
+      })
+    ),
     leanLookups(context, read, readEarlier, signal, clock),
     searched.then((records) =>
       context.screeningLeads === undefined
         ? []
         : doiMetadataLookups(context, records, read, signal, clock, doi, earlierUnread)
     ),
+    trackerLookups(context, read, signal, clock),
   ]);
   signal.throwIfAborted();
   // Keep each search and its reported count even when the stored input cannot hold every lead.
   const lookups = [...scholarly, ...formal.map(({ lookup }) => lookup)];
+  // The input holds 80 rows; the literature's come first.
+  lookups.push(...tracked.slice(0, Math.max(0, 76 - registered.length - lookups.length)));
   // This is a link supplied for assessment, not a successful literature search or a verified citation.
   // Keep it separate so trimming the largest result list cannot silently discard the requested paper.
   const supplied: LookupRecord[] = doi
@@ -157,7 +188,18 @@ export async function noveltyLookups(
     leanSummary.limitation = [leanSummary.limitation, 'The check input retains up to 32 distinct Lean leads.']
       .filter(Boolean)
       .join(' ');
-  while (Buffer.byteLength(JSON.stringify(input)) > inputLimit) {
+  // Trackers' leads give way first, and leave room for the public records of the papers the check goes on to read.
+  const size = () => Buffer.byteLength(JSON.stringify(input));
+  for (let row; size() > inputLimit - paperRoom; ) {
+    row = tracked.reduce<LookupRecord | undefined>(
+      (most, next) => (next.results.length > (most?.results.length ?? 0) ? next : most),
+      undefined
+    );
+    if (!row) break;
+    row.results.pop();
+    if (!row.limitation?.includes(omitted)) row.limitation = [row.limitation, omitted].filter(Boolean).join(' ');
+  }
+  while (size() > inputLimit) {
     const largest = lookups.reduce((current, row) => (current.results.length >= row.results.length ? current : row));
     if (largest.results.length) {
       largest.results.pop();

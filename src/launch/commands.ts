@@ -545,6 +545,8 @@ export interface LaunchOptions {
   readonly verificationSessionBudget?: VerificationSessionBudget;
   readonly publicationPaperLookup?: LookupReader;
   readonly screenLookup?: LookupReader;
+  /** Tests: how long a novelty check waits before it asks a silent service again; null: it does not. */
+  readonly lookupRetryMs?: number | null;
   readonly verificationToolchain?: typeof ensureVerificationToolchain;
 }
 /**
@@ -1074,7 +1076,10 @@ export async function launchCommand(
       );
       return EXIT.interrupted;
     }
-    const active = await (options.accounts ?? new LaunchAccounts(launchAccountFile(context.env, context.profile)))
+    const active = await (
+      options.accounts ??
+      new LaunchAccounts(launchAccountFile(context.env, context.profile), { openAlexKey: context.openAlexKey })
+    )
       .active()
       .catch(() => null);
     if (active?.accountId !== declined.accountId) {
@@ -1153,7 +1158,10 @@ export async function launchCommand(
     // A GO this command starts on its own runs as the account the settled one ran as, or not at all: nothing is
     // counted or said of a restart that does not start, and `--json` keeps the settled GO's report.
     const changed = accountChangedLine(
-      await (options.accounts ?? new LaunchAccounts(launchAccountFile(context.env, context.profile)))
+      await (
+        options.accounts ??
+        new LaunchAccounts(launchAccountFile(context.env, context.profile), { openAlexKey: context.openAlexKey })
+      )
         .active()
         .catch(() => null),
       settled.accountId,
@@ -1471,6 +1479,7 @@ async function launchAttempt(
   const accounts =
     options.accounts ??
     new LaunchAccounts(launchAccountFile(context.env, context.profile), {
+      openAlexKey: context.openAlexKey,
       // Default commands share the same file with numbered runs.
       waitForWriter: true,
     });
@@ -4060,6 +4069,8 @@ async function launchAttempt(
           defaultProvider: currentAccount.settings.preferences.defaultProvider,
           routes: currentAccount.settings.preferences.providers.filter((route) => usable(currentAccount, route)),
           ...(options.screenLookup && { lookupReader: options.screenLookup }),
+          ...(options.lookupRetryMs !== undefined && { lookupRetryMs: options.lookupRetryMs }),
+          openAlexKey: (await accounts.openAlexKey().catch(() => null))?.key ?? null,
           ...(auto && {
             automaticResult: auto.run.resultId,
             onAlreadyChecked: (check) => {
@@ -5829,6 +5840,16 @@ async function launchAttempt(
               ? 'If Opus 5.6 declines a step, Fable 5.2 continues it in this run.'
               : `If Opus 5.6 declines a problem (when Claude is your only provider), it continues on ${model}.`
           );
+      }
+      // 0.1.35: only setup itself asks, and not where OPENALEX_API_KEY already gives one.
+      if (command.kind === 'setup' && !guestResearch && ask.openAlexKey) {
+        const own = await accounts.openAlexKey().catch(() => null);
+        const answer = own?.from === 'environment' ? null : await ask.openAlexKey(own !== null);
+        if (answer !== null)
+          await accounts.saveOpenAlexKey(answer || null).catch(async (error: unknown) => {
+            if (!(error instanceof PrivateStoreError)) throw error;
+            await ui.line(`That key could not be saved (${error.reason}); the last answer stands.`);
+          });
       }
       if (command.kind === 'setup' && ready(saved)) await ui.outro({ label: 'Start a run', command: `${name} go` });
       return EXIT.ok;

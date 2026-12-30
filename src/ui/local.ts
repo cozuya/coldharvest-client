@@ -545,6 +545,34 @@ export class LocalUi {
         result(await p.confirm({ ...opts, message: 'Acknowledge this advisory?', initialValue: false })),
       afterSolve: async (question, help, initial) =>
         result(await p.confirm({ ...opts, message: question + '\n' + help, initialValue: initial })),
+      openAlexKey: async (saved) => {
+        const change = result(
+          await p.confirm({
+            ...opts,
+            message: saved
+              ? 'Change or remove the saved OpenAlex key?'
+              : 'Add your own OpenAlex key? Optional: novelty checks search OpenAlex, and a free key has its own daily limit.',
+            initialValue: false,
+          })
+        );
+        if (!change) return null;
+        await this.line(
+          'This key stays on this machine and is sent only to OpenAlex, never to ColdHarvest or a model.'
+        );
+        return (
+          result(
+            await p.password({
+              ...opts,
+              message: 'Enter your OpenAlex key' + (saved ? ', or nothing to remove the saved one.' : '.'),
+              clearOnError: true,
+              validate: (value) =>
+                (saved && !value) || providerKeySchema.safeParse(value).success
+                  ? undefined
+                  : 'Enter a key without whitespace or control characters.',
+            })
+          ) ?? ''
+        );
+      },
       refusalFallback: async (question, help, initial) =>
         result(await p.confirm({ ...opts, message: `${question}\n${help}`, initialValue: initial })),
       // #157: provider access is one row per provider and mode, at most one per provider, and needs one. Fields are

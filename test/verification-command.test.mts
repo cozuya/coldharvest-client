@@ -1,3 +1,4 @@
+import { countedToday, statementRereviewable } from '../src/launch/novelty-index.ts';
 import { memoryScopeAvailable, memoryScopeNotice } from '../src/providers/memory-scope.ts';
 import { verificationBuildScope } from '../src/launch/verification-runner.ts';
 import { readFileSync } from 'node:fs';
@@ -3590,6 +3591,60 @@ test('disproof judge: a pass its judge disputed without the claim’s direction 
   assert.equal(finish.backTranslation.judge.verdict, 'faithful');
   assert.notEqual(finish.review.executionId, prior.review!.executionId);
   assert.notEqual(finish.backTranslation.judge.executionId, fixtureId(87));
+});
+
+test('0.1.35: a pass disputed under an earlier rule, whose own verdicts count today, is offered one fresh review', async (t) => {
+  const f = await fixture(t);
+  const { prior: base } = await judgeDisputedPass(f, null);
+  const counted = {
+    ...base,
+    review: {
+      ...base.review!,
+      verdict: 'stronger',
+      ...storedFidelity('stronger'),
+      catalogClaim: { follows: true, note: 'The full answer follows.' },
+    },
+    backTranslation: {
+      ...base.backTranslation!,
+      judge: { ...base.backTranslation!.judge!, verdict: 'faithful', reason: 'The same question.' },
+    },
+  } as typeof base;
+  assert.equal(countedToday(counted), true);
+  const { backTranslation } = counted;
+  for (const [name, other] of Object.entries({
+    'a re-review': { ...counted, rereviewedFrom: fixtureId(89) },
+    'an answer that does not follow': {
+      ...counted,
+      review: { ...counted.review!, catalogClaim: { follows: false, note: 'It does not.' } },
+    },
+    'a claim it does not cover': { ...counted, review: { ...counted.review!, verdict: 'weaker' } },
+    'a judge without a verdict': { ...counted, backTranslation: { ...backTranslation!, judge: null } },
+    'a pass that already counts': { ...counted, fidelity: { ...counted.fidelity!, label: 'stronger' } },
+    'a failed check': { ...counted, status: 'failed' },
+  }))
+    assert.equal(countedToday(other as typeof counted), false, name);
+  f.index.verified = [counted];
+  await f.run();
+  assert.match(
+    (f.picks[0]![0] as { hint?: string }).hint ?? '',
+    / · Disputed under an earlier rule: re-review offered$/u,
+    JSON.stringify(f.picks)
+  );
+  // Never without being asked, a published pass named with --yes included.
+  f.picks.length = 0;
+  await f.run(null, true);
+  assert.deepEqual(f.phases(), []);
+  for (const published of [undefined, [{ verifyCheckId: counted.id }] as never])
+    assert.deepEqual(
+      [false, true].map((asks) => statementRereviewable(counted, published, undefined, asks)),
+      [false, true]
+    );
+  f.budgetReplies.push('');
+  assert.equal(await f.run(f.index.attemptId), EXIT.ok, f.shown.join('\n'));
+  assert.deepEqual(f.phases(), ['verify_review', 'verify_backtranslate', 'verify_backjudge']);
+  const finish = JSON.parse(f.state.finishBodies[0]!);
+  assert.equal(finish.rereviewedFrom, counted.id);
+  assert.equal(finish.inheritedProof, true);
 });
 
 test('disproof judge: the picker says the judge ran without the claim’s direction', async (t) => {

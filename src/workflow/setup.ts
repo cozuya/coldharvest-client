@@ -43,6 +43,8 @@ export interface SetupPrompts {
    */
   afterSolve?(question: string, help: string, initial: boolean): Promise<boolean>;
   refusalFallback?(question: string, help: string, initial: boolean): Promise<boolean>;
+  /** 0.1.35: a person's own OpenAlex key: a new one, '' to remove the saved one, or null to leave it as it is. */
+  openAlexKey?(saved: boolean): Promise<string | null>;
 }
 export async function configure(accounts: Accounts, account: LocalAccount, prompts: SetupPrompts): Promise<boolean> {
   const disclosures = { ...account.disclosures };

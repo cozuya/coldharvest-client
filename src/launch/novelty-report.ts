@@ -19,6 +19,7 @@ import {
   noveltyHeadlineTitle,
 } from './novelty-index.ts';
 import { providerName } from '../ui/names.ts';
+import { isNotSearched } from './novelty-scholarly.ts';
 import { wrongCopies } from './supplied-history.ts';
 import { rangesNamed } from './supplied-paper.ts';
 import { continuationStep } from './go-output.ts';
@@ -41,6 +42,11 @@ const providerSizeNote = /size limit|too large to download|download (?:limit|quo
 const lookupTransferLimit = /(?:response|Lean source) exceeded the lookup size limit/i;
 const inspectionLimit = /Lean files exceeded the per-file size limit|expanded Lean archive exceeded the size limit/i;
 const rateLimit = /rate[- ]limit|HTTP 429/i;
+
+/** 0.1.35: the services that answered none of a check's requests. */
+const notSearched = (check: NoveltyCheck) => [
+  ...new Set(check.input.lookups.filter(isNotSearched).map(({ service }) => service)),
+];
 
 export function noveltyLeanTarget(input: NoveltyCheck['input']) {
   if (!input.problem.standingRecord) return 'the original target';
@@ -257,7 +263,9 @@ export function noveltyDetailLines(check: NoveltyCheck): string[] {
   if (limitedProviders.length)
     access.push(limitedProviders.join(' and ') + ' reported limited access to original material.');
   if (access.length) limits.add(access.join(' '));
-  const direct = check.input.lookups.filter((lookup) => lookup.limitation);
+  const missed = notSearched(check);
+  if (missed.length) limits.add('Not searched: ' + missed.join(', ') + '. No search there was answered.');
+  const direct = check.input.lookups.filter((lookup) => lookup.limitation && !isNotSearched(lookup));
   if (direct.some((lookup) => lookup.service === 'arXiv' && /HTTP 403/.test(lookup.limitation!)))
     limits.add('arXiv refused a direct search (HTTP 403). Its search coverage is incomplete.');
   // The local lookup producers have known failure messages. Provider explanations
@@ -361,8 +369,9 @@ export function noveltyGapCounts(check: NoveltyCheck): string[] {
       'search left incomplete',
       'searches left incomplete'
     ),
+    ...counted(notSearched(check).length, 'service not searched', 'services not searched'),
     ...counted(
-      check.input.lookups.filter((lookup) => lookup.limitation).length,
+      check.input.lookups.filter((lookup) => lookup.limitation && !isNotSearched(lookup)).length,
       'direct lookup limited',
       'direct lookups limited'
     ),

@@ -376,8 +376,25 @@ and to sign in again, before any provider starts, and also goes on without them.
 published: it stays in the checker's private state and the provider lanes' requests, and the start freezes only each
 paper's public record (addresses, digests, extractor, page and character counts, a cut mark or the reason it was not
 read, and a license). Before delivery the client cuts copied passages longer than 80 words after the first 40.
-Passages of eight words or more share an 80-word limit across the report. For Chinese, Japanese and Thai,
-the client counts characters with their combining marks.
+Passages of eight words or more share a limit for each paper: 80 words across a check, split evenly between its reports,
+so two reports may each copy 40 words of one paper. The checker is told its number, and a cut names the PDF page it
+starts on. For Chinese, Japanese and Thai, the client counts characters with their combining marks.
+
+From 0.1.35 the lookups of a check also read where an answer may already stand, as rows of the service `Source links`
+whose query names the place: the question's own tracker (Physics Commons by problem number, Left to Solve by arXiv
+paper or Erdős problem), public Kourovka archives by the problem number in their file names, GitHub repositories and
+Hexagon by paper and topic, and the published result lists of openai/math and solved-conjectures. All are unverified
+leads for the reviewers. The start of a run makes none of these requests. A scholarly service that answers nothing is
+asked once more; if it still answers nothing its rows become one row `Not searched`, and the report says so. Reviewers are told that
+an unreadable source which only states the question (role `original`) is not by itself a material gap. No lookup asks
+worldresearchstate.com, as an address given or one redirected to. Trackers' leads give way first when the input is
+full, and leave 16 KiB for the public records of papers.
+
+A person may use their own OpenAlex key: from `OPENALEX_API_KEY`, or typed hidden in `setup` and kept in
+`launch-openalex.json` (mode 0600) beside the account file. It goes only to `api.openalex.org`, as a bearer header over
+HTTPS, never to a redirect elsewhere, a prompt, a log or an upload, and publication checks look for it. The variable is
+taken out of the environment before `ch` starts any other program. If OpenAlex refuses the key, the check says so once
+and searches without it.
 
 `novelty --update` (go-v2.80) checks a result again with the person's own PDF of a paper an earlier check of it named
 and could not read in full. The person picks the paper, gives the file (a typed, quoted, escaped or `~` path, or a

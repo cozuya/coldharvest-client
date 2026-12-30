@@ -9,7 +9,7 @@ import {
 } from '@coldharvest/contracts/go-v2';
 import { parseFragment } from 'parse5';
 import type { z } from 'zod';
-import { LookupUnavailable, publicReference, type LookupReader } from './novelty-http.ts';
+import { lookupRetryAt, LookupUnavailable, publicReference, type LookupReader } from './novelty-http.ts';
 import { checksRecordImprovement } from './novelty-index.ts';
 
 export type LookupContext = z.infer<typeof noveltyContextSchema>;
@@ -41,7 +41,8 @@ const hit = (title: unknown, url: unknown, detail: unknown = null): Hit[] => {
     address = publicReference(url)?.href;
   return name && address ? [{ title: name, url: address, detail: lookupText(detail, 260) }] : [];
 };
-const total = (count: unknown, fallback: number) =>
+export { items as lookupItems, object as lookupObject };
+export const total = (count: unknown, fallback: number) =>
   typeof count === 'number' && Number.isSafeInteger(count) && count >= fallback ? count : fallback;
 
 const stopWords = new Set(
@@ -101,6 +102,12 @@ export function topicalWords(context: LookupContext) {
     (word) => claim.has(word) && !title.includes(word)
   );
   return { title, shared: shared.slice(0, 4) };
+}
+/** The words that name a question's topic, for a search that takes words and no operators. */
+export function lookupTopics(context: LookupContext): string[] {
+  const { title, shared } = topicalWords(context);
+  const found = [...new Set([...title, ...shared])].filter((word) => !/^kourovka$/iu.test(word));
+  return (found.length > 2 ? found : [...found, ...statementTerms(context.attempt.problem.statement)]).slice(0, 8);
 }
 function searchTerms(context: LookupContext) {
   const { title, standingRecord } = context.attempt.problem;
@@ -191,8 +198,23 @@ interface Found {
   missingId?: true;
   backoff?: string;
 }
-type LookupTiming = { signal: AbortSignal; limit: AbortSignal };
-function searches(service: LookupRecord['service'], read: LookupReader, timing: LookupTiming, spacingMs = 0) {
+export type LookupTiming = { signal: AbortSignal; limit: AbortSignal };
+/** The rows whose request was sent and got no usable answer, or was left out because an earlier one was refused. */
+const unanswered = new WeakSet<LookupRecord>();
+/** The rows that only say what was never asked. */
+const leftOut = new WeakSet<LookupRecord>();
+/** Unanswered rows whose service refused access outright, whatever else it said. */
+const refused = new WeakSet<LookupRecord>();
+/** When the service of an unanswered row asked to be asked again (as `Date.now()`). */
+const retryAt = new WeakMap<LookupRecord, number>();
+/** One service's rows, asked one request at a time; `kept`: how many results of each query a row keeps. */
+export function searches(
+  service: LookupRecord['service'],
+  read: LookupReader,
+  timing: LookupTiming,
+  spacingMs = 0,
+  kept = pageSize
+) {
   const { signal, limit } = timing;
   const records: LookupRecord[] = [];
   let lastStarted = -Infinity,
@@ -222,7 +244,7 @@ function searches(service: LookupRecord['service'], read: LookupReader, timing: 
         lastStarted = performance.now();
         const value = await work();
         row.hits = value.hits ?? value.results.length;
-        row.results = [...new Map(value.results.map((lead) => [lead.url, lead])).values()].slice(0, pageSize);
+        row.results = [...new Map(value.results.map((lead) => [lead.url, lead])).values()].slice(0, kept);
         row.limitation =
           [
             value.limitation,
@@ -238,6 +260,10 @@ function searches(service: LookupRecord['service'], read: LookupReader, timing: 
         return value;
       } catch (error) {
         signal.throwIfAborted();
+        if (error instanceof LookupUnavailable) {
+          if (error.status === 401 || error.status === 403) refused.add(row);
+          else if (error.status === 429 || error.retryAfter !== null) retryAt.set(row, lookupRetryAt(error.retryAfter));
+        }
         row.limitation = limit.aborted
           ? 'The direct lookup time limit elapsed.'
           : error instanceof LookupUnavailable
@@ -256,10 +282,20 @@ function searches(service: LookupRecord['service'], read: LookupReader, timing: 
         }
       }
     records.push(row);
+    unanswered.add(row);
     return null;
   };
-  const omit = (query: string, reason: string) =>
-    records.push({ service, query, hits: 0, results: [], limitation: blocked ?? reason });
+  const omit = (query: string, reason: string) => {
+    const row: LookupRecord = {
+      service,
+      query: lookupText(query, 500)!,
+      hits: 0,
+      results: [],
+      limitation: blocked ?? reason,
+    };
+    leftOut.add(row);
+    records.push(row);
+  };
   return { records, query, data, load, jsonReply, omit };
 }
 
@@ -280,10 +316,7 @@ async function openAlex(terms: string[], sources: Source[], read: LookupReader, 
     const { doi, arxiv, title } = citationFields(source);
     const id = doi ?? (arxiv ? `10.48550/arXiv.${arxiv}` : null);
     if (!id && !title) {
-      await s.query(`Source ${source.url}`, async () => ({
-        results: [],
-        limitation: 'No DOI, arXiv ID or source title for citation lookup.',
-      }));
+      s.omit(`Source ${source.url}`, 'No DOI, arXiv ID or source title for citation lookup.');
       continue;
     }
     const workId = (input: unknown) => /^https:\/\/openalex\.org\/(W\d+)$/i.exec(String(object(input).id))?.[1];
@@ -354,10 +387,7 @@ async function semanticScholar(terms: string[], sources: Source[], read: LookupR
     const { doi, arxiv, title } = citationFields(source);
     const workId = doi ? `DOI:${doi}` : arxiv ? `ARXIV:${arxiv}` : null;
     if (!workId && !title) {
-      await s.query(`Source ${source.url}`, async () => ({
-        results: [],
-        limitation: 'No DOI, arXiv ID or source title for citation lookup.',
-      }));
+      s.omit(`Source ${source.url}`, 'No DOI, arXiv ID or source title for citation lookup.');
       continue;
     }
     const direct = workId ? await citations(workId) : null;
@@ -653,14 +683,102 @@ async function mathOverflow(terms: string[], read: LookupReader, timing: LookupT
   return s.records;
 }
 
+/** 0.1.35: the query of the one row that stands for a service which answered none of a check's requests. */
+export const notSearchedQuery = 'Not searched';
+/** Whether a row is that one: a problem may itself be titled so. */
+export const isNotSearched = ({ query, hits, limitation }: Pick<LookupRecord, 'query' | 'hits' | 'limitation'>) =>
+  query === notSearchedQuery && hits === 0 && /^[\w ]+ answered none of this check’s /u.test(limitation ?? '');
+const serviceHosts = {
+  OpenAlex: 'api.openalex.org',
+  'Semantic Scholar': 'api.semanticscholar.org',
+  arXiv: 'export.arxiv.org',
+  'zbMATH Open': 'api.zbmath.org',
+  OEIS: 'oeis.org',
+  MathOverflow: 'api.stackexchange.com',
+} as const;
+type ScholarlyService = keyof typeof serviceHosts;
+
+/**
+ * 0.1.35: a service that answered none of its requests was not searched, whatever the reason: its rows are one that
+ * says so. Unless it refused access outright (HTTP 401 or 403), it is asked once more first, after `waitMs` or when its
+ * rate limit ends, when `deadline` (as `Date.now()`) leaves the time.
+ */
+export async function retriedLookups(
+  context: LookupContext,
+  records: LookupRecord[],
+  read: LookupReader,
+  signal: AbortSignal,
+  clock: AbortSignal,
+  {
+    waitMs,
+    throttledUntil,
+    deadline,
+  }: { waitMs: number | null; throttledUntil: (host: string) => number; deadline: number }
+): Promise<LookupRecord[]> {
+  const silent = (rows: LookupRecord[]) => rows.length > 0 && rows.every((row) => unanswered.has(row));
+  const settled = await Promise.all(
+    (Object.keys(serviceHosts) as ScholarlyService[]).map(
+      async (service): Promise<[ScholarlyService, LookupRecord[]] | null> => {
+        const first = records.filter((row) => row.service === service && !leftOut.has(row));
+        if (!silent(first)) return null;
+        // A little past the pause: a timer may end a moment early, and the reader would then refuse the request itself.
+        const until =
+          50 +
+          Math.max(
+            Date.now() + (waitMs ?? 0),
+            throttledUntil(serviceHosts[service]),
+            ...first.map((row) => retryAt.get(row) ?? 0)
+          );
+        const again =
+          waitMs === null || first.some((row) => refused.has(row)) || until + retryMs > deadline
+            ? null
+            : await delay(until - Date.now(), undefined, { signal: AbortSignal.any([signal, clock]) })
+                .then(() => scholarlyLookups(context, read, signal, clock, new Date(), service))
+                .catch(() => {
+                  signal.throwIfAborted();
+                  return null;
+                });
+        if (again?.some((row) => !unanswered.has(row) && !leftOut.has(row))) return [service, again];
+        const row: LookupRecord = {
+          service,
+          query: notSearchedQuery,
+          hits: 0,
+          results: [],
+          limitation: lookupText(
+            `${service} answered none of this check’s ${first.length === 1 ? 'request' : first.length + ' searches'}${again ? ', nor when asked again' : ''}, so it was not searched. ${first[0]!.limitation}`,
+            2000
+          ),
+        };
+        return [service, [row]];
+      }
+    )
+  );
+  const replaced = new Map(settled.filter((entry) => entry !== null));
+  if (!replaced.size) return records;
+  const placed = new Set<string>();
+  return records.flatMap((row) => {
+    const rows = replaced.get(row.service as ScholarlyService);
+    if (!rows) return [row];
+    if (placed.has(row.service)) return [];
+    placed.add(row.service);
+    return rows;
+  });
+}
+/** What a second try needs at least: its requests start a second or more apart. */
+const retryMs = 3_000;
+
 export async function scholarlyLookups(
   context: LookupContext,
   read: LookupReader,
   signal: AbortSignal,
   clock: AbortSignal,
-  now = new Date()
+  now = new Date(),
+  /** Only this service's rows. */
+  only: ScholarlyService | null = null
 ) {
   const timing = { signal, limit: AbortSignal.any([signal, clock]) };
+  const asked = (service: ScholarlyService, work: () => Promise<LookupRecord[]>) =>
+    only === null || only === service ? work() : [];
   const terms = searchTerms(context);
   const namedTerms = [...new Set([...terms, ...numberedProblemQueries(context.attempt.problem)])];
   const rankedTerms =
@@ -685,30 +803,35 @@ export async function scholarlyLookups(
     return words.length ? [(topical.length ? topical : words).join(' ')] : [];
   });
   const primary = await Promise.all([
-    openAlex(rankedTerms, sources, read, timing),
-    semanticScholar(rankedTerms, sources, read, timing),
-    arxiv(
-      literalTerms,
-      [...distinct.values()].flatMap((source) => citationFields(source).arxiv ?? []).slice(0, 3),
-      read,
-      timing,
-      now
+    asked('OpenAlex', () => openAlex(rankedTerms, sources, read, timing)),
+    asked('Semantic Scholar', () => semanticScholar(rankedTerms, sources, read, timing)),
+    asked('arXiv', () =>
+      arxiv(
+        literalTerms,
+        [...distinct.values()].flatMap((source) => citationFields(source).arxiv ?? []).slice(0, 3),
+        read,
+        timing,
+        now
+      )
     ),
   ]);
   const secondary = await Promise.all([
-    zbmath(literalTerms, read, timing),
-    oeis(context, literalTerms, read, timing),
-    mathOverflow(namedTerms, read, timing),
+    asked('zbMATH Open', () => zbmath(literalTerms, read, timing)),
+    asked('OEIS', () => oeis(context, literalTerms, read, timing)),
+    asked('MathOverflow', () => mathOverflow(namedTerms, read, timing)),
   ]);
   const records = [...primary.flat(), ...secondary.flat()];
   for (const service of ['OpenAlex', 'Semantic Scholar'] as const)
-    if (distinct.size > sources.length)
-      records.push({
+    if (distinct.size > sources.length && (only === null || only === service)) {
+      const row: LookupRecord = {
         service,
         query: 'Citation lookup for further catalog sources',
         hits: 0,
         results: [],
         limitation: 'Citation lookup was limited to three source works.',
-      });
+      };
+      leftOut.add(row);
+      records.push(row);
+    }
   return records;
 }

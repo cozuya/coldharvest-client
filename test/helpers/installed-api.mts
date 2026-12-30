@@ -315,6 +315,16 @@ if (process.env.CH_TEST_NOVELTY_REPLAY) {
           return [Buffer.from('{}'), 'application/json', 404] as const;
         case 'codeload.github.com':
           return [archive, 'application/gzip'] as const;
+        // 0.1.35: the trackers and lists a check reads hold nothing here. Other GitHub calls are not a lookup's.
+        case 'api.github.com':
+          if (address.pathname === '/search/repositories') return json({ total_count: 0, items: [] });
+          return /^\/repos\/[^/]+\/[^/]+\/git\/trees\//.test(address.pathname) ? json({ tree: [] }) : null;
+        case 'hexagonmath.org':
+          return json({ works: [] });
+        case 'raw.githubusercontent.com':
+          return [Buffer.from('# Contents\n'), 'text/plain'] as const;
+        case 'lefttosolve.com':
+          return [Buffer.from('<!doctype html>'), 'text/html', 404] as const;
         // HB32 (go-v2.76): an open paper's PDF, written by the test that names it.
         case 'papers.example.org':
           return process.env.CH_TEST_NOVELTY_PDF

@@ -1472,9 +1472,12 @@ Codex and Claude Code also keep their own session logs, which hold the whole pro
 
 Before a report is delivered, any run of more than 80 words it copied word for word from a paper's text (letters and
 digits compared, case, compatibility forms, page breaks and a word hyphenated across a line aside) is cut after its
-first 40 words with the mark `[…N more words copied from the paper were cut]`, and the summary says how many were cut.
+first 40 words with the mark
+`[…N more words copied from the paper (PDF page P) were cut]`, and the summary says how many were cut.
 The report is compared as the papers are: a `[page N]` mark is no word, and a word hyphenated across a line counts
-whole. Matches of eight words or more share a limit of 80 retained words across all fields. Han, hiragana,
+whole. Matches of eight words or more share, for each paper, 80 retained
+words across all fields and all of the check's reports (`copiedShare`: each report gets an even part, which its request
+states and a recovered report is cut by). Han, hiragana,
 katakana and Thai characters count individually with their combining marks. A report the cut would leave invalid is not delivered. The
 papers are read from the native input of the lane's first turn only (a repair turn repeats it and then shows the model
 its own refused report, which is no paper's text), so a check recovered later is cut and noted as the live one was.
@@ -1516,7 +1519,9 @@ solve and critique, and runs `novelty-spike CH-96`.
 
 Post-solve novelty starts with public metadata and source lookups. OpenAlex and Semantic Scholar search
 for citing and related works. The client also queries arXiv, zbMATH Open and MathOverflow, and tries
-OEIS for a sequence claim. Requests use keyless endpoints and identify the client as `ColdHarvest/<version> (research client; +https://coldharvest.io)`. The check retains
+OEIS for a sequence claim. `novelty-trackers.ts` adds the question's own tracker, archives,
+repositories, Hexagon and lists of results (see `docs/client-spec.md`). Requests use keyless endpoints, except
+OpenAlex when the person has a key of their own, and identify the client as `ColdHarvest/<version> (research client; +https://coldharvest.io)`. The check retains
 the query, hit count, bounded leads and limitations such as unavailable access or throttling.
 Subscription lookups expose snippets and fetch summaries. The saved citation access field
 reflects this limit while provider descriptions and private receipts retain their wording.

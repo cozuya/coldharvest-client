@@ -113,6 +113,7 @@ import {
   NoveltyIndexError,
   targetSelectorLine,
   checkPublished,
+  countedToday,
   judgeDisagreed,
   needsFidelityRereview,
   needsJudgeRereview,
@@ -430,7 +431,7 @@ function typedOptions(selection: Selection, { providersNamed }: Pick<Options, 'p
   );
 }
 
-function candidateDetail({ attempt, lastCheck, judgeRereview, directionRereview, again }: Candidate) {
+function candidateDetail({ attempt, lastCheck, judgeRereview, directionRereview, labelRereview, again }: Candidate) {
   const supported = attempt.solves.find(({ resultRevisionId }) => resultRevisionId === attempt.eligibleResultId)!;
   return (
     outcomeWords(supported.outcome, !!attempt.problem.refutation) +
@@ -452,7 +453,9 @@ function candidateDetail({ attempt, lastCheck, judgeRereview, directionRereview,
             : directionRereview
               ? (lastCheck && reviewDisagreed(lastCheck) ? ' · Reviewed' : ' · Judged') +
                 ' without the claim’s direction: re-review offered'
-              : '')
+              : labelRereview
+                ? ' · Disputed under an earlier rule: re-review offered'
+                : '')
   );
 }
 
@@ -2359,6 +2362,7 @@ async function prepareStatement(
     // #179 (CH-5741): a pass whose judge gave no verdict is labelled disputed for that alone; a fresh review keeps it.
     const unavailable = needsJudgeRereview(rereviewBase) ? disputedByUnavailable(rereviewBase) : null;
     const direction = withoutDirection.has(rereviewBase.id);
+    const counted = countedToday(rereviewBase);
     const choice = await ui.choose(
       (undirected
         ? 'The last re-review was declined before reviews were told the claim’s direction: of a disproof, it was asked whether the assertion it refutes follows. '
@@ -2373,7 +2377,9 @@ async function prepareStatement(
             ? ' passed Lean, but its statement review disputed it before reviews were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that review was asked whether the assertion it refutes follows. Review the same statement afresh?'
             : direction
               ? ' passed Lean, but its independent judge disputed it before judges were told the claim’s direction. If the claim disproves the problem or gives a counterexample, that judge compared it with the assertion it refutes. Review the same statement afresh?'
-              : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?') +
+              : counted
+                ? ' passed Lean and was labelled disputed under an earlier rule. By its own reviews, the statement answers the problem; the rule now also counts one that proves more than the solve claimed. Review the same statement afresh?'
+                : ' passed before statement reviews compared the Lean statement with the catalog problem and back-translated it. Re-review it?') +
         (checkPublished(rereviewBase, latest.published)
           ? ''
           : ' This pass was never published, and publishing needs a full check first after a re-review.'),
@@ -2381,7 +2387,7 @@ async function prepareStatement(
         {
           value: 'rereview',
           label:
-            unavailable || direction
+            unavailable || direction || counted
               ? 'Review the same statement afresh; its proof stands if they confirm it, and check ' +
                 rereviewCandidate +
                 ' keeps its record and label'

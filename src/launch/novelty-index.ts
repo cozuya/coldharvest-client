@@ -16,6 +16,7 @@ import {
   verificationCheckApproves,
   verificationCheckSchema,
   verificationFidelityApproves,
+  verificationFidelityLabel,
   type NoveltyAttempt,
   type NoveltyCheck,
   type NoveltyHeadline,
@@ -303,6 +304,26 @@ export function reviewDisagreed(check: Parameters<typeof judgeDisagreed>[0]): bo
   );
 }
 
+/**
+ * A pass recorded as disputed whose own verdicts today's rule counts (go-v2.82, run 119: a statement that proves more than
+ * the solve claimed). Its record keeps that label, so a fresh review is offered, once: never of a re-review.
+ */
+export function countedToday(check: Parameters<typeof judgeDisagreed>[0]): boolean {
+  if (
+    check.status !== 'passed' ||
+    check.rereviewedFrom ||
+    !check.manifest ||
+    !check.statement ||
+    !check.review ||
+    !check.proofExecutions.length ||
+    check.fidelity?.label !== 'disputed' ||
+    needsNativeVerificationInventory(check.checker)
+  )
+    return false;
+  const label = verificationFidelityLabel(check.statement, check.review, check.backTranslation, check.fidelity.unread);
+  return label === 'matches' || label === 'stronger';
+}
+
 /** No check whose judge or review is known to have run without the claim's direction. */
 export const noDirectionDisputes: ReadonlySet<string> = new Set();
 
@@ -324,8 +345,9 @@ export const checkPublished = (check: Pick<VerificationCheck, 'id'>, published: 
 
 /**
  * A pass whose statement can be re-reviewed with its proof kept: approved before the fidelity review, its judge was
- * unavailable, or its judge or review disagreed without the claim's direction. A re-reviewed check has no local approval to publish
- * from, so a pass never published is one only for those last two, and only when a person is asked (`asks`), who is told.
+ * unavailable, its judge or review disagreed without the claim's direction, or today's rule counts its verdicts. A re-reviewed
+ * check has no local approval to publish from, so a pass never published is one only for those last three, and only when a
+ * person is asked (`asks`), who is told.
  */
 export function statementRereviewable(
   check: Parameters<typeof needsFidelityRereview>[0] &
@@ -338,7 +360,9 @@ export function statementRereviewable(
   return (
     needsFidelityRereview(check, published) ||
     ((asks || checkPublished(check, published)) &&
-      (needsJudgeRereview(check) || needsDirectionRereview(check, withoutDirection)))
+      (needsJudgeRereview(check) || needsDirectionRereview(check, withoutDirection))) ||
+    // Never without asking, a published pass included: its label is a choice to leave as it is.
+    (asks && countedToday(check))
   );
 }
 
@@ -376,6 +400,7 @@ export function verificationCandidates(
         lastCheck,
         ...(judgeRereview && { judgeRereview }),
         ...(directionRereview && { directionRereview }),
+        ...(asks && !!lastCheck && countedToday(lastCheck) && { labelRereview: true }),
       },
     ];
   });

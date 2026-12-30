@@ -50,7 +50,7 @@ import {
 } from './novelty-index.ts';
 import { TransportError } from '../http.ts';
 import { noveltyLookups, noveltySearchGuidance } from './novelty-lookups.ts';
-import { politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
+import { openAlexReader, politeReader, readPublicLookup, type LookupReader } from './novelty-http.ts';
 import { unreadAddresses } from './novelty-unread.ts';
 import {
   paperCandidates,
@@ -60,6 +60,8 @@ import {
   readPaperText,
   type PaperText,
   type PdfExtractor,
+  copiedShare,
+  type PaperTexts,
 } from './novelty-pdf.ts';
 import {
   localNoveltyArtifact,
@@ -169,6 +171,10 @@ type Options = {
   onAlreadyChecked?: (check: NoveltyCheck) => void;
   /** go-v2.68 (Batch F): the reader for public lookups (the public reader unless a test replays it). */
   lookupReader?: LookupReader;
+  /** How long before a silent service is asked again; null: never (a test's reader). */
+  lookupRetryMs?: number | null;
+  /** 0.1.35: a person's own OpenAlex key, which only OpenAlex is sent. */
+  openAlexKey?: string | null;
   /**
    * HB32 (go-v2.76): set where the check reads open PDFs, for a session whose start freezes each paper's public record
    * into the lookup input (the sandboxed reader unless a test supplies one). Absent for a sign-in made before go-v2.76,
@@ -445,7 +451,9 @@ async function runLane(
   executionId: string,
   originalSourceKeys: readonly string[],
   options: Options,
-  read: LookupReader
+  read: LookupReader,
+  /** How many reports this check asks for. */
+  reports: number
 ): Promise<NoveltyDelivery> {
   const { profile, outputRole, instructions } = lane;
   const provider = adapterOf(profile);
@@ -469,7 +477,11 @@ async function runLane(
     // HB32: the texts of the papers the frozen input records as read, each read back from this checker's private state
     // and given only while it still matches the sha256 its row names; one that does not is named to the checker as read
     // but not given.
-    const paperTexts: { given: PaperText[]; notGiven: string[] } = { given: [], notGiven: [] };
+    const paperTexts: PaperTexts & { given: PaperText[]; notGiven: string[] } = {
+      given: [],
+      notGiven: [],
+      words: copiedShare(reports),
+    };
     for (const row of frozen.papers ?? []) {
       if (row.kind === 'unreadable') continue;
       // One supplied text under two addresses is given once, headed by both. Papers the client read are given each.
@@ -1204,7 +1216,10 @@ async function runCheck(
     if (estimate) await ui.line('Novelty check: ' + estimate);
     const checkStarted = performance.now();
     // go-v2.68 (Batch F): the lookups and every lane's unread sources share one reader, so Zenodo is asked at its pace.
-    const lookupReader = politeReader(options.lookupReader ?? readPublicLookup);
+    let keyRefused = false;
+    const lookupReader = politeReader(
+      openAlexReader(options.lookupReader ?? readPublicLookup, options.openAlexKey ?? null, () => (keyRefused = true))
+    );
     // go-v2.68 (Batch F): what an earlier check of this attempt could not read is looked up first (latest first).
     const earlierUnread = subject.earlier
       .toReversed()
@@ -1220,9 +1235,14 @@ async function runCheck(
         signal,
         lookupReader,
         selection.doi,
-        earlierUnread
+        earlierUnread,
+        options.lookupRetryMs
       )
     );
+    if (keyRefused)
+      await ui.line(
+        `OpenAlex did not accept your key, so it was searched without one. Change the key in ${options.commandName} setup, or OPENALEX_API_KEY if you set it.`
+      );
     // The owner's PDF batch: the open PDFs of what an earlier check could not read, then of the material leads. Their
     // texts stay in this checker's private state; only their records may be published.
     // A paper the person named is tried before any other, under its lead's own address, so its record says if it opened.
@@ -1358,7 +1378,8 @@ async function runCheck(
           current.executions[index]!.id,
           current.originalSourceKeys ?? [],
           options,
-          lookupReader
+          lookupReader,
+          draft.lanes.length
         );
         await journal.retain(current, delivery);
         if (delivery.failure === 'refusal')

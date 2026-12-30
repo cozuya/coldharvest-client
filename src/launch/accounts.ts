@@ -177,9 +177,20 @@ function applyLoginReply(
 export class LaunchAccounts {
   private readonly store: PrivateStore<State>;
   private readonly checks: PrivateStore<CheckDefaults>;
+  /** A file of its own: an earlier client refuses an account file with a field it does not know. */
+  private readonly openAlex: PrivateStore<{ key: string | null }>;
   private readonly waitForWriter: boolean;
-  constructor(file: string, options: { waitForWriter?: boolean } = {}) {
+  /** The key OPENALEX_API_KEY gives, which is used before a saved one and never stored. */
+  private readonly openAlexEnv: string | null;
+  constructor(file: string, options: { waitForWriter?: boolean; openAlexKey?: string | undefined } = {}) {
     this.waitForWriter = options.waitForWriter === true;
+    const given = providerKeySchema.safeParse(options.openAlexKey?.trim());
+    this.openAlexEnv = given.success ? given.data : null;
+    this.openAlex = new PrivateStore(
+      path.join(path.dirname(file), 'launch-openalex.json'),
+      z.strictObject({ key: providerKeySchema.nullable() }),
+      () => ({ key: null })
+    );
     this.checks = new PrivateStore(
       path.join(path.dirname(file), 'launch-checks.json'),
       checkDefaultsSchema,
@@ -230,6 +241,8 @@ export class LaunchAccounts {
   async retainedSecrets(): Promise<string[]> {
     const state = await this.read();
     return [
+      this.openAlexEnv,
+      (await this.withWriterWait(() => this.openAlex.read())).key,
       ...state.accounts.flatMap((account) => [account.receipt, account.keys.openai, account.keys.anthropic]),
       // A browser login still pending: its device code signs this machine in, and its user code and link approve it.
       state.authorization?.deviceCode,
@@ -248,6 +261,22 @@ export class LaunchAccounts {
   async privateTexts(account: LaunchAccount, receipt: string): Promise<string[]> {
     const own = Object.values(account.keys).filter((key): key is string => typeof key === 'string');
     return [...new Set([receipt, ...own, ...(await this.retainedSecrets())])];
+  }
+  /** A person's own OpenAlex key, for novelty checks alone, and where it comes from; null without one. */
+  async openAlexKey(): Promise<{ key: string; from: 'environment' | 'saved' } | null> {
+    if (this.openAlexEnv) return { key: this.openAlexEnv, from: 'environment' };
+    const { key } = await this.withWriterWait(() => this.openAlex.read());
+    return key === null ? null : { key, from: 'saved' };
+  }
+  async saveOpenAlexKey(key: string | null) {
+    await this.withWriterWait(() =>
+      this.openAlex.update(
+        (saved) => {
+          saved.key = key === null ? null : providerKeySchema.parse(key);
+        },
+        { setAsideUnreadable: true }
+      )
+    );
   }
   async checkDefaults(): Promise<CheckDefaults> {
     return this.withWriterWait(() => this.checks.read()).catch(() => ({}));

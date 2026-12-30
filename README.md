@@ -50,9 +50,9 @@ Open Terminal: press ⌘ and Space, type `Terminal`, press Enter. If you've neve
 
 ```sh
 mkdir -p ~/.local/share ~/.local/bin &&
-  curl -fL https://github.com/cozuya/coldharvest-client/releases/download/v0.1.34/coldharvest-0.1.34-darwin-arm64.tar.gz | tar -xz -C ~/.local/share &&
-  ~/.local/share/coldharvest-0.1.34-darwin-arm64/bin/coldharvest --version &&
-  ln -sf ~/.local/share/coldharvest-0.1.34-darwin-arm64/bin/coldharvest ~/.local/bin/coldharvest &&
+  curl -fL https://github.com/cozuya/coldharvest-client/releases/download/v0.1.35/coldharvest-0.1.35-darwin-arm64.tar.gz | tar -xz -C ~/.local/share &&
+  ~/.local/share/coldharvest-0.1.35-darwin-arm64/bin/coldharvest --version &&
+  ln -sf ~/.local/share/coldharvest-0.1.35-darwin-arm64/bin/coldharvest ~/.local/bin/coldharvest &&
   ~/.local/bin/coldharvest go
 ```
 
@@ -64,9 +64,9 @@ On Ubuntu or Debian, run `sudo apt install bubblewrap util-linux curl` once. The
 
 ```sh
 mkdir -p ~/.local/share ~/.local/bin &&
-  curl -fL https://github.com/cozuya/coldharvest-client/releases/download/v0.1.34/coldharvest-0.1.34-linux-x64.tar.gz | tar -xz -C ~/.local/share &&
-  ~/.local/share/coldharvest-0.1.34-linux-x64/bin/coldharvest --version &&
-  ln -sf ~/.local/share/coldharvest-0.1.34-linux-x64/bin/coldharvest ~/.local/bin/coldharvest &&
+  curl -fL https://github.com/cozuya/coldharvest-client/releases/download/v0.1.35/coldharvest-0.1.35-linux-x64.tar.gz | tar -xz -C ~/.local/share &&
+  ~/.local/share/coldharvest-0.1.35-linux-x64/bin/coldharvest --version &&
+  ln -sf ~/.local/share/coldharvest-0.1.35-linux-x64/bin/coldharvest ~/.local/bin/coldharvest &&
   ~/.local/bin/coldharvest go
 ```
 

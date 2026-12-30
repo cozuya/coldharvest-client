@@ -15,9 +15,19 @@ import {
   type LookupReader,
 } from '../src/launch/novelty-http.ts';
 import { leanArchives } from '../src/launch/novelty-lean.ts';
-import { noveltyLookups, noveltySearchGuidance } from '../src/launch/novelty-lookups.ts';
+import { noveltyLookups as lookups, noveltySearchGuidance } from '../src/launch/novelty-lookups.ts';
 import { numberedProblemQueries, scholarlyLookups } from '../src/launch/novelty-scholarly.ts';
 import { recordCandidate } from './helpers/standing-record.mts';
+
+/** The lookups without a second try, which waits as long as a service asks. */
+const noveltyLookups = (
+  context: Parameters<typeof lookups>[0],
+  earlier: Parameters<typeof lookups>[1],
+  signal: AbortSignal,
+  read: LookupReader,
+  doi?: string,
+  unread?: readonly string[]
+) => lookups(context, earlier, signal, read, doi, unread, null);
 
 const openFixture = (file: string) => readFile(new URL(`./fixtures/novelty-lookups/${file}`, import.meta.url));
 const jsonFixture = JSON.parse((await openFixture('metadata.json')).toString());
@@ -266,7 +276,7 @@ test('replays each public lookup, source citations and a pinned formal-conjectur
   assert.match(byService('MathOverflow')[0]!.limitation!, /backoff/);
   assert.equal(byService('MathOverflow')[0]!.results[0]!.title, "A question on A & B's sequence with n < 4");
   assert.equal(f.calls.filter((url) => url.hostname === 'api.stackexchange.com').length, 1);
-  assert(f.peak() > 1 && f.peak() <= 6);
+  assert(f.peak() > 1 && f.peak() <= 10);
   assert(f.calls.every((url) => !url.searchParams.has('api_key') && !url.searchParams.has('mailto')));
   const formal = input.lean.find((lead) => lead.declaration === 'Erdos113.erdos_113')!;
   assert.equal(formal.kind, 'statement');
@@ -397,14 +407,152 @@ test('preserves a throttle, blocked source and unreadable archive and skips an i
   const input = await noveltyLookups(context(false), async () => earlier, new AbortController().signal, f.read);
   assert(!input.lookups.some((row) => row.service === 'OEIS'));
   assert.equal(f.calls.filter((url) => url.hostname === 'api.semanticscholar.org').length, 1);
-  assert(
+  assert.deepEqual(
     input.lookups
       .filter((row) => row.service === 'Semantic Scholar')
-      .every((row) => /retry after 20/.test(row.limitation!))
+      .map(({ query, hits, limitation }) => [query, hits, /retry after 20/.test(limitation!)]),
+    [['Not searched', 0, true]]
   );
   assert.match(input.lookups.find((row) => row.service === 'Source links')!.limitation!, /HTTP 403/);
   assert.match(input.lookups.find((row) => row.service === 'Mathlib')!.limitation!, /could not be read/);
   assert(input.lean.some((lead) => lead.declaration === 'Erdos113.erdos_113'));
+});
+
+test('0.1.35: a service that answered nothing is asked once more, then counts as not searched', async () => {
+  const signal = new AbortController().signal;
+  for (const [refusals, retried, searched] of [
+    [1, '1', true],
+    [2, '1', false],
+    // A wait past the lookups' time, and a refusal of access, with or without one, are not waited for.
+    [1, '600', false],
+    [1, null, false],
+    [1, 'refused', false],
+  ] as const) {
+    const f = await fakeReaders();
+    let left: number = refusals;
+    let calls = 0;
+    const input = await lookups(
+      context(false),
+      async () => earlier,
+      signal,
+      async (url, options) => {
+        if (url.hostname !== 'api.semanticscholar.org') return f.read(url, options);
+        calls++;
+        if (left-- > 0)
+          throw retried === 'refused'
+            ? new LookupUnavailable('HTTP 403.', 403, '1')
+            : retried
+              ? new LookupUnavailable('HTTP 429.', 429, retried)
+              : new LookupUnavailable('HTTP 403.', 403);
+        return f.read(url, options);
+      },
+      undefined,
+      [],
+      10
+    );
+    const rows = input.lookups.filter((row) => row.service === 'Semantic Scholar');
+    if (searched) {
+      assert(rows.length > 1 && rows.some((row) => row.hits > 0));
+      assert(rows.every((row) => row.query !== 'Not searched'));
+      assert.deepEqual(
+        noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: rows }).filter((text) =>
+          /Not searched/.test(text)
+        ),
+        []
+      );
+    } else if (retried !== null) {
+      assert.deepEqual([rows.length, rows[0]!.query, rows[0]!.hits], [1, 'Not searched', 0]);
+      assert.match(
+        rows[0]!.limitation!,
+        /^Semantic Scholar answered none of this check’s (?:request|\d+ searches).*, so it was not searched\. /
+      );
+      assert.equal(/nor when asked again/.test(rows[0]!.limitation!), refusals === 2);
+      assert.match(
+        noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: rows }).join(' '),
+        /"Not searched" is a service that did not answer/
+      );
+    }
+    if (retried === '600' || retried === 'refused') assert.equal(calls, 1);
+    // The other services' rows stay where they were.
+    assert(input.lookups.some((row) => row.service === 'OpenAlex' && row.hits > 0));
+  }
+});
+
+test('panel: a source without a title hides no silent service, and Stack Exchange’s own pause is waited out', async () => {
+  const signal = new AbortController().signal;
+  const f = await fakeReaders();
+  const checked = context(false);
+  checked.attempt.problem.sources = [
+    { ...checked.attempt.problem.sources[0]!, url: 'https://www.erdosproblems.com/450', title: null as never },
+    // An address longer than a row's query may be.
+    {
+      ...checked.attempt.problem.sources[0]!,
+      url: 'https://long.example.org/' + 'a'.repeat(900),
+      title: null as never,
+    },
+  ];
+  const asked: number[] = [];
+  const input = await lookups(
+    checked,
+    async () => earlier,
+    signal,
+    async (url, options) => {
+      if (/openalex|semanticscholar/u.test(url.hostname)) throw new LookupUnavailable('HTTP 503.', 503);
+      if (url.hostname === 'api.stackexchange.com') {
+        asked.push(performance.now());
+        if (asked.length === 1)
+          return {
+            url,
+            status: 400,
+            headers: { 'retry-after': '2' },
+            body: Buffer.from(JSON.stringify(jsonFixture.stackThrottle)),
+          };
+      }
+      return f.read(url, options);
+    },
+    undefined,
+    [],
+    10
+  );
+  for (const service of ['OpenAlex', 'Semantic Scholar'])
+    assert.deepEqual(
+      input.lookups.filter((row) => row.service === service).map(({ query }) => query),
+      ['Not searched'],
+      service
+    );
+  const answered = await noveltyLookups(checked, async () => earlier, signal, f.read);
+  assert.ok(answered.lookups.some(({ query }) => query.startsWith('Source https://long.example.org/')));
+  assert.ok(asked.length > 1 && asked[1]! - asked[0]! >= 1_900, String(asked));
+  assert.ok(input.lookups.some((row) => row.service === 'MathOverflow' && row.hits > 0));
+});
+
+test('panel: trackers’ leads leave room for the public records of papers', async () => {
+  const f = await fakeReaders();
+  const checked = context(false);
+  checked.attempt.problem.title = 'Synthetic lattice gaps bounded order types';
+  const input = await noveltyLookups(
+    checked,
+    async () => earlier,
+    new AbortController().signal,
+    async (url, options) => {
+      const reply = (value: unknown) => ({ url, status: 200, headers: {}, body: Buffer.from(JSON.stringify(value)) });
+      const wide = '漢'.repeat(900);
+      if (url.hostname === 'hexagonmath.org')
+        return reply({
+          works: Array.from({ length: 8 }, (_, n) => ({ identifier: `2612.0000${n}`, title: wide, abstract: wide })),
+        });
+      if (url.hostname === 'api.github.com')
+        return reply({
+          total_count: 8,
+          items: Array.from({ length: 8 }, (_, n) => ({ full_name: 'a/b' + n, description: wide })),
+        });
+      return f.read(url, options);
+    }
+  );
+  assert.ok(Buffer.byteLength(JSON.stringify(input)) <= 80 * 1024);
+  assert.ok(
+    input.lookups.filter(({ service }) => service === 'OpenAlex').every((row) => row.results.length > 0 || !row.hits)
+  );
 });
 
 test('outer proof assignment matches the target and preserves conditional declarations as related', async () => {
@@ -1085,9 +1233,14 @@ test('a numbered problem keeps topical queries, follows its references and freez
   // A paper that stays unread is named where the service and a later check look for it: a gap at the lead's own address.
   assert.match(directions, /material coverage gap whose url is exactly this lead’s address/);
   // go-v2.68 (Batch F): every check is told how a source that will not open can still be read, and what is no source.
-  const [always, ...rest] = noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: [] });
-  assert.deepEqual(rest, []);
+  const [own, leads, always, ...rest] = noveltySearchGuidance({ problem: context(false).attempt.problem, lookups: [] });
   assert.match(always!, /^Before recording a source as unread, try its public records\./);
+  assert.deepEqual(rest, []);
+  assert.match(
+    own!,
+    /role is original states the question.*not material: it never makes the check inconclusive by itself/
+  );
+  assert.match(leads!, /unverified leads.*README of a repository you cite.*topic's other names/);
   assert.match(always!, /https:\/\/api\.datacite\.org\/dois\/10\.5281\/zenodo\.N/);
   assert.match(
     always!,

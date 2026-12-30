@@ -190,7 +190,7 @@ export async function noveltyDelivery(
   let withheld: string | null = null;
   if (output && papers) {
     const notes = papers.notGiven.length ? [notGivenNote(papers.notGiven)] : [];
-    const copied = papers.corpus ? cutCopiedPassages(output, papers.corpus) : null;
+    const copied = papers.corpus ? cutCopiedPassages(output, papers.corpus, papers.words) : null;
     if (copied?.cuts.length) {
       const parsed = postSolveNoveltyOutputSchema.safeParse(copied.value);
       if (parsed.success) output = parsed.data;
@@ -198,7 +198,7 @@ export async function noveltyDelivery(
         output = null;
         withheld = 'The report copied long passages from a paper’s text and could not be shortened';
       }
-      notes.push(copiedNote(copied.cuts));
+      notes.push(copiedNote(copied.cuts, copied.pages));
     }
     if (output && notes.length) {
       const annotated = annotatedNovelty(output, notes);

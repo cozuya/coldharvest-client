@@ -369,8 +369,10 @@ export function givenText(extracted: string, limit: number = paperLimits.charact
   let given = 0;
   let cut = false;
   for (const [index, page] of pages.entries()) {
-    // A line of the paper's own shaped like the header of a given text is indented, so it is never read as one.
-    const block = (text ? '\n\n' : '') + '[page ' + (index + 1) + ']\n' + page.trim().replace(/^(?=--- )/gmu, ' ');
+    // A line of the paper's own shaped like the header of a given text, or like a page mark, is indented, so it is
+    // never read as one.
+    const block =
+      (text ? '\n\n' : '') + '[page ' + (index + 1) + ']\n' + page.trim().replace(/^(?=--- |\[page \d+\]$)/gmu, ' ');
     if (text.length + block.length > limit) {
       const room = limit - text.length;
       // A page started within the limit is given in part; one that would start past it is not given.
@@ -582,13 +584,21 @@ export type PaperTexts = {
   readonly given: readonly PaperText[];
   /** Papers whose text was read but could not be read back from this checker's private state: never given. */
   readonly notGiven: readonly string[];
+  /** 0.1.35: this report's share of the words a check may copy from each paper (`copiedShare`). */
+  readonly words?: number;
 };
+/** A check's reports share one paper's allowance evenly, so together they never copy more of it than one could. */
+export const copiedShare = (reports: number) => Math.floor(copiedPassage.words / Math.max(1, reports));
+const copiedLimit = (words: number) =>
+  `Copy at most ${words} words of any one paper in all, across your whole report (in Chinese, Japanese or Thai, ${words} ` +
+  'characters). State the rest in your own words and name the page; the client cuts what goes over.';
 
 /** The papers' texts as one section of the checker's request, after everything else it is given. */
-export function paperTextsSection({ given, notGiven }: PaperTexts) {
+export function paperTextsSection({ given, notGiven, words }: PaperTexts) {
   return [
     paperTextsHeading,
     ...(notGiven.length ? [notGivenLabel + JSON.stringify(notGiven)] : []),
+    ...(words === undefined ? [] : [copiedLimit(words)]),
     ...given.map(
       ({ address, also = [], textSha256, text }) =>
         `--- ${[address, ...also].join(' ')} (text sha256 ${textSha256}) ---\n${text}`
@@ -618,7 +628,10 @@ export function givenPapers(user: string | undefined) {
     } catch {
       // A line that is not the client's own names nothing.
     }
-  return { corpus, given, notGiven };
+  // The limit this checker was told, so a recovered report is cut as a live one is. An older request names none.
+  const head = corpus.slice(0, corpus.search(new RegExp(paperHeader.source, 'mu')));
+  const told = /^Copy at most (\d{1,3}) words of any one paper in all,/mu.exec(head)?.[1];
+  return { corpus, given, notGiven, words: told === undefined ? copiedPassage.words : Number(told) };
 }
 
 /** The line that heads each given text in the papers' section: its address, or every address it was named by. */
@@ -626,7 +639,7 @@ const paperHeader = /^--- (\S+(?: \S+)*) \(text sha256 [0-9a-f]{64}\) ---$/gmu;
 
 /**
  * A run of more than `words` words that a report copied word for word from a paper's text is cut after its first
- * `kept` words, with a visible mark: all substantial matches share one report allowance. Words are compared as
+ * `kept` words, with a visible mark: all substantial matches in one paper share one allowance. Words are compared as
  * letters and digits, case and compatibility forms aside, on both sides alike: a word hyphenated across a line counts
  * whole, and a `[page N]` mark is no word.
  */
@@ -671,14 +684,15 @@ function comparedWords(text: string): Word[] {
   }
   return words;
 }
-export const copiedMark = (words: number) =>
-  words === 1
-    ? ' […1 more word copied from the paper was cut]'
-    : ` […${words} more words copied from the paper were cut]`;
+/** The mark where a passage was cut; `page`: the PDF page the cut part starts on, so a reader can find it. */
+export const copiedMark = (words: number, page: number | null = null) => {
+  const from = 'copied from the paper' + (page === null ? '' : ` (PDF page ${page})`);
+  return words === 1 ? ` […1 more word ${from} was cut]` : ` […${words} more words ${from} were cut]`;
+};
 
 /**
- * The papers' words in a suffix automaton (one state per distinct run ending, at most twice the words), so the longest
- * copied run ending at each word of a report is found in one pass, however often a phrase recurs in the papers.
+ * One paper's words in a suffix automaton (one state per distinct run ending, at most twice the words), so the longest
+ * copied run ending at each word of a report is found in one pass, however often a phrase recurs in the paper.
  */
 class CopiedPassages {
   readonly #ids = new Map<string, number>();
@@ -686,24 +700,33 @@ class CopiedPassages {
   readonly #link: number[] = [-1];
   readonly #next: Map<number, number>[] = [new Map()];
   #last = 0;
-  #remaining: number = copiedPassage.words;
-  constructor(corpus: string) {
-    // Each paper apart: a run never joins the end of one to the start of the next.
-    let separator = -1;
-    for (const part of corpus.split(/^--- \S+(?: \S+)* \(text sha256 [0-9a-f]{64}\) ---$/mu)) {
-      for (const { word } of comparedWords(part)) {
-        let id = this.#ids.get(word);
-        if (id === undefined) this.#ids.set(word, (id = this.#ids.size));
-        this.#add(id);
-      }
-      this.#add(separator--);
+  #remaining: number;
+  /** For each state, the paper's word its run first ends at. */
+  readonly #ends: number[] = [-1];
+  /** Where each page starts, by the paper's word; empty for a text without page marks. */
+  readonly #pages: { readonly from: number; readonly page: number }[] = [];
+  constructor(paper: string, words: number) {
+    this.#remaining = words;
+    // The extractor's marks stand alone on their line; a paper's own "[page 42]" in a sentence is no page.
+    const marks = [...paper.matchAll(/^\[page (\d{1,5})\]$/gmu)];
+    let next = 0;
+    for (const [at, { word, start }] of comparedWords(paper).entries()) {
+      for (; next < marks.length && marks[next]!.index < start; next++)
+        this.#pages.push({ from: at, page: Number(marks[next]![1]) });
+      let id = this.#ids.get(word);
+      if (id === undefined) this.#ids.set(word, (id = this.#ids.size));
+      this.#add(id, at);
     }
   }
-  #add(symbol: number) {
+  #page(word: number | undefined) {
+    return word === undefined ? null : (this.#pages.findLast(({ from }) => from <= word)?.page ?? null);
+  }
+  #add(symbol: number, at: number) {
     const current = this.#length.length;
     this.#length.push(this.#length[this.#last]! + 1);
     this.#link.push(0);
     this.#next.push(new Map());
+    this.#ends.push(at);
     let state = this.#last;
     while (state !== -1 && !this.#next[state]!.has(symbol)) {
       this.#next[state]!.set(symbol, current);
@@ -717,6 +740,7 @@ class CopiedPassages {
         this.#length.push(this.#length[state]! + 1);
         this.#link.push(this.#link[target]!);
         this.#next.push(new Map(this.#next[target]!));
+        this.#ends.push(this.#ends[target]!);
         while (state !== -1 && this.#next[state]!.get(symbol) === target) {
           this.#next[state]!.set(symbol, clone);
           state = this.#link[state]!;
@@ -727,10 +751,10 @@ class CopiedPassages {
     }
     this.#last = current;
   }
-  cut(text: string, compact: boolean) {
-    const words = comparedWords(text);
+  /** The parts of a text past this paper's allowance, by the text's words, with the PDF page each starts on. */
+  cuts(words: readonly Word[]): Cut[] {
     // Merge overlapping matches before charging them, ignoring incidental short phrases.
-    const runs: [number, number][] = [];
+    const runs: { start: number; end: number; matches: { at: number; length: number; end: number }[] }[] = [];
     let state = 0;
     let length = 0;
     for (const [at, { word }] of words.entries()) {
@@ -753,49 +777,86 @@ class CopiedPassages {
       state = to;
       length++;
       if (length < copiedPassage.minimum) continue;
+      const match = { at, length, end: this.#ends[state]! };
       const last = runs.at(-1);
-      if (last && at - length + 1 <= last[1]) last[1] = at;
-      else runs.push([at - length + 1, at]);
+      if (last && at - length + 1 <= last.end) {
+        last.end = at;
+        last.matches.push(match);
+      } else runs.push({ start: at - length + 1, end: at, matches: [match] });
     }
-    const cuts: number[] = [];
-    let out = '';
-    let from = 0;
-    for (const [start, end] of runs) {
+    return runs.flatMap(({ start, end, matches }) => {
       const size = end - start + 1;
       const keep = Math.min(this.#remaining, size > copiedPassage.words ? copiedPassage.kept : size);
       this.#remaining -= keep;
-      const left = size - keep;
-      if (!left) continue;
-      out +=
-        text.slice(from, keep ? words[start + keep - 1]!.end : words[start]!.start) +
-        (compact ? '…' : copiedMark(left));
-      from = words[end]!.end;
-      cuts.push(left);
-    }
-    return { text: cuts.length ? out + text.slice(from) : text, cuts };
+      const from = start + keep;
+      if (from > end) return [];
+      // The longest match over the first cut word says where the paper has it; a shorter one may recur elsewhere.
+      let found: (typeof matches)[number] | null = null;
+      for (const match of matches)
+        if (match.at >= from && match.at - match.length < from && match.length > (found?.length ?? 0)) found = match;
+      return [
+        {
+          from,
+          to: end,
+          start: keep ? words[from - 1]!.end : words[from]!.start,
+          page: found && this.#page(found.end - (found.at - from)),
+        },
+      ];
+    });
   }
 }
+/** Words `from` to `to` of a text, removed from its character `start` on. */
+type Cut = { readonly from: number; readonly to: number; readonly start: number; readonly page: number | null };
 
 const reportProse = new Set(['summary', 'evidence', 'outcome', 'detail', 'note', 'notes']);
 
-/** Only prose counts against the quotation allowance. Citations and search inputs must stay exact. */
-export function cutCopiedPassages<T>(value: T, corpus: string): { value: T; cuts: number[] } {
+/**
+ * Only prose counts against the quotation allowance, `allowed` words of each paper. Citations and search inputs must stay
+ * exact.
+ */
+export function cutCopiedPassages<T>(
+  value: T,
+  corpus: string,
+  allowed: number = copiedPassage.words
+): { value: T; cuts: number[]; pages?: number[] } {
+  // What stands before the first paper's header is the client's own words, no paper's.
+  const parts = corpus.split(/^--- \S+(?: \S+)* \(text sha256 [0-9a-f]{64}\) ---$/mu);
+  const texts = parts.length > 1 || corpus.startsWith(paperTextsHeading) ? parts.slice(1) : parts;
   const shorten = (compact: boolean) => {
-    const passages = new CopiedPassages(corpus);
+    const papers = texts.map((text) => new CopiedPassages(text, allowed));
     const cuts: number[] = [];
-    const walk = (item: unknown, prose: boolean): unknown => {
-      if (typeof item === 'string' && prose) {
-        const cut = passages.cut(item, compact);
-        cuts.push(...cut.cuts);
-        return cut.text;
+    const pages: number[] = [];
+    const cut = (text: string) => {
+      const words = comparedWords(text);
+      // Every paper is matched against the text as it was written: a cut for one never hides a copy from another.
+      const found = papers.flatMap((paper) => paper.cuts(words)).sort((a, b) => a.from - b.from || b.to - a.to);
+      const merged: Cut[] = [];
+      for (const next of found) {
+        const last = merged.at(-1);
+        if (last && next.from <= last.to) merged[merged.length - 1] = { ...last, to: Math.max(last.to, next.to) };
+        else merged.push(next);
       }
+      let out = '';
+      let from = 0;
+      for (const { from: first, to, start, page } of merged) {
+        const left = to - first + 1;
+        out += text.slice(from, Math.max(from, start)) + (compact ? '…' : copiedMark(left, page));
+        from = words[to]!.end;
+        cuts.push(left);
+        if (page !== null && !pages.includes(page)) pages.push(page);
+      }
+      return merged.length ? out + text.slice(from) : text;
+    };
+    const walk = (item: unknown, prose: boolean): unknown => {
+      if (typeof item === 'string' && prose) return cut(item);
       if (Array.isArray(item)) return item.map((entry) => walk(entry, prose));
       if (item && typeof item === 'object')
         return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, walk(entry, reportProse.has(key))]));
       return item;
     };
     const walked = walk(value, true) as T;
-    return { value: cuts.length ? walked : value, cuts };
+    // A bare ellipsis names no page, so the report's note does.
+    return { value: cuts.length ? walked : value, cuts, ...(compact && pages.length && { pages }) };
   };
   const result = shorten(false);
   // A full marker can overflow a bounded field or the report's byte limit. An ellipsis always fits.
@@ -807,13 +868,15 @@ export function cutCopiedPassages<T>(value: T, corpus: string): { value: T; cuts
 }
 
 /** The report's note when it copied long passages. */
-export const copiedNote = (cuts: readonly number[]) =>
+export const copiedNote = (cuts: readonly number[], pages: readonly number[] = []) =>
   'ColdHarvest cut ' +
   (cuts.length === 1 ? 'a passage' : cuts.length + ' passages') +
   ' this report copied word for word from a paper’s text (' +
   cuts.reduce((sum, words) => sum + words, 0) +
   (cuts.length === 1 && cuts[0] === 1 ? ' word' : ' words') +
-  ' in all), where marked. It does not republish other authors’ papers.';
+  ' in all), where marked' +
+  (pages.length ? ` (PDF page${pages.length === 1 ? '' : 's'} ${pages.slice(0, 20).join(', ')})` : '') +
+  '. It does not republish other authors’ papers.';
 /** The report's note when a paper's read text could not be given to the checker. */
 export const notGivenNote = (addresses: readonly string[]) =>
   'ColdHarvest read the open PDF of ' +

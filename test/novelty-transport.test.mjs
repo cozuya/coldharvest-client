@@ -76,6 +76,11 @@ test('replays lookup transport with DNS, redirects and compressed responses', as
     })
   );
   assert(!requests.some((url) => url.includes('blocked.example.org')));
+  // The one site no lookup asks, as given and as a redirect.
+  pending.set('/never', { status: 302, headers: { location: 'https://www.worldresearchstate.com/p/1' } });
+  for (const url of ['https://worldresearchstate.com/p/1', 'https://proof.example.org/never'])
+    await assert.rejects(readPublicLookup(new URL(url), options), /does not read this site/);
+  assert(!requests.some((url) => url.includes('worldresearchstate')));
   pending.set('/gzip', { status: 200, body: gzipSync(Buffer.alloc(1000)), headers: { 'content-encoding': 'gzip' } });
   await assert.rejects(readPublicLookup(new URL('https://proof.example.org/gzip'), options), /could not be read/);
 });
