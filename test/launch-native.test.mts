@@ -220,7 +220,13 @@ for (const provider of ['anthropic', 'openai'] as Vendor[]) {
     // on the receipt and in the usage ledger.
     assert.equal(observation.requests, 1);
     assert.equal((await launchObservation(f.task, prepared, outcome, 3)).requests, 3);
-    assert(observation.crossings.every((crossing) => crossing.observed > crossing.value && !crossing.warned));
+    // #147: whether a notice is still read in a session this short depends on timing. The record says what the receipt says.
+    const read: string[] =
+      outcome.launch?.notices?.flatMap((n) => (n.kind === 'guidance' && n.read ? [n.limit] : [])) ?? [];
+    for (const crossing of observation.crossings) {
+      assert(crossing.observed > crossing.value);
+      assert.equal(crossing.warned, read.includes(crossing.limit), crossing.limit);
+    }
     assert.equal(observation.accounting.budgetObservation, 'output_budget');
   });
 }
