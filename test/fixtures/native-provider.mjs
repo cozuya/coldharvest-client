@@ -497,18 +497,24 @@ if (provider === 'claude') {
   if (scenario.expectOutputSchema) assert.deepEqual(JSON.parse(option('--json-schema')), scenario.expectOutputSchema);
   let input = '';
   if (option('--input-format') === 'stream-json') {
+    // The first user message starts the turn. With notices the input stays open: each further message is one, and the
+    // process ends once its input does (#147).
     let received = false;
-    for await (const line of readline.createInterface({input:process.stdin})) {
-      const frame = JSON.parse(line);
-      if (frame.type === 'control_request') replyWithSettings(frame,true);
-      else {
+    input = await new Promise((resolve) => {
+      const reader = readline.createInterface({input:process.stdin});
+      reader.on('line', (line) => {
+        const frame = JSON.parse(line);
+        if (frame.type === 'control_request') return replyWithSettings(frame,true);
         assert.equal(frame.type,'user');
-        assert.equal(received,false);
+        if (received) {
+          assert.equal(launch?.notices, true);
+          audit({ kind: 'notice', provider, text: frame.message.content });
+        }
         received = true;
-        input = frame.message.content;
-      }
-    }
-    if (!received) process.exit(0);
+        resolve(frame.message.content);
+      });
+      reader.on('close', () => { audit({ kind: 'input_closed', provider }); if (!received) process.exit(0); });
+    });
   } else for await (const bytes of process.stdin) input += bytes;
   assert.equal(input, scenario.user);
   const session = option('--session-id');
@@ -570,7 +576,9 @@ if (provider === 'claude') {
       out({ ...common, type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 4 } } });
     }
     // #193: with `refusalCategory` and `refusalRequestId`, the notice carries the provider's label and request ID.
-    if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model, ...(scenario.refusalCategory && { api_refusal_category: scenario.refusalCategory, api_refusal_explanation: 'A synthetic refusal label.' }), ...(scenario.refusalRequestId && { request_id: scenario.refusalRequestId }) });
+    // #147: a refusal only the response states: no notice of the harness's own, and no result frame.
+    if (scenario.refusalStreamedOnly) out({ ...common, type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'refusal' } } });
+    else if (scenario.mode === 'refusal') out({ ...common, type: 'system', subtype: 'model_refusal_no_fallback', original_model: scenario.model, ...(scenario.refusalCategory && { api_refusal_category: scenario.refusalCategory, api_refusal_explanation: 'A synthetic refusal label.' }), ...(scenario.refusalRequestId && { request_id: scenario.refusalRequestId }) });
     else out({ ...common, type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, error: 'synthetic refusal' });
     if (scenario.refusalContinues) {
       await new Promise((resolve) => setTimeout(resolve, scenario.refusalContinues.afterMs));
@@ -603,6 +611,7 @@ if (provider === 'claude') {
         if (scenario.repeatCalls) out(use);
       }
       if (command.delay) await new Promise(resolve => setTimeout(resolve, command.delay));
+      if (command.hangs) { audit({ kind: 'hanging', provider }); await new Promise(() => setInterval(() => {}, 1000)); }
       readStatus(command);
       if (command.requestDiagnosticStop) {
         const config = JSON.parse(fs.readFileSync(path.join(path.dirname(process.env.COLDHARVEST_BUDGET_STATUS), 'diagnostic.json'), 'utf8'));
@@ -772,7 +781,17 @@ if (provider === 'claude') {
         JSON.stringify(terminal) + '\n');
       process.exitCode = 1;
     } else if (scenario.malformedBeforeTerminal) process.stdout.write('{"type":"assistant","message":null}\n' + JSON.stringify(terminal) + '\n');
+    // #147: a message the session had not read when it ended starts another turn, as Claude Code does. Its frames can
+    // come with the result, and its last one is cut off when the client ends the session.
+    else if (scenario.turnAfterResult)
+      process.stdout.write([
+        terminal,
+        { ...common, type: 'system', subtype: 'init', model: scenario.model, tools: [], mcp_servers: [] },
+        { ...common, type: 'assistant', message: { id: 'late_msg', model: scenario.model, content: [{ type: 'text', text: 'A turn nobody asked for.' }] } },
+      ].map((frame) => JSON.stringify(frame)).join('\n') + '\n{"type":"assis');
     else out(terminal);
+    // #147: a harness that stays although its turn has ended and its input is closed.
+    if (scenario.staysAfterInput) { process.stdout.write('{"type":"sys'); setInterval(() => {}, 1000); }
     if (scenario.mode === 'descendant') await childAndExit();
   }
 } else {
@@ -846,7 +865,33 @@ if (provider === 'claude') {
   let initialized = false;
   let experimentalApi = false;
   let thread = false;
-  for await (const line of readline.createInterface({ input: process.stdin })) {
+  // A `turn/steer` is answered while the turn runs (#147); every other request waits for its turn.
+  const inbox = [];
+  let wake = () => {}, closed = false, turnRuns = false;
+  const requests = readline.createInterface({ input: process.stdin });
+  requests.on('line', (line) => {
+    const message = JSON.parse(line);
+    if (message.method === 'turn/steer' && !scenario.missingMethods?.includes('turn/steer')) {
+      assert.deepEqual(Object.keys(message.params).sort(), ['expectedTurnId', 'input', 'threadId']);
+      assert.equal(launch?.notices, true);
+      assert.deepEqual([message.params.threadId, message.params.expectedTurnId], [session, turn]);
+      if (!turnRuns) return out({ id: message.id, error: { code: -32600, message: 'no active turn to steer' } });
+      audit({ kind: 'notice', provider, text: message.params.input[0].text });
+      out({ id: message.id, result: { turnId: turn } });
+      return out({ method: 'item/completed', params: { threadId: session, turnId: turn, item: { id: `steer-${message.id}`, type: 'userMessage', content: message.params.input } } });
+    }
+    inbox.push(line);
+    wake();
+  });
+  requests.on('close', () => { closed = true; wake(); });
+  const lines = async function* () {
+    for (;;) {
+      if (inbox.length) yield inbox.shift();
+      else if (closed) return;
+      else await new Promise((resolve) => { wake = resolve; });
+    }
+  };
+  for await (const line of lines()) {
     const message = JSON.parse(line);
     audit({ kind: 'rpc', method: message.method, id: message.id, params: message.params, error: message.error });
     if (scenario.missingMethods?.includes(message.method)) { out({ id: message.id, error: { code: -32601, message: 'Method not found' } }); continue; }
@@ -973,6 +1018,7 @@ if (provider === 'claude') {
       await waitForNoveltyPair();
       if (scenario.delayAfterDispatchMs) await new Promise(resolve => setTimeout(resolve, scenario.delayAfterDispatchMs));
       if (prepared) await parallelSolveBarrier(path.join(root, 'audit.ndjson'), prepared.request, scenario.parallelSolves);
+      turnRuns = true;
       out({ method: 'turn/started', params: { threadId: session, turn: { id: turn } } });
       out({ id: message.id, result: { turn: { id: turn, status: 'inProgress' } } });
       for (const rateLimits of scenario.limitUpdates ?? []) out({ method: 'account/rateLimits/updated', params: { rateLimits } });
@@ -1119,8 +1165,11 @@ if (provider === 'claude') {
           const raw = { method: 'rawResponseItem/completed', params: { ...params, item: { type: name === 'apply_patch' ? 'custom_tool_call' : 'function_call', id: `fc-cmd-${i}`, name, call_id: id, ...(name === 'apply_patch' ? { input: '*** Begin Patch' } : { arguments: call.rawArguments ?? JSON.stringify(call.arguments ? { ...call.arguments, ...(typeof call.arguments.cmd === 'string' ? { cmd: hostText(call.arguments.cmd) } : {}) } : { cmd: 'python3 -c "print(6*7)"' }) }) } } };
           out(raw);
           if (scenario.repeatCalls) out(raw);
+          // The model's response ends with its call; the call's output starts the next one.
+          if (scenario.responsePerCommand) out({ method: 'rawResponse/completed', params: { threadId: session, turnId: turn, responseId: `resp-${id}`, usage: null, usageMetadata: null } });
           if (call.conflictingRepeat) out({...raw, params: {...raw.params, item: {...raw.params.item, name: 'write_stdin'}}});
           if (call.companion === 'after_raw') companion('item/started');
+          if (call.hangs) { audit({ kind: 'hanging', provider }); await new Promise(() => setInterval(() => {}, 1000)); }
           if (scenario.mode === 'exec_hang') { fillScratch(scenario.fillScratch); await new Promise(() => setInterval(() => {}, 1000)); }
           // Unified exec: a command still running reports its session; write_stdin continues it.
           const status = call.running ? 'Process running with session ID 7' : `Process exited with code ${call.exitCode ?? 0}`;

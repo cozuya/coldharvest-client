@@ -161,6 +161,12 @@ export const launchBlockSchema = z.strictObject({
    */
   reportRefusal: z.literal(true).optional(),
   /**
+   * #147: present, and true, on a session with tools: the client can speak to it while it runs, so it is told when it
+   * crosses a guidance value (`solver-notices.ts`). Claude Code then reads its input as a stream. Absent on older saved
+   * requests, which run as they were prepared, and never defaulted. A repair turn has no tools and is told nothing.
+   */
+  notices: z.literal(true).optional(),
+  /**
    * Present on a CH repair turn (R1c): the index of this request among the execution's requests (2 or more).
    * A repair session has no tools; it is given the refused output and what was wrong with it.
    */
@@ -209,6 +215,9 @@ export const launchRequestSchema = z.strictObject({
   user: z.string().min(1),
 });
 export type LaunchRequest = z.infer<typeof launchRequestSchema>;
+/** Whether the client can speak to this session while it runs. */
+export const takesNotices = (request: { task: object }): boolean =>
+  launchOf(request)?.notices === true && launchOf(request)?.repair === undefined;
 /** The launch block of a go-v2 task, or null for a go-v1 task. */
 export const launchOf = (request: { task: object }): LaunchBlock | null =>
   'launch' in request.task ? (request.task as { launch: LaunchBlock }).launch : null;
@@ -927,7 +936,37 @@ const scratchFileSchema = z.strictObject({
   bytes: z.number().int().nonnegative(),
 });
 export type ScratchFile = z.infer<typeof scratchFileSchema>;
+/**
+ * The guidance values a running session is told of: counts that are observed and never stop it. `requests` is not one:
+ * the record counts the turns ColdHarvest issues there, which no model crosses by its own calls.
+ */
+export const observedLimits = [
+  'jointTokens',
+  'toolCalls',
+  'searchCalls',
+  'fetchCalls',
+  'maxCommands',
+  'maxFiles',
+] as const;
+export type NoticeLimit = (typeof observedLimits)[number];
+/** #147: one thing the client told a running session, and whether the model answered after it was handed over. */
+const noticeFields = { at: z.iso.datetime({ precision: 3 }), text: z.string().min(1).max(2000), read: z.boolean() };
+export const noticeRecordSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('guidance'),
+    limit: z.enum(observedLimits),
+    value: z.number().int().min(0),
+    observed: z.number().int().min(0),
+    ...noticeFields,
+  }),
+  z.strictObject({ kind: z.literal('empty_commands'), observed: z.number().int().min(0), ...noticeFields }),
+]);
+export type NoticeRecord = z.infer<typeof noticeRecordSchema>;
 export const launchOutcomeSchema = z.strictObject({
+  /** Present only when the session was told something. */
+  notices: z.array(noticeRecordSchema).min(1).max(16).optional(),
+  /** Present only when a run of commands that do nothing ended the session (`emptyCommandLimit`). */
+  emptyCommandStop: z.literal(true).optional(),
   largestScratchFile: scratchFileSchema.optional(),
   capacityStop: capacityStopSchema.optional(),
   diagnosticStop: z.enum(['cleanup_unconfirmed', 'hard_limit']).optional(),

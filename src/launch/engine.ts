@@ -546,6 +546,12 @@ export async function launchRequest(
         ...(role === 'novelty' ? priorLeads(instructions) : {}),
         ...exclusionsOf(instructions),
         ...(submit ? { submit: true as const } : {}),
+        // #147: a session with tools can cross a guidance value, and is told so while it runs.
+        ...(usesNativeHarness(profile) &&
+        ((allowance !== 0 && profile.model.capabilities.includes('retrieval')) ||
+          (profile.computation && !computationOff))
+          ? { notices: true as const }
+          : {}),
         ...(submit && bindings.contractRevision && supportsConciseScout(bindings.contractRevision)
           ? { submitOnly: true as const }
           : {}),
@@ -802,12 +808,13 @@ export async function launchObservation(
   const observation = executionObservationSchema.parse(base);
   return executionObservationSchema.parse({
     ...observation,
-    // No warning can be delivered inside a native session that is already running.
+    // #147: warned when the model answered after the notice reached it. A crossing at the very end tells nobody.
     crossings: observedLimitCrossings(profile, observation).map(({ limit, value, observed: count }) => ({
       limit,
       value,
       observed: count,
-      warned: false,
+      warned:
+        launch?.notices?.some((notice) => notice.kind === 'guidance' && notice.limit === limit && notice.read) ?? false,
     })),
   });
 }
@@ -971,7 +978,7 @@ export function combineObservations(
       limit,
       value,
       observed: count,
-      warned: false,
+      warned: sessions.some((session) => session.crossings.some((c) => c.limit === limit && c.warned)),
     })),
   });
 }

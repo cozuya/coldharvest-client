@@ -66,6 +66,32 @@ mode added one entry to the init `agents` list while no Agent tool was offered. 
 that version only; the route check of the first live gate repeats it. Executions that do not offer `submit`
 (go-v1, and the sandbox startup check) keep `--safe-mode`.
 
+**What a running session is told (#147).** The budget text gives a session its guidance values (tool calls, searches,
+page fetches, tokens, sandbox commands, live files) and promises to tell it once when it crosses one. The client keeps
+that promise (`src/providers/solver-notices.ts`) for every go-v2 session with tools, marked `launch.notices` in its
+request. Codex takes the notice as `turn/steer`. Claude Code takes it as a further user message on its input, so such a
+session runs with `--input-format stream-json` on every platform and its input stays open until its result frame; hooks
+stay disabled.
+
+A notice goes out only while a tool call runs whose result the model must answer: a sandbox command, a search or a page
+fetch of Claude Code, and on Codex a command, a `web.run` call or a search inside an `exec` cell. It is then read with
+that result. Sent after the last answer it would start another turn. So a crossing after the last such call, or in a
+Codex session whose searches are the provider's own, is recorded and not told. The receipt keeps each text the harness
+took and whether a new response followed (`launch.notices`), and the observation's crossing then says `warned: true`.
+Research tool calls are counted as the observation counts them, without the harness's own calls. The number of requests
+is not told: the record counts the turns ColdHarvest issues there. A session prepared before this existed carries no
+mark, runs as it was prepared, and is neither told nor stopped.
+
+The open input holds nothing up. Claude Code's input is closed at its result frame or at a refusal, and a harness
+that stays 15 seconds after its result frame is ended. When anything was said, the client ends the harness at
+the result frame and reads no answer after it; what the harness still wrote stays in the capture and counts as usage. A notice that finds the input closed is lost and stops nothing.
+
+A guidance value never stops work. One thing does: a run of sandbox commands that do nothing (`true`, `:`, an empty
+script or a comment) and succeed. After 10 in a row the session is told; the 41st stops it (`computation_budget`, with
+`launch.emptyCommandStop` and no crossed limit in its observation), and its files are kept like those of any other
+stopped solve. Any other command, search, page fetch or submission starts the count again. A command that waits, fails
+or repeats is work.
+
 The [model configuration reference](https://code.claude.com/docs/en/model-config) documents
 `switchModelsOnFlag: false`: an unattended flagged request refuses instead of switching. The
 per-call `availableModels` list contains the requested model. Its matching is prefix-based;

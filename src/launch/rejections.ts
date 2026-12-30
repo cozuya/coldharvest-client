@@ -652,6 +652,8 @@ const locators: Partial<Record<Check | 'input_references', Locator>> = {
   },
 };
 
+const noFiles =
+  'files must name at least one file you produced in this session. Write your evidence to a file in the workspace, list its relative path in files and submit again.';
 const detailLimit = 24;
 const replyLimit = 16 * 1024;
 /** #179 W8n: the rules whose line also gives the shape the grammar expects at the path. */
@@ -691,7 +693,8 @@ export function explainedReply(
   if (!issues.length) return submissionReply({ accepted: true, issues: [] });
   const size = (line: string) => Buffer.byteLength(line) + 1;
   const entries = issues.map((issue) => {
-    const words = ruleWords(issue.rule);
+    // #147: a solve's file list may not be empty, which the rule's general words do not say.
+    const words = issue.path === 'files' && issue.rule === 'too_small' ? noFiles : ruleWords(issue.rule);
     const locate = locators[issue.rule as keyof typeof locators];
     const object = at(value, pathParts(issue.path));
     let found: Located[] = rankingRules.has(issue.rule)

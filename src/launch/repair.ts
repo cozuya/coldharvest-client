@@ -155,6 +155,7 @@ export function repairRequest(
             while (cut > 0 && (bytes[cut]! & 0xc0) === 0x80) cut--;
             return `${bytes.subarray(0, cut).toString('utf8')}\n[${bytes.byteLength - cut} more bytes not shown]`;
           })();
+  const { notices: _notices, ...launch } = first.task.launch;
   return {
     executionId: repairExecutionId(first.executionId, requestIndex),
     task: {
@@ -165,7 +166,7 @@ export function repairRequest(
       },
       profile: { ...first.task.profile, limits: { ...first.task.profile.limits, deadlineMs } },
       launch: {
-        ...first.task.launch,
+        ...launch,
         repairs: remaining,
         repair: requestIndex,
         ...(allowance ? { request: allowance } : {}),

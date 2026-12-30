@@ -397,6 +397,10 @@ export class ComputationRecorder {
   get commandCount(): number {
     return this.started;
   }
+  /** The most files a live inventory has shown at once. */
+  get liveFiles(): number {
+    return Math.max(this.livePeak?.files ?? 0, this.overFiles);
+  }
   // Set once the sandbox locations exist, before the provider request is written.
   protect(paths: readonly HostPath[]): void {
     // An exceptionally deep/aliased layout cannot fit the bounded protection map. Keep its log

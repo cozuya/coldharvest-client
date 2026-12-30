@@ -172,6 +172,8 @@ export interface LaunchTaskResult {
   largestScratchFile?: ScratchFile | undefined;
   capacityStop?: CapacityStop | undefined;
   diagnosticStop?: 'cleanup_unconfirmed' | 'hard_limit' | undefined;
+  /** #147: the session was stopped because it kept running commands that do nothing. */
+  emptyCommandStop?: true | undefined;
   /**
    * #193: a delivered failure the provider's safety check caused: the category of the refusal that stood, or null when
    * the last one recorded was continued past (the end that stood was not stated with one).
@@ -1293,6 +1295,7 @@ async function deliver(
       largestScratchFile: computationSession?.largestScratchFile,
       capacityStop: computationSession?.capacityStop ?? outcome.launch?.capacityStop,
       diagnosticStop: computationSession?.diagnosticStop ?? outcome.launch?.diagnosticStop,
+      emptyCommandStop: computationSession?.emptyCommandStop ?? outcome.launch?.emptyCommandStop,
       preAttempt: delivered === 'complete' && rated ? (rated.reason ?? 'recorded') : null,
       issues,
       observation,

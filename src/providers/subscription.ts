@@ -896,6 +896,11 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
               ...(capacityStop ? { capacityStop } : {}),
               ...(diagnosticStop ? { diagnosticStop } : {}),
               ...(budget?.preAttempt === undefined ? {} : { preAttempt: budget.preAttempt }),
+              // #147: stated only when the session was told something, or was stopped on empty commands.
+              ...(budget?.notices?.records.length
+                ? { notices: budget.notices.records.map((notice) => ({ ...notice })) }
+                : {}),
+              ...(budget?.stoppedOnEmptyCommands ? { emptyCommandStop: true as const } : {}),
               // #57 R3a/R3c: stated only when something was counted.
               ...(run?.launch?.unknownFrames ? { unknownFrames: run.launch.unknownFrames } : {}),
               ...(run?.launch?.transportRetries ? { transportRetries: run.launch.transportRetries } : {}),

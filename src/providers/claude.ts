@@ -29,6 +29,7 @@ import { profileComputation, tokenCount, unavailableUsage, type ProfileBudget } 
 import {
   checkClaudeSandbox,
   ClaudePolicyCheck,
+  claudeUserFrame,
   claudeRuntime,
   claudeSandboxFilesystem,
   claudeProofFilesystem,
@@ -69,6 +70,7 @@ import {
   type FailureKind,
   launchRefusalLimit,
   providerRequestIdSchema,
+  takesNotices,
 } from './types.ts';
 import { compactProfile } from './profile-format.ts';
 import {
@@ -452,7 +454,8 @@ export function claudeControls(
     launchOf(request)?.submit ? (directory ? submitServerCommand(directory) : submitServerRecord) : null,
     launchOf(request)?.context.declaredStatus,
     launchOf(request)?.statementCheck,
-    sandbox && process.platform === 'darwin' ? 'stream-json' : 'text'
+    // #147: a session that can be told something while it runs keeps its input open.
+    takesNotices(request) || (sandbox && process.platform === 'darwin') ? 'stream-json' : 'text'
   );
 }
 // The startup check runs the launch flags that decide the sandbox, without a session or prompt file. It
@@ -842,6 +845,10 @@ export async function dispatchClaude(
   };
   run.localProcess = 'unknown';
   const args = claudeArgs(prepared, sandbox, outcomeBranches);
+  const reachable = takesNotices(request);
+  /** The client ended the harness itself after its terminal frame. */
+  let endedHere = false;
+  let lingering: NodeJS.Timeout | undefined;
   const policy = computation && process.platform === 'darwin' ? new ClaudePolicyCheck(args) : null;
   const native = new NativeProcess({
     binary,
@@ -1064,6 +1071,7 @@ export async function dispatchClaude(
           emit({ kind: 'identity', identity: { ...run.identity } });
         }
         if (!Array.isArray(assistant.content)) throw new ProviderError('invalid_output');
+        if (assistant.content.length && typeof assistant.id === 'string') budget?.notices?.answered(assistant.id);
         for (const block of assistant.content)
           if (block.type === 'tool_use') {
             if (typeof block.id !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(block.id))
@@ -1081,6 +1089,7 @@ export async function dispatchClaude(
               const previous = internalTools.get(block.id);
               if (previous && previous !== block.name) throw new ProviderError('invalid_output');
               internalTools.set(block.id, block.name);
+              if (block.name !== claudeStatusTool) budget?.notices?.worked();
               // Like the other output-only tools it is an internal call of the all-tool count, as the raw
               // `exec` call that carries it is on Codex.
               budget?.start(block.id, 'internal');
@@ -1094,6 +1103,7 @@ export async function dispatchClaude(
               if (previous && previous !== block.name) throw new ProviderError('invalid_output');
               internalTools.set(block.id, block.name);
               if (block.name === 'StructuredOutput') {
+                budget?.notices?.worked();
                 run.returned = block.input;
                 // Each further attempt is one harness retry of an invalid output (R1c).
                 structured.add(block.id);
@@ -1114,13 +1124,14 @@ export async function dispatchClaude(
               }
               if (internalTools.has(block.id) || tools.has(block.id)) throw new ProviderError('invalid_output');
               commands.add(block.id);
-              budget!.startCommand(block.id, 'command');
               // Claude Code does not report each command's working directory. Invalid model args
               // remain a private evidence gap while the native validation result and turn continue.
               const command = typeof block.input?.command === 'string' ? block.input.command : '';
+              budget!.startCommand(block.id, 'command', typeof block.input?.command === 'string' ? command : null);
               budget!.computation!.start(block.id, command, null);
               checkBudget();
               if (run.failure) return;
+              budget!.notices?.deliver();
               continue;
             }
             if (!plan.capabilities.includes('retrieval') || !['WebSearch', 'WebFetch'].includes(block.name)) {
@@ -1156,6 +1167,7 @@ export async function dispatchClaude(
             if (budget) {
               checkBudget();
               if (run.failure) return;
+              budget.notices?.deliver();
             }
             if (!tools.has(block.id)) {
               tools.add(block.id);
@@ -1207,6 +1219,10 @@ export async function dispatchClaude(
         if (!Array.isArray(user.content)) return;
         for (const block of user.content) {
           if (block.type !== 'tool_result') continue;
+          budget?.notices?.toolResult();
+          // An accepted output is final: nothing more is said to the session.
+          if (internalTools.get(block.tool_use_id) === claudeSubmitTool && block.is_error !== true)
+            budget?.notices?.close();
           // R6: the first `submit` result that is not an error fixes whether the retrieval evidence was
           // complete when the output was accepted; what the session starts afterwards cannot take it away.
           if (
@@ -1225,7 +1241,7 @@ export async function dispatchClaude(
           if (block.is_error !== undefined && typeof block.is_error !== 'boolean')
             throw new ProviderError('invalid_output');
           if (commands.has(block.tool_use_id)) {
-            budget?.completeCommand(block.tool_use_id);
+            budget?.completeCommand(block.tool_use_id, block.is_error !== true);
             const result = parseClaudeBashResult(block.content, block.is_error === true);
             budget?.computation?.record(block.tool_use_id, result.output, {
               exitCode: result.exitCode,
@@ -1316,6 +1332,21 @@ export async function dispatchClaude(
         run.completed = message.subtype === 'success' && message.is_error === false;
         if (!run.completed && !run.launch)
           stop(message.stop_reason === 'refusal' ? 'refusal' : classifyFailure(message), undefined, false);
+        // #147: the input was open for notices. When none was sent, the harness ends by itself once its input does. One
+        // it still holds would start another turn, which nobody asked for, and `read` is only inferred from the order of
+        // the frames: a session that was told anything is ended here.
+        if (reachable && !run.failure) {
+          const end = () => {
+            endedHere = true;
+            native.finishTurn(true);
+          };
+          if (budget?.notices?.spoken) end();
+          else {
+            native.endInput();
+            // A harness that stays although its input ended must not hold the finished answer until the deadline.
+            lingering = setTimeout(end, inputEndDrain.ms);
+          }
+        }
       } else if (message.type === 'system' && message.subtype === 'model_refusal_no_fallback') {
         // The harness will not go on after this refusal: the session ends refused. #67 H01: on a go-v2 execution
         // the harness is left to end it, because Claude Code writes this notice before the refused response's own
@@ -1325,6 +1356,9 @@ export async function dispatchClaude(
         else {
           noteRefusedRequest(message.request_id);
           refuse(streamMessage, message.api_refusal_category, message.api_refusal_explanation, true);
+          // #147: a harness whose input stays open could otherwise wait for more of it.
+          budget?.notices?.close();
+          if (reachable) native.endInput();
         }
       } else if (message.type === 'system' && message.subtype === 'model_refusal_fallback') {
         observeModel(message.fallback_model);
@@ -1370,6 +1404,9 @@ export async function dispatchClaude(
             if (streamMessage !== null && lastResponse?.messageId === streamMessage)
               noteRefusedRequest(lastResponse.requestId);
             refuse(streamMessage, known.category, known.explanation, false);
+            // The harness may still continue once by itself. Nothing more is said to it, so its input ends here.
+            budget?.notices?.close();
+            if (reachable) native.endInput();
           }
         }
       } else if (
@@ -1406,11 +1443,17 @@ export async function dispatchClaude(
     }
     signal.throwIfAborted();
     budget?.checkDispatchDeadline(deadline);
-    native.end(prompt);
+    if (reachable) {
+      native.write(policy ? prompt : claudeUserFrame(prompt));
+      budget?.notices?.open((text, taken) => native.offer(claudeUserFrame(text), taken));
+    } else native.end(prompt);
     signal.removeEventListener('abort', cancelBeforePrompt);
     run.invoked = true; // A synchronous stopped-process refusal submitted no input.
     if (budget) budget.providerSubmission = 'submitted'; // Enables monitoring while the native run is active.
-    await native.done.finally(() => clearTimeout(pendingTimer));
+    await native.done.finally(() => {
+      clearTimeout(pendingTimer);
+      clearTimeout(lingering);
+    });
     // A nonzero exit after input was written stays uncertain even without an init frame:
     // missing frames are not affirmative evidence that no provider call occurred.
     if (native.failure) {
@@ -1421,7 +1464,7 @@ export async function dispatchClaude(
     if (refused && !run.failure && !run.completed) run.failure = 'refusal';
     // K4: an invalid request the harness ended without a terminal frame is that invalid request.
     if (pendingInvalid && !run.failure && !run.completed) run.failure = 'unsupported_capability';
-    if (native.exitCode !== 0 && !run.failure) {
+    if (native.exitCode !== 0 && !run.failure && !endedHere) {
       run.failure = 'transport';
       run.localStop = 'transport';
     }
@@ -1471,6 +1514,8 @@ export async function dispatchClaude(
  * exchange (which names a length refusal) before it stops the harness itself. Tests shorten it.
  */
 export const invalidRequestDrain = { ms: 15_000 };
+/** #147: how long a harness may take to end once its terminal frame is read and its input closed. Tests shorten it. */
+export const inputEndDrain = { ms: 15_000 };
 function promptTooLong(message: Record<string, any>): boolean {
   if (message.error !== 'invalid_request' || !message.is_api_error_message) return false;
   const content = message.message?.content;

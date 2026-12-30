@@ -89,6 +89,7 @@ import {
   type ModelPlan,
   type HarnessProvenance,
   type LaunchRefusal,
+  takesNotices,
 } from './types.ts';
 import { LiveProgressObserver } from './live-progress.ts';
 import { packageVersion } from '../context.ts';
@@ -358,6 +359,12 @@ class Rpc {
         reject(error);
       }
     });
+  }
+  /** A request nobody waits for: `taken` runs when it is granted, in the order of the frames. A refusal is no failure. */
+  offer(method: string, params: unknown, taken: () => void): void {
+    const id = ++this.serial;
+    this.pending.set(id, { method, resolve: taken, reject: () => {} });
+    this.process.offer(`${JSON.stringify({ id, method, params })}\n`);
   }
   // Returns the version the app-server reports for itself. A difference from the
   // separate --version probe (for example, a concurrent reinstall) is recorded, not fatal.
@@ -1291,6 +1298,15 @@ export async function dispatchCodex(
     budget!.computation!.start(id, '', pending.cwd);
     pendingEmptyCommands.delete(id);
   };
+  /** The command as the model wrote it, or null when its arguments cannot be read. */
+  const commandText = (item: Record<string, any>): string | null => {
+    try {
+      const { cmd } = record(JSON.parse(String(item.arguments)));
+      return typeof cmd === 'string' ? cmd : null;
+    } catch {
+      return null;
+    }
+  };
   let uncountedCommand = false;
   const commandPolls = new Set<string>();
   // Command text and scratch-relative cwd of an exec call; write_stdin continues a running session.
@@ -1491,6 +1507,8 @@ export async function dispatchCodex(
         );
         const failure = budget.check();
         if (failure) stop(failure);
+      } else if (method === 'rawResponse/completed' && budget) {
+        if (typeof params.responseId === 'string') budget.notices?.answered(params.responseId);
       } else if (method === 'rawResponseItem/completed' && budget) {
         const item = record(params.item);
         if (computation && item.type === 'local_shell_call') {
@@ -1561,7 +1579,7 @@ export async function dispatchCodex(
             }
             if (directWeb.has(id) || internalCalls.has(id)) throw new ProviderError('invalid_output');
             // Repeats still validate their kind; only recorder insertion is deduplicated.
-            budget.startCommand(id, item.name === 'write_stdin' ? 'input' : 'command');
+            budget.startCommand(id, item.name === 'write_stdin' ? 'input' : 'command', commandText(item));
             if (!commandCalls.has(id)) {
               commandCalls.add(id);
               if (item.name === 'write_stdin') commandPolls.add(id);
@@ -1574,16 +1592,20 @@ export async function dispatchCodex(
           }
           const failure = budget.check();
           if (failure) stop(failure);
+          // #147: the model must answer this call's output, so a notice sent now is read with it. An `exec` cell or a
+          // submission may be the last call of the turn.
+          else if (!internalCalls.has(id)) budget.notices?.deliver();
           return;
         }
         if (runtime && ['function_call_output', 'custom_tool_call_output'].includes(item.type)) {
+          budget.notices?.toolResult();
           const id = nativeId(item.call_id);
           if (internalCalls.has(id)) budget.complete(id, null);
           else if (commandCalls.has(id)) {
             unresolvedEmptyCommand(id);
-            budget.completeCommand(id);
             const text = typeof item.output === 'string' ? item.output : codexOutputText(item.output);
             const result = parseCodexExecOutput(text, commandPolls.has(id));
+            budget.completeCommand(id, result.exitCode === 0);
             budget.computation!.record(id, result.output, result);
             if (result.session !== null) budget.computation!.continueAs(result.session, id);
             const failure = budget.check();
@@ -1694,6 +1716,8 @@ export async function dispatchCodex(
             }
             const failure = budget?.check();
             if (failure) stop(failure);
+            // It runs inside an `exec` cell, whose output the model must answer.
+            else if (method === 'item/started') budget?.notices?.deliver();
             return;
           }
           observeWebCall(
@@ -1741,6 +1765,7 @@ export async function dispatchCodex(
           item.tool === 'check_statement'
         ) {
           // Advisory compiler diagnostics never freeze a submission.
+          budget?.notices?.worked();
         } else if (
           submit &&
           launch?.context.declaredStatus &&
@@ -1760,6 +1785,9 @@ export async function dispatchCodex(
           // value are the server's own record, read when the process has ended. Any other MCP call is an
           // unexpected item, as before. The first call the stream shows as completed, not failed, fixes
           // whether the retrieval evidence was complete at that moment.
+          budget?.notices?.worked();
+          // An accepted output is final: nothing more is said to the session.
+          if (method === 'item/completed' && item.status === 'completed') budget?.notices?.close();
           if (
             run.launch &&
             method === 'item/completed' &&
@@ -1923,6 +1951,17 @@ export async function dispatchCodex(
     signal.throwIfAborted();
     budget?.checkDispatchDeadline(deadline);
     let turn: Record<string, any>;
+    // #147: what the client tells the running turn. Codex refuses it once the turn has ended, which costs nothing.
+    if (takesNotices(request))
+      budget?.notices?.open((text, taken) => {
+        const { sessionId: threadId, requestId: expectedTurnId } = run.identity;
+        if (expectedTurnId !== null)
+          rpc.offer(
+            'turn/steer',
+            { threadId, expectedTurnId, input: [{ type: 'text', text, text_elements: [] }] },
+            taken
+          );
+      });
     try {
       turn = await rpc.request(
         'turn/start',

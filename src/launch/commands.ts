@@ -182,6 +182,7 @@ import {
 } from './route-check.ts';
 import type { PaidCredits } from '../providers/paid-credits.ts';
 import { SubscriptionExecutor } from '../providers/subscription.ts';
+import { emptyCommandStop } from '../providers/solver-notices.ts';
 import { ProviderError } from '../providers/types.ts';
 import type { LiveProgress } from '../providers/live-progress.ts';
 import { ImmutableFileError } from '../persistence/atomic-file.ts';
@@ -6395,6 +6396,8 @@ async function launchAttempt(
           ? `${who}: the diagnostic guard could not confirm that every child stopped. The solve was stopped.`
           : `${who}: the diagnostic guard observed scratch above the hard allowance. The solve was stopped.`
       );
+    if (result.emptyCommandStop)
+      say(`${who}: it ran ${emptyCommandStop}, so it was stopped. The files it made are kept.`);
     for (const line of crossingLines(
       result.observation.crossings,
       event.task.profile,

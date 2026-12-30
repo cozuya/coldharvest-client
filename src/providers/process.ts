@@ -195,6 +195,10 @@ export class NativeProcess {
   stderr = '';
   private stopped = false;
   private stoppedAfterSubmission = false;
+  /** An offered line found the input closed. */
+  private inputLost = false;
+  /** The turn's end was read and nothing after it is interpreted. */
+  private restIgnored = false;
   private readonly options: ProcessOptions;
   private readonly streams: Promise<void>[];
   private deadline: NodeJS.Timeout;
@@ -303,7 +307,9 @@ export class NativeProcess {
     }, options.timeoutMs);
     options.signal.addEventListener('abort', this.abort, { once: true });
     if (options.signal.aborted) this.abort();
-    this.child.stdin.on('error', () => this.stop('transport'));
+    this.child.stdin.on('error', () => {
+      if (!this.inputLost) this.stop('transport');
+    });
     this.child.on('error', (error: NodeJS.ErrnoException) =>
       this.stop(error.code === 'ENOENT' ? 'missing_binary' : 'transport')
     );
@@ -380,8 +386,10 @@ export class NativeProcess {
   }
   // After a completed app-server turn there are no more RPCs to send. Close the
   // input and let the group exit, with a separate bound for draining its final writes.
-  finishTurn(): void {
+  /** `ignoreRest`: what the harness writes after this belongs to no turn the client asked for. It is captured only. */
+  finishTurn(ignoreRest = false): void {
     if (this.stopped) return;
+    this.restIgnored = ignoreRest;
     clearTimeout(this.deadline);
     this.child.stdin.end();
     this.terminate(true);
@@ -439,10 +447,31 @@ export class NativeProcess {
     this.statedStop = setTimeout(() => this.terminate(), graceMs);
   }
   send(value: unknown, beforeWrite?: () => void): void {
+    if (this.inputLost) this.stop('transport');
     if (this.stopped || this.statedStop) throw new ProviderError(this.failure ?? 'transport', null, this.stoppedAt);
     const line = `${JSON.stringify(value)}\n`;
     beforeWrite?.();
     this.child.stdin.write(line);
+  }
+  /** One line of input, with the input left open for more (`endInput`). */
+  write(line: string): void {
+    if (this.stopped || this.statedStop) throw new ProviderError(this.failure ?? 'transport');
+    this.child.stdin.write(line);
+  }
+  /**
+   * One line the harness need not take. One that has closed its input is ending, which its last frame or its exit
+   * tells: a failed offer stops nothing and loses nothing it still writes.
+   */
+  offer(line: string, written: () => void = () => {}): void {
+    if (this.stopped || this.statedStop || this.inputLost) return;
+    this.child.stdin.write(line, (error) => {
+      if (error) this.inputLost = true;
+      else written();
+    });
+  }
+  /** Nothing more is written: the harness ends by itself. */
+  endInput(): void {
+    if (!this.stopped) this.child.stdin.end();
   }
   end(text: string | Buffer = ''): void {
     if (this.stopped || this.statedStop) throw new ProviderError(this.failure ?? 'transport');
@@ -480,7 +509,7 @@ export class NativeProcess {
         }
         if (stream === 'stderr' && !key && this.options.keepStderr && !this.failure)
           this.stderr += bytes.toString('utf8');
-        if (stream !== 'stdout' || (this.failure && !this.options.onDrainMessage)) continue;
+        if (stream !== 'stdout' || this.restIgnored || (this.failure && !this.options.onDrainMessage)) continue;
         if (!this.options.json) {
           if (this.failure) continue;
           this.stdout += decoder ? decoder.decode(bytes, { stream: true }) : bytes.toString('utf8');
@@ -489,7 +518,7 @@ export class NativeProcess {
         try {
           pending = Buffer.concat([pending, bytes]);
           let end: number;
-          while ((end = pending.indexOf(10)) >= 0) {
+          while (!this.restIgnored && (end = pending.indexOf(10)) >= 0) {
             const line = pending.subarray(0, end);
             pending = pending.subarray(end + 1);
             try {
@@ -510,6 +539,7 @@ export class NativeProcess {
               if (!this.options.onDrainMessage) throw error;
             }
           }
+          if (this.restIgnored) pending = Buffer.alloc(0);
           if (pending.length > providerLimits.lineBytes) throw new ProviderError('output_limit');
           this.partialStdoutBytes = pending.length;
           if (!this.failure && !pending.length && this.captureTransition) {
@@ -529,7 +559,8 @@ export class NativeProcess {
         this.stdout = '';
         throw new ProviderError('invalid_output');
       }
-      if (pending.length && !this.failure && !this.stoppedAfterSubmission) throw new ProviderError('invalid_output');
+      if (pending.length && !this.failure && !this.stoppedAfterSubmission && !this.restIgnored)
+        throw new ProviderError('invalid_output');
     } catch (error) {
       this.captureReady[stream].reject(new ProviderError('storage'));
       if (

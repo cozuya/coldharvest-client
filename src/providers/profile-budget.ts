@@ -26,6 +26,7 @@ import { ComputationRecorder } from './computation.ts';
 import { commandAllowanceProfile, compactProfile } from './profile-format.ts';
 import { unavailableLedgerObservation, type LedgerHarness } from './usage-ledger.ts';
 import { RoundTripRecorder } from './round-trips.ts';
+import { emptyCommand, SolverNotices, type NoticeCounts } from './solver-notices.ts';
 
 export type ReportedUsage = z.infer<typeof executionObservationSchema>['usage'];
 export type RetrievalKind = 'search' | 'fetch';
@@ -150,10 +151,18 @@ export class ProfileBudget {
   private readonly commands = new Map<string, { kind: 'command' | 'input'; completed: boolean }>();
 
   /**
-   * go-v2 (#57 R2): on a subscription route only the wall clock, a command's wall time and the scratch size
-   * stop work. Every other count is observed: it is reported, and the launch layer records the crossing.
+   * go-v2 (#57 R2): on a subscription route only the wall clock, a command's wall time, the scratch size and a run
+   * of commands that do nothing (#147) stop work. Every other count is observed: it is reported, the session is told
+   * once, and the launch layer records the crossing.
    */
   readonly launch: LaunchBlock | null;
+  /**
+   * #147: what this session is told while it runs, and its count of commands that do nothing. Null for a request
+   * without the mark (`launch.notices`): one prepared before it existed runs as it did.
+   */
+  readonly notices: SolverNotices | null;
+  /** Commands that do nothing, started and not finished. */
+  private readonly emptyCommands = new Set<string>();
   private toolStarted = false;
   private firstMessage: string | null = null;
   private checkpoint: PreAttemptSeen | null = null;
@@ -174,6 +183,18 @@ export class ProfileBudget {
           : 'claude_code'
         : null;
     this.roundTrips = this.ledgerHarness && this.computation ? new RoundTripRecorder(this.ledgerHarness) : null;
+    const computed = profileComputation(profile)?.limits;
+    this.notices =
+      this.observes && this.launch?.notices && this.launch.repair === undefined
+        ? new SolverNotices({
+            jointTokens: profile.limits.maxOutputTokens,
+            toolCalls: profile.limits.maxToolCalls,
+            searchCalls: profile.limits.maxSearchCalls,
+            fetchCalls: profile.limits.maxFetchCalls,
+            maxCommands: computed?.maxCommands ?? null,
+            maxFiles: computed?.maxFiles ?? null,
+          })
+        : null;
   }
 
   get finished(): boolean {
@@ -183,6 +204,7 @@ export class ProfileBudget {
     // One terminal observation must keep the same elapsed time during validation,
     // parsing, notification delivery and durable receipt persistence.
     this.finishedAt ??= at;
+    this.notices?.close();
     this.computation?.stop(this.finishedAt);
   }
 
@@ -214,17 +236,25 @@ export class ProfileBudget {
     if (found) this.checkpoint = { rating: found.rating, first: !this.toolStarted && this.firstMessage === message };
   }
 
-  startCommand(id: string, kind: 'command' | 'input'): void {
+  /** `text`: the command as the model gave it; null for input to a running one, or when it cannot be read. */
+  startCommand(id: string, kind: 'command' | 'input', text: string | null = null): void {
     const previous = this.commands.get(id);
     if (this.calls.has(id) || (previous && previous.kind !== kind)) throw new ProviderError('invalid_output');
     this.toolStarted = true;
-    if (!previous) this.commands.set(id, { kind, completed: false });
+    if (previous) return;
+    this.commands.set(id, { kind, completed: false });
+    if (kind === 'command' && text !== null && emptyCommand(text)) this.emptyCommands.add(id);
+    else this.notices?.worked();
   }
 
-  completeCommand(id: string): void {
+  /** `succeeded`: whether the harness reported the command as one that ran and did not fail. */
+  completeCommand(id: string, succeeded: boolean): void {
     const command = this.commands.get(id);
     if (!command) throw new ProviderError('invalid_output');
     command.completed = true;
+    if (!this.emptyCommands.delete(id)) return;
+    if (succeeded) this.notices?.emptied();
+    else this.notices?.worked();
   }
 
   start(id: string, kind: ToolKind | null): void {
@@ -234,7 +264,27 @@ export class ProfileBudget {
     if (previous) {
       if (previous.kind !== null && kind !== null && previous.kind !== kind) throw new ProviderError('invalid_output');
       previous.kind ??= kind;
-    } else this.calls.set(id, { kind, failed: null, completed: false });
+    } else {
+      this.calls.set(id, { kind, failed: null, completed: false });
+      // An internal call says nothing by itself: Codex's `exec` wrapper can carry an empty command. A submission is
+      // named by the adapter (`notices.worked`).
+      if (kind !== 'internal') this.notices?.worked();
+    }
+  }
+  /** Whether a run of commands that do nothing is what stopped this session. */
+  get stoppedOnEmptyCommands(): boolean {
+    return this.notices?.exhausted === true && this.termination === null;
+  }
+  private noticeCounts(): NoticeCounts {
+    // As the observation counts them: the harness's own and the output calls are not research tools.
+    const calls = [...this.calls.values()].filter((call) => call.kind !== 'internal');
+    return {
+      jointTokens: this.outputLowerBound,
+      toolCalls: calls.length,
+      searchCalls: calls.filter((call) => call.kind === 'search').length,
+      fetchCalls: calls.filter((call) => call.kind === 'fetch').length,
+      ...(this.computation ? { maxCommands: this.computation.commandCount, maxFiles: this.computation.liveFiles } : {}),
+    };
   }
 
   complete(id: string, failed: boolean | null): void {
@@ -362,9 +412,12 @@ export class ProfileBudget {
   check(): FailureKind | null {
     if (this.observes) {
       this.computation?.check();
+      this.notices?.observe(this.noticeCounts());
       if (this.computation?.hardBudget) this.termination ??= 'computation_budget';
       else if ((this.finishedAt ?? Date.now()) - this.startedAt > this.profile.limits.deadlineMs)
         this.termination ??= 'task_timeout';
+      // Like a stop for capacity, this is the client's own: a contract termination names a limit that was crossed.
+      if (this.stoppedOnEmptyCommands) return 'computation_budget';
       return this.termination === 'task_timeout'
         ? 'timeout'
         : this.termination === 'tool_budget'

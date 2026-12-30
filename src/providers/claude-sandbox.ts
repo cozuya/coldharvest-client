@@ -178,15 +178,19 @@ export class ClaudePolicyCheck {
   }
 
   userFrame(text: string): string {
-    return (
-      JSON.stringify({
-        type: 'user',
-        session_id: '',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: text },
-      }) + '\n'
-    );
+    return claudeUserFrame(text);
   }
+}
+/** One user message as Claude Code reads it with `--input-format stream-json`. */
+export function claudeUserFrame(text: string): string {
+  return (
+    JSON.stringify({
+      type: 'user',
+      session_id: '',
+      parent_tool_use_id: null,
+      message: { role: 'user', content: text },
+    }) + '\n'
+  );
 }
 
 // A behaviour check, not a version gate. Claude Code has no offline sandbox command and starts its
