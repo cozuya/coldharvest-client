@@ -135,6 +135,8 @@ export interface PublicationEvidence {
   formalScope?: NonNullable<VerifiedCheck['statement']>['scope'];
   /** go-v2.57: the checked statement's fidelity label, which the publication carries. Older checks have none. */
   fidelity?: VerifiedCheck['fidelity'];
+  /** The label is `disputed` only because the second, independent check gave no verdict: what the one review said. */
+  secondCheckMissing?: 'approved' | 'stronger' | 'weaker';
   /** #192 W8f: the reviewer of a supplied formalization (no ColdHarvest model wrote it) and its verdict on the question. */
   suppliedFormalization?: {
     reviewer: string;

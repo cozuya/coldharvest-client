@@ -148,7 +148,14 @@ export function publicationHeadline(evidence: PublicationEvidence, outreach: Pub
         : label === 'different'
           ? 'The Lean statement differs from the problem as asked.'
           : label === 'disputed'
-            ? 'Whether the Lean statement matches the problem is disputed.'
+            ? // Nothing disputes a statement whose second check never gave a verdict.
+              evidence.secondCheckMissing
+              ? {
+                  approved: 'One model review approved the Lean statement',
+                  stronger: 'One model review found that the Lean statement proves more than the problem asks',
+                  weaker: 'One model review found that the Lean statement is weaker than the problem asks',
+                }[evidence.secondCheckMissing] + '; the second, independent check of it did not finish.'
+              : 'Whether the Lean statement matches the problem is disputed.'
             : '';
   const statusParts = [status + '.', ...(fidelityNote ? [fidelityNote] : []), ...coverage];
   const neutralCoverage = new Set([

@@ -10,6 +10,7 @@ import {
   sourceAuditStop,
   suppliedCheckRound,
 } from '../verification-delivery.ts';
+import { secondCheckMissing } from '../verification-fidelity.ts';
 import { scopeConfirmed, verificationScopeDetails } from '../verify-output.ts';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -1285,6 +1286,7 @@ export async function publicationEvidence(options: EvidenceOptions) {
         },
       }),
     ...(check.fidelity && { fidelity: check.fidelity }),
+    ...(secondCheckMissing(check) && { secondCheckMissing: secondCheckMissing(check)! }),
     literature: novelty.providers.flatMap(
       ({ delivery }) =>
         delivery.output?.sources.filter(

@@ -5697,6 +5697,22 @@ test('go-v2.57: a statement whose fidelity is in question is published with its 
   }
 });
 
+test('a second check that never finished is not published as a dispute', async (t) => {
+  const { options, input, github } = await fixture(t);
+  input.fidelity = { label: 'disputed', unread: [], redraft: null };
+  input.secondCheckMissing = 'approved';
+  let readme = '';
+  const publish = github.publish.bind(github);
+  github.publish = async (...args) => {
+    readme = await readFile(join(args[1].root, 'README.md'), 'utf8');
+    return publish(...args);
+  };
+  assert.equal(await runPublication(options), 0);
+  const claimBox = readme.split('\n').find((line) => line.startsWith('> [Lean-checked'))!;
+  assert.match(claimBox, /One model review approved the Lean statement; the second, independent check of it did not/u);
+  assert.doesNotMatch(readme, /disputed/u);
+});
+
 test('Gyires keeps the 4×4 bound, open general case and native certificate trust visible', async (t) => {
   const { options, input, github } = await fixture(t);
   const main = 'Gyires.gyires_4x4';

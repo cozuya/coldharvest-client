@@ -388,9 +388,34 @@ not a catalog problem that can be run." (exit 2): no problem has the number, or 
 `target` proposal awaits confirmation, and the next candidate's `candidateTitles[].priorAttempts.text` before the `--choose`
 question; the other candidates are marked "tried before" in its list. Each reply's `X-ColdHarvest-Contract` header
 names the client revision the service recommends (go-v2.37: `recommendedClientContract`, raised only for a change a
-participant would update for, never the service's own revision); a newer one than this build's prints, once per command, "This ch is out of date:
-run pnpm install:local in your checkout" (a release build: "run npm i -g coldharvest"). It never changes what the
-command does.
+participant would update for, never the service's own revision), and `X-ColdHarvest-Release` the newest released version
+(0.1.34). A release build compares its own version with the second, and falls back to the first when a service does not send
+it; a checkout has no version number to compare and always uses the first. A newer one prints, once per command, "This ch is out of date: run ch update" (a
+checkout: "run pnpm install:local in your checkout"). It never changes what the command does.
+
+**Updating (0.1.34).** Nothing updates by itself, and no run start asks an outside site which version is newest: the header
+is the only source. A release build remembers the version it named (`update-notice.json` in the state folder), and the next
+command in an interactive terminal asks "Update now?" first, at most once a local day. It never asks with `--yes`, without a
+terminal, or while another command works on this computer, and a day it was asked prints no notice line either. When the
+release it was told of is not served yet, the command the person typed goes on.
+`update` (`src/launch/update.ts`) looks up the newest release on npm or GitHub, refuses while work is open here, and says what it will do before it does it. Every command of a release build takes a lock in `command-locks` before its first request,
+and an update holds one in `update-locks` to its end; each takes its own before it looks for the other's, so an update never
+starts under a command, and a command started meanwhile stops with one line. An npm install runs
+`npm install --global coldharvest@X.Y.Z`; when the new version does not start, the old one is installed again. An archive install downloads the
+new archive, compares its SHA-256 with the release's `SHA256SUMS` (which catches a damaged download, not a tampered
+release), starts it once from a staging folder, and then moves the `coldharvest` and `ch` links that led to the old one: those
+on PATH, and in `~/.local/bin`, where the install steps put them. A folder of the new version's name that is already there is
+moved aside, never used or deleted. The old folder stays. If the new one does not start, the links go back.
+
+**Paid Codex credits (0.1.34).** Before each Codex step on a subscription, and while it runs, the client reads the plan's limits
+(`account/rateLimits/read` and `account/rateLimits/updated`). When only paid credits are left it holds the step as a usage-limit
+pause and asks once per command whether to go on with them; with `--yes` or no terminal it pauses without asking. Work the held
+step had not finished is lost, which the pause says. A Codex that fails to report its limits is asked three times; without an
+answer, or with one that states no limit on an account that may have credits, the step is held as well, and the question
+says that Codex may spend credits. Only a Codex without the method starts
+unread, and its reports while it runs still stop it. A yes holds for this command, the account it ran as and the very run
+that was held; after a held novelty or Lean check it runs that check again. A helper refresh at the end of a run is left out
+at the limit and never leads to the question.
 
 **An updated client on an older sign-in (go-v2.79).** Every signed-in request names this client's contract revision
 (`x-coldharvest-client-contract`), and each reply names the revision the service served it under
@@ -2815,9 +2840,13 @@ false; it is not a substitute for the live 45–60-minute check.
 
 ## Launch handoff and final validation (#50 B09/B10)
 
-The current launch coupled pin is `f53a54d986b5a4c422fa855ae03ee8ca47d48612`, tree
-`872767496ecfd4dbfe8bef83954225e51177a9a3`. It serves go-v2.82, exported from
-`f53a54d986b5a4c422fa855ae03ee8ca47d48612` (`vendor/contracts-source.json`).
+The current launch coupled pin is `cb709155efb563f55c4a71b743e800b1330ccea7`, tree
+`ca8b60c76a60534d7abbecdbecb7dc40f9d3e8b0`. It serves go-v2.83, exported from
+`5a3e3147c126d179482eabd7ee250e06d0750fc1` (`vendor/contracts-source.json`): replies name the newest released version in
+`x-coldharvest-release`, the start of a novelty check, a Lean check or a resume carries the client's name and version, a
+run's page shows the version that started it, and the preview of a `run` says when the problem is claimed.
+Before it was `f53a54d986b5a4c422fa855ae03ee8ca47d48612`, tree
+`872767496ecfd4dbfe8bef83954225e51177a9a3`, which serves go-v2.82 (`vendor/contracts-source-go-v2.82.json`).
 The previous launch coupled pin was `9d318603f1d92ffac81cb1b471aba8a09ad14221`, tree
 `8b49b463872d12b8d515c4a9679ba2623dc22679`. It serves go-v2.81, exported from
 `7effe8322f81d32419b28f45a46cc4b2bed774cc`

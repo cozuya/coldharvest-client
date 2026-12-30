@@ -41,9 +41,11 @@ The manual path below remains the fallback.
    the Linux archives, `SHA256SUMS`, the npm tarball, and the notes. A published release for the tag is never changed
    but to attach its macOS archive (below); a draft left by an interrupted run is completed.
 8. **Raise the update notice on the service** once a stable release's macOS archive is attached too: in the server
-   repository, `docs/launch-operator-handoff.md` (first entry) sets `releasedClientContract` to the `revision` in this
-   release's `vendor/contracts-source.json`. Without it, older clients are never told they are out of date. A prerelease
-   skips this step.
+   repository, `docs/launch-operator-handoff.md` (first entry) sets two values in
+   `packages/accounts/src/client-release.ts` together: `releasedClientVersion` to this release's number, and
+   `releasedClientContract` to the `revision` in its `vendor/contracts-source.json`. Every reply then names the release
+   (`x-coldharvest-release`), which `ch` from 0.1.34 on compares with its own version; older ones compare the contract.
+   Without it, nobody is told that they are out of date. A prerelease skips this step.
 
 **The macOS archive comes last.** Hosted macOS (Apple silicon) runners can be short of capacity, and a job no runner
 takes fails ("The job was not acquired by Runner of type hosted") or waits in the queue. So npm and the GitHub release

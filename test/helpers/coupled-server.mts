@@ -101,8 +101,9 @@ export const coupledServer = () => (loaded ??= loadServer());
 // review asks whether what the run's claim implies follows, so a disproof is asked about the negation), as exported from
 // 7effe83.
 // Then to f53a54d for go-v2.82, same-run refusal fallback, account run slots and the ordinary confirmation model.
-export const LAUNCH_SERVER_COMMIT = 'f53a54d986b5a4c422fa855ae03ee8ca47d48612';
-export const LAUNCH_SERVER_TREE = '872767496ecfd4dbfe8bef83954225e51177a9a3';
+// Then to cb70915 for go-v2.83: the newest release's own header, the version of each check and resume, claimed problems.
+export const LAUNCH_SERVER_COMMIT = 'cb709155efb563f55c4a71b743e800b1330ccea7';
+export const LAUNCH_SERVER_TREE = 'ca8b60c76a60534d7abbecdbecb7dc40f9d3e8b0';
 let launchLoaded: ReturnType<typeof loadLaunchServer> | undefined;
 async function loadLaunchServer() {
   const root = process.env.COLDHARVEST_TEST_SERVER_ROOT;

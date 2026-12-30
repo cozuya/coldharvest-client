@@ -16,6 +16,7 @@ export type Command =
   | { readonly kind: 'help' }
   | { readonly kind: 'version' }
   | { readonly kind: 'logout' }
+  | { readonly kind: 'update' }
   // #179: `--recheck` (not in the help) probes the plan's preferred models again even where a probe found them.
   | { readonly kind: 'setup'; readonly recheck?: true }
   // #192 W8, for a sign-in without a terminal: `--no-wait` issues the browser sign-in, prints its link and code, keeps
@@ -128,6 +129,7 @@ export const COMMANDS: ReadonlySet<string> = new Set([
   'alias',
   'setup',
   'logout',
+  'update',
   'resume',
   'close',
   'check',
@@ -573,6 +575,9 @@ function commandFor(
     case 'logout':
       if (positionals.length) return fail('`logout` takes no arguments.');
       return ok({ kind: 'logout' });
+    case 'update':
+      if (positionals.length) return fail('`update` takes no arguments.');
+      return ok({ kind: 'update' });
     case 'publish': {
       if (!positionals.length) return ok({ kind: 'publish', ...(all && { all }), ...(formalizer && { formalizer }) });
       const publishSelector = (value: string | undefined) =>

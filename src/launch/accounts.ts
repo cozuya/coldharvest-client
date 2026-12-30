@@ -241,6 +241,14 @@ export class LaunchAccounts {
       state.loginAttempt?.idempotencyKey,
     ].filter((value): value is string => typeof value === 'string' && value.length > 0);
   }
+  /**
+   * What no published file may hold: the credentials in use and every other one kept on this machine, whichever
+   * account it belongs to. A store that cannot be read stops the command that asks.
+   */
+  async privateTexts(account: LaunchAccount, receipt: string): Promise<string[]> {
+    const own = Object.values(account.keys).filter((key): key is string => typeof key === 'string');
+    return [...new Set([receipt, ...own, ...(await this.retainedSecrets())])];
+  }
   async checkDefaults(): Promise<CheckDefaults> {
     return this.withWriterWait(() => this.checks.read()).catch(() => ({}));
   }

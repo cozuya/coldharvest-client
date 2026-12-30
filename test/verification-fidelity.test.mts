@@ -14,6 +14,7 @@ import {
   refusedPremises,
   rereviewConfirms,
   rereviewMayConfirm,
+  secondCheckMissing,
   unreadCitations,
   verificationFidelityLabel,
   statementFidelity,
@@ -499,6 +500,19 @@ test('#179 (CH-5741): a label disputed only by a missing blind verdict reads as 
     fidelityLine('disputed', review({ verdict: 'matches', target: 'weaker' }), judged(null), [], s),
     /the statement review found it weaker/u
   );
+  // 0.1.34: a publication says what the one review found when only the second check is missing; a finding stays one.
+  const missing = (reviewed: typeof faithful, judge: ReturnType<typeof judged>) =>
+    secondCheckMissing({
+      statement: s,
+      review: reviewed,
+      backTranslation: judge,
+      fidelity: { label: 'disputed' as const, unread: [], redraft: null },
+    });
+  assert.equal(missing(faithful, judged(null)), 'approved');
+  assert.equal(missing(review({ verdict: 'stronger', target: 'stronger', follows: true }), judged(null)), 'stronger');
+  assert.equal(missing(review({ verdict: 'matches', target: 'stronger', follows: true }), judged(null)), 'stronger');
+  assert.equal(missing(review({ verdict: 'matches', target: 'weaker' }), judged(null)), 'weaker');
+  assert.equal(missing(faithful, judged('different')), null);
   // A judge that gave a verdict is still a finding: a negative verdict against the review's is a dispute between the
   // two checks, named as such; both negative, a different statement.
   for (const verdict of ['different', 'weaker']) {
@@ -694,8 +708,8 @@ test('run 119: a dispute between compatible verdicts names the checklist, implic
 test('a faithful judge confirms a clean stronger review only from go-v2.82', () => {
   const r = review({ verdict: 'stronger', target: 'stronger', follows: true });
   const s = statement(false);
-  for (const revision of ['go-v2.72', 'go-v2.81', 'go-v2.82']) {
-    const current = revision === 'go-v2.82';
+  for (const revision of ['go-v2.72', 'go-v2.81', 'go-v2.82', 'go-v2.83']) {
+    const current = revision === 'go-v2.82' || revision === 'go-v2.83';
     assert.equal(statementFidelity(s, r, judged('faithful'), [], revision).label, current ? 'stronger' : 'disputed');
     assert.equal(rereviewConfirms(s, r, judged('faithful'), revision), current);
     assert.equal(statementFidelity(s, r, judged('stronger'), [], revision).label, 'stronger');

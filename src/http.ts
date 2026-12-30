@@ -15,6 +15,8 @@ export interface HttpReply {
   readonly requestIdHeader: string | null;
   // go-v2.30: the X-ColdHarvest-Contract response header as sent (the server's newest revision); untrusted.
   readonly contractHeader?: string | null;
+  // go-v2.83: the X-ColdHarvest-Release header as sent (the newest `ch` release's version number); untrusted.
+  readonly releaseHeader?: string | null;
   // go-v2.79: the X-ColdHarvest-Served-Contract header (the revision a signed-in request was served under); untrusted.
   readonly servedContractHeader?: string | null;
   // go-v2.54 (#164): the X-ColdHarvest-Maintenance header (a scheduled window, `startsAt/endsAt`); untrusted.
@@ -319,6 +321,7 @@ export function createNodeHttpClient(
               mediaType: type ? (type.split(';')[0]?.trim().toLowerCase() ?? null) : null,
               requestIdHeader: header(response.headers['x-request-id']),
               contractHeader: header(response.headers['x-coldharvest-contract']),
+              releaseHeader: header(response.headers['x-coldharvest-release']),
               servedContractHeader: header(response.headers['x-coldharvest-served-contract']),
               retryAfterHeader: header(response.headers['retry-after']),
               maintenanceHeader: header(response.headers['x-coldharvest-maintenance']),

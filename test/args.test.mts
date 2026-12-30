@@ -131,7 +131,8 @@ test('verify takes an optional exact catalog label or attempt ID and --yes', () 
   assert.deepEqual(command(['go', 'out']), { kind: 'go', path: 'out' });
   assert.match(usageError(['go', '--choose', '--choose']), /--choose only once/);
   assert.match(usageError(['run', 'CH-1', '--choose']), /Unknown option/);
-  for (const name of ['setup', 'logout']) assert.deepEqual(command([name]), { kind: name });
+  for (const name of ['setup', 'logout', 'update']) assert.deepEqual(command([name]), { kind: name });
+  assert.match(usageError(['update', '0.1.33']), /takes no arguments/);
   assert.match(usageError(['verify', '1', '2']), /Usage: verify/);
   // HW-C2: a public run number selects another participant's result; HB31: for novelty too.
   assert.deepEqual(command(['verify', '123']), { kind: 'verify', selector: '123', yes: false });

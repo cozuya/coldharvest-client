@@ -1,4 +1,5 @@
 // The `submit` tool's own server (#57 R6), driven over stdio exactly as a harness drives an MCP server.
+import { repairLatex } from '../src/launch/latex-repair.ts';
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -1101,6 +1102,44 @@ test('scout latency (L2): a scout whose only fault is menu notes is accepted wit
   await assert.rejects(fs.readFile(path.join(second.directory, acceptedSubmissionFile)));
 });
 
+test('a LaTeX command whose loss is certain is put back when the broken text is accepted (CH-55532)', async () => {
+  const { directory } = await prepared();
+  const lost = {
+    ...novelty(),
+    explanation: 'Let \frac{a}{\beta} be\nat most \rho\to 0,\tas \theta grows; \fracab stays.',
+  };
+  const mended = {
+    ...lost,
+    explanation: 'Let \\frac{a}{\\beta} be\nat most \\rho\to 0,\tas \\theta grows; \fracab stays.',
+  };
+  // The session ends after a refusal: the fallback output is mended as well.
+  await exchange(directory, [call(1, lost)]);
+  assert.deepEqual((await readSubmissions(directory, false)).output, mended);
+  const [, third] = await exchange(directory, [call(2, lost), call(3, lost)]);
+  assert.match(third!.result.content[0].text, /^accepted\n.*could be recognized were restored/u);
+  const read = await readSubmissions(directory, false);
+  assert.deepEqual([read.output, read.provisional, read.accepted], [mended, undefined, 1]);
+});
+
+test('only certain losses are read as LaTeX', () => {
+  for (const [text, repaired] of [
+    // Without a certain loss beside them, tabs and line breaks are text.
+    ['a\to b\nabla', 'a\to b\nabla'],
+    ['first line\r\nrho', 'first line\r\nrho'],
+    ['\bad', '\bad'],
+    // `\nu` and `\ne` read as a line break and a word; they are left.
+    ['\rangle and\nu = 1, \nabla f \neq 0', '\\rangle and\nu = 1, \\nabla f \neq 0'],
+    // Words that a line or a column can start with never become the command that says the opposite.
+    ...['exists', 'parallel', 'mid', 'leq', 'geq', 'subseteq', 'eq'].map((word) => [
+      `\frac12 and\n${word} x`,
+      `\\frac12 and\n${word} x`,
+    ]),
+    ...['an', 'o', 'au', 'op', 'ext', 'binom'].map((word) => [`\beta,\t${word} x`, `\\beta,\t${word} x`]),
+  ])
+    assert.equal(repairLatex(text), repaired);
+  assert.deepEqual(repairLatex({ a: ['\beta'], b: 1, c: null }), { a: ['\\beta'], b: 1, c: null });
+});
+
 test('#179: research text with a decoded LaTeX escape is sent back twice, then accepted as sent', async () => {
   const { directory, request } = await prepared();
   const launch = (request.task as any).launch;
@@ -1128,7 +1167,7 @@ test('#179: research text with a decoded LaTeX escape is sent back twice, then a
   assert.equal(third!.result.isError, undefined);
   assert.match(
     third!.result.content[0].text,
-    /^accepted\nYour text still holds control characters.*Do not submit again\.$/u
+    /^accepted\nYour text still held control characters.*Do not submit again\.$/u
   );
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, acceptedSubmissionFile), 'utf8')), lost);
   const log = (await fs.readFile(path.join(directory, submissionLogFile), 'utf8'))

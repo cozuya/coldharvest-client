@@ -306,8 +306,18 @@ const standing: Record<string, string> = {
   formally_checked: 'formally checked',
 };
 
-/** The headline proof of a run (supported first) and its findings counted by kind and standing. */
-export function findingRows(findings: readonly FindingView[], complete: boolean): CardRow[] {
+/** 0.1.34: what a solved run showed, in its solver's own sentences: the first row of its card. */
+export const answerRow = (answer: string): CardRow => ({
+  label: 'Answer',
+  value: sanitizeTerminalText(answer, { maxLength: 300 }),
+  highlight: true,
+});
+
+/**
+ * The headline proof of a run (supported first) and its findings counted by kind and standing. A solved run's headline
+ * is never an approach that failed on the way (CH-206096).
+ */
+export function findingRows(findings: readonly FindingView[], complete: boolean, solved = false): CardRow[] {
   // Unread findings say nothing about this attempt: it may have added none.
   if (!findings.length)
     return complete
@@ -318,7 +328,7 @@ export function findingRows(findings: readonly FindingView[], complete: boolean)
     finding.status === 'critic_supported' || finding.status === 'formally_checked';
   const lead =
     findings.find((item) => item.kind === 'proof' && supported(item)) ??
-    findings.find(supported) ??
+    findings.find((item) => supported(item) && !(solved && ['failed_approach', 'obstacle'].includes(item.kind))) ??
     findings.find((item) => item.kind === 'proof');
   if (lead) {
     const kind = words(lead.kind);

@@ -307,7 +307,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { configuredHome, sessionReply, settingsReply } from './helpers/development.mts';
-import { launchCommand, type LaunchCommand } from '../src/launch/commands.ts';
+import {
+  commandCredits,
+  creditsCommand,
+  launchCommand,
+  type LaunchCommand,
+  type LaunchOptions,
+} from '../src/launch/commands.ts';
 import { LOCAL_DEVELOPMENT } from '../src/profile.ts';
 import { acquirePathLock } from '../src/persistence/path-lock.ts';
 import { verificationToolchainRoot } from '../src/launch/verification-toolchain.ts';
@@ -333,7 +339,7 @@ async function slotFixture(t: { after(fn: () => Promise<void>): void }, maxRunSl
     sha256: createHash('sha256').update(bytes).digest('hex'),
     byteLength: bytes.length,
   };
-  const run = (command: LaunchCommand) =>
+  const run = (command: LaunchCommand, options: Partial<LaunchOptions> = {}) =>
     launchCommand(
       command,
       {
@@ -348,6 +354,7 @@ async function slotFixture(t: { after(fn: () => Promise<void>): void }, maxRunSl
       {
         platform: 'linux',
         arch: 'x64',
+        ...options,
         ...(command.kind === 'run' && {
           prompts: {
             targetText: async () => null,
@@ -484,6 +491,60 @@ test('bare resume visits each paused slot even when the first belongs to another
   f.reads.length = 0;
   await f.run({ kind: 'resume', slot: 4 });
   assert.deepEqual(f.reads, [4]);
+});
+
+test('a yes to paid credits goes on with the held run alone: not another run, another slot or another account', async (t) => {
+  const paused = () =>
+    workflowFixture({ status: 'paused', lease: null, recovery: 'acquire_lease', pauseReason: 'usage_exhausted' });
+  const f = await slotFixture(t);
+  const [first, second] = [paused(), paused()];
+  f.workflows.set(1, first).set(4, second);
+  const paidCredits = { ...commandCredits(), allowed: true };
+  const held = {
+    command: { kind: 'go', path: null } as LaunchCommand,
+    slot: 1,
+    accountId: sessionReply().participantId,
+    invocationId: first.invocationId,
+    unread: false,
+  };
+  const resume = async (continuing: typeof held) => {
+    f.reads.length = 0;
+    const before = f.output().length;
+    const code = await f.run(creditsCommand(continuing), { paidCredits, continuing });
+    return { code, said: f.output().slice(before) };
+  };
+  // The bare command reads every slot and takes up the one that was held.
+  const own = await resume(held);
+  assert.deepEqual(f.reads, [1, 2, 3, 4, 5, 1], own.said);
+  assert.doesNotMatch(own.said, /nothing was continued|Continuing 2 runs/);
+  for (const [other, said] of [
+    [{ ...held, invocationId: second.invocationId }, /Another run has taken the place of the one that stopped/],
+    [{ ...held, slot: 4 }, /Another run has taken the place of the one that stopped/],
+    [{ ...held, accountId: randomUUID() }, /The signed-in account changed, so nothing was continued/],
+  ] as const) {
+    const refused = await resume(other);
+    assert.equal(refused.code, 3);
+    assert.match(refused.said, said);
+  }
+  assert.deepEqual([f.starts, f.other], [[], []]);
+});
+
+test('what was held is the step running now; a step nobody is asked about leaves no question', () => {
+  const credits = commandCredits();
+  credits.hold(null);
+  assert.equal(credits.held, null);
+  let invocation: string | undefined;
+  const command = { kind: 'run', target: 42, fresh: false } as const;
+  credits.running = { command, slot: () => 3, account: () => 'account', invocation: () => invocation };
+  invocation = 'invocation';
+  credits.hold(null, true);
+  assert.deepEqual(credits.held, {
+    command,
+    slot: 3,
+    accountId: 'account',
+    invocationId: 'invocation',
+    unread: true,
+  });
 });
 
 test('bare close lists open runs and cannot choose one without a terminal', async (t) => {

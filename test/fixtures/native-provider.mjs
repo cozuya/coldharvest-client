@@ -866,6 +866,11 @@ if (provider === 'claude') {
         await new Promise(resolve => setTimeout(resolve, scenario.accountDelayMs));
       }
       out({ id: message.id, result: { account: scenario.mode === 'signed_out' || scenario.nativeApiKey ? null : { type: scenario.mode === 'api_auth' ? 'apiKey' : 'chatgpt', planType: codexVersion === '0.164.0' ? 'sci_plus' : 'team', email: 'synthetic@example.invalid' }, requiresOpenaiAuth: !(scenario.nativeApiKey && process.env[apiKeyName]) } });
+    } else if (message.method === 'account/rateLimits/read') {
+      // 0.1.34: what the account's plan has left, as the scenario states it; a harness without the method refuses it.
+      // `limitsErrors`: how many reads fail first, as when the account's usage cannot be fetched.
+      if (scenario.limitsErrors) { scenario.limitsErrors--; out({ id: message.id, error: { code: -32603, message: 'failed to fetch codex rate limits' } }); continue; }
+      out(scenario.limits ? { id: message.id, result: scenario.limits } : { id: message.id, error: { code: -32601, message: 'Method not found' } });
     } else if (message.method === 'model/list') {
       if (scenario.mode === 'model_list_hang') continue;
       assert.equal(message.params.limit, 100);
@@ -970,6 +975,7 @@ if (provider === 'claude') {
       if (prepared) await parallelSolveBarrier(path.join(root, 'audit.ndjson'), prepared.request, scenario.parallelSolves);
       out({ method: 'turn/started', params: { threadId: session, turn: { id: turn } } });
       out({ id: message.id, result: { turn: { id: turn, status: 'inProgress' } } });
+      for (const rateLimits of scenario.limitUpdates ?? []) out({ method: 'account/rateLimits/updated', params: { rateLimits } });
       // #42: a recorded app-server turn (a shape-only fixture, already expanded), played after the live
       // turn/started with the recording's thread and turn pseudonyms bound to this session's.
       if (scenario.replayTurnFile) {

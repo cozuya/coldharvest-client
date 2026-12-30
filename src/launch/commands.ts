@@ -9,6 +9,7 @@ import {
 } from './run-hint.ts';
 import {
   knownAvailable,
+  neverProbed,
   modelAccessBody,
   accessLine,
   probedModelNames,
@@ -135,6 +136,7 @@ import { type OpenRun, runSlots, resumeRuns, runLabel, slotQuery as queryForSlot
 import { readArtifactJson } from './artifacts.ts';
 import { isWsl, isWslWindowsPath, wslWindowsDriveMessage } from '../windows.ts';
 import { automaticRetryWords, TransportError } from '../http.ts';
+import { noteNewerRelease, RELEASES } from './update.ts';
 import { withInterrupt } from '../interrupt.ts';
 import { PrivateStoreError } from '../persistence/private-store.ts';
 import { crossingLines, previewLines, readTargetRecord } from './history.ts';
@@ -148,6 +150,8 @@ import {
   headlinePartial,
   resultHeadline,
   resultRows,
+  answerRow,
+  resultMet,
   selectedTargetCard,
   targetSubject,
   summaryRows,
@@ -176,6 +180,7 @@ import {
   uncheckedRoutes,
   verificationCheckRoutes,
 } from './route-check.ts';
+import type { PaidCredits } from '../providers/paid-credits.ts';
 import { SubscriptionExecutor } from '../providers/subscription.ts';
 import { ProviderError } from '../providers/types.ts';
 import type { LiveProgress } from '../providers/live-progress.ts';
@@ -279,6 +284,7 @@ import type { VerificationPhaseExecutor, VerificationSessionBudget } from './ver
 import { verificationHttpClient } from './verification-http.ts';
 import { verificationToolchainRoot, type ensureVerificationToolchain } from './verification-toolchain.ts';
 import {
+  type ResultsFolder,
   ResultsFolderError,
   resultsDirectoryEntries,
   resultsFolderName,
@@ -327,6 +333,7 @@ import {
   type WeeklyUsageExecution,
 } from './weekly-usage.ts';
 import {
+  creditsHeldLine,
   knownUsageReset,
   sharedUsageReset,
   remaining,
@@ -437,6 +444,55 @@ interface ResumeBatch {
   accountId: string;
   runs: OpenRun[];
 }
+/** What a command knows about paid Codex credits: whether they were allowed, and what was held for want of a yes. */
+export interface CommandCredits extends PaidCredits {
+  /** The command (or the step it started itself) that is running now, and the slot of its run (1: the default). */
+  running: {
+    command: LaunchCommand;
+    slot: () => number;
+    account: () => string | undefined;
+    invocation: () => string | undefined;
+  } | null;
+  /** The one that was held at the plan's limit last; null when none was. */
+  held: HeldCredits | null;
+}
+/** What a yes is about: this command, as this account, and for a run this very invocation. */
+export interface HeldCredits {
+  command: LaunchCommand;
+  slot: number;
+  accountId: string | undefined;
+  invocationId: string | undefined;
+  /** Codex could not say what is left of the plan. */
+  unread: boolean;
+}
+export const commandCredits = (): CommandCredits => {
+  const credits: CommandCredits = {
+    allowed: false,
+    running: null,
+    held: null,
+    hold(_resetsAt, unread = false) {
+      const { running } = credits;
+      if (running)
+        credits.held = {
+          command: running.command,
+          slot: running.slot(),
+          accountId: running.account(),
+          invocationId: running.invocation(),
+          unread,
+        };
+    },
+  };
+  return credits;
+};
+const isCheck = ({ kind }: LaunchCommand) => kind === 'novelty' || kind === 'verify';
+/**
+ * The command that goes on with what was held. A paused run is resumed before its plan's reset, which `--now` asks for;
+ * a check ended without its result, so it is run again (the question says so).
+ */
+export function creditsCommand({ command, slot }: Pick<HeldCredits, 'command' | 'slot'>): LaunchCommand {
+  if (isCheck(command) || command.kind === 'publish') return command;
+  return { kind: 'resume', now: true, ...(slot > 1 && { slot }) };
+}
 export interface LaunchOptions {
   /** A slot chosen from this command's account snapshot, rechecked before reconciliation. */
   readonly selectedRun?: { batch: ResumeBatch; run: OpenRun };
@@ -474,6 +530,10 @@ export interface LaunchOptions {
   readonly harnessRunner?: HarnessRunner;
   /** Source-only seam: the native adapter the route check runs on and reads harness versions from. */
   readonly native?: (root: string) => SubscriptionExecutor;
+  /** 0.1.34: this command's answer about paid Codex credits, shared by everything it runs; set by `launchCommand`. */
+  readonly paidCredits?: CommandCredits;
+  /** With `paidCredits`: what the yes was about. The command it starts goes on with nothing else. */
+  readonly continuing?: HeldCredits;
   /** Source live gates keep an isolated index while native authentication uses the caller's home. */
   readonly runIndexHome?: string;
   /** Source-only live gate receipt, emitted after the exact stored check is verified. */
@@ -499,7 +559,7 @@ export const waitWords = (seconds: number) =>
   seconds < 120 ? `${seconds} second${seconds === 1 ? '' : 's'}` : `about ${Math.ceil(seconds / 60)} minutes`;
 /** #150: what a command says, once, when the service first asks it to slow down. */
 /** #167: where the standalone archives are; one installed from there is updated from there, not by npm. */
-export const STANDALONE_RELEASES = 'https://github.com/cozuya/coldharvest-client/releases/latest';
+export const STANDALONE_RELEASES = `${RELEASES}/latest`;
 /** 0.1.25: what to do about this machine's ColdHarvest records when a command cannot use them. */
 export const LOCAL_RECORDS_HELP = 'https://github.com/cozuya/coldharvest-client/blob/main/docs/local-records.md';
 /**
@@ -539,20 +599,16 @@ export const journalWaitLine = 'Waiting for another ColdHarvest command to finis
 export const journalSizeLine = (bytes: number) =>
   `This account's ColdHarvest records on this machine are getting full (${Math.floor(bytes / (1024 * 1024))} MB of 64 MB; saving stops at 64 MB). What to do: ${LOCAL_RECORDS_HELP}`;
 /** How to update this ColdHarvest, for a client too old for the service (PROTOCOL_UNSUPPORTED). */
-export const updateAdvice = (profile: Pick<BuildProfile, 'kind'>, standalone = false) =>
-  profile.kind !== 'release'
-    ? 'rebuild this checkout from the latest main'
-    : standalone
-      ? `install the latest standalone archive from ${STANDALONE_RELEASES}`
-      : 'npm install -g coldharvest@latest, or run npx coldharvest@latest';
+export const updateAdvice = (profile: Pick<BuildProfile, 'kind'>, name: string) =>
+  profile.kind !== 'release' ? 'rebuild this checkout from the latest main' : `run ${updateCommand(name)}`;
+/** 0.1.34: npx installs nothing to update: it runs the version it is asked for. */
+const updateCommand = (name: string) => (name.startsWith('npx ') ? 'npx coldharvest@latest' : `${name} update`);
 /**
  * E2 (go-v2.30): the one line a command prints when the service speaks a newer contract than this build. A source
- * install (the local development build) is updated from its checkout; a release build from npm.
+ * install (the local development build) is updated from its checkout; a release build by `update` (0.1.34).
  */
-export const outdatedLine = (profile: Pick<BuildProfile, 'kind'>, name: string, standalone = false) =>
-  profile.kind === 'release'
-    ? `This ${name} is out of date: ${standalone ? `install the latest standalone archive from ${STANDALONE_RELEASES}` : 'run npm i -g coldharvest'}`
-    : `This ${name} is out of date: run pnpm install:local in your checkout`;
+export const outdatedLine = (profile: Pick<BuildProfile, 'kind'>, name: string) =>
+  `This ${name} is out of date: run ${profile.kind === 'release' ? updateCommand(name) : 'pnpm install:local in your checkout'}`;
 /** A one-run filter never changes the saved selection. Explicit subfields narrow their parent only. */
 function selectionLabel(key: string) {
   return sanitizeTerminalText(key)
@@ -899,6 +955,42 @@ export async function launchCommand(
   ) {
     const { stdin: _unasked, ...unasked } = context;
     context = unasked;
+  }
+  // 0.1.34: once the ChatGPT plan's limit is reached, Codex would go on with the account's paid credits. A step held
+  // there ended as at any usage limit; the person is asked once, and a yes goes on at once, for this command only.
+  if (!options.paidCredits) {
+    const paidCredits = commandCredits();
+    const code = await launchCommand(command, context, { ...options, paidCredits });
+    const { held } = paidCredits;
+    const asks = ['go', 'run', 'resume', 'novelty', 'verify', 'publish'].includes(command.kind);
+    if (!held || !asks || options.signal.aborted) return code;
+    // A paused run's card has said it; a check that ended there has not.
+    const untold = isCheck(held.command) || held.command.kind === 'publish';
+    // `go --json` has written its one line on standard output, which stays the only one.
+    if (command.kind === 'go' && command.json) {
+      if (untold) context.stderr.write(creditsHeldLine(held.unread) + '\n');
+      return code;
+    }
+    const ui = new LocalUi(context).continued();
+    if (untold) await ui.line(creditsHeldLine(held.unread));
+    if ('yes' in command && command.yes) return code;
+    let answer: boolean | null;
+    try {
+      answer = await ui.confirm(
+        (isCheck(held.command) ? 'Run the check again now' : 'Go on now') +
+          (held.unread ? '? Codex may spend your paid credits.' : ' with your paid Codex credits?'),
+        options.signal
+      );
+    } catch (error) {
+      if (error instanceof PromptCancelled) return EXIT.interrupted;
+      throw error;
+    }
+    if (!answer) return code;
+    paidCredits.allowed = true;
+    // From here a stop at a limit is another provider's.
+    paidCredits.held = null;
+    // Only the run that was held goes on: a bare `resume` would take up every other open one as well.
+    return launchCommand(creditsCommand(held), context, { ...options, paidCredits, continuing: held });
   }
   // #192 W8: `login --no-wait --json` writes its human lines to stderr and one line on stdout: the sign-in a person must
   // approve (`ask_human`), or how the command ended when it handed nothing off.
@@ -1350,6 +1442,14 @@ async function launchAttempt(
   let reportedAttempt: NoveltyIndexEntry | null | undefined;
   let reportedTarget: string | undefined;
   let slot = 'slot' in command ? command.slot : undefined;
+  let runningInvocation: string | undefined;
+  if (options.paidCredits)
+    options.paidCredits.running = {
+      command,
+      slot: () => slot ?? 1,
+      account: () => activeAccountId,
+      invocation: () => runningInvocation,
+    };
   const slotQuery = slot === undefined ? {} : { slot: String(slot) };
   let slotOption = slot === undefined ? '' : ` --slot ${slot}`;
   let slotLabel = slot === undefined ? 'the default slot' : `slot ${slot}`;
@@ -1909,12 +2009,13 @@ async function launchAttempt(
           await ui.line(line);
           return true;
         },
-        outdated: async () => {
+        version: context.version,
+        outdated: async (release) => {
           // The handoff's record is the first attempt's `next`, so both attempts of one command share it.
           const told = handoff ?? next;
           if (told.outdatedTold) return;
           told.outdatedTold = true;
-          await ui.line(outdatedLine(context.profile, name, context.standalone));
+          if (await noteNewerRelease(state, release)) await ui.line(outdatedLine(context.profile, name));
         },
         holds:
           options.serviceHolds ??
@@ -2495,6 +2596,10 @@ async function launchAttempt(
       await ui.line('The signed-in account changed. This run was left alone.');
       return EXIT.setup;
     }
+    if (options.continuing && account?.accountId !== options.continuing.accountId) {
+      await ui.line('The signed-in account changed, so nothing was continued.');
+      return EXIT.setup;
+    }
     // A numbered slot cannot use a guest identity. Stop before creating a guest or probing providers.
     if (slot !== undefined && (!account?.receipt || guest?.participantId === account.accountId)) {
       const line = `Sign in with ${name} login to use numbered slots.`;
@@ -2661,6 +2766,10 @@ async function launchAttempt(
       if (!helperAllowed || helperBlocked || signal.aborted) return false;
       // #179 (the owner's call): only `helpers refresh` names the refresh as it starts; a run's is its wrap-up.
       if (runId === null) await ui.line('Refreshing the ' + key + ' helper…');
+      // A run's wrap-up is optional and unasked: held at the plan's limit it is left out, and no question follows.
+      const credits = runId === null ? undefined : options.paidCredits;
+      const running = credits?.running ?? null;
+      if (credits) credits.running = null;
       try {
         const executor = nativeFor(path.join(workRoot(context, account!.accountId, randomUUID()), 'executions'));
         const access = runRoutes(account!)
@@ -2701,6 +2810,8 @@ async function launchAttempt(
         }
         await say('Could not publish ' + key + '. If still due, a later eligible run can retry.' + kept);
         return false;
+      } finally {
+        if (credits) credits.running = running;
       }
     };
     if (command.kind === 'publish' && command.draftAttemptId) {
@@ -2741,7 +2852,7 @@ async function launchAttempt(
         ui,
         attemptId,
         signal,
-        privateTexts: [receipt, ...Object.values(account.keys).filter((key): key is string => typeof key === 'string')],
+        privateTexts: await accounts.privateTexts(account, receipt),
       });
     }
     const journal = new LaunchJournal(launchJournalRoot(context.env, context.profile));
@@ -2832,7 +2943,9 @@ async function launchAttempt(
         slotLabel = `slot ${chosen!.slot}`;
       } else {
         const local = ownInvocations(await journal.load(account.accountId));
-        const runs = resumeRuns(snapshot, local, live.serverTime);
+        const runs = resumeRuns(snapshot, local, live.serverTime).filter(
+          (run) => !options.continuing || run.slot === options.continuing.slot
+        );
         // Selected slots and the single default-slot path report their own missed replies.
         for (let n = 1; n <= readable; n++) {
           if (runs.some((r) => r.slot === n) || (n === 1 && !runs.length && !open.length)) continue;
@@ -3610,6 +3723,7 @@ async function launchAttempt(
           new SubscriptionExecutor({
             root: directory,
             env: context.env,
+            ...(options.paidCredits && { paidCredits: options.paidCredits }),
             key: (provider) =>
               usable(currentAccount, { provider, mode: 'api_key' }) ? (currentAccount.keys[provider] ?? null) : null,
             ...(verificationSources ? { verificationSources } : {}),
@@ -3724,10 +3838,7 @@ async function launchAttempt(
             toolchainRoot: verificationToolchainRoot(context.env),
             defaultProvider: currentAccount.settings.preferences.defaultProvider,
             usable: (model) => usable(currentAccount, model),
-            privateTexts: [
-              receipt,
-              ...Object.values(currentAccount.keys).filter((key): key is string => typeof key === 'string'),
-            ],
+            privateTexts: await accounts.privateTexts(currentAccount, receipt),
             ...(options.publicationPaperLookup ? { paperLookup: options.publicationPaperLookup } : {}),
             async attempt(attemptId) {
               const known = (
@@ -3889,10 +4000,7 @@ async function launchAttempt(
             rereviewLabels: supportsRereviewLabel(service.revisionFor(currentAccount) ?? null),
             // #192 W8c: a supplied check leaves out a provider without its harness here only where the session can.
             providerSubsets: supportsProviderSubset(service.revisionFor(currentAccount) ?? null),
-            privateTexts: [
-              receipt,
-              ...Object.values(currentAccount.keys).filter((key): key is string => typeof key === 'string'),
-            ],
+            privateTexts: await accounts.privateTexts(currentAccount, receipt),
             root: path.join(
               path.dirname(launchJournalRoot(context.env, context.profile)),
               'verification',
@@ -4055,6 +4163,10 @@ async function launchAttempt(
         await ui.line('This slot changed. The new run was left alone.');
         return EXIT.setup;
       }
+      if (options.continuing && latest?.invocationId !== options.continuing.invocationId) {
+        await ui.line('Another run has taken the place of the one that stopped, so nothing was continued.');
+        return EXIT.setup;
+      }
       // A lost final reply can leave a locally active workflow. Reconciliation
       // of already finished research must never dispatch a provider.
       skipRefresh = !latest || ['closed', 'completed'].includes(latest.status) || !!wslResume?.retainedOnly;
@@ -4160,6 +4272,22 @@ async function launchAttempt(
         );
         return EXIT.setup;
       }
+      // What this machine knows about the preferred models; a start asks about one it has no answer for.
+      let modelAccess = account.modelAccess;
+      if (!handoff && (command.kind === 'go' || command.kind === 'run')) {
+        await probeModelAccess(
+          account,
+          service,
+          signal,
+          0,
+          new Set(routes.map(({ provider }) => provider)),
+          false,
+          true
+        );
+        const asked = await accounts.active();
+        if (asked?.accountId === account.accountId) modelAccess = asked.modelAccess;
+        ordinaryName = ordinaryModelName(modelAccess);
+      }
       // #193 (go-v2.69): a `go` or `run` whose only route is a Claude subscription names Opus 5.6 for its solve when
       // this machine's probe found the plan has it. A run that continues a declined one never does; nor does a start the
       // service said it offers no such model for, or a start of a target Opus 5.6 declined for this account here within
@@ -4169,7 +4297,7 @@ async function launchAttempt(
         !notices.ordinaryOnly &&
         !handoff?.fallback &&
         !handoff?.declinedSkip
-          ? solveOnlyRoutes(routes, account.modelAccess, service.revisionFor(account))
+          ? solveOnlyRoutes(routes, modelAccess, service.revisionFor(account))
           : ordinaryRoutes(routes);
       if (
         command.kind === 'run' &&
@@ -4195,7 +4323,7 @@ async function launchAttempt(
             declinedLine(
               earlier,
               typeof command.target === 'number' ? command.target : null,
-              ordinaryModelName(account.modelAccess)
+              ordinaryModelName(modelAccess)
             )
           );
         }
@@ -4302,7 +4430,7 @@ async function launchAttempt(
                   client,
                   routes: sentRoutes,
                   // go-v2.55: the preview names the model the start would pin.
-                  ...modelAccessBody(account.modelAccess, service.revisionFor(account)),
+                  ...modelAccessBody(modelAccess, service.revisionFor(account)),
                 },
                 receipt,
                 signal
@@ -4315,7 +4443,7 @@ async function launchAttempt(
             // without it, once.
             if (error.code === 'POLICY_UNAVAILABLE' && namesSolveOnly(sentRoutes)) {
               sentRoutes = ordinaryRoutes(sentRoutes);
-              await ui.line(solveOnlyUnofferedLine(ordinaryModelName(account.modelAccess)));
+              await ui.line(solveOnlyUnofferedLine(ordinaryModelName(modelAccess)));
               continue;
             }
             const said = serviceWords(error);
@@ -4610,7 +4738,7 @@ async function launchAttempt(
         settings: { baseRevision: settingsRevision, change: null },
         routes: sentRoutes,
         // go-v2.55: what this machine's probe found, so the service stages Mythos 5.2 only for a plan that has it.
-        ...modelAccessBody(account.modelAccess, service.revisionFor(account)),
+        ...modelAccessBody(modelAccess, service.revisionFor(account)),
         // go-v2.61 (#192): journaled with the start, so a replay says what the first send said.
         interaction,
       };
@@ -4728,6 +4856,7 @@ async function launchAttempt(
     });
     // From here a request for research may have reached the service: a failure is reconciled by `resume`.
     attempted = true;
+    runningInvocation = entry.invocationId;
     if (!entry.workflow) {
       const started = await start(entry, session, signal);
       if (started !== null) return started;
@@ -4738,6 +4867,7 @@ async function launchAttempt(
     const shared = new SubscriptionExecutor({
       root: executionsRoot,
       env: context.env,
+      ...(options.paidCredits && { paidCredits: options.paidCredits }),
       key: (provider) => (usable(account, { provider, mode: 'api_key' }) ? (account.keys[provider] ?? null) : null),
       solveUploadDirectory: () => transfer.store.blobDirectory(),
     });
@@ -5669,7 +5799,9 @@ async function launchAttempt(
         signal,
         0,
         narrowed ?? (namedProviders && new Set(namedProviders)),
-        command.kind === 'setup' && command.recheck === true
+        command.kind === 'setup' && command.recheck === true,
+        // Setup that another command needed first asks only what was never answered.
+        command.kind !== 'setup' && command.kind !== 'login'
       );
       // #193: with a plan that includes Opus 5.6 (as the probe just found or kept), whether a run it declines continues
       // on the ordinary route. On until answered; `--yes` and a caller that cannot ask keep it (on).
@@ -6425,16 +6557,24 @@ async function launchAttempt(
       case 'usage_exhausted':
       case 'usage_wait': {
         // A simultaneous time limit gets an extra session on the same resume. Do not repeat the command per lane.
+        // Only when this run was held, not another one this command took up before it.
+        const last = options.paidCredits?.held;
+        const credits =
+          stop.kind === 'usage_exhausted' && last && last.invocationId === runningInvocation ? last : null;
         const rows =
           stop.kind === 'usage_wait'
             ? [usageWaitLine(stop.waiting, name, Date.now(), undefined, slotOption)]
             : [
-                ...stop.stops.map((usage) => usageStopLine(usage)),
+                // Without an answer from Codex nothing says that its limit was reached.
+                ...stop.stops
+                  .filter((usage) => !(credits?.unread && usage.provider === 'openai' && usage.resetsAt === null))
+                  .map((usage) => usageStopLine(usage)),
                 ...(stop.time ?? []).map(
                   (limit) =>
                     `A solve also reached its time limit after ${remaining(limit.elapsedMs)}. It gets one more session (up to ${remaining(limit.deadlineMs)}) when the attempt resumes.`
                 ),
               ];
+        if (credits) rows.push(creditsHeldLine(credits.unread));
         await ui.card({ compact: true, title: 'Paused · Work saved', tone: 'warning', rows });
         summary({ outcome: 'open', next: `${name} resume${slotOption}` });
         await ui.outro({
@@ -6741,7 +6881,13 @@ async function launchAttempt(
   };
   const checkStore = () =>
     new RouteCheckStore(routeCheckFile(path.dirname(launchAccountFile(context.env, context.profile))));
-  const nativeFor = (root: string) => options.native?.(root) ?? new SubscriptionExecutor({ root, env: context.env });
+  const nativeFor = (root: string) =>
+    options.native?.(root) ??
+    new SubscriptionExecutor({
+      root,
+      env: context.env,
+      ...(options.paidCredits && { paidCredits: options.paidCredits }),
+    });
   const routeName = (route: { provider: string; modelId: string; effort: string }) =>
     `${providerNames[route.provider] ?? route.provider} ${route.modelId} (${route.effort})`;
   /**
@@ -6939,7 +7085,9 @@ async function launchAttempt(
    * subscription) with one small task, and keeps a clear answer with the account; every later start and run preview
    * sends it. An unclear answer keeps the last one. Under COLDHARVEST_CHECK_LIMIT_USD a probe runs only within what is
    * left of it. #179: a model an earlier probe found in the plan is not probed again (`knownAvailable`) unless the
-   * participant asks (`recheck`: `setup --recheck`, and `check`).
+   * participant asks (`recheck`: `setup --recheck`, and `check`). 0.1.34: a start (`unaskedOnly`) asks only about a
+   * model this machine has no answer for: only setup and `check` asked before, so a machine set up by an older version
+   * never used Opus 5.6.
    */
   const probeModelAccess = async (
     account: LaunchAccount,
@@ -6947,13 +7095,15 @@ async function launchAttempt(
     signal: AbortSignal,
     spent = 0,
     only: ReadonlySet<string> | null = null,
-    recheck = false
+    recheck = false,
+    unaskedOnly = false
   ): Promise<void> => {
     const enabled = account.settings.preferences.providers;
     // go-v2.63: a command using only some of the saved providers spends nothing on the others.
     const offered = probedModels.filter(
       (model) =>
         (!only || only.has(model.provider)) &&
+        (!unaskedOnly || neverProbed(account.modelAccess, model)) &&
         enabled.some((choice) => choice.provider === model.provider && choice.mode === model.mode)
     );
     if (!offered.length || !account.receipt) return;
@@ -7293,7 +7443,7 @@ async function launchAttempt(
     },
     given: string | null,
     // #92 B2: an attempt's own end shows the folder in its results card instead of these lines.
-    shown?: (written: { path: string; written: number; kept: number; conflicts: readonly string[] }) => void,
+    shown?: (written: ResultsFolder) => void,
     // #106: `given` becomes the attempt's own results folder once it is written.
     relocate = false
   ): Promise<string | null> => {
@@ -7452,6 +7602,8 @@ async function launchAttempt(
     /** 0.1.25: the card ends a finished attempt (a `go` may then start another on its own). */
     ending?: 'finished'
   ): Promise<NextAction | null> => {
+    // Whether the rows open with the run's answer.
+    let answered = false;
     const rows: CardRow[] = [];
     const locations: CardRow[] = [];
     let resultTarget: Parameters<typeof targetSubject>[0] | null = null;
@@ -7646,6 +7798,7 @@ async function launchAttempt(
         }
       }
       // What this attempt added to the target's record: its headline proof and its findings by standing.
+      let leading = false;
       if (at && workflow.targetCard && workflow.runId)
         try {
           const card = await at.transfer.json(workflow.targetCard, targetCardSchema, at.signal);
@@ -7658,10 +7811,11 @@ async function launchAttempt(
             run: workflow.runId,
           });
           const mine = record.findings.filter((finding) => finding.runId === workflow.runId);
-          const findings = findingRows(mine, !record.more);
+          const findings = findingRows(mine, !record.more, workflow.results.some(resultMet));
           const lead = findings[0];
           if (lead && typeof lead !== 'string' && lead.highlight) {
             rows.unshift(lead, '');
+            leading = true;
             findings.shift();
           }
           rows.push(...summaryRows(record.summary, card.workType === refuteClaimWorkType, hinted));
@@ -7672,15 +7826,20 @@ async function launchAttempt(
         }
       // #67 H03: an attempt with a run writes its results folder where its command ran.
       if (at && !runless(workflow.command)) {
-        const shown: { folder?: { path: string; written: number; kept: number; conflicts: readonly string[] } } = {};
+        const shown: { folder?: ResultsFolder } = {};
         const written = workflow.runId
           ? await resultsFolder(workflow, at, null, (value) => {
               shown.folder = value;
             })
           : null;
         if (shown.folder) {
-          const { path: where, written: count, kept, conflicts } = shown.folder;
+          const { path: where, written: count, kept, conflicts, answers } = shown.folder;
           summaryFolder = where;
+          const met = workflow.results.find(resultMet);
+          const answer = met && answers.get(met.taskId);
+          // The answer comes first, in the solver's own sentences, in place of a finding that stood for it.
+          if (answer) rows.splice(0, leading ? 2 : 0, answerRow(answer), '');
+          answered = !!answer;
           locations.unshift(
             { label: 'Results', value: displayPath(where), exact: true },
             { label: 'Files', value: String(count + kept + conflicts.length) }
@@ -7826,7 +7985,7 @@ async function launchAttempt(
       ) {
         title = refusedLines.join(' ');
         tone = 'warning';
-      } else rows.unshift(...refusedLines);
+      } else rows.splice(answered ? 2 : 0, 0, ...refusedLines);
       // #193 (go-v2.69): a run Opus 5.6 declined, on a start whose only route was a Claude subscription. With the
       // fallback on, a `go` or `run` that finished on it continues the same target at once on the ordinary route (the
       // command's next run); otherwise its card says how to.
@@ -8102,7 +8261,7 @@ async function launchAttempt(
       }
       // C2: the service's own words come first whenever it sent some; this client's text stands in only without them.
       const said = serviceWords(error);
-      const update = updateAdvice(context.profile, context.standalone);
+      const update = updateAdvice(context.profile, name);
       // #164: the request ID is said first, so what to do stays the last line.
       if (error.requestId) await ui.line(`Request ID: ${error.requestId}`);
       await ui.line(

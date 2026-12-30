@@ -9,6 +9,7 @@ import {
   supportsStrongerClaim,
   verificationStrongerClaim,
   verificationCheckApproves,
+  verificationBlindUnavailable,
   verificationFidelityApproves,
   verificationFidelityLabel,
   verificationProofAdmitted,
@@ -271,6 +272,16 @@ export function disputedByUnavailable(
     verificationFidelityApproves(check.statement, check.review)
     ? blindCheckUnavailable(check.statement, check.backTranslation)
     : null;
+}
+
+/** 0.1.34: what the one review said, when a disputed label stands only on the second check's missing verdict. */
+export function secondCheckMissing(
+  check: Pick<VerificationCheck, 'statement' | 'review' | 'backTranslation' | 'fidelity'>
+): 'approved' | 'stronger' | 'weaker' | null {
+  const { statement, review, backTranslation, fidelity } = check;
+  const approved = disputedByUnavailable(check) !== null;
+  if (!approved && !verificationBlindUnavailable(statement, review ?? null, backTranslation, fidelity)) return null;
+  return review!.targetVerdict === 'stronger' ? 'stronger' : approved ? 'approved' : 'weaker';
 }
 
 export function statementFidelity(

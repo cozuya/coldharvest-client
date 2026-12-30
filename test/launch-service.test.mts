@@ -327,6 +327,42 @@ test('go-v2.79: every signed-in request names this client’s revision; the last
   assert.equal('x-coldharvest-client-contract' in login.sent[0]!.headers, false);
 });
 
+test('go-v2.83: a check’s start names this client only to a service that said it takes the field', async () => {
+  let served: string | undefined;
+  const sent: Record<string, unknown>[] = [];
+  const client: HttpClient = {
+    async request(_url, message) {
+      sent.push(JSON.parse(Buffer.from(message.body ?? '{}').toString()));
+      return { ...json(500, {}), servedContractHeader: served ?? null };
+    },
+  };
+  const body = {
+    ...launchMutation(randomUUID()),
+    attemptId: randomUUID(),
+    resultRevisionId: randomUUID(),
+    routes: [{ provider: 'openai' as const, mode: 'subscription' as const }],
+  };
+  const start = async (options: { version?: string }, replies: string | undefined) => {
+    const s = new LaunchService(profile, client, options);
+    served = replies;
+    // The first request's reply names the revision; the start after it is what this looks at.
+    await assert.rejects(s.call('startVerificationCheck', {}, body, receipt, signal));
+    sent.length = 0;
+    await assert.rejects(s.call('startVerificationCheck', {}, body, receipt, signal));
+    return sent[0]!;
+  };
+  assert.deepEqual(await start({ version: '0.1.34' }, researchContractRevision), {
+    ...body,
+    client: { name: 'coldharvest', version: '0.1.34', contractRevision: researchContractRevision },
+  });
+  for (const [version, replies] of [
+    ['0.1.34', 'go-v2.82'],
+    ['0.1.34', undefined],
+    [undefined, researchContractRevision],
+  ] as const)
+    assert.deepEqual(await start(version === undefined ? {} : { version }, replies), body);
+});
+
 test('go-v2.73: every chunk travels compressed under its own digest, unless that would pass the size of a request', async () => {
   const authority = {
     kind: 'dispatch' as const,
@@ -633,32 +669,37 @@ test('E2: a reply naming a newer contract is told once per service, and never de
   assert.equal(newerContract(`go-v2.${minor + 1}`), true);
   for (const header of [null, '', researchContractRevision, `go-v2.${minor - 1}`, 'go-v3.1', 'go-v2.x', 'garbage'])
     assert.equal(newerContract(header), false, String(header));
-  const told: string[] = [];
+  const told: (string | null)[] = [];
   const guestParticipantId = randomUUID(),
     participantId = randomUUID();
   const body = { ...launchMutation(randomUUID()), guestParticipantId, guestReceipt: 'g'.repeat(43) };
   const reply = { ...launchMutation(body.idempotencyKey), replayed: false, guestParticipantId, participantId };
-  const client: HttpClient = {
-    async request() {
-      return { ...json(200, reply), contractHeader: `go-v2.${minor + 1}` };
-    },
+  const answered = async (headers: Partial<HttpReply>, version = '0.1.34') => {
+    const client: HttpClient = {
+      async request() {
+        return { ...json(200, reply), ...headers };
+      },
+    };
+    told.length = 0;
+    const svc = new Service(profile, client, { version, outdated: (release) => void told.push(release) });
+    // The reply is used as it is; the line is told once, however many replies name the newer client.
+    for (let i = 0; i < 2; i++) assert.deepEqual(await svc.call('guestClaim', {}, body, receipt, signal), reply);
+    return [...told];
   };
-  const svc = new Service(profile, client, { outdated: (revision) => void told.push(revision) });
-  // The reply is used as it is; the line is told once, however many replies name the newer revision.
-  for (let i = 0; i < 2; i++) assert.deepEqual(await svc.call('guestClaim', {}, body, receipt, signal), reply);
-  assert.deepEqual(told, [`go-v2.${minor + 1}`]);
-  assert.equal(outdatedLine({ kind: 'release' }, 'ch'), 'This ch is out of date: run npm i -g coldharvest');
-  // #167: a standalone archive cannot be updated by npm.
+  const contractHeader = `go-v2.${minor + 1}`;
+  assert.deepEqual(await answered({ contractHeader }), [null]);
+  // go-v2.83: a release number decides alone. It also names a release that kept the contract revision.
+  assert.deepEqual(await answered({ contractHeader: researchContractRevision, releaseHeader: '0.1.35' }), ['0.1.35']);
+  assert.deepEqual(await answered({ contractHeader, releaseHeader: '0.1.34' }), []);
+  assert.deepEqual(await answered({ contractHeader, releaseHeader: '0.1.33' }), []);
+  assert.deepEqual(await answered({ contractHeader, releaseHeader: 'garbage' }), [null]);
+  assert.equal(outdatedLine({ kind: 'release' }, 'ch'), 'This ch is out of date: run ch update');
   assert.equal(
-    outdatedLine({ kind: 'release' }, 'ch', true),
-    'This ch is out of date: install the latest standalone archive from https://github.com/cozuya/coldharvest-client/releases/latest'
+    outdatedLine({ kind: 'release' }, 'npx coldharvest'),
+    'This npx coldharvest is out of date: run npx coldharvest@latest'
   );
-  assert.equal(
-    updateAdvice({ kind: 'release' }, true),
-    'install the latest standalone archive from https://github.com/cozuya/coldharvest-client/releases/latest'
-  );
-  assert.equal(updateAdvice({ kind: 'release' }), 'npm install -g coldharvest@latest, or run npx coldharvest@latest');
-  assert.equal(updateAdvice({ kind: 'development' } as never, true), 'rebuild this checkout from the latest main');
+  assert.equal(updateAdvice({ kind: 'release' }, 'ch'), 'run ch update');
+  assert.equal(updateAdvice({ kind: 'development' } as never, 'ch'), 'rebuild this checkout from the latest main');
   assert.equal(
     outdatedLine({ kind: 'development' } as never, 'coldharvest'),
     'This coldharvest is out of date: run pnpm install:local in your checkout'

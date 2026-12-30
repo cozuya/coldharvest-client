@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixtureId } from '@coldharvest/contracts/go-v2/fixtures';
 import { previewLines, summaryLines, type TargetRecord } from '../src/launch/history.ts';
-import { findingRows } from '../src/launch/go-output.ts';
+import { answerRow, findingRows } from '../src/launch/go-output.ts';
 import { sharesRunHistory } from '../src/launch/shared-history.ts';
 
 const finding = (n: number, runId: string, status: 'claimed' | 'critic_supported' | 'critic_objected') => ({
@@ -140,6 +140,23 @@ test('a finished attempt counts the findings of its own run by standing, with it
     { label: 'Supported proof', value: 'THEOREM. For every n, the count is C(n+1,3)+1.', highlight: true },
     { label: 'Findings', value: '1 proof claimed · 1 proof supported · 1 lemma supported — full list in README.md' },
   ]);
+});
+
+test('a solved run’s card never leads with an approach that failed on the way', () => {
+  const findings = [
+    { kind: 'failed_approach', status: 'critic_supported', statement: 'Induction on n breaks at n = 4.' },
+    { kind: 'proof', status: 'claimed', statement: 'A claimed proof.' },
+  ];
+  const label = (solved: boolean, of = findings) => (findingRows(of, true, solved)[0] as { label: string }).label;
+  assert.equal(label(true), 'Claimed proof');
+  assert.equal(label(false), 'Supported failed approach');
+  // With nothing else to lead with, only the count of findings is left.
+  assert.equal(label(true, findings.slice(0, 1)), 'Findings');
+  assert.deepEqual(answerRow('Proved the bound\nfor all n ≥ 2.'), {
+    label: 'Answer',
+    value: 'Proved the bound for all n ≥ 2.',
+    highlight: true,
+  });
 });
 
 test('the history is read across pages: findings of a target with many attempts are not on its first page', async () => {

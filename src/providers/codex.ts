@@ -11,6 +11,8 @@ import { boundNativeTerminal, localStopReason, type NativeControl } from './nati
 // Qualified official Codex app-server versions, stdio JSON-RPC. Native tokens remain native-owned.
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { CodexCredits, type PaidCredits } from './paid-credits.ts';
 import { canonicalTransportJson, keySchema } from '@coldharvest/contracts/go-v1';
 import { submitServerCommand, submitServerName } from '../launch/submit.ts';
 import {
@@ -252,6 +254,8 @@ class RpcResponseError extends ProviderError {
   readonly rejectedRequest: boolean;
   /** The app-server refused the turn's text for its length (`input_too_large`), not for its interface. */
   readonly inputTooLarge: boolean;
+  /** This app-server has no such method: an older one, which is no failure of the account or the network. */
+  readonly unknownMethod: boolean;
   constructor(error: Record<string, any>, method: string) {
     // Invalid request/params or an unknown method (-32601, e.g. an older app-server) is a
     // definitive rejection of an unsupported interface, never a network uncertainty.
@@ -260,7 +264,28 @@ class RpcResponseError extends ProviderError {
       kind !== 'refusal' && (error.code === -32600 || error.code === -32602 || error.code === -32601);
     super(rejectedRequest ? 'unsupported_capability' : kind, rejectedRequest ? `app-server ${method}` : null);
     this.rejectedRequest = rejectedRequest;
+    this.unknownMethod =
+      error.code === -32601 || (error.code === -32600 && /unknown (?:variant|method)/iu.test(String(error.message)));
     this.inputTooLarge = error.code === -32602 && error.data?.input_error_code === 'input_too_large';
+  }
+}
+const unreadLimits = Symbol('unread limits');
+/**
+ * What the account's plan has left. Null from a Codex without the method: its reports while it runs still stop the
+ * step. `unreadLimits` when it has the method and three tries gave no answer: the plan may be used up, so the caller
+ * holds the step.
+ */
+async function accountLimits(request: () => Promise<unknown>): Promise<unknown> {
+  for (let attempt = 1; ; attempt++) {
+    const reply = await Promise.race([
+      request().catch((error: unknown) => {
+        if (!(error instanceof RpcResponseError)) throw error;
+        return error.unknownMethod ? null : unreadLimits;
+      }),
+      delay(15_000, unreadLimits, { ref: false }),
+    ]);
+    if (reply !== unreadLimits || attempt === 3) return reply;
+    await delay(attempt * 1000);
   }
 }
 const turnInputTooLarge = (version: string | null) =>
@@ -973,7 +998,8 @@ export async function dispatchCodex(
   flushEvents: () => Promise<void>,
   budget?: ProfileBudget,
   locations?: SandboxLocations,
-  outcomeBranches = true
+  outcomeBranches = true,
+  paidCredits?: PaidCredits
 ): Promise<NativeRun> {
   const deadline = budget ? Date.now() + timeoutMs : Infinity;
   const { request } = prepared;
@@ -1009,6 +1035,8 @@ export async function dispatchCodex(
     completed: false,
     usage: null,
   };
+  const credits =
+    paidCredits && launchOf(request) && plan.mode === 'subscription' ? new CodexCredits(plan.modelId) : null;
   // Client #41: what the session is doing, for the progress display only.
   const live = new LiveProgressObserver((progress) => emit({ kind: 'progress', progress }));
   const launch = launchOf(request);
@@ -1786,6 +1814,11 @@ export async function dispatchCodex(
         // U1c: the latest report of a used-up window is when a usage stop can resume.
         const reset = codexUsageReset(params);
         if (run.launch && reset) run.launch.usageResetsAt = reset;
+        const paid = credits?.during(params);
+        if (paid && !paidCredits!.allowed && !run.completed && !run.failure) {
+          paidCredits!.hold(paid.resetsAt);
+          stop('allowance_exhausted');
+        }
       } else if (run.launch && !knownNotifications.has(method))
         // #57 R3a: a notification this adapter does not know.
         run.launch.unknownFrames = (run.launch.unknownFrames ?? 0) + 1;
@@ -1821,6 +1854,15 @@ export async function dispatchCodex(
     if (retrieval && allowedModes != null && (!Array.isArray(allowedModes) || !allowedModes.includes('live')))
       throw new ProviderError('unsupported_capability', 'managed live web search permission');
     await checkModel(rpc, plan);
+    if (credits && !paidCredits!.allowed) {
+      const limits = await accountLimits(() => rpc.request('account/rateLimits/read', undefined));
+      const paid = limits === unreadLimits ? { resetsAt: null, unread: true } : credits.before(limits);
+      if (paid) {
+        if (run.launch && paid.resetsAt) run.launch.usageResetsAt = paid.resetsAt;
+        paidCredits!.hold(paid.resetsAt, paid.unread);
+        throw new ProviderError('allowance_exhausted');
+      }
+    }
     await rpc.process.beginCapture();
     const thread = await rpc
       .request('thread/start', {

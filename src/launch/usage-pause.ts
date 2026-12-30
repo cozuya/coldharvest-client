@@ -27,6 +27,12 @@ export function remaining(ms: number): string {
   if (hours) return rest ? `${hours} h ${rest} min` : `${hours} h`;
   return `${rest} min`;
 }
+/** 0.1.34: under the limit's line, when Codex would have gone on with the account's paid credits. */
+export const creditsHeldLine = (unread: boolean) =>
+  (unread
+    ? 'Codex could not say how much of your plan is left, so ch stopped it before it could spend your paid credits.'
+    : 'ch stopped Codex before it spent your paid credits.') +
+  ' A Codex step that was running starts over when you continue.';
 /** One line per affected provider. The entire group shares one recovery command. */
 export function usageStopLine(stop: UsageStop, timeZone?: string): string {
   const provider = providerName(stop.provider);

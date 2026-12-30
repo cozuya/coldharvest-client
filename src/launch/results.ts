@@ -88,6 +88,8 @@ export interface ResultsFolder {
   readonly kept: number;
   /** Files changed since this folder last wrote them: kept as they are. */
   readonly conflicts: readonly string[];
+  /** What each accepted solve showed, in its own one or two sentences, by its task. An older solve has none. */
+  readonly answers: ReadonlyMap<string, string>;
 }
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const json = (value: unknown) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
@@ -536,6 +538,7 @@ async function writeLockedResultsFolder(options: ResultsOptions): Promise<Result
         if (relative === 'verify.md' || relative.startsWith('verify/')) files.delete(relative);
       verifications = null;
     }
+  const answers = new Map<string, string>();
   const lines = {
     screens: [] as string[],
     solves: [] as string[],
@@ -587,6 +590,7 @@ async function writeLockedResultsFolder(options: ResultsOptions): Promise<Result
   for (const [at, task] of solves.entries()) {
     const { output, note, adopted } = await settled(task, `solve-${at + 1}`);
     if (output?.kind === 'solve') {
+      if ('headline' in output && output.headline) answers.set(task.id, output.headline);
       files.set(`results/solve-${at + 1}.json`, { bytes: json(output) });
       lines.solves.push(
         `- Solve ${at + 1}: ${solveOutcomeWords(
@@ -805,7 +809,7 @@ async function writeLockedResultsFolder(options: ResultsOptions): Promise<Result
       if (complete) throw error;
     });
   }
-  return { path: destination, written, kept, conflicts };
+  return { path: destination, written, kept, conflicts, answers };
 }
 
 /**

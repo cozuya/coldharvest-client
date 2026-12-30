@@ -2,6 +2,7 @@
 // the server-owned registry; nothing here copies a route or a schema. Remote error text never reaches diagnostics
 // or logs: callers act on a code and a request ID. C2: a refusal's own sentence (the fixed participant-facing words
 // the service writes for a budget, the Terms or maintenance) is shown to the participant only via `serviceWords`.
+import { newerRelease, releasePattern } from './release-number.ts';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import { type MaintenanceWindow, parseMaintenanceHeader } from '@coldharvest/contracts/go-v2';
@@ -17,6 +18,7 @@ import {
   researchHeaders,
   researchOperations,
   researchContractRevision,
+  supportsCheckClient,
   researchProtocolVersion,
   storedContractRevisionSchema,
   transportBytesDigest,
@@ -265,6 +267,17 @@ export function newerContract(header: string | null): boolean {
   const ours = contractMinor(researchContractRevision);
   return theirs !== null && ours !== null && theirs > ours;
 }
+/**
+ * 0.1.34: the newer client a reply names, or null. A release number (`x-coldharvest-release`) decides alone; only a
+ * reply without one is judged by its contract revision.
+ */
+function newerClient(reply: HttpReply, version: string | undefined): { release: string | null } | null {
+  const release = reply.releaseHeader?.trim();
+  // A build from a checkout (`0.0.0-dev.0`) has no release number to compare.
+  if (version !== undefined && !version.startsWith('0.0.0') && release && releasePattern.test(release))
+    return newerRelease(release, version) ? { release } : null;
+  return newerContract(reply.contractHeader ?? null) ? { release: null } : null;
+}
 function throttledFor(reply: HttpReply): number | null {
   if (reply.status !== researchErrorStatus.RATE_LIMITED && reply.status !== researchErrorStatus.FORBIDDEN) return null;
   if (reply.mediaType !== 'application/json') return null;
@@ -296,8 +309,13 @@ export interface LaunchServiceOptions {
    * `X-ColdHarvest-Maintenance` header), so work already under way hears of it.
    */
   readonly maintenance?: (window: MaintenanceWindow) => boolean | Promise<boolean>;
-  /** E2 (go-v2.30): told once per service, the first time a reply recommends a newer client than this one. */
-  readonly outdated?: (revision: string) => void | Promise<void>;
+  /** This client's own version number, for the comparison `outdated` rests on. */
+  readonly version?: string;
+  /**
+   * E2 (go-v2.30): told once per service, the first time a reply names a newer client than this one: that release's
+   * version number (go-v2.83), or null from an older service, whose reply names only a newer contract revision.
+   */
+  readonly outdated?: (release: string | null) => void | Promise<void>;
   /** Waits that many milliseconds unless the signal aborts first (tests replace the clock). */
   readonly sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   /**
@@ -481,6 +499,18 @@ export class LaunchService {
     const optionalGuestProof = operation === 'accountAuthorization';
     if ((!login && !optionalGuestProof && receipt === null) || (receipt !== null && !receiptPattern.test(receipt)))
       throw new LaunchServiceError('AUTH_REQUIRED');
+    // go-v2.83: a check's start names this client, which the service keeps privately. Only once a reply has said it
+    // serves a revision that takes the field: an older service refuses a body it does not know.
+    if (
+      (operation === 'startNoveltyCheck' || operation === 'startVerificationCheck') &&
+      this.options.version !== undefined &&
+      receipt !== null &&
+      supportsCheckClient(this.served.get(receipt))
+    )
+      body = {
+        ...body,
+        client: { name: 'coldharvest', version: this.options.version, contractRevision: researchContractRevision },
+      };
     let message: EncodedLaunchMessage<K>;
     if (operation === 'finishVerificationCheck') {
       const parsed = await researchOperations.finishVerificationCheck.body.safeParseAsync(body);
@@ -565,9 +595,10 @@ export class LaunchService {
         const window = parseMaintenanceHeader(reply.maintenanceHeader ?? null);
         if (window && (await this.options.maintenance(window))) this.maintenanceTold = true;
       }
-      if (!this.outdatedTold && newerContract(reply.contractHeader ?? null)) {
+      const newer = this.outdatedTold ? null : newerClient(reply, this.options.version);
+      if (newer) {
         this.outdatedTold = true;
-        await this.options.outdated?.(reply.contractHeader!);
+        await this.options.outdated?.(newer.release);
       }
       const budget = throttledFor(reply);
       const temporary = starting && temporaryStartFailure(reply);

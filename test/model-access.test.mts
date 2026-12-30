@@ -9,6 +9,7 @@ import {
   modelAccessBody,
   modelUnavailable,
   modelUnavailableLine,
+  neverProbed,
   probeRoute,
   probedModels,
   effortArgumentRefused,
@@ -227,6 +228,19 @@ test('#179: a probe that found the model in the plan stands until a run is refus
   // Another pinned model, or another mode, is not this one.
   assert.equal(knownAvailable([{ ...found, model: 'claude-mythos-5-1' }], mythos), null);
   assert.equal(knownAvailable([{ ...found, mode: 'api_key' }], mythos), null);
+});
+
+test('0.1.34: a start asks about a model only while this machine has no answer at all, a "no" included', () => {
+  const found = { ...mythos, access: 'available' as const, probedAt: at };
+  for (const none of [
+    undefined,
+    [],
+    [{ ...found, model: 'claude-mythos-5-1' }],
+    [{ ...found, mode: 'api_key' as const }],
+  ])
+    assert.equal(neverProbed(none, mythos), true);
+  for (const access of ['available', 'unavailable'] as const)
+    assert.equal(neverProbed([{ ...found, access }], mythos), false);
 });
 
 test('go-v2.54: maintenance refusals and the under-way notice in the contract’s words', () => {

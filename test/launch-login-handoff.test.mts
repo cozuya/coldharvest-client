@@ -276,7 +276,8 @@ test('a handed-off grant is finished as issued: a retained guest whose proof was
     version: '0.0.0-fixture',
     contractRevision: 'go-v2.62',
   });
-  await f.accounts.loggedGuestIn(loginReply(guest.idempotencyKey, randomUUID()));
+  const guestLogin = loginReply(guest.idempotencyKey, randomUUID());
+  await f.accounts.loggedGuestIn(guestLogin);
   f.refuseGuestProof();
   assert.equal(await f.login(['--no-wait']), EXIT.ok);
   assert.equal(f.grants.length, 1);
@@ -293,6 +294,12 @@ test('a handed-off grant is finished as issued: a retained guest whose proof was
   assert.equal((await f.accounts.active())?.accountId, '00000000-0000-4000-8000-00000000a11c');
   // The grant and its issued record are gone with the sign-in: no copy of the device code is kept.
   assert.equal((await f.accounts.retainedSecrets()).includes(f.grants[0]!), false);
+  // What `publish` and `verify` screen for: this account's receipt and keys, and the other account's receipt as well.
+  const active = (await f.accounts.active())!;
+  const keyed = { ...active, keys: { ...active.keys, openai: 'a-key-of-this-account' } };
+  const texts = await f.accounts.privateTexts(keyed, active.receipt!);
+  for (const kept of [active.receipt!, guestLogin.receipt, 'a-key-of-this-account']) assert.ok(texts.includes(kept));
+  assert.equal(new Set(texts).size, texts.length);
 });
 
 test('#179: a pending guest enrollment that would now succeed does not discard a handed-off grant', async (t) => {

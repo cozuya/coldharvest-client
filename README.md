@@ -30,44 +30,67 @@ Model use is paid through a subscription signed in to that tool or an API key.
 
 ## Install
 
-With Node.js:
+**If you have npm**, paste this into a terminal, then run `coldharvest go`:
 
 ```sh
 npm install -g coldharvest
 ```
 
-This also adds the short name `ch` (`ch go`, `ch login`) when no other program already uses it. npm 11 may warn
-that the package's install script is not covered by `allowScripts`; the shortcut is still made.
+The first command also adds the short name `ch` (`ch go`, `ch login`) when no other program already uses it.
 `coldharvest alias status` says whether it was, and `coldharvest alias install` adds it later. `coldharvest` always
 works. To try it without installing, run `npx coldharvest go`.
 
-Without Node.js: the [latest release](https://github.com/cozuya/coldharvest-client/releases/latest) has a standalone
-archive for Linux (x64, arm64) and macOS (Apple silicon) that carries its own Node.js. On Windows, use WSL and the
-Linux archive. Download the archive for your machine and `SHA256SUMS` into one folder. In that folder, set `archive`
-to its name (`coldharvest-0.1.33-linux-x64.tar.gz`, `coldharvest-0.1.33-linux-arm64.tar.gz` or
-`coldharvest-0.1.33-darwin-arm64.tar.gz`) and run the rest; nothing is extracted unless that archive's checksum
-matches. A release can be published before its macOS archive is built: it then says so, and on a Mac you install with
-npm until the archive is attached.
+**No npm?** Find your computer below and paste its lines into a terminal. They download ColdHarvest, which carries its own
+Node.js, and start it.
+
+### Mac (Apple silicon: M1 or newer)
+
+Open Terminal: press ⌘ and Space, type `Terminal`, press Enter. If you've never used Apple's developer tools, run
+`xcode-select --install` once. Then paste:
 
 ```sh
-archive=coldharvest-0.1.33-linux-x64.tar.gz
-grep " $archive\$" SHA256SUMS | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; } &&
-  mkdir -p ~/.local/share ~/.local/bin &&
-  tar -xzf "$archive" -C ~/.local/share &&
-  { case $(readlink ~/.local/bin/coldharvest) in "$HOME"/.local/share/coldharvest-*) rm ~/.local/bin/coldharvest ;; esac; } &&
-  ln -s ~/.local/share/"${archive%.tar.gz}"/bin/coldharvest ~/.local/bin/coldharvest
+mkdir -p ~/.local/share ~/.local/bin &&
+  curl -fL https://github.com/cozuya/coldharvest-client/releases/download/v0.1.34/coldharvest-0.1.34-darwin-arm64.tar.gz | tar -xz -C ~/.local/share &&
+  ~/.local/share/coldharvest-0.1.34-darwin-arm64/bin/coldharvest --version &&
+  ln -sf ~/.local/share/coldharvest-0.1.34-darwin-arm64/bin/coldharvest ~/.local/bin/coldharvest &&
+  ~/.local/bin/coldharvest go
 ```
 
-`~/.local/bin` must be on your PATH. Only a link to an earlier archive is replaced; any other `coldharvest` there
-stops the steps. For the short name, if `command -v ch` prints nothing, run
-`ln -s ~/.local/bin/coldharvest ~/.local/bin/ch`: it follows the `coldharvest` link, so it needs no change when you
-update.
+A release can be published before its Mac archive is built: it then says so, and until it is there you install with npm.
 
-Finish or pause all open runs before updating. Repeat the steps above with the new archive, then remove
-the older version's folder
-from `~/.local/share`. A `ch` you linked to a version's folder before goes with it: link it again as above. The archives are unsigned: if macOS says it cannot check the app for malicious software, run
-`xattr -dr com.apple.quarantine ~/.local/share/coldharvest-0.1.33-darwin-arm64` once. The guided install of Claude Code
-or Codex in `coldharvest setup` uses npm; without it, install them with their own installers first.
+### Linux, or Windows with WSL
+
+On Ubuntu or Debian, run `sudo apt install bubblewrap util-linux curl` once. Then paste:
+
+```sh
+mkdir -p ~/.local/share ~/.local/bin &&
+  curl -fL https://github.com/cozuya/coldharvest-client/releases/download/v0.1.34/coldharvest-0.1.34-linux-x64.tar.gz | tar -xz -C ~/.local/share &&
+  ~/.local/share/coldharvest-0.1.34-linux-x64/bin/coldharvest --version &&
+  ln -sf ~/.local/share/coldharvest-0.1.34-linux-x64/bin/coldharvest ~/.local/bin/coldharvest &&
+  ~/.local/bin/coldharvest go
+```
+
+On an ARM computer, write `linux-arm64` in place of `linux-x64` (three times).
+
+Next time, start it with `~/.local/bin/coldharvest go`, or with `coldharvest go` if `~/.local/bin` is on your PATH. For the
+short name, if `command -v ch` prints nothing, run `ln -s ~/.local/bin/coldharvest ~/.local/bin/ch` once.
+
+The [latest release](https://github.com/cozuya/coldharvest-client/releases/latest) has the same files to click, and
+`SHA256SUMS` with their checksums. The guided install of Claude Code or Codex in `coldharvest setup` uses npm; without it,
+install them with their own installers first.
+
+### Updating
+
+```sh
+coldharvest update
+```
+
+It says what it will do, then does it: an npm install is updated with npm; a downloaded archive is replaced by the new
+one, which is checked against the release's `SHA256SUMS` and started once before your `coldharvest` command points at it.
+The old folder stays until you delete it. Finish or pause your open runs first; while one is working on this computer,
+`update` says so and changes nothing. ColdHarvest never updates itself: when a newer version is out it asks "Update
+now?" at most once a day, and only in a terminal. Versions before 0.1.34 have no `update`: install the new one with the
+steps above.
 
 ## First run
 

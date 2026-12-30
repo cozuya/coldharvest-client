@@ -15,6 +15,7 @@ import {
   transportLimits,
 } from '@coldharvest/contracts/go-v2';
 import { controlCharacterRule } from './output.ts';
+import { repairLatex } from './latex-repair.ts';
 import { explainedReply } from './rejections.ts';
 import { codexSubmitDescription } from './schema-shape.ts';
 import {
@@ -165,7 +166,7 @@ input.on('line', (line): void => {
       });
     }
     if (params?.name !== submitToolName) return void send({ id, error: { code: -32602, message: 'Unknown tool' } });
-    let value = params.arguments ?? {};
+    let value: unknown = params.arguments ?? {};
     const verdict = submissionVerdict(launch, value, checkPublication);
     let { issues } = verdict;
     // Scout latency (L2): a scout whose only fault is some menu notes is not sent back to rewrite its whole answer.
@@ -183,10 +184,19 @@ input.on('line', (line): void => {
       }
     }
     // #179: a model that cannot change how its tool call escapes LaTeX does not stall a paid run. After two refusals
-    // for control characters alone, the value is accepted as sent, as delivery accepts it, and the reply says so.
+    // for control characters alone, the value is accepted, as delivery accepts it, and the reply says so. 0.1.34: with
+    // every command put back whose loss is certain (`repairLatex`); the harness's own capture keeps it as sent.
     const tolerated =
       issues.length > 0 && issues.every(({ rule }) => rule === controlCharacterRule) && controlRefusals >= 2;
-    if (tolerated) issues = [];
+    // A command put back is one character longer: text that then breaks another rule (a length limit) stays as sent.
+    const mended = (sent: unknown) => {
+      const repaired = repairLatex(sent);
+      return submissionIssues(launch, repaired).every(({ rule }) => rule === controlCharacterRule) ? repaired : sent;
+    };
+    if (tolerated) {
+      issues = [];
+      value = mended(value);
+    }
     const text = JSON.stringify(value);
     const finish = (rejection?: { issue: { path: string; rule: string }; reply: string }) => {
       if (rejection) issues.push(rejection.issue);
@@ -198,8 +208,9 @@ input.on('line', (line): void => {
       if (first) replace(outputFile, text);
       // #179: a value refused for control characters alone is kept, before its line, as the fallback output.
       const provisional = !rejection && issues.length > 0 && issues.every(({ rule }) => rule === controlCharacterRule);
+      const stored = provisional ? JSON.stringify(mended(value)) : text;
       if (provisional) {
-        replace(provisionalFile, text);
+        replace(provisionalFile, stored);
         controlRefusals++;
       }
       // Shape only: what was decided about each call, never what it contained.
@@ -209,8 +220,8 @@ input.on('line', (line): void => {
           call: calls,
           accepted: !issues.length,
           output: first,
-          byteLength: Buffer.byteLength(text),
-          sha256: createHash('sha256').update(text).digest('hex'),
+          byteLength: Buffer.byteLength(stored),
+          sha256: createHash('sha256').update(stored).digest('hex'),
           issues,
           ...(dropped ? { droppedNotes: dropped.count } : {}),
           ...(tolerated && !issues.length ? { acceptedWithControlCharacters: true } : {}),
@@ -225,7 +236,7 @@ input.on('line', (line): void => {
       const small = Buffer.byteLength(text) <= transportLimits.jsonBytes;
       const reply =
         tolerated && !issues.length
-          ? 'accepted\nYour text still holds control characters, usually LaTeX backslashes the JSON decoded. It was accepted as sent. Do not submit again.'
+          ? 'accepted\nYour text still held control characters, usually LaTeX backslashes the JSON decoded. The commands that could be recognized were restored. Do not submit again.'
           : dropped
             ? `accepted\nDropped ${dropped.count === 1 ? '1 menu note that breaks' : `${dropped.count} menu notes that break`} the notes rule; your picks and everything else were accepted as sent. Do not submit again.\n${dropped.lines}`
             : (verdict.reply ??

@@ -51,6 +51,7 @@ test('the short welcome points to the full command list in --help', () => {
       'login',
       'setup',
       'logout',
+      'update',
       'go',
       'run',
       'close',

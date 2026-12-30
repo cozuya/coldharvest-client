@@ -109,6 +109,22 @@ for that exact attempt without start prompts, with the usual API key stop. An au
 computer's other Lean check. Finish the other paused runs before waiting. A stopped check prints its manual command
 and leaves the solve and its exit code alone.
 
+0.1.34: nothing updates by itself. `ch update` says what it will do, then updates an npm install with npm, or replaces a
+downloaded archive after checking its SHA-256 and starting it once; the old archive stays, and an npm version that does not
+start is replaced by the old one again. It changes nothing while another command is working on this computer, and no command
+starts while it runs. When an earlier reply named a newer release, the next command in an
+interactive terminal asks "Update now?" once a local day; never with `--yes` or `--json`, without a terminal, or while
+other work is open here. No outside site is asked for the newest version when a run starts.
+
+0.1.34: `go` and `run` ask once themselves whether the Claude plan has a preferred model when this machine has no answer
+saved, as `setup` does, and keep it. A Codex step on a subscription whose included usage is spent never goes on into paid
+credits without a yes: the step is held, or stopped if it had started, as a usage-limit pause. In a terminal the command
+then asks once; a yes holds for that command, account and run only. The step is also held when Codex cannot say what is
+left of the plan. With `--yes`, or no terminal, it pauses. The pause says that the held
+step's unfinished work is lost and that `ch resume` continues. `ch run` of a problem the catalog says is claimed warns, with
+the evidence link when there is one, and asks as its other warnings do; it is never refused. A solved run's end card shows its answer first,
+never a failed approach.
+
 go-v2.63 (#192): `--provider` (on `go`, `run` and `verify`) naming only some of the providers this machine is set up to
 use runs that command with just those: its routes, readiness (an API-key route of a provider not named needs no key
 here), helper refresh and verification lanes (a check whose default provider is not named names its formalizer among

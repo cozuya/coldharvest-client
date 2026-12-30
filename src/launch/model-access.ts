@@ -186,6 +186,10 @@ export function probeRoute(model: ProbedModel, lanes: readonly NoveltyLane[]): C
 export const knownAvailable = (stored: StoredModelAccess | undefined, model: ProbedModel): ModelAccessEntry | null =>
   stored?.find((entry) => sameModel(entry, model) && entry.access === 'available') ?? null;
 
+/** 0.1.34: whether this machine has no answer at all about a model, so a start asks once itself. */
+export const neverProbed = (stored: StoredModelAccess | undefined, model: ProbedModel): boolean =>
+  !stored?.some((entry) => sameModel(entry, model));
+
 /**
  * What a probe found, in the participant's words. Mythos 5.2 says what new runs start on; #193's Opus 5.6 only says
  * whether the plan has it.

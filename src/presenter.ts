@@ -88,6 +88,7 @@ export function presentHelp(context: CliContext): void {
     '                       approved, run login again to finish. --json prints them as one JSON line.',
     '  setup                Choose providers, keys, disclosures and automatic checks.',
     '  logout               Remove the local receipt; retain keys and research.',
+    '  update               Update ColdHarvest to the newest version. It never updates by itself.',
     '  go [path]            Select, check novelty, solve independently and critique.',
     '                       Writes its results folder at [path], or coldharvest-<target>-<run> here.',
     '                       --work-type KEY and --field KEY (each repeatable) scout this one attempt',

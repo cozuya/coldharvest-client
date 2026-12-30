@@ -79,6 +79,22 @@ export async function acquirePathLock(lockRoot: string, destination: string): Pr
     await fs.rm(staged, { recursive: true, force: true });
   }
 }
+/** 0.1.34: the other live processes that hold a lock directly in `lockRoot`. Reads only: a dead owner's lock stays. */
+export async function livePathLocks(lockRoot: string): Promise<number[]> {
+  const held: number[] = [];
+  for (const name of await fs.readdir(lockRoot).catch(() => [] as string[])) {
+    if (!name.endsWith('.lock.d')) continue;
+    for (const marker of await fs.readdir(path.join(lockRoot, name)).catch(() => [] as string[])) {
+      const pid = Number(/^([1-9]\d*)-[0-9a-f-]{36}$/.exec(marker)?.[1] ?? 0);
+      if (!pid || pid === process.pid || !alive(pid)) continue;
+      const recorded = await fs.readFile(path.join(lockRoot, name, marker), 'utf8').catch(() => null);
+      if (recorded === null) continue;
+      const current = await processIdentity(pid);
+      if (!recorded || !current || recorded === current) held.push(pid);
+    }
+  }
+  return held;
+}
 /** Distinguish a recycled PID from the process that wrote the marker. A live process never expires by age. */
 export async function processIdentity(pid: number): Promise<string | null> {
   try {

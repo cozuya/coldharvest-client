@@ -76,6 +76,7 @@ import {
   type CaptureReplay,
 } from './usage-ledger.ts';
 import { publishRoundTrips } from './round-trips.ts';
+import type { PaidCredits } from './paid-credits.ts';
 import {
   checkPrepared,
   digest,
@@ -149,6 +150,8 @@ export interface SubscriptionOptions {
   verificationToolchain?: VerificationToolchain;
   /** #179 W8i: copies of the result's files, staged below `.result/` in a formalizer's workspace. */
   stagedResultFiles?: readonly StagedResultFile[];
+  /** 0.1.34: the command's answer about paid Codex credits; every installed command gives one. */
+  paidCredits?: PaidCredits;
 }
 /**
  * Client #41: a display queue for live progress. The newest update waits for the one being shown; older waiting ones
@@ -308,10 +311,12 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
   private readonly cancellations = new Map<string, AbortController>();
   private readonly reserveSpace: typeof reserveScratchSpace;
   private readonly solveUploadDirectory: (() => Promise<string>) | undefined;
+  private readonly paidCredits: PaidCredits | undefined;
   checkSpendUpperBound = subscriptionCheckSpendUpperBound;
   constructor(options: SubscriptionOptions) {
     this.reserveSpace = options.reserveSpace ?? reserveScratchSpace;
     this.solveUploadDirectory = options.solveUploadDirectory;
+    this.paidCredits = options.paidCredits;
     this.root = path.resolve(options.root);
     this.key = options.key;
     this.verificationSources = options.verificationSources;
@@ -1191,7 +1196,8 @@ export class SubscriptionExecutor implements ProviderExecutor, LaunchExecutor {
             flushEvents,
             budget,
             locations,
-            outcomeBranches!
+            outcomeBranches!,
+            this.paidCredits
           )
         : dispatchClaude(
             binary!,

@@ -8,7 +8,7 @@ receipts.
 ## "written by a newer version"
 
 A newer ColdHarvest saved these records, and the one you ran cannot read them. Nothing is lost. Update, then run the
-command again:
+command again. From version 0.1.34, `coldharvest update` does it for both kinds of install; by hand:
 
 - npm: `npm i -g coldharvest@latest`. Right after a release npm can serve the previous version for a few minutes; if
   `coldharvest --version` still shows it, wait a little and install again.
